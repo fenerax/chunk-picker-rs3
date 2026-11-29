@@ -115,9 +115,18 @@ export async function rebaseBundle(upload, target, operatorFile, toolsRoot) {
     pin.path = path.join(target, relativePin(manifest.sourceRoot, pin.path));
     if (await hash(pin.path) !== pin.sha256) throw new Error('Candidate pin mismatch.');
   }
+  const multiPickerSource = settings.multiPicker ?? current.config.multiPicker;
+  let multiPicker;
+  if (multiPickerSource) {
+    const { recoveryInputs: _ignored, ...retained } = structuredClone(multiPickerSource);
+    multiPicker = retained;
+  }
+  const backupRetentionMs = settings.backupRetentionMs ?? current.config.backupRetentionMs;
   const config = { ...source, coreRoot: path.join(target, 'core'), packsDir: path.join(target, 'packs'),
     dataDir: settings.dataDir, host: current.config.host, port: current.config.port, loopbackPort: current.config.loopbackPort,
     publicOriginFile: current.config.publicOriginFile, nodePath: process.execPath,
+    ...(multiPicker ? { multiPicker } : {}),
+    ...(backupRetentionMs !== undefined ? { backupRetentionMs } : {}),
     runtimeOptions: { ...source.runtimeOptions, taskWorkerMode: 'process' } };
   const configPath = path.join(target, 'config.json'), bytes = encode(config);
   await writeFile(configPath, bytes, { flag: 'wx', mode: 0o644 });

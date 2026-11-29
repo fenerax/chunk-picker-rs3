@@ -4,21 +4,35 @@ import path from 'node:path';
 import { copyFile, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { assertReleased, atomic, copyTree, directory, encode, exclusive, exists, headroom, json, noLinks, outside, sha } from '../../linux/files.mjs';
-import { readRelease } from '../../linux/runtime.mjs';
+import { assertOperatorService, readRelease } from '../../linux/runtime.mjs';
 import { checkStoppedCompatibility, verifyBackup } from '../../linux/recovery.mjs';
 import { bindingBytes, configDescriptor } from '../../private-companion/release-pack-check.mjs';
 import { digestValue } from '../../private-companion/release-identity.mjs';
 import { phaseReceipt, inPhase } from '../../linux/phases.mjs';
 
-export async function newestVerifiedBackup(backupDir) {
+export async function newestVerifiedBackup(backupDir, { multiPicker = false } = {}) {
   await noLinks(backupDir);
-  // Match the publisher's names and ordering, ignoring pending/unrelated files.
-  const names = (await readdir(backupDir)).filter(name => /^recovery-\d{8}T\d{9}Z-[a-f0-9-]{36}$/.test(name)).sort().reverse();
-  for (const name of names) {
-    const backup = path.join(backupDir, name);
-    try { return { backup, manifest: await verifyBackup(backup) }; } catch {}
+  if (!multiPicker) {
+    // Match the publisher's names and ordering, ignoring pending/unrelated files.
+    const names = (await readdir(backupDir)).filter(name => /^recovery-\d{8}T\d{9}Z-[a-f0-9-]{36}$/.test(name)).sort().reverse();
+    for (const name of names) {
+      const backup = path.join(backupDir, name);
+      try { return { backup, manifest: await verifyBackup(backup) }; } catch {}
+    }
+    throw new Error('No verified recovery backup is available.');
   }
-  throw new Error('No verified recovery backup is available.');
+  const candidates = [];
+  for (const name of await readdir(backupDir)) {
+    if (!/^service-[a-f0-9-]{36}$/.test(name)) continue;
+    const backup = path.join(backupDir, name);
+    try {
+      const manifest = await verifyBackup(backup), time = Date.parse(manifest.snapshotAt);
+      if (manifest.format === 'picker-service-recovery-v2' && Number.isFinite(time)) candidates.push({ backup, manifest, time });
+    } catch {}
+  }
+  candidates.sort((a, b) => b.time - a.time);
+  if (!candidates.length) throw new Error('No verified recovery backup is available.');
+  return { backup: candidates[0].backup, manifest: candidates[0].manifest };
 }
 export async function deriveVpsAdditions({ settings, pointer, receiptFile, acceptDigest, check = checkStoppedCompatibility }) {
   let category = 'lock', timings;
@@ -32,20 +46,29 @@ export async function deriveVpsAdditions({ settings, pointer, receiptFile, accep
     timings = await phaseReceipt(settings.controlDir, 'derive');
     const current = await readRelease(settings.current, settings.dataDir);
     const candidate = await readRelease(pointer, settings.dataDir);
+    assertOperatorService(settings, current);
+    assertOperatorService(settings, candidate);
     await noLinks(receiptFile);
     const receiptBytes = await readFile(receiptFile), receipt = JSON.parse(receiptBytes);
     if (receipt.additionsReviewRequired !== true || receipt.previousPointerSha256 !== sha(current.pointerBytes)
       || receipt.candidateIdentity !== candidate.identity || path.resolve(receipt.pointer) !== path.resolve(pointer)) throw new Error('Staged deployment receipt changed.');
     category = 'newest backup';
-    const { backup, manifest } = await inPhase(timings, 'newest-backup:hash', () => newestVerifiedBackup(settings.backupDir));
+    const multiPicker = Boolean(settings.multiPicker);
+    const { backup, manifest } = await inPhase(timings, 'newest-backup:hash', () => newestVerifiedBackup(settings.backupDir, { multiPicker }));
     outside(backup, settings.scratchRoot); outside(settings.dataDir, settings.scratchRoot);
     await directory(settings.scratchRoot);
     await headroom(settings.scratchRoot, manifest.files.reduce((sum, row) => sum + (row.bytes ?? 0), 0) * 8, settings.minFreeBytes);
     const scratch = await mkdtemp(path.join(settings.scratchRoot, 'vps-additions-'));
     try {
       const dataDir = path.join(scratch, 'store');
-      await inPhase(timings, 'backup:copy', () => copyTree(path.join(backup, 'store'), dataDir));
-      await copyFile(path.join(backup, 'store.dataset.json'), dataDir + '.dataset.json', 1);
+      let sourceStore = path.join(backup, 'store');
+      if (multiPicker) {
+        const legacy = (manifest.pickers ?? []).find(p => p.kind === 'legacy-shared' && !p.absent && p.initialized);
+        if (!legacy) throw new Error('No initialized legacy store in service backup.');
+        sourceStore = path.join(backup, 'pickers', legacy.id);
+      }
+      await inPhase(timings, 'backup:copy', () => copyTree(sourceStore, dataDir));
+      await copyFile(sourceStore + '.dataset.json', dataDir + '.dataset.json', 1);
       let candidateBinding;
       if (candidate.config.packs?.data) {
         const old = await configDescriptor(current.pointer.config.path), next = await configDescriptor(candidate.pointer.config.path);

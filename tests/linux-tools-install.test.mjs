@@ -356,6 +356,31 @@ test('tools installer contracts with controlled OS effects', async file => {
     const upload = path.join(f.scratch, 'upload'), target = path.join(releases, 'rebased');
     await prepareBundle(seed, upload); await rebaseBundle(upload, target, operator, transport);
     assert.equal((await lstat(target)).gid, account.gid); await assertServiceAccess(target, account, ['core/app/server.mjs']); assert(await exists(path.join(upload, 'verified.json')));
+    assert.equal((await json(path.join(target, 'config.json'))).multiPicker, undefined);
+    const mpSettings = {
+      ...settings,
+      backupRetentionMs: 30 * 86400000,
+      multiPicker: {
+        admission: 'invite-only',
+        registryDir: path.join(f.scratch, 'service-registry'),
+        pickerRoot: path.join(f.scratch, 'service-pickers'),
+        tombstoneDir: path.join(f.scratch, 'service-tombstones'),
+        betaPickerCap: 40,
+        maxOpenContexts: 20,
+        coldStartsGlobal: 4,
+        streamsGlobal: 256,
+        recoveryInputs: { stale: { path: '/stale', sha256: '0'.repeat(64) } },
+      },
+    };
+    const mpOperator = path.join(f.scratch, 'operator-mp.json'), mpUpload = path.join(f.scratch, 'upload-mp'), mpTarget = path.join(releases, 'rebased-mp');
+    await fs.writeFile(mpOperator, encode(mpSettings));
+    await prepareBundle(seed, mpUpload); await rebaseBundle(mpUpload, mpTarget, mpOperator, transport);
+    const rebasedMpConfig = await json(path.join(mpTarget, 'config.json'));
+    assert.equal(rebasedMpConfig.backupRetentionMs, 30 * 86400000);
+    assert.equal(rebasedMpConfig.multiPicker.admission, 'invite-only');
+    assert.equal(rebasedMpConfig.multiPicker.betaPickerCap, 40);
+    assert.equal(rebasedMpConfig.multiPicker.maxOpenContexts, 20);
+    assert.equal(rebasedMpConfig.multiPicker.recoveryInputs, undefined);
     for (const reason of ['forged', 'ancestor']) {
       const other = path.join(f.scratch, reason); await prepareBundle(seed, other);
       if (reason === 'forged') await fs.writeFile(operator, encode({ ...settings, serviceUid: 1201, serviceGid: 1202 }));

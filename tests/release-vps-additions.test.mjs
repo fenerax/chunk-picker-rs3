@@ -13,6 +13,8 @@ import { releaseVps } from '../scripts/release/vps/release.mjs';
 import { digestValue } from '../scripts/private-companion/release-identity.mjs';
 import { probeChain } from '../scripts/release/pc/quick-build.mjs';
 import { runServiceOperator } from '../scripts/linux/service-operator.mjs';
+import { captureServiceCheckpoint, publishServiceBackup } from '../scripts/linux/service-checkpoint.mjs';
+import { openRegistry } from '../app/storage/registry.mjs';
 import { withStatus } from '../scripts/linux/ops-status.mjs';
 import { compatibilityReports, syntheticAdditions, syntheticCore } from './helpers/release-compatibility.mjs';
 
@@ -229,4 +231,56 @@ test('VPS derivation uses the candidate pack binding only on disposable forward 
   } });
   assert.deepEqual(result.savedIdentityAdditions, syntheticAdditions);
   assert.deepEqual(await json(f.settings.dataDir + '.dataset.json'), binding(old));
+});
+
+test('multi-picker VPS review selects the newest verified service v2 backup and derives from its legacy store', async t => {
+  const f = await fixture(t);
+  const settings = {
+    ...f.settings,
+    multiPicker: {
+      admission: 'invite-only',
+      ...Object.fromEntries(['registryDir', 'pickerRoot', 'tombstoneDir'].map(key => [key, path.join(f.scratch, key)])),
+    },
+  };
+  await writeFile(path.join(settings.dataDir, 'state.json'), encode({ format: 'rs3-chunk-picker', state: { members: [{ id: 'one' }, { id: 'two' }] } }));
+  const registry = await openRegistry({ ...settings.multiPicker, legacyDir: settings.dataDir });
+  try {
+    await registry.registerLegacy({ memberIds: ['one', 'two'], accounts: [], droppedMemberships: 0 });
+    for (const selected of [f.current, f.candidate]) {
+      const bytes = encode({ ...selected.config, multiPicker: settings.multiPicker });
+      await writeFile(selected.pointer.config.path, bytes);
+      await writeFile(selected.pointerFile, encode({ config: { path: selected.pointer.config.path, sha256: sha(bytes) } }));
+    }
+    const current = await readRelease(settings.current, settings.dataDir);
+    const candidate = await readRelease(f.pointer, settings.dataDir);
+    await writeFile(f.receiptFile, encode({ pointer: candidate.pointerFile, candidateIdentity: candidate.identity,
+      previousPointerSha256: sha(current.pointerBytes), additionsReviewRequired: true }));
+
+    // A legacy single-store backup and an invalid service entry must not satisfy multi-picker review.
+    await mkdir(settings.backupDir, { recursive: true });
+    await mkdir(path.join(settings.backupDir, 'service-00000000-0000-4000-8000-000000000000'));
+    await writeFile(path.join(settings.backupDir, 'service-00000000-0000-4000-8000-000000000000', 'manifest.json'), '{}');
+    await assert.rejects(deriveVpsAdditions({ settings, pointer: candidate.pointerFile, receiptFile: f.receiptFile }),
+      error => error.reviewCategory === 'newest backup' && /No verified/.test(error.message));
+
+    const firstId = '00000000-0000-4000-8000-000000000001';
+    await captureServiceCheckpoint({ settings, registry, id: firstId, inputs: {}, now: () => Date.parse('2026-11-28T08:00:00Z') });
+    const first = await publishServiceBackup({ source: settings.dataDir + '.snapshots/' + firstId, settings, release: current, assertRelease: async () => {} });
+
+    const secondId = '00000000-0000-4000-8000-000000000002';
+    await captureServiceCheckpoint({ settings, registry, id: secondId, inputs: {}, now: () => Date.parse('2026-11-29T08:00:00Z') });
+    const second = await publishServiceBackup({ source: settings.dataDir + '.snapshots/' + secondId, settings, release: current, assertRelease: async () => {} });
+    assert.notEqual(first.target, second.target);
+    assert.equal((await newestVerifiedBackup(settings.backupDir, { multiPicker: true })).backup, second.target);
+
+    const derived = await deriveVpsAdditions({ settings, pointer: candidate.pointerFile, receiptFile: f.receiptFile });
+    assert.deepEqual(derived.savedIdentityAdditions, syntheticAdditions);
+    const accepted = await deriveVpsAdditions({ settings, pointer: candidate.pointerFile, receiptFile: f.receiptFile, acceptDigest: derived.digest });
+    assert.equal(accepted.accepted, true);
+
+    // Mismatched multiPicker admission between operator and release must refuse before reading backups.
+    const mismatched = { ...settings, multiPicker: { ...settings.multiPicker, admission: 'open' } };
+    await assert.rejects(deriveVpsAdditions({ settings: mismatched, pointer: candidate.pointerFile, receiptFile: f.receiptFile }),
+      error => error.reviewCategory === 'receipt' && /admission/.test(error.message));
+  } finally { await registry.close(); }
 });
