@@ -1,20 +1,22 @@
 import { memberSelect, refreshMemberSelect } from './screen-ui.mjs';
 import { createPrivateLink } from './stream-safe.mjs';
 
-function copyViaExecCommand(text, doc) {
-  if (!doc?.createElement || typeof doc.execCommand !== 'function' || !doc.body?.append) return false;
+function copyViaExecCommand(text, doc, host) {
+  const container = host?.append ? host : doc?.body;
+  if (!doc?.createElement || typeof doc.execCommand !== 'function' || !container?.append) return false;
+  const prior = doc.activeElement;
   const area = doc.createElement('textarea');
   area.value = text;
   area.setAttribute?.('readonly', '');
   if (area.style) Object.assign(area.style, { position: 'fixed', left: '-9999px', top: '0', opacity: '0', pointerEvents: 'none' });
-  doc.body.append(area);
+  container.append(area);
   try {
     area.focus?.({ preventScroll: true });
     area.select?.();
     area.setSelectionRange?.(0, text.length);
     return doc.execCommand('copy') === true;
   } catch { return false; }
-  finally { area.value = ''; area.remove?.(); }
+  finally { area.value = ''; area.remove?.(); prior?.focus?.({ preventScroll: true }); }
 }
 
 // Invite secrets live only in the creation result, never in saved browser data.
@@ -172,8 +174,8 @@ export function createInvites({ api, el, button, input, field, openDialog, dialo
             const value = privateLink.value();
             if (clipboard?.writeText) {
               try { await clipboard.writeText(value); }
-              catch (error) { if (!copyViaExecCommand(value, doc)) throw error; }
-            } else if (!copyViaExecCommand(value, doc)) {
+              catch (error) { if (!copyViaExecCommand(value, doc, dialog)) throw error; }
+            } else if (!copyViaExecCommand(value, doc, dialog)) {
               throw new Error('Clipboard unavailable.');
             }
             if (current()) copyStatus.textContent = 'Link copied.';

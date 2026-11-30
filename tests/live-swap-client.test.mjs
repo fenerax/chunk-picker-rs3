@@ -1015,6 +1015,22 @@ test('a closed live stream stops reconnecting when /api/session reports 401 and 
   assert.equal(revExpired.expiredCalls, 1);
   assert.equal(revExpired.timers.size, 0);
   assert.equal(revExpired.streams[0].closed, true);
+
+  // A slow 429 session probe arriving after a replacement stream opened must be ignored.
+  let resolveSlowProbe;
+  const slowProbe = new Promise(resolve => { resolveSlowProbe = resolve; });
+  const slow = await runCase({ fetchResponses: [slowProbe] });
+  slow.streams[0].readyState = 2;
+  slow.streams[0].listeners.get('error')();
+  const [scheduled] = [...slow.timers.values()];
+  scheduled.action();
+  assert.equal(slow.streams.length, 2);
+  slow.streams[1].listeners.get('open')();
+  resolveSlowProbe({ status: 429, headers: new Headers({ 'Retry-After': '30' }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(slow.timers.size, 0, 'stale 429 probe does not schedule another open()');
+  assert.equal(slow.streams.length, 2);
+  assert.equal(slow.streams[1].closed, undefined);
 });
 
 

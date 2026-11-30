@@ -99,10 +99,16 @@ test('clipboard failure does not reveal a masked invitation', async () => {
   assert.ok(h.all().some(node => /Use Show to reveal/.test(node.textContent)));
 });
 
-test('copy link falls back to execCommand on non-HTTPS origins without revealing masked links', async () => {
-  const copied = [], removed = [];
+test('copy link falls back to execCommand inside the active modal without revealing masked links', async () => {
+  const copied = [], removed = [], appendedTo = [];
+  let modalNode;
+  const dialog = {
+    open: true,
+    addEventListener() {},
+    append(node) { appendedTo.push('dialog'); modalNode = node; },
+  };
   const doc = {
-    body: { append(node) { this.last = node; } },
+    body: { append(node) { appendedTo.push('body'); modalNode = node; } },
     createElement() {
       const node = {
         value: '', style: {},
@@ -113,7 +119,7 @@ test('copy link falls back to execCommand on non-HTTPS origins without revealing
     },
     execCommand(command) {
       if (command !== 'copy') return false;
-      copied.push(doc.body.last.value);
+      copied.push(modalNode.value);
       return true;
     },
   };
@@ -127,7 +133,7 @@ test('copy link falls back to execCommand on non-HTTPS origins without revealing
     field: (_label, control) => ({ tag: 'label', children: [control], attributes: {}, setAttribute(k, v) { this.attributes[k] = v; } }),
     openDialog: (_title, content) => { doc.dialogContent = content; return 1; },
     dialogCurrent: () => true,
-    dialog: { open: true, addEventListener() {} },
+    dialog,
     menuButton: { hidden: true },
     clipboard: undefined,
     document: doc,
@@ -141,6 +147,7 @@ test('copy link falls back to execCommand on non-HTTPS origins without revealing
   const linkInput = nodes().find(n => n.readOnly);
   assert.doesNotMatch(linkInput.value, /fixture-secret/);
   await nodes().find(n => n.tag === 'button' && n.textContent === 'Copy link').emit('click');
+  assert.deepEqual(appendedTo, ['dialog'], 'temporary textarea is appended inside the active modal dialog');
   assert.deepEqual(copied, ['https://picker.fixture.invalid/join/fixture-secret']);
   assert.deepEqual(removed, [''], 'temporary textarea value is cleared before removal');
   assert.doesNotMatch(linkInput.value, /fixture-secret/, 'stream-safe input stays masked');

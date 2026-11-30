@@ -4,29 +4,30 @@ export function createScreenLive(c) {
     const recovery = c.queue.then(() => c.recoverPendingCommand());
     c.queue = recovery.catch(error => { c.saved(error.retryPaused ? 'Save not confirmed' : 'Save confirmation needed', true); c.showError(error); });
     const ready = new Set();
-    let stopped = false, expired = false, currentEvents, reconnectTimer;
+    let stopped = false, expired = false, currentEvents, reconnectTimer, syncRetryTimer;
+    const cancelTimer = timer => { if (timer !== undefined && typeof clearTimeout === 'function') clearTimeout(timer); };
     const expireSession = () => {
       if (expired) return;
       expired = true;
       stopped = true;
       currentEvents?.close?.();
-      clearTimeout(reconnectTimer);
-      clearTimeout(syncRetryTimer);
+      cancelTimer(reconnectTimer); reconnectTimer = undefined;
+      cancelTimer(syncRetryTimer); syncRetryTimer = undefined;
       ready.clear();
       c.saved('Sign in required', true);
       c.onSessionExpired?.();
     };
-    c.panelContext?.pickerSession?.registerStop(() => { stopped = true; currentEvents?.close(); clearTimeout(reconnectTimer); clearTimeout(syncRetryTimer); ready.clear(); });
-    let attempts = 0, syncAttempts = 0, syncRetryTimer, latestRevisionEvent, opened = false;
-    async function checkSessionOnClose(baseDelay) {
+    c.panelContext?.pickerSession?.registerStop(() => { stopped = true; currentEvents?.close(); cancelTimer(reconnectTimer); reconnectTimer = undefined; cancelTimer(syncRetryTimer); syncRetryTimer = undefined; ready.clear(); });
+    let attempts = 0, syncAttempts = 0, latestRevisionEvent, opened = false, generation = 0;
+    async function checkSessionOnClose(baseDelay, probeGeneration) {
       try {
         const response = await globalThis.fetch('/api/session', { credentials: 'same-origin', cache: 'no-store' });
-        if (stopped) return;
+        if (stopped || probeGeneration !== generation) return;
         if (response.status === 401 || response.status === 403) { expireSession(); return; }
         if (response.status === 429) {
           const retryAfter = Number(response.headers?.get?.('Retry-After'));
           const waitMs = Math.min(300000, Math.max(baseDelay, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 15000));
-          clearTimeout(reconnectTimer);
+          cancelTimer(reconnectTimer);
           reconnectTimer = setTimeout(open, waitMs);
         }
       } catch { /* Network blip; keep the scheduled reconnect timer. */ }
@@ -34,14 +35,17 @@ export function createScreenLive(c) {
     open();
     function open() {
       if (stopped) return;
+      cancelTimer(reconnectTimer); reconnectTimer = undefined;
+      currentEvents?.close?.();
+      const streamGeneration = ++generation;
       const events = new EventSource(c.panelContext?.pickerSession?.streamPath() ?? '/api/events'); currentEvents = events;
       const listen = events.addEventListener.bind(events);
-      events.addEventListener = (name, listener) => listen(name, event => { if (!stopped) return listener(event); });
+      events.addEventListener = (name, listener) => listen(name, event => { if (!stopped && streamGeneration === generation) return listener(event); });
       let reconnectScheduled = false;
       events.addEventListener('revision', async function reconcile(event) {
         if (stopped) return;
         latestRevisionEvent = event;
-        if (syncRetryTimer !== undefined) { clearTimeout(syncRetryTimer); syncRetryTimer = undefined; }
+        cancelTimer(syncRetryTimer); syncRetryTimer = undefined;
         const update = JSON.parse(event.data), revision = update.revision;
         c.primeSavedTasks(revision);
         // Our own commit notification can precede its HTTP acknowledgement. Let
@@ -80,7 +84,7 @@ export function createScreenLive(c) {
         reconnectScheduled = true; events.close?.();
         const delay = Math.min(30000, 1000 * 2 ** Math.min(5, attempts++)) + Math.floor(Math.random() * 500);
         reconnectTimer = setTimeout(open, delay);
-        if (!c.panelContext?.pickerSession?.enabled && typeof globalThis.fetch === 'function') void checkSessionOnClose(delay);
+        if (!c.panelContext?.pickerSession?.enabled && typeof globalThis.fetch === 'function') void checkSessionOnClose(delay, streamGeneration);
       });
       events.addEventListener('open', () => {
         const reconnected = opened;
