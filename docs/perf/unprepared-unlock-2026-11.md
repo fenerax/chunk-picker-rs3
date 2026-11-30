@@ -247,3 +247,70 @@ desktop; `engineMs` median `0.911s` vs `0.906s` confirms matched CPU load):
 | Worker total less named stages | 0.995 / 1.517 / 1.518 | 0.463 / 0.666 / 0.704 |
 | Rolls exceeding 3.0 s total | 11 / 20 | 4 / 20 (0 / 20 worker) |
 
+## Browser re-measurement — November 30, 2026
+
+Re-measured end-to-end in headless Chrome (**roll click → `tasks-shown`**) for
+[issue #366](https://github.com/fenerax/chunk-picker-rs3/issues/366) on `main`
+commit `e6f774253423a9bf6a424737b719ca3b0ce77a48`, full `duo-legacy` dataset
+digest `090c86bcc79fc23baae2cd01863549034fc90ff47552fc301e1d1d2dd7312c05`, Node
+`v26.13.1`, headless Chrome `158.0.8127.37` at `1440×900` DPR 1, 30 Mbps /
+40 ms RTT CDP network emulation, Personal view, `predictionPrewarm: false`,
+`maxCalculators: 1`, and `seededRandom(1729)` under the shared heavy-work lock
+at `BelowNormal` priority.
+
+Two synthetic fixtures were measured over **20 continuous one-chunk rolls in a
+single process** each (0 prediction hits, 0 HTTP 503/504 failures):
+
+1. **40-chunk F2P baseline** (exact November 16 BFS fixture from `12850` /
+   `12854`, default rules, fixture SHA-256
+   `50eb27563e8573ac74519a4e68554a5b1d655bca96610fc2fc89cad7eec4e383`): rolled the
+   exact same 20 chunks in the same order (`13620, 11570, 12341, 12342, 12343,
+   12080, 12086, 12087, 11569, 13365, 11827, 12598, 12085, 11831, 12855, 11828,
+   11830, 11829, 12084, 13110`), `20,605–20,621` tasks, combined normalized
+   `play-v1` digest `5e1fa6598a6b3d6d3c4e5c9fc02feb008c6d46527a8ae7a154f122aad189f933`.
+2. **100-chunk Members fixture** (same deterministic BFS construction with 100
+   surface chunks per player from `12850` / `12854` and `content.f2p: false`,
+   fixture SHA-256 `ce1e8939059ef90be44a895faa6eb728cc6e306443d21726451e59b3d5f73f17`,
+   representing an established veteran player's imported map): rolled
+   `13877, 11059, 13613, 13614, 13622, 12344, 13356, 13612, 11057, 14132, 11830,
+   13870, 12857, 12858, 13869, 12088, 12345, 12859, 13112, 13878`,
+   `20,699–20,734` tasks, combined normalized `play-v1` digest
+   `4a4c9d8f03bc2f10b297e9959bf98748470b60b754397b2c9811793f152c83c0`.
+
+Each cell is **median / nearest-rank p95 / maximum** in seconds:
+
+| Interval | Nov 16 control (40-chunk F2P) | Nov 30 `main` (40-chunk F2P) | Nov 30 `main` (100-chunk Members) |
+| --- | ---: | ---: | ---: |
+| Roll → tasks shown | 6.902 / 9.513 / 9.677 | 3.410 / 4.070 / 4.733 | 6.421 / 10.513 / 11.513 |
+| Worker calculation total | 5.631 / 7.804 / 7.840 | 2.267 / 3.092 / 3.393 | 4.997 / 9.243 / 10.308 |
+| Core engine (`engineMs`) | 2.332 / 3.363 / 4.432 | 1.128 / 1.712 / 1.790 | 2.799 / 7.729 / 8.509 |
+| Collection | 0.005 / 0.009 / 0.015 | 0.004 / 0.009 / 0.009 | 0.007 / 0.013 / 0.103 |
+| Equipment | 0.049 / 0.085 / 0.177 | 0.038 / 0.062 / 0.067 | 0.099 / 0.190 / 0.223 |
+| Presentation | 0.174 / 0.268 / 0.269 | 0.103 / 0.183 / 0.256 | 0.097 / 0.171 / 0.187 |
+| Worker total less named stages | 2.852 / 4.120 / 4.538 | 0.886 / 1.207 / 1.872 | 1.523 / 2.163 / 2.482 |
+| Browser after task JSON | 1.124 / 1.545 / 1.547 | 0.672 / 0.912 / 1.183 | 0.855 / 1.164 / 1.222 |
+| JSON read/parse | 0.043 / 0.070 / 0.071 | 0.171 / 0.181 / 0.182 | 0.231 / 0.253 / 0.261 |
+| Roll → successful command response complete | 6.649 / 9.167 / 9.273 | 3.033 / 3.800 / 4.385 | 5.896 / 10.064 / 11.057 |
+| Browser after both command and task inputs | 0.328 / 0.428 / 0.451 | 0.310 / 0.401 / 0.490 | 0.446 / 0.677 / 0.685 |
+| Rolls exceeding 3.0 s total | 20 / 20 (14+6 split) | 15 / 20 (2 / 20 worker) | 20 / 20 (20 / 20 worker) |
+
+### Recommendation for `#296`
+
+- **40-chunk F2P baseline:** End-to-end browser latency dropped by **51%** at
+  the median (`6.902 s` → `3.410 s`) and **57%** at p95 (`9.513 s` → `4.070 s`),
+  completing all 20 continuous rolls in one process with `0/20` engine calls
+  above 3 s. With prediction prewarming enabled in live deployments, unprepared
+  misses are uncommon on early-to-mid maps, so this does not justify blocking
+  Wave 1 beta on a 2–5 day engine rewrite.
+- **100-chunk Members fixture:** Unprepared unlocks still breach 3 s on all 20
+  rolls (`6.421 s` median / `10.513 s` p95 / `11.513 s` max), driven almost
+  entirely by `engineMs` (`2.799 s` median, spiking to `7.19–8.51 s` on high-fanout
+  members chunks `13613`, `13356`, `11057`, `12345`) plus `1.523 s` median
+  worker remainder; browser adoption/rendering stays modest (`0.446 s` median).
+- **Decision:** Keep `#296` **deferred for Wave 1** rather than blocking initial
+  beta invites, and treat veteran/members map importers (`100+` chunks,
+  specifically the 7–8.5 s `engineMs` outlier chunks above) as the trigger and
+  primary differential cohort when beta feedback calls for incremental task
+  calculation.
+
+
