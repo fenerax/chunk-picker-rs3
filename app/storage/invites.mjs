@@ -10,6 +10,8 @@ const COOKIE = 'duo_access';
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const HASH = /^[a-f0-9]{64}$/;
 const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
+export const MAX_SESSIONS_PER_LOGIN = 10;
+export const MAX_GLOBAL_SESSIONS = 40000;
 const hash = token => createHash('sha256').update(token).digest('hex');
 const error = (status, message) => Object.assign(new Error(message), { status });
 function equals(one, two) {
@@ -35,7 +37,7 @@ function validDate(value) { return typeof value === 'string' && Number.isFinite(
 export function validateInviteStore(document) {
   if (!document || Object.keys(document).some(key => !['schemaVersion', 'invites', 'sessions'].includes(key)) || document.schemaVersion !== 1 || !Array.isArray(document.invites) || !Array.isArray(document.sessions)) throw new TypeError('Invalid invite store.');
   const ids = new Set(), hashes = new Set();
-  if (document.invites.length > 1000 || document.sessions.length > 10000) throw new TypeError('Invite store exceeds its limits.');
+  if (document.invites.length > 1000 || document.sessions.length > MAX_GLOBAL_SESSIONS) throw new TypeError('Invite store exceeds its limits.');
   for (const invite of document.invites) {
     if (Object.keys(invite).some(key => !['id', 'label', 'admin', 'viewer', 'createdAt', 'lastUsedAt', 'revoked', 'tokenHash', 'memberId', 'claimedAccountId', 'claimedAt'].includes(key)) ||
       typeof invite.id !== 'string' || !/^[a-f0-9-]{36}$/.test(invite.id) || ids.has(invite.id) || !HASH.test(invite.tokenHash) || hashes.has(invite.tokenHash) ||
@@ -156,10 +158,12 @@ export async function openInviteStore({ dataDir, masterToken, masterLabel, now =
     return (request.headers.cookie ?? '').split(';').map(item => item.trim()).find(item => item.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1);
   }
   function addSession(next, source) {
-    const same = next.sessions.filter(session => source.accountId ? session.accountId === source.accountId : !session.accountId && session.inviteId === source.inviteId);
-    const remove = new Set(same.slice(0, Math.max(0, same.length - 31)).map(session => session.tokenHash));
+    const same = next.sessions
+      .filter(session => source.accountId ? session.accountId === source.accountId : !session.accountId && session.inviteId === source.inviteId)
+      .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
+    const remove = new Set(same.slice(0, Math.max(0, same.length - (MAX_SESSIONS_PER_LOGIN - 1))).map(session => session.tokenHash));
     next.sessions = next.sessions.filter(session => !remove.has(session.tokenHash));
-    if (next.sessions.length >= 10000) throw Object.assign(error(429,
+    if (next.sessions.length >= MAX_GLOBAL_SESSIONS) throw Object.assign(error(429,
       'The picker is temporarily unable to open your game. Wait a minute, then try again. If it is still busy, contact the game administrator.'), { code: 'SESSION_BUSY', retryAfter: 60 });
     const token = generateToken();
     next.sessions.push({ tokenHash: hash(token), ...source, expiresAt: new Date(now() + SESSION_MS).toISOString() });
