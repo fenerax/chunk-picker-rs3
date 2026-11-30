@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
-import { openInviteStore } from '../app/storage/invites.mjs';
+import { createHash, randomUUID } from 'node:crypto';
+import { openInviteStore, validateInviteStore, MAX_SESSIONS_PER_LOGIN, MAX_GLOBAL_SESSIONS } from '../app/storage/invites.mjs';
 import { clientAddress, isPrivateClient, requestContext, checkRequestOrigin, createRateLimits, normalizePublicOrigin } from '../app/security/request.mjs';
 
 const root = fileURLToPath(new URL('../.local/invite-tests/', import.meta.url));
@@ -118,20 +118,22 @@ test('authenticated activity persists last-used time at one-minute intervals and
   assert.equal(await f.store.join(token, publicContext), null);
 });
 
-test('session cap evicts exactly the eldest session and expiry occurs at the fake-clock boundary', async t => {
+test('session cap evicts exactly the eldest session at 10 and expiry occurs at the fake-clock boundary', async t => {
+  assert.equal(MAX_SESSIONS_PER_LOGIN, 10);
+  assert.equal(MAX_GLOBAL_SESSIONS, 40000);
   let at = Date.parse('2026-10-08T00:00:00Z');
   const startedAt = at;
   const f = await fixture(t, { now: () => at });
   const { token } = await f.store.create({ label: 'Reed' });
   const sessions = [];
-  for (let index = 0; index < 32; index++) {
+  for (let index = 0; index < MAX_SESSIONS_PER_LOGIN; index++) {
     sessions.push(await f.store.join(token, publicContext)); at++;
   }
   assert.ok(f.store.authenticate(cookieRequest(sessions[0]), publicContext));
   sessions.push(await f.store.join(token, publicContext));
   assert.equal(f.store.authenticate(cookieRequest(sessions[0]), publicContext), null);
   assert.ok(f.store.authenticate(cookieRequest(sessions[1]), publicContext));
-  assert.ok(f.store.authenticate(cookieRequest(sessions[32]), publicContext));
+  assert.ok(f.store.authenticate(cookieRequest(sessions[MAX_SESSIONS_PER_LOGIN]), publicContext));
   const lifetime = 30 * 24 * 60 * 60 * 1000;
   at = startedAt + lifetime;
   assert.ok(f.store.authenticate(cookieRequest(sessions[1]), publicContext));
@@ -140,21 +142,65 @@ test('session cap evicts exactly the eldest session and expiry occurs at the fak
   assert.ok(f.store.authenticate(cookieRequest(sessions[2]), publicContext));
   await f.store.join(token, publicContext);
   const saved = JSON.parse(await readFile(path.join(f.dataDir, 'invites.json'), 'utf8'));
-  assert.equal(saved.sessions.length, 32);
+  assert.equal(saved.sessions.length, MAX_SESSIONS_PER_LOGIN);
   assert.equal(saved.sessions.some(session => session.tokenHash === digest(sessions[1])), false);
 });
 
-test('a full session store explains temporary unavailability and keeps a valid invite usable on retry', async t => {
+test('per-login account sessions cap at 10 with oldest eviction and character switching adds no sessions', async t => {
+  let at = Date.parse('2026-10-08T00:00:00Z');
+  const accountId = randomUUID();
+  const pickerA = `p_${'a'.repeat(32)}`;
+  const pickerB = `p_${'b'.repeat(32)}`;
+  const charA = `c_${'1'.repeat(32)}`;
+  const charB = `c_${'2'.repeat(32)}`;
+  const pickerRegistry = {
+    isAccountDeleted: () => false,
+    getAccount: id => id === accountId ? {
+      id: accountId,
+      identities: [{ provider: 'discord', subject: 'sub-1' }],
+      memberships: [
+        { pickerId: pickerA, memberId: 'player1', role: 'owner' },
+        { pickerId: pickerB, memberId: 'player1', role: 'owner' },
+      ],
+    } : null,
+    getPicker: id => [pickerA, pickerB].includes(id) ? { id, kind: 'default', lifecycle: 'active', provisioning: 'ready' } : null,
+    selectCharacter: (_acc, charId) => charId === charB
+      ? { id: charB, runescapeName: 'Second', placement: { pickerId: pickerB, memberId: 'player1' } }
+      : { id: charA, runescapeName: 'First', placement: { pickerId: pickerA, memberId: 'player1' } },
+  };
+  const f = await fixture(t, { now: () => at, pickerRegistry });
+  const sessions = [];
+  for (let index = 0; index < MAX_SESSIONS_PER_LOGIN; index++) {
+    sessions.push(await f.store.issueRegistrySession(accountId, 'discord'));
+    at++;
+  }
+  assert.ok(f.store.authenticate({ ...cookieRequest(sessions[0]), url: `/api/state?character=${charA}` }, publicContext));
+  sessions.push(await f.store.issueRegistrySession(accountId, 'discord'));
+  assert.equal(f.store.authenticate({ ...cookieRequest(sessions[0]), url: `/api/state?character=${charA}` }, publicContext), null);
+  const active = sessions[MAX_SESSIONS_PER_LOGIN];
+  const onFirst = f.store.authenticate({ ...cookieRequest(active), url: `/api/state?character=${charA}` }, publicContext);
+  const onSecond = f.store.authenticate({ ...cookieRequest(active), url: `/api/state?character=${charB}` }, publicContext);
+  assert.equal(onFirst.characterId, charA);
+  assert.equal(onSecond.characterId, charB);
+  const saved = JSON.parse(await readFile(path.join(f.dataDir, 'invites.json'), 'utf8'));
+  assert.equal(saved.sessions.length, MAX_SESSIONS_PER_LOGIN, 'character switching adds no sessions and per-login cap stays at 10');
+});
+
+test('a full 40,000-session store explains temporary unavailability and keeps a valid invite usable on retry', async t => {
   let at = Date.parse('2026-10-08T00:00:00Z');
   const f = await fixture(t, { now: () => at });
   const { token } = await f.store.create({ label: 'Synthetic player' });
   await f.store.close();
   const file = path.join(f.dataDir, 'invites.json');
   const document = JSON.parse(await readFile(file, 'utf8'));
-  document.sessions = Array.from({ length: 10000 }, (_, index) => ({
+  document.sessions = Array.from({ length: MAX_GLOBAL_SESSIONS }, (_, index) => ({
     tokenHash: index.toString(16).padStart(64, '0'), inviteId: null,
     expiresAt: new Date(at + (index === 0 ? 60000 : 3600000)).toISOString(),
   }));
+  assert.throws(() => validateInviteStore({
+    ...document,
+    sessions: [...document.sessions, { tokenHash: 'f'.repeat(64), inviteId: null, expiresAt: new Date(at + 3600000).toISOString() }],
+  }), /Invite store exceeds its limits/);
   await writeFile(file, JSON.stringify(document)); await f.restart();
   const before = await readFile(file, 'utf8');
   await assert.rejects(() => f.store.join(token, publicContext), error => {
@@ -162,7 +208,7 @@ test('a full session store explains temporary unavailability and keeps a valid i
     assert.equal(error.code, 'SESSION_BUSY');
     assert.match(error.message, /temporarily unable to open your game/);
     assert.match(error.message, /minute.*try again/);
-    assert.doesNotMatch(error.message, /10000|session|allowance|limit/);
+    assert.doesNotMatch(error.message, /40000|10000|session|allowance|limit/);
     return true;
   });
   assert.equal(await readFile(file, 'utf8'), before, 'Refusal does not change the invite or sessions');

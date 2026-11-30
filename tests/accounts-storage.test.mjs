@@ -5,7 +5,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { openAccountStore } from '../app/storage/accounts.mjs';
-import { openInviteStore } from '../app/storage/invites.mjs';
+import { openInviteStore, MAX_SESSIONS_PER_LOGIN } from '../app/storage/invites.mjs';
 
 const root = fileURLToPath(new URL('../.local/accounts-storage-tests/', import.meta.url));
 const publicContext = { masterAllowed: false, publicRequest: true, secure: true };
@@ -106,12 +106,12 @@ test('account sessions are hashed, bounded, persistent, revocable and keep invit
   assert.deepEqual(identity.actor, { kind: 'invite', label: 'Player', inviteId: a.invite.id, memberId: 'player_one' });
   assert.equal(f.invites.active(identity, publicContext), true);
   const sessions = [a.session];
-  for (let index = 0; index < 32; index++) { at++; sessions.push(await f.invites.issueAccountSession(a.account.id, a.invite.id, 'discord')); }
+  for (let index = 0; index < MAX_SESSIONS_PER_LOGIN; index++) { at++; sessions.push(await f.invites.issueAccountSession(a.account.id, a.invite.id, 'discord')); }
   assert.equal(f.invites.authenticate(cookie(sessions[0]), publicContext), null);
   assert.ok(f.invites.authenticate(cookie(sessions[1]), publicContext));
   const text = await readFile(path.join(f.dataDir, 'invites.json'), 'utf8');
   for (const secret of [a.session, a.token, f.masterToken]) assert.equal(text.includes(secret), false);
-  assert.equal(JSON.parse(text).sessions.length, 32);
+  assert.equal(JSON.parse(text).sessions.length, MAX_SESSIONS_PER_LOGIN);
   assert.equal(JSON.parse(text).sessions.at(-1).tokenHash, digest(sessions.at(-1)));
   await f.restart();
   const active = f.invites.authenticate(cookie(sessions.at(-1)), publicContext);

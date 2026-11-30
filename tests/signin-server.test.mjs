@@ -15,6 +15,7 @@ for (const key of ['RS3_PACKS_DIR', 'RS3_PACK_SELECTION', 'RS3_DATASET_PROFILE',
 process.env.RS3_GAME_DATA_DIR = path.join(root, 'unused-game-data');
 process.env.RS3_MAP_ASSETS_DIR = path.join(root, 'unused-map-assets');
 const { createServer } = await import('../app/server.mjs');
+const { MAX_GLOBAL_SESSIONS } = await import('../app/storage/invites.mjs');
 const { selectedDataset } = await import('../app/dataset-runtime.mjs');
 const { createGroupState } = await import('../app/core/state.mjs');
 
@@ -216,7 +217,7 @@ test('session overload returns a retryable invitation page and keeps provider si
   const f = await fixture(t), invitation = await f.invite(), client = f.browser();
   await f.app.close();
   const file = path.join(f.dataDir, 'invites.json'), document = JSON.parse(await readFile(file, 'utf8'));
-  document.sessions = Array.from({ length: 10000 }, (_, index) => ({
+  document.sessions = Array.from({ length: MAX_GLOBAL_SESSIONS }, (_, index) => ({
     tokenHash: index.toString(16).padStart(64, '0'), inviteId: null,
     expiresAt: new Date(Date.now() + 3600000).toISOString(),
   }));
@@ -229,7 +230,7 @@ test('session overload returns a retryable invitation page and keeps provider si
     const html = await refused.text();
     assert.match(html, /temporarily unable to open your game/); assert.match(html, /minute.*try again/);
     assert.match(html, /action="\/auth\/invite"/); assert.match(html, /href="\/auth\/discord"/);
-    assert.doesNotMatch(html, /10000|allowance|Please try again later/);
+    assert.doesNotMatch(html, /40000|10000|allowance|Please try again later/);
     assert.ok(client.jar.has('__Host-rs3_preauth'));
   }
   const refused = await f.callback(client, await f.begin(client));

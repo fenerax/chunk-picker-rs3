@@ -8,6 +8,7 @@ import { gunzipSync } from 'node:zlib';
 import http from 'node:http';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { createServer, routePermissions } from '../app/server.mjs';
+import { MAX_SESSIONS_PER_LOGIN } from '../app/storage/invites.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { resolveDataset } from '../app/datasets.mjs';
 
@@ -331,7 +332,7 @@ test('eldest invitation session eviction terminates its open SSE stream', { time
   const events = await f.request('/api/events', { cookie: eldest.cookie, signal: abort.signal });
   const reader = events.body.getReader();
   await reader.read();
-  const newest = await Promise.all(Array.from({ length: 32 }, () => f.join(created.link)));
+  const newest = await Promise.all(Array.from({ length: MAX_SESSIONS_PER_LOGIN }, () => f.join(created.link)));
   let timer;
   try {
     const ended = await Promise.race([reader.read(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Evicted session SSE stream did not close')), 2000); })]);
