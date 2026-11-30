@@ -16,3 +16,9 @@ Read `README.md` for the current runtime and `PRODUCT.md` for product decisions.
 - Explore the UI after releases and UI changes on an isolated synthetic server. Treat difficulty finding controls as a usability defect; keep exploratory writes away from live saves.
 - After gallery, response-header or browser-startup loading changes, check real samples both directly and inside the gallery frame; direct previews miss frame-policy and fetch-guard failures.
 - Before removing a worktree, preserve ignored pinned inputs needed to reproduce its committed outputs.
+
+## Autonomous mode
+
+- GitHub issues carry `autonomy:autonomous` (measurable bug fixes, performance, hardening, or tooling that does not need the owner's visual review, product call, external outreach, or live deployment approval) or `autonomy:needs-owner` (visual taste, UX/product decisions, outside-tester scheduling, upstream outreach, or production go-live).
+- When the owner asks to run in autonomous mode, chain through `autonomy:autonomous` issues in priority order (`priority:pre-invite`, then `priority:wave-1`, then `priority:deferred`) — implementing, verifying, opening PRs, waiting for CI/review, and merging cleanly to `main` — without starting `autonomy:needs-owner` issues or touching live production.
+

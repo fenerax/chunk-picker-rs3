@@ -99,6 +99,54 @@ test('clipboard failure does not reveal a masked invitation', async () => {
   assert.ok(h.all().some(node => /Use Show to reveal/.test(node.textContent)));
 });
 
+test('copy link falls back to execCommand on non-HTTPS origins without revealing masked links', async () => {
+  const copied = [], removed = [];
+  const doc = {
+    body: { append(node) { this.last = node; } },
+    createElement() {
+      const node = {
+        value: '', style: {},
+        setAttribute() {}, focus() {}, select() {}, setSelectionRange() {},
+        remove() { removed.push(node.value); },
+      };
+      return node;
+    },
+    execCommand(command) {
+      if (command !== 'copy') return false;
+      copied.push(doc.body.last.value);
+      return true;
+    },
+  };
+  const ui = createInvites({
+    api: async (path, body) => path === '/api/session' ? { admin: true } : body
+      ? { invite: { id: 'new', label: body.label, admin: false, viewer: false, memberId: null, createdAt: '2026-11-29T00:00:00Z', lastUsedAt: null, revokedAt: null }, link: 'https://picker.fixture.invalid/join/fixture-secret' }
+      : { publicOrigin: 'https://picker.fixture.invalid', invites: [] },
+    el: (tag, text, className) => { const node = { tag, textContent: text ?? '', className, children: [], listeners: {}, attributes: {}, style: {}, append(...items) { this.children.push(...items); }, replaceChildren(...items) { this.children = items; }, addEventListener(name, fn) { this.listeners[name] = fn; }, setAttribute(k, v) { this.attributes[k] = v; }, remove() { this.removed = true; }, focus() {}, select() {} }; return node; },
+    button: (text, onClick) => ({ tag: 'button', textContent: text, listeners: { click: onClick }, children: [], attributes: {}, setAttribute(k, v) { this.attributes[k] = v; }, focus() {}, emit(name) { return this.listeners[name]?.(); } }),
+    input: (type, value = '') => ({ tag: 'input', type, value, readOnly: false, children: [], listeners: {}, attributes: {}, addEventListener(name, fn) { this.listeners[name] = fn; }, setAttribute(k, v) { this.attributes[k] = v; }, focus() {}, select() {} }),
+    field: (_label, control) => ({ tag: 'label', children: [control], attributes: {}, setAttribute(k, v) { this.attributes[k] = v; } }),
+    openDialog: (_title, content) => { doc.dialogContent = content; return 1; },
+    dialogCurrent: () => true,
+    dialog: { open: true, addEventListener() {} },
+    menuButton: { hidden: true },
+    clipboard: undefined,
+    document: doc,
+    streamSafe: { enabled: () => true, subscribe: () => () => {}, safeText: v => String(v ?? '') },
+  });
+  await ui.open();
+  const walk = node => !node ? [] : [node, ...(node.children ?? []).flatMap(walk)];
+  const nodes = () => walk(doc.dialogContent);
+  nodes().find(n => n.tag === 'input' && n.type === 'text').value = 'Reed';
+  await nodes().find(n => n.tag === 'form').listeners.submit({ preventDefault() {} });
+  const linkInput = nodes().find(n => n.readOnly);
+  assert.doesNotMatch(linkInput.value, /fixture-secret/);
+  await nodes().find(n => n.tag === 'button' && n.textContent === 'Copy link').emit('click');
+  assert.deepEqual(copied, ['https://picker.fixture.invalid/join/fixture-secret']);
+  assert.deepEqual(removed, [''], 'temporary textarea value is cleared before removal');
+  assert.doesNotMatch(linkInput.value, /fixture-secret/, 'stream-safe input stays masked');
+  assert.ok(nodes().some(n => n.textContent === 'Link copied.'));
+});
+
 test('optional admin choice is explicit and resets after creating a link', async () => {
   const h = harness(); await h.ui.open(); h.label().value = 'Helper'; h.permission().value = 'admin';
   await h.form().emit('submit');

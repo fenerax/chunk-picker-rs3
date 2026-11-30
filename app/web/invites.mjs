@@ -1,8 +1,24 @@
 import { memberSelect, refreshMemberSelect } from './screen-ui.mjs';
 import { createPrivateLink } from './stream-safe.mjs';
 
+function copyViaExecCommand(text, doc) {
+  if (!doc?.createElement || typeof doc.execCommand !== 'function' || !doc.body?.append) return false;
+  const area = doc.createElement('textarea');
+  area.value = text;
+  area.setAttribute?.('readonly', '');
+  if (area.style) Object.assign(area.style, { position: 'fixed', left: '-9999px', top: '0', opacity: '0', pointerEvents: 'none' });
+  doc.body.append(area);
+  try {
+    area.focus?.({ preventScroll: true });
+    area.select?.();
+    area.setSelectionRange?.(0, text.length);
+    return doc.execCommand('copy') === true;
+  } catch { return false; }
+  finally { area.value = ''; area.remove?.(); }
+}
+
 // Invite secrets live only in the creation result, never in saved browser data.
-export function createInvites({ api, el, button, input, field, openDialog, dialogCurrent, dialog, menuButton, clipboard = globalThis.navigator?.clipboard, members = () => [], streamSafe }) {
+export function createInvites({ api, el, button, input, field, openDialog, dialogCurrent, dialog, menuButton, clipboard = globalThis.navigator?.clipboard, document: doc = globalThis.document, members = () => [], streamSafe }) {
   let secret, disposeRows;
   const safe = value => streamSafe?.safeText(value) ?? String(value ?? '');
   const clearSecret = () => { if (secret) { secret.link.clear(); secret.section.remove(); secret = undefined; } };
@@ -153,8 +169,13 @@ export function createInvites({ api, el, button, input, field, openDialog, dialo
         const copyStatus = el('p', undefined, 'status-detail'); copyStatus.setAttribute('role', 'status');
         const copy = button('Copy link', async () => {
           try {
-            if (!clipboard?.writeText) throw new Error('Clipboard unavailable.');
-            await clipboard.writeText(privateLink.value());
+            const value = privateLink.value();
+            if (clipboard?.writeText) {
+              try { await clipboard.writeText(value); }
+              catch (error) { if (!copyViaExecCommand(value, doc)) throw error; }
+            } else if (!copyViaExecCommand(value, doc)) {
+              throw new Error('Clipboard unavailable.');
+            }
             if (current()) copyStatus.textContent = 'Link copied.';
           } catch (error) { if (current()) { copyStatus.textContent = privateLink.masked() ? `${error.message} Use Show to reveal the link and copy it manually.` : `${error.message} You can select the link and copy it manually.`; if (!privateLink.masked()) { link.focus(); link.select(); } } }
         });

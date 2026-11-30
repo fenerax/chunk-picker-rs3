@@ -76,6 +76,16 @@ export function createScreenStartup(c) {
     globalThis.addEventListener?.('pageshow', event => { if (event.persisted) { c.streamSafe.refreshFromStorage(); feedbackPanel.start(); } });
     c.$('invites-open').addEventListener('click', () => invites.open().catch(c.showError));
     const activeSession = await viewerSession;
+    let sessionExpiredNotified = false;
+    c.onSessionExpired = () => {
+      if (sessionExpiredNotified) return;
+      sessionExpiredNotified = true;
+      feedbackPanel.stop();
+      c.backupStatus?.dispose();
+      c.usage?.stop();
+      c.saved('Sign in required', true);
+      c.notice?.('Your session expired. Reload the page to sign in again.', true);
+    };
     if (activeSession.multiPicker) c.panelContext?.pickerSession.registerStop(() => { startup.abort(); feedbackPanel.stop(); });
     try { c.memberId = gameStorage().getItem('duo-member'); } catch {}
     c.memberId ??= c.sessionMember ?? c.owners[0]?.id;

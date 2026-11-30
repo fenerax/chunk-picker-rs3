@@ -91,7 +91,7 @@ export function createFeedback({ api, el, button, input, field, openDialog, dial
         }
         if (panel && !panel.current()) panel = undefined;
         if (captured === epoch && !paused && panel) await panel.load();
-      } catch { /* The next visible refresh retries; keep the last known badge. */ }
+      } catch (error) { if (error?.status === 401) pause(); /* The next visible refresh retries; keep the last known badge. */ }
     })().finally(() => { pending = undefined; });
     return pending;
   }

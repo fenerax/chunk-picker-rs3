@@ -4,9 +4,33 @@ export function createScreenLive(c) {
     const recovery = c.queue.then(() => c.recoverPendingCommand());
     c.queue = recovery.catch(error => { c.saved(error.retryPaused ? 'Save not confirmed' : 'Save confirmation needed', true); c.showError(error); });
     const ready = new Set();
-    let stopped = false, currentEvents, reconnectTimer;
+    let stopped = false, expired = false, currentEvents, reconnectTimer;
+    const expireSession = () => {
+      if (expired) return;
+      expired = true;
+      stopped = true;
+      currentEvents?.close?.();
+      clearTimeout(reconnectTimer);
+      clearTimeout(syncRetryTimer);
+      ready.clear();
+      c.saved('Sign in required', true);
+      c.onSessionExpired?.();
+    };
     c.panelContext?.pickerSession?.registerStop(() => { stopped = true; currentEvents?.close(); clearTimeout(reconnectTimer); clearTimeout(syncRetryTimer); ready.clear(); });
     let attempts = 0, syncAttempts = 0, syncRetryTimer, latestRevisionEvent, opened = false;
+    async function checkSessionOnClose(baseDelay) {
+      try {
+        const response = await globalThis.fetch('/api/session', { credentials: 'same-origin', cache: 'no-store' });
+        if (stopped) return;
+        if (response.status === 401 || response.status === 403) { expireSession(); return; }
+        if (response.status === 429) {
+          const retryAfter = Number(response.headers?.get?.('Retry-After'));
+          const waitMs = Math.min(300000, Math.max(baseDelay, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 15000));
+          clearTimeout(reconnectTimer);
+          reconnectTimer = setTimeout(open, waitMs);
+        }
+      } catch { /* Network blip; keep the scheduled reconnect timer. */ }
+    }
     open();
     function open() {
       if (stopped) return;
@@ -36,6 +60,7 @@ export function createScreenLive(c) {
           syncAttempts = 0;
         } catch (error) {
           if (stopped) return;
+          if (error?.status === 401 || error?.status === 403) { expireSession(); return; }
           c.saved(c.pendingCommandPaused?.() ? 'Save not confirmed' : 'Sync failed', true); c.showError(error);
           // A stream can stay open after its state read fails. Reconcile again
           // with backoff: there may be no later revision to wake this page.
@@ -53,7 +78,9 @@ export function createScreenLive(c) {
         if (events.readyState !== 2 /* CLOSED */) return;
         if (reconnectScheduled) return;
         reconnectScheduled = true; events.close?.();
-        reconnectTimer = setTimeout(open, Math.min(30000, 1000 * 2 ** Math.min(5, attempts++)) + Math.floor(Math.random() * 500));
+        const delay = Math.min(30000, 1000 * 2 ** Math.min(5, attempts++)) + Math.floor(Math.random() * 500);
+        reconnectTimer = setTimeout(open, delay);
+        if (!c.panelContext?.pickerSession?.enabled && typeof globalThis.fetch === 'function') void checkSessionOnClose(delay);
       });
       events.addEventListener('open', () => {
         const reconnected = opened;

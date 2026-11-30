@@ -626,3 +626,35 @@ test('invalid game-plugin credentials cannot bypass the anonymous request budget
   assert.equal((await f.request('/api/plugin/v1/status', { headers: { ...headers, 'X-Forwarded-For': '203.0.113.8' } })).status, 401);
   assert.equal(f.application.store.getInfo().revision, 0);
 });
+
+test('logged-out public HTML document navigations show the sign-in page while assets and APIs stay 401', async t => {
+  const f = await fixture(t, { publicOrigin, signIn: 'optional', loopbackPort: 0, loopbackRole: 'public' });
+  const publicPort = f.application.loopbackAddress().port;
+  const pubGet = (route, extraHeaders = {}) => new Promise((resolve, reject) => {
+    const req = http.request(`http://127.0.0.1:${publicPort}${route}`, {
+      method: 'GET',
+      headers: { Host: 'picker.example', 'X-Forwarded-Host': 'picker.example', 'X-Forwarded-Proto': 'https', 'X-Forwarded-For': '203.0.113.7', ...extraHeaders },
+    }, res => {
+      const chunks = []; res.on('data', b => chunks.push(b)); res.on('error', reject);
+      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject); req.end();
+  });
+  const docHeaders = { Accept: 'text/html,application/xhtml+xml', 'Sec-Fetch-Dest': 'document' };
+  for (const route of ['/', '/index.html', '/map']) {
+    const res = await pubGet(route, docHeaders);
+    assert.equal(res.status, 200, route);
+    assert.match(res.text, /<title>Sign in/);
+  }
+  for (const [route, headers, status] of [
+    ['/main.mjs', docHeaders, 401],
+    ['/core/rules.mjs', docHeaders, 401],
+    ['/tasks/engine.mjs', docHeaders, 401],
+    ['/api/state', docHeaders, 401],
+    ['/gallery/', docHeaders, 404],
+    ['/map', {}, 401],
+  ]) {
+    const res = await pubGet(route, headers);
+    assert.equal(res.status, status, route);
+  }
+});

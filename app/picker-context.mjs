@@ -1006,7 +1006,12 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       if (!identity) {
         if (route.startsWith('/api/')) throw httpError(401, 'Access required.');
         const pickerPage = route === '/' || /^\/pickers\/[^/]+\/?$/.test(route);
-        if (request.method === 'GET' && pickerPage && signIn !== 'off' && security.publicRequest && await signInFlow.join(request, response, { invite: null, security, identity: null })) return;
+        const htmlDocument = route === '/index.html'
+          || request.headers['sec-fetch-dest'] === 'document'
+          && /\btext\/html\b/i.test(request.headers.accept ?? '')
+          && !/^\/(?:api|core|tasks|gallery|overlays)(?:\/|$)/.test(route)
+          && !/\.[a-z0-9]+$/i.test(route);
+        if (request.method === 'GET' && (pickerPage || htmlDocument) && signIn !== 'off' && security.publicRequest && await signInFlow.join(request, response, { invite: null, security, identity: null })) return;
         response.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': PRIVATE_NO_STORE });
         response.end('Access required.'); return;
       }

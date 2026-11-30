@@ -101,6 +101,7 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
           status: 409, claimOnlyChanges: value.claimOnlyChanges === true, stateRevision: value.state.revision,
         });
       }
+      if (response.status === 401 && !c.panelContext?.pickerSession?.enabled) c.onSessionExpired?.();
       throw requestError(response, value);
     }
     if (!c.canWrite() && /^\/api\/tasks(?:\?|$)/.test(path)) {

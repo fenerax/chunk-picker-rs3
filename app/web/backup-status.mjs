@@ -52,7 +52,10 @@ export function createBackupStatus({ api, el, button, document, isAdmin, menuLin
     if (pending) return pending;
     pending = (async () => {
       try { status = await api('/api/backup-status'); }
-      catch { status = { ...status, warning: 'unavailable' }; }
+      catch (error) {
+        if (error?.status === 401) { dispose(); return; }
+        status = { ...status, warning: 'unavailable' };
+      }
       finally { pending = null; render(); }
     })();
     return pending;

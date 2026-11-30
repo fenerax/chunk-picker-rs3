@@ -963,6 +963,60 @@ test('a live stream the browser closed after an update reopens with growing wait
   assert.equal(timers.at(-1).delay, 1000);
 });
 
+test('a closed live stream stops reconnecting when /api/session reports 401 and honors 429 Retry-After', async () => {
+  const source = await readFile(new URL('../app/web/screen-live.mjs', import.meta.url), 'utf8');
+  const runCase = async ({ fetchResponses, apiError }) => {
+    const streams = [], timers = new Map(), statuses = [];
+    let expiredCalls = 0, fetchCalls = 0, seq = 0;
+    const scope = {
+      Math: { min: Math.min, max: Math.max, floor: Math.floor, random: () => 0 },
+      setTimeout: (action, delay) => { const id = ++seq; timers.set(id, { action, delay }); return id; },
+      clearTimeout: id => { timers.delete(id); },
+      fetch: async () => fetchResponses[Math.min(fetchCalls++, fetchResponses.length - 1)],
+      EventSource: class { constructor() { this.readyState = 0; this.listeners = new Map(); streams.push(this); } addEventListener(name, handler) { this.listeners.set(name, handler); } close() { this.closed = true; } },
+    };
+    runInNewContext(source.replace('export function createScreenLive', 'function createScreenLive') + '\nglobalThis.install = createScreenLive;', scope);
+    const c = {
+      queue: Promise.resolve(), state: { revision: 7 }, hasPendingCommand: () => false,
+      recoverPendingCommand: async () => {}, saved: text => statuses.push(text), showError() {},
+      primeSavedTasks() {}, onSessionExpired: () => { expiredCalls++; },
+      api: async () => { throw apiError; },
+    };
+    scope.install(c); c.connectEvents(); await c.queue;
+    return { streams, timers, statuses, get expiredCalls() { return expiredCalls; }, get fetchCalls() { return fetchCalls; } };
+  };
+
+  // 401 on /api/session cancels the scheduled reconnect and notifies expiration once.
+  const expired = await runCase({ fetchResponses: [{ status: 401 }] });
+  expired.streams[0].readyState = 2;
+  expired.streams[0].listeners.get('error')();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(expired.fetchCalls, 1);
+  assert.equal(expired.streams.length, 1, 'no new EventSource after 401');
+  assert.equal(expired.timers.size, 0, 'scheduled reconnect timer is cleared on 401');
+  assert.equal(expired.expiredCalls, 1);
+  assert.equal(expired.statuses.at(-1), 'Sign in required');
+
+  // 429 replaces the short backoff timer with the Retry-After wait.
+  const throttled = await runCase({ fetchResponses: [{ status: 429, headers: new Headers({ 'Retry-After': '45' }) }] });
+  throttled.streams[0].readyState = 2;
+  throttled.streams[0].listeners.get('error')();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(throttled.streams.length, 1);
+  const remaining = [...throttled.timers.values()];
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].delay, 45000);
+  remaining[0].action();
+  assert.equal(throttled.streams.length, 2);
+
+  // 401 during revision state reconcile stops retrying immediately.
+  const revExpired = await runCase({ fetchResponses: [{ status: 200 }], apiError: Object.assign(new Error('Access required.'), { status: 401 }) });
+  await revExpired.streams[0].listeners.get('revision')({ data: JSON.stringify({ revision: 8 }) });
+  assert.equal(revExpired.expiredCalls, 1);
+  assert.equal(revExpired.timers.size, 0);
+  assert.equal(revExpired.streams[0].closed, true);
+});
+
 
 for (const status of [429, 503]) test(`HTTP ${status} honors Retry-After while recovering a lost save acknowledgement exactly once`, async () => {
   const outbox = registeredStorage(), bytes = [], receipts = new Set(), sleeps = [];
