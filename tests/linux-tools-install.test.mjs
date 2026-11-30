@@ -381,6 +381,45 @@ test('tools installer contracts with controlled OS effects', async file => {
     assert.equal(rebasedMpConfig.multiPicker.betaPickerCap, 40);
     assert.equal(rebasedMpConfig.multiPicker.maxOpenContexts, 20);
     assert.equal(rebasedMpConfig.multiPicker.recoveryInputs, undefined);
+    // Roots-only operator config must preserve tuned limits from the current release config.
+    const tunedCurrentConfig = encode({
+      coreRoot: path.join(seed, 'core'),
+      dataDir,
+      packs: {},
+      multiPicker: {
+        admission: 'invite-only',
+        registryDir: mpSettings.multiPicker.registryDir,
+        pickerRoot: mpSettings.multiPicker.pickerRoot,
+        tombstoneDir: mpSettings.multiPicker.tombstoneDir,
+        maxOpenContexts: 24,
+        streamsGlobal: 512,
+        coldStartsGlobal: 4,
+        recoveryInputs: { stale: { path: '/stale', sha256: '0'.repeat(64) } },
+      },
+    });
+    const tunedCurrentFile = path.join(f.scratch, 'tuned-current-config.json');
+    await fs.writeFile(tunedCurrentFile, tunedCurrentConfig);
+    const tunedPointer = path.join(f.scratch, 'tuned-current.json');
+    await fs.writeFile(tunedPointer, encode({ config: { path: tunedCurrentFile, sha256: sha(tunedCurrentConfig) } }));
+    const rootsOnlyOperator = path.join(f.scratch, 'operator-roots-only.json');
+    await fs.writeFile(rootsOnlyOperator, encode({
+      service: 'chunk-picker.service',
+      current: tunedPointer,
+      dataDir,
+      multiPicker: {
+        admission: 'invite-only',
+        registryDir: mpSettings.multiPicker.registryDir,
+        pickerRoot: mpSettings.multiPicker.pickerRoot,
+        tombstoneDir: mpSettings.multiPicker.tombstoneDir,
+      },
+    }));
+    const rootsUpload = path.join(f.scratch, 'upload-roots-only'), rootsTarget = path.join(releases, 'rebased-roots-only');
+    await prepareBundle(seed, rootsUpload); await rebaseBundle(rootsUpload, rootsTarget, rootsOnlyOperator, transport);
+    const rootsConfig = await json(path.join(rootsTarget, 'config.json'));
+    assert.equal(rootsConfig.multiPicker.maxOpenContexts, 24);
+    assert.equal(rootsConfig.multiPicker.streamsGlobal, 512);
+    assert.equal(rootsConfig.multiPicker.coldStartsGlobal, 4);
+    assert.equal(rootsConfig.multiPicker.recoveryInputs, undefined);
     for (const reason of ['forged', 'ancestor']) {
       const other = path.join(f.scratch, reason); await prepareBundle(seed, other);
       if (reason === 'forged') await fs.writeFile(operator, encode({ ...settings, serviceUid: 1201, serviceGid: 1202 }));

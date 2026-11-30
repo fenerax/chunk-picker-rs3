@@ -115,10 +115,9 @@ export async function rebaseBundle(upload, target, operatorFile, toolsRoot) {
     pin.path = path.join(target, relativePin(manifest.sourceRoot, pin.path));
     if (await hash(pin.path) !== pin.sha256) throw new Error('Candidate pin mismatch.');
   }
-  const multiPickerSource = settings.multiPicker ?? current.config.multiPicker;
   let multiPicker;
-  if (multiPickerSource) {
-    const { recoveryInputs: _ignored, ...retained } = structuredClone(multiPickerSource);
+  if (settings.multiPicker || current.config.multiPicker) {
+    const { recoveryInputs: _ignored, ...retained } = structuredClone({ ...(current.config.multiPicker ?? {}), ...(settings.multiPicker ?? {}) });
     multiPicker = retained;
   }
   const backupRetentionMs = settings.backupRetentionMs ?? current.config.backupRetentionMs;
