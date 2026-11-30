@@ -140,7 +140,8 @@ export function createInvites({ api, el, button, input, field, openDialog, dialo
     const form = el('form', undefined, 'form-stack dialog-section');
     const label = input('text'); label.required = true; label.maxLength = 80; label.placeholder = members().length === 2 ? members()[1].name : 'Person'; label.autocomplete = 'off';
     const permission = el('select'); permission.setAttribute('aria-label', 'Invite permission');
-    for (const [value, text] of [['player', 'Player'], ['admin', 'Admin'], ['viewer', 'View only']]) { const option = el('option', text); option.value = value; permission.append(option); }
+    const roles = listing.adminInvitesAllowed === false ? [['player', 'Player'], ['viewer', 'View only']] : [['player', 'Player'], ['admin', 'Admin'], ['viewer', 'View only']];
+    for (const [value, text] of roles) { const option = el('option', text); option.value = value; permission.append(option); }
     permission.value = 'player';
     const create = el('button', 'Create invite link', 'primary-action'); create.type = 'submit';
     const player = members().length ? playerSelect(null, 'invite-player-select') : null;

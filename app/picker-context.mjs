@@ -96,7 +96,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   runeMetrics = {}, progressSources = {}, originalSync = {},
   idleMemoryOptions, predictionPrewarm = true, prepareStateResponse = true,
   schedulingClock = { now: () => performance.now(), setTimeout, clearTimeout },
-  publicOrigin, signIn = 'off', signInProvider, pickerRouting, liveSwap, pluginItemsBetaAsLive = false,
+  publicOrigin, signIn = 'off', signInProvider, adminAccountIds, pickerRouting, liveSwap, pluginItemsBetaAsLive = false,
   startupSignal, startupTimingMs = {}, openDiagnostics, testEventTransform,
   backupStatusDir = pickerId === 'legacy' ? path.dirname(path.resolve(dataDir)) : path.resolve(dataDir),
   transport = {},
@@ -231,7 +231,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   let invites, accounts, signInFlow, feedback, overlays, usage, usageStorage, gamePlugin;
   async function openSidecars() {
     accounts = await openAccountStore({ dataDir });
-    invites = await openInviteStore({ dataDir, masterToken: token, masterLabel: dataset.gameDefaults.masterLabel, accounts, signInMode: signIn, pickerRegistry: pickerRouting?.registry });
+    invites = await openInviteStore({ dataDir, masterToken: token, masterLabel: dataset.gameDefaults.masterLabel, accounts, signInMode: signIn, pickerRegistry: pickerRouting?.registry, adminAccountIds });
     if (pickerRouting?.authenticate) invites.authenticate = (request, security) => pickerRouting.authenticate(request, security, pickerId);
     signInFlow = await openSignIn({ publicOrigin, mode: signIn, accounts, invites, provider: signInProvider, guestModeEnabled,
       unauthenticated: key => limits.unauthenticated(key), checkRequestOrigin, serializeMutation, webRoot, pickerRegistry: pickerLimits && pickerRouting?.registry ? pickerLimits.provisioningRegistry(pickerRouting.registry) : pickerRouting?.registry, syncLegacy: pickerRouting?.syncLegacy, reclaimIdentity: pickerRouting?.reclaimIdentity, groupInvites: pickerRouting?.groupInvites });
@@ -421,7 +421,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   // Tag the actual emitter, including callbacks from shared calculator hosts.
   const eventBytes = bytes => testEventTransform ? testEventTransform({ pickerId, bytes }) : bytes;
   const clientCredentials = new Map();
-  const aggregateAccess = (identity, security) => identity?.admin && !security.publicRequest;
+  const aggregateAccess = (identity, security) => Boolean(identity?.admin && (!security.publicRequest || identity.publicAdmin));
   function clientWorkerHealth(identity, security) {
     if (!taskWorker) return { status: 'not-configured', ready: true, restartRequired: false };
     return aggregateAccess(identity, security) ? taskWorker.getHealth()
@@ -957,13 +957,17 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       try { route = decodeURIComponent(rawPath); } catch { throw httpError(400, 'Invalid URL.'); }
       if (route.includes('\\') || route.includes('\0') || route.split('/').some(part => part === '..' || part === '.')) throw httpError(404, 'Not found.');
       const ownerRestore = pickerId !== 'legacy' && /^\/api\/(?:restore|import)(?:\/preview)?$/.test(route);
-      if (security.publicRequest && apiPermission(request.method, route) === 'admin' && !ownerRestore) throw httpError(403, 'Administrator access requires a private connection.');
+      if (security.publicRequest && apiPermission(request.method, route) === 'admin' && !ownerRestore) {
+        let preAdmin = null;
+        try { preAdmin = invites.authenticate(request, security); } catch {}
+        if (!preAdmin?.publicAdmin) throw httpError(403, 'Administrator access requires a private connection.');
+      }
       if (isLiveTimingsRoute(route)) {
         const admin = invites.authenticate(request, security);
         // Only a recognised non-admin session is refused early. Missing or
         // unrecognised credentials (including plugin keys, which are not valid
         // here) take the ordinary path: anonymous rate limiting and 401.
-        if (security.publicRequest || (admin && (!admin.admin || admin.readOnly))) throw httpError(403, 'Administrator access required.');
+        if ((security.publicRequest && !admin?.publicAdmin) || (admin && (!admin.admin || admin.readOnly))) throw httpError(403, 'Administrator access required.');
       }
       if (await gamePlugin.handle(request, response, { route, security, closed })) return;
       if (await overlays.handle(request, response, { route, security, closed })) return;
@@ -1035,7 +1039,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       const usageWrite = route === '/api/usage' && request.method === 'POST';
       if (identity.readOnly && !['GET', 'HEAD'].includes(request.method) && !usageWrite) throw httpError(403, 'This link is view only.');
       function requireAdmin() {
-        if (security.publicRequest) throw httpError(403, 'Administrator access requires a private connection.');
+        if (security.publicRequest && !identity.publicAdmin) throw httpError(403, 'Administrator access requires a private connection.');
         if (!identity.admin) throw httpError(403, 'Administrator access required.');
       }
       function requirePermission() {
@@ -1076,7 +1080,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             if ([...query.keys()].some(key => key !== 'memberId') || query.getAll('memberId').length !== 1) throw httpError(400, 'Choose a player for game progress review.');
             await json(request, response, 200, gamePlugin.review(identity, query.get('memberId'))); return;
           }
-          if (route === '/api/session') { await json(request, response, 200, { ...(pickerRouting ? { multiPicker: true, pickerId: identity.pickerId ?? pickerRouting.registry?.listPickers().find(p => p.kind === 'legacy-shared')?.id ?? pickerId, pickerRoute: pickerId, stateRevision: store.getInfo().revision } : {}), originalMapCodeEnabled: originalMapCodeEnabled && dataset.datasetId === 'duo-legacy' && dataset.coordinateSystem === 'surface-grid-v1', originalPasteEnabled: originalPasteEnabled && dataset.datasetId === 'duo-legacy' && dataset.coordinateSystem === 'surface-grid-v1', admin: identity.admin, ...(security.publicRequest ? { adminAvailable: false } : {}), readOnly: identity.readOnly, capabilities: identity.capabilities, label: identity.label, kind: identity.kind, memberId: identity.memberId ?? null, actor: identity.actor, ...(identity.pickerId ? { accountId: identity.accountId, pickerId: identity.pickerId } : {}), ...(pickerRouting?.sessionView ?? signInFlow.sessionView)(identity, security, request) }); return; }
+          if (route === '/api/session') { await json(request, response, 200, { ...(pickerRouting ? { multiPicker: true, pickerId: identity.pickerId ?? pickerRouting.registry?.listPickers().find(p => p.kind === 'legacy-shared')?.id ?? pickerId, pickerRoute: pickerId, stateRevision: store.getInfo().revision } : {}), originalMapCodeEnabled: originalMapCodeEnabled && dataset.datasetId === 'duo-legacy' && dataset.coordinateSystem === 'surface-grid-v1', originalPasteEnabled: originalPasteEnabled && dataset.datasetId === 'duo-legacy' && dataset.coordinateSystem === 'surface-grid-v1', admin: identity.admin, ...(security.publicRequest && !identity.publicAdmin ? { adminAvailable: false } : {}), readOnly: identity.readOnly, capabilities: identity.capabilities, label: identity.label, kind: identity.kind, memberId: identity.memberId ?? null, actor: identity.actor, ...(identity.pickerId ? { accountId: identity.accountId, pickerId: identity.pickerId } : {}), ...(pickerRouting?.sessionView ?? signInFlow.sessionView)(identity, security, request) }); return; }
           if (route === '/api/accounts') {
             requireAdmin();
             const listed = accounts.list().map(account => ({ ...account, ...(pickerRouting?.registry ? { deletionPaused: pickerRouting.registry.listCharacters(account.id).length > 0 } : {}) }));
@@ -1157,12 +1161,12 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             await json(request, response, 200, { memberId, stateRevision: state.revision, tasks }); return;
           }
           if (route === '/api/coordination') { await json(request, response, 200, coordinationView(store, identity)); return; }
-          if (route === '/api/invites') { requireAdmin(); await json(request, response, 200, { invites: invites.list(), publicOrigin }); return; }
+          if (route === '/api/invites') { requireAdmin(); await json(request, response, 200, { invites: invites.list(), publicOrigin, ...(security.publicRequest ? { adminInvitesAllowed: false } : {}) }); return; }
           if (route === '/api/feedback') { requireAdmin(); await json(request, response, 200, { items: redactInviteFields(feedback.list()), ...feedback.counts() }); return; }
           if (route === '/api/feedback/summary') { await json(request, response, 200, feedback.summary(feedbackActor(identity), identity.admin)); return; }
           if (route === '/api/feedback/own') { await json(request, response, 200, { items: redactInviteFields(feedback.own(feedbackActor(identity))) }); return; }
           if (route === '/api/backup-status') { requireAdmin(); await json(request, response, 200, await readBackupStatus(dataDir, { directory: backupStatusDir })); return; }
-          if (route === '/api/admin/master-link') { requireAdmin(); await json(request, response, 200, { link: transport.inviteUrl() }); return; }
+          if (route === '/api/admin/master-link') { if (security.publicRequest) throw httpError(403, 'Administrator access requires a private connection.'); requireAdmin(); await json(request, response, 200, { link: transport.inviteUrl() }); return; }
           if (route === '/api/icons') {
             const query = new URL(request.url, 'http://localhost').searchParams;
             const kind = query.get('kind'), name = query.get('name');
@@ -1753,6 +1757,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             }
             if (route === '/api/invites') {
               requireAdmin();
+              if (security.publicRequest && body.admin === true) throw httpError(403, 'Admin invite links require a private connection.');
               if (!knownMember(body.memberId)) throw httpError(400, 'Choose a known player for the invite.');
               pickerLimits?.invitation(identity, pickerId);
               const created = await invites.create(body);
@@ -1791,6 +1796,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
               return;
             }
             if (route === '/api/shutdown') {
+              if (security.publicRequest) throw httpError(403, 'Administrator access requires a private connection.');
               requireAdmin();
               await json(request, response, 202, { status: 'stopping' });
               void transport.requestClose().catch(() => { process.exitCode = 1; }); return;

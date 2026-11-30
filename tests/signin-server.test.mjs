@@ -10,7 +10,7 @@ const root = fileURLToPath(new URL('../.local/signin-tests/', import.meta.url));
 process.env.RS3_DATASET = 'open-f2p';
 for (const key of ['RS3_PACKS_DIR', 'RS3_PACK_SELECTION', 'RS3_DATASET_PROFILE', 'RS3_DATASET_PROFILE_SHA256',
   'RS3_PRIVATE_ADDON', 'RS3_PRIVATE_ADDON_SHA256', 'RS3_PUBLIC_ORIGIN', 'RS3_LOOPBACK_PORT', 'RS3_LOOPBACK_ROLE',
-  'RS3_TERRAIN_ASSETS_DIR', 'RS3_ICON_ASSETS_DIR', 'RS3_STARTUP_TIMING_LOG', 'RS3_SIGNIN',
+  'RS3_TERRAIN_ASSETS_DIR', 'RS3_ICON_ASSETS_DIR', 'RS3_STARTUP_TIMING_LOG', 'RS3_SIGNIN', 'RS3_ADMIN_ACCOUNT_IDS',
   'RS3_DISCORD_CLIENT_ID', 'RS3_DISCORD_CLIENT_SECRET_FILE', 'RS3_GOOGLE_CLIENT_ID', 'RS3_GOOGLE_CLIENT_SECRET_FILE']) delete process.env[key];
 process.env.RS3_GAME_DATA_DIR = path.join(root, 'unused-game-data');
 process.env.RS3_MAP_ASSETS_DIR = path.join(root, 'unused-map-assets');
@@ -119,7 +119,7 @@ function providerFixture(config, clock) {
   return { fetch, grant, calls, sensitive, exchanges, responses };
 }
 
-async function fixture(t, mode = 'optional', rateLimits = {}, { multiPicker = false } = {}) {
+async function fixture(t, mode = 'optional', rateLimits = {}, { multiPicker = false, gallery = false } = {}) {
   await mkdir(root, { recursive: true });
   const directory = await mkdtemp(path.join(root, 'server-')), dataDir = path.join(directory, 'game');
   const registryOptions = multiPicker ? { admission: 'open', registryDir: path.join(directory, 'registry'), pickerRoot: path.join(directory, 'pickers'), tombstoneDir: path.join(directory, 'ledger') } : undefined;
@@ -140,12 +140,13 @@ async function fixture(t, mode = 'optional', rateLimits = {}, { multiPicker = fa
     get pending() { return timers.size; } };
   const provider = providerFixture(config, clock);
   const initialState = createGroupState([{ id: 'actor1', name: 'Player', unlocked: ['11825'] }, { id: 'reed', name: 'Reed', unlocked: ['11569'] }]);
-  let app, currentMode = mode;
+  const fixtureDataset = gallery ? { ...selectedDataset, capabilities: { ...selectedDataset.capabilities, features: { ...selectedDataset.capabilities?.features, gallery: true } } } : selectedDataset;
+  let app, currentMode = mode, currentAdminAccountIds;
   async function start(state) {
-    app = await createServer({ dataset: selectedDataset, dataDir, initialState: state, definitions, taskMap: {},
+    app = await createServer({ dataset: fixtureDataset, dataDir, initialState: state, definitions, taskMap: {},
       multiPicker: registryOptions,
       host: '127.0.0.1', port: 0, loopbackPort: 0, loopbackRole: 'public', publicOrigin,
-      signIn: currentMode, signInProvider: { fetch: provider.fetch, now: () => clock.now(), setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout }, predictionPrewarm: false,
+      signIn: currentMode, adminAccountIds: currentAdminAccountIds, signInProvider: { fetch: provider.fetch, now: () => clock.now(), setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout }, predictionPrewarm: false,
       shutdownDeadlineMs: 500, rateLimits: { failedJoins: 100, unauthenticated: 1000, ...rateLimits } });
     await app.listen();
   }
@@ -201,7 +202,7 @@ async function fixture(t, mode = 'optional', rateLimits = {}, { multiPicker = fa
     return { response: await client.request(route), route, code };
   }
   return { get app() { return app; }, dataDir, registryOptions, config, provider, clock, browserSecrets, invite, browser, begin, callback, admin, privateOrigin, publicAddress,
-    async restart(nextMode = currentMode) { await app.close(); currentMode = nextMode; await start(); } };
+    async restart(nextMode = currentMode, { adminAccountIds = currentAdminAccountIds } = {}) { await app.close(); currentMode = nextMode; currentAdminAccountIds = adminAccountIds; await start(); } };
 }
 
 async function session(client) {
@@ -737,4 +738,101 @@ test('claiming an older invitation keeps its unlinked History attributed to the 
   const coordination = await client.request('/api/coordination'); assert.equal(coordination.status, 200);
   assert.equal((await coordination.json()).history.length, 0, 'The account must not report its own earlier invitation edits as partner changes');
   assert.equal(f.app.store.getInfo().revision, 1, 'Claiming never rewrites game History');
+});
+
+test('allowlisted OAuth account gets full Admin UI over public HTTPS while private-only secrets and other accounts stay blocked', { timeout: 30000 }, async t => {
+  const f = await fixture(t, 'required', {}, { gallery: true });
+  const ownerInvite = await f.invite({ label: 'Owner', memberId: 'actor1' });
+  const otherInvite = await f.invite({ label: 'Reed', memberId: 'reed' });
+  const owner = f.browser(), other = f.browser();
+  const ownerBefore = await signIn(f, owner, 'discord', ownerInvite);
+  await signIn(f, other, 'google', otherInvite);
+  assert.equal(ownerBefore.admin, false);
+  assert.equal(ownerBefore.adminAvailable, false);
+  assert.equal((await owner.request('/api/invites')).status, 403);
+
+  await f.restart('required', { adminAccountIds: ownerBefore.account.id });
+
+  const ownerSession = await session(owner);
+  assert.equal(ownerSession.admin, true);
+  assert.equal(ownerSession.adminAvailable, undefined);
+
+  const invitesResponse = await owner.request('/api/invites');
+  assert.equal(invitesResponse.status, 200);
+  const invitesBody = await invitesResponse.json();
+  assert.equal(invitesBody.adminInvitesAllowed, false);
+
+  const createdPlayer = await owner.request('/api/invites', { body: { label: 'Guest', memberId: 'reed' } });
+  assert.equal(createdPlayer.status, 201);
+  assert.match((await createdPlayer.json()).link, /^https:\/\/picker\.example\/join\//);
+
+  const refusedAdminInvite = await owner.request('/api/invites', { body: { label: 'BadAdmin', admin: true } });
+  assert.equal(refusedAdminInvite.status, 403);
+
+  assert.equal((await owner.request('/api/accounts')).status, 200);
+  assert.equal((await owner.request('/api/overlays')).status, 200);
+  const createdOverlay = await owner.request('/api/overlays', { body: { widget: 'count', player: 'actor1' } });
+  assert.equal(createdOverlay.status, 201);
+  assert.equal((await owner.request('/api/usage')).status, 200);
+  assert.equal((await owner.request('/api/feedback')).status, 200);
+  assert.equal((await owner.request('/api/backup-status')).status, 200);
+  assert.equal((await owner.request('/admin/live-timings')).status, 200);
+  assert.equal((await owner.request('/api/admin/live-timings')).status, 200);
+  assert.equal((await owner.request('/gallery')).status, 200);
+  assert.equal((await owner.request('/gallery/preview')).status, 200);
+
+  // Private-only operator endpoints remain blocked over public HTTPS even for allowlisted admins.
+  assert.equal((await owner.request('/api/admin/master-link')).status, 403);
+  assert.equal((await owner.request('/api/shutdown', { body: {} })).status, 403);
+
+  // Non-allowlisted OAuth accounts stay strictly non-admin over public HTTPS.
+  const otherSession = await session(other);
+  assert.equal(otherSession.admin, false);
+  assert.equal(otherSession.adminAvailable, false);
+  for (const route of ['/api/invites', '/api/accounts', '/api/overlays', '/api/usage', '/api/feedback', '/api/backup-status', '/admin/live-timings', '/api/admin/live-timings']) {
+    assert.equal((await other.request(route)).status, 403, route);
+  }
+  assert.equal((await other.request('/gallery')).status, 404);
+});
+
+test('multi-picker allowlisted OAuth admin works on legacy-shared and keeps solo pickers non-admin', { timeout: 30000 }, async t => {
+  const f = await fixture(t, 'required', {}, { multiPicker: true, gallery: true });
+  const ownerInvite = await f.invite({ label: 'Owner', memberId: 'actor1' });
+  const owner = f.browser();
+  const initial = await signIn(f, owner, 'discord', ownerInvite);
+  assert.equal(initial.admin, false);
+
+  await f.restart('required', { adminAccountIds: initial.accountId });
+
+  // Create a second character on a separate default picker to verify admin stays scoped to legacy-shared
+  // while root admin pages (/admin/live-timings, /gallery) still resolve cleanly.
+  const added = await owner.request('/api/characters', { body: { requestId: 'solo-char-1', runescapeName: 'SoloAlt' } });
+  assert.equal(added.status, 200);
+  const { character: soloChar } = await added.json();
+  const chars = await (await owner.request('/api/characters')).json();
+  const legacyChar = chars.characters.find(c => c.id !== soloChar.id);
+  assert.ok(legacyChar);
+
+  // Remember solo character so the default fallback without ?character= points at the solo picker.
+  const openSolo = await owner.request(`/characters/${soloChar.id}`);
+  assert.equal(openSolo.status, 303);
+
+  const soloSession = await (await owner.request(`/pickers/${soloChar.placement.pickerId}/api/session?character=${soloChar.id}`)).json();
+  assert.equal(soloSession.admin, false);
+  assert.equal(soloSession.adminAvailable, false);
+  assert.equal((await owner.request(`/pickers/${soloChar.placement.pickerId}/api/invites?character=${soloChar.id}`)).status, 403);
+
+  const legacySession = await (await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/session?character=${legacyChar.id}`)).json();
+  assert.equal(legacySession.admin, true);
+  assert.equal(legacySession.adminAvailable, undefined);
+  assert.equal((await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/invites?character=${legacyChar.id}`)).status, 200);
+  assert.equal((await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/accounts?character=${legacyChar.id}`)).status, 200);
+  assert.equal((await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/overlays?character=${legacyChar.id}`)).status, 200);
+  assert.equal((await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/backup-status?character=${legacyChar.id}`)).status, 200);
+  assert.equal((await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/admin/master-link?character=${legacyChar.id}`)).status, 403);
+
+  // Root-level Admin links opened in a new tab without ?character= still work even when solo character is remembered.
+  assert.equal((await owner.request('/admin/live-timings')).status, 200);
+  assert.equal((await owner.request('/api/admin/live-timings')).status, 200);
+  assert.equal((await owner.request('/gallery')).status, 200);
 });

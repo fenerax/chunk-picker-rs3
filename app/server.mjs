@@ -116,7 +116,7 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
   // Optional second listener on 127.0.0.1 for Tailscale Funnel, which can only proxy to loopback.
   loopbackPort = process.env.RS3_LOOPBACK_PORT ? Number(process.env.RS3_LOOPBACK_PORT) : undefined,
   loopbackRole = process.env.RS3_LOOPBACK_ROLE ?? 'private',
-  signIn = process.env.RS3_SIGNIN ?? 'off', signInProvider, multiPicker, backupRetentionMs, guestOptions,
+  signIn = process.env.RS3_SIGNIN ?? 'off', signInProvider, adminAccountIds = process.env.RS3_ADMIN_ACCOUNT_IDS, multiPicker, backupRetentionMs, guestOptions,
   httpServer, httpLoopbackServer, startupConnections, onRequestHandler, startupSignal,
   testEventTransform,
   // Operator capability only: no HTTP endpoint can acquire writer ownership.
@@ -467,7 +467,7 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
     context = await createPickerContext({ pickerId: 'legacy', dataDir, runtime, testEventTransform,
       initialState, prepareState, beforeCommit, now, random, retention, initialImport,
       runeMetrics, progressSources, originalSync, idleMemoryOptions, predictionPrewarm,
-      schedulingClock, publicOrigin, signIn, signInProvider, liveSwap, pluginItemsBetaAsLive,
+      schedulingClock, publicOrigin, signIn, signInProvider, adminAccountIds, liveSwap, pluginItemsBetaAsLive,
       startupSignal, startupTimingMs, transport,
       pickerRouting: pickerRegistry ? { registry: pickerRegistry, syncLegacy, groupInvites: { review: (...args) => pickerRouter.groupInvites.review(...args), accept: (...args) => pickerRouter.groupInvites.accept(...args) }, revokeMemberPluginKeys: memberId => pickerRegistry.revokeMemberPluginKeys('legacy', memberId), syncCharacterNames: members => pickerRegistry.updateCharacterNames('legacy', members), hasDuplicateCharacterName: (accountId, characterId, name) => pickerRegistry.hasDuplicateCharacterName(accountId, characterId, name), sessionView: ownerSessionView, reclaimIdentity: (...args) => pickerRouter.reclaimIdentity(...args) } : undefined });
     if (pickerRegistry) {

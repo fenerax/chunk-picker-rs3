@@ -230,3 +230,9 @@ test('view-only permission is explicit, sent separately and labelled on the revo
   assert.ok(h.all().some(node => node.attributes['aria-label'] === 'Revoke Spectator’s link'));
   assert.ok(h.all().some(node => /watch all maps, tasks, notes and History live/.test(node.textContent)));
 });
+
+test('public OAuth admin hides the private-only Admin invite role option', async () => {
+  const h = harness({ route: (path, body) => path === '/api/invites' && !body ? { invites: [], publicOrigin: 'https://picker.fixture.invalid', adminInvitesAllowed: false } : undefined });
+  await h.ui.open();
+  assert.deepEqual(h.permission().children.map(node => node.textContent), ['Player', 'View only']);
+});

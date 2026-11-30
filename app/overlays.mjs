@@ -110,8 +110,12 @@ export async function openOverlays({ dataDir, store, world, webRoot, publicOrigi
     ['/overlay/overlay-client.mjs', ['overlay-client.mjs', 'text/javascript; charset=utf-8']],
   ]);
   function requireAdmin(request, security) {
-    if (security.publicRequest) throw fail(403, 'Administrator access requires a private connection.');
-    const identity = authenticateAdmin(request, security);
+    let identity = null;
+    try { identity = authenticateAdmin(request, security); } catch (error) {
+      if (security.publicRequest) throw fail(403, 'Administrator access requires a private connection.');
+      throw error;
+    }
+    if (security.publicRequest && !identity?.publicAdmin) throw fail(403, 'Administrator access requires a private connection.');
     if (!identity) { unauthenticated(security.rateKey); throw fail(401, 'Access required.'); }
     if (!identity.admin || identity.readOnly) throw fail(403, 'Administrator access required.');
     return identity;

@@ -66,9 +66,25 @@ export async function atomicWrite(file, document, { onPostPublishSyncError = 'th
   } finally { await handle?.close().catch(() => {}); await rm(temporary, { force: true }).catch(() => {}); }
 }
 
+export function parseAdminAccountIds(value) {
+  const list = Array.isArray(value) ? value
+    : typeof value === 'string' ? value.split(/[\s,]+/).filter(Boolean)
+      : value == null ? [] : null;
+  if (!list) throw new TypeError('Invalid admin account allowlist.');
+  const ids = new Set();
+  for (const raw of list) {
+    if (typeof raw !== 'string') throw new TypeError('Admin account IDs must be valid UUIDs.');
+    const normalized = raw.trim().toLowerCase();
+    if (!UUID.test(normalized)) throw new TypeError('Admin account IDs must be valid UUIDs.');
+    ids.add(normalized);
+  }
+  return ids;
+}
+
 /** Open under the gameplay store's existing exclusive data-directory lock. */
-export async function openInviteStore({ dataDir, masterToken, masterLabel, now = Date.now, accounts, signInMode = 'off', pickerRegistry } = {}) {
+export async function openInviteStore({ dataDir, masterToken, masterLabel, now = Date.now, accounts, signInMode = 'off', pickerRegistry, adminAccountIds } = {}) {
   if (!['off', 'optional', 'required'].includes(signInMode)) throw new Error('Invalid sign-in mode.');
+  const adminAccounts = parseAdminAccountIds(adminAccountIds);
   if (masterLabel === undefined) masterLabel = (await loadGameDefaults()).masterLabel;
   const file = path.join(dataDir, 'invites.json');
   let current;
@@ -117,7 +133,10 @@ export async function openInviteStore({ dataDir, masterToken, masterLabel, now =
       const legacyId = pickerValues.includes('legacy') ? pickerRegistry.listPickers().find(p => p.kind === 'legacy-shared')?.id : null;
       const pickerSelections = pickerValues.map(id => id === 'legacy' ? legacyId : id);
       if (pickerSelections.some(id => typeof id !== 'string' || !/^p_[0-9a-f]{32}$/.test(id)) || new Set(pickerSelections).size > 1) throw error(403, 'Picker access denied.');
-      const requestedPicker = pickerSelections[0] ?? (!session.accountScope ? session.pickerId : undefined);
+      const legacySharedId = adminAccounts.has(account.id) && !values.length && !pickerSelections.length && session.accountScope
+        && (['/admin/live-timings', '/admin/live-timings.mjs', '/admin/live-timings.css', '/api/admin/live-timings', '/api/admin/cpu-profiles', '/gallery', '/gallery.mjs', '/gallery.css'].includes(url.pathname) || url.pathname.startsWith('/gallery/') || url.pathname.startsWith('/gallery-'))
+        ? pickerRegistry.listPickers().find(p => p.kind === 'legacy-shared' && account.memberships.some(m => m.pickerId === p.id && m.role !== 'viewer'))?.id : undefined;
+      const requestedPicker = pickerSelections[0] ?? (!session.accountScope ? session.pickerId : legacySharedId);
       if (!session.accountScope && requestedPicker !== session.pickerId) throw error(403, 'Sign in again to switch groups.');
       const character = pickerRegistry.selectCharacter(account.id, values[0], requestedPicker);
       if (!character) {
@@ -136,8 +155,9 @@ export async function openInviteStore({ dataDir, masterToken, masterLabel, now =
         if (!legacyInviteId) throw error(403, 'Shared-game access is unavailable. Open your character menu.');
       }
       const readOnly = false, label = character.runescapeName ?? 'Unnamed character';
+      const publicAdmin = picker.kind === 'legacy-shared' && adminAccounts.has(account.id);
       return { kind: 'account', accountId: account.id, pickerId: picker.id, provider: session.provider,
-        accountScope: session.accountScope, characterId: character.id, memberId: membership.memberId, role: membership.role, label, admin: false, readOnly,
+        accountScope: session.accountScope, characterId: character.id, memberId: membership.memberId, role: membership.role, label, admin: publicAdmin, ...(publicAdmin ? { publicAdmin: true } : {}), readOnly,
         capabilities: { canWrite: !readOnly }, actor: { kind: 'invite', inviteId: legacyInviteId ?? account.id, memberId: membership.memberId, label } };
     }
     const account = accounts?.get(session.accountId);
@@ -152,7 +172,9 @@ export async function openInviteStore({ dataDir, masterToken, masterLabel, now =
       return selected;
     }
     const character = pickerRegistry?.listCharacters(account.id).find(c => c.placement.memberId === membership.memberId && pickerRegistry.getPicker(c.placement.pickerId)?.kind === 'legacy-shared');
-    return { ...principal(invite.id), ...(character ? { characterId: character.id } : {}), kind: 'account', admin: false, readOnly: membership.role === 'viewer', capabilities: { canWrite: membership.role !== 'viewer' }, accountId: account.id, membershipId: membership.id, provider: session.provider, account: { id: account.id, providers: account.identities.map(identity => identity.provider) } };
+    const readOnly = membership.role === 'viewer';
+    const publicAdmin = !readOnly && adminAccounts.has(account.id);
+    return { ...principal(invite.id), ...(character ? { characterId: character.id } : {}), kind: 'account', admin: publicAdmin, ...(publicAdmin ? { publicAdmin: true } : {}), readOnly, capabilities: { canWrite: !readOnly }, accountId: account.id, membershipId: membership.id, provider: session.provider, account: { id: account.id, providers: account.identities.map(identity => identity.provider) } };
   }
   function cookieToken(request) {
     return (request.headers.cookie ?? '').split(';').map(item => item.trim()).find(item => item.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1);
@@ -318,11 +340,11 @@ export async function openInviteStore({ dataDir, masterToken, masterLabel, now =
       const invite = current.invites.find(item => item.id === session.inviteId);
       if (!session.accountId && invite && (invite.claimedAccountId || (signInMode === 'required' && !invite.admin && !invite.viewer))) return null;
       const identity = session.accountId ? accountPrincipal(session, request) : principal(session.inviteId);
-      if (identity?.admin && context.publicRequest) throw error(403, 'Administrator access requires a private connection.');
+      if (identity?.admin && context.publicRequest && !identity.publicAdmin) throw error(403, 'Administrator access requires a private connection.');
       return identity ? { ...identity, sessionId: session.tokenHash, expiresAt: session.expiresAt } : null;
     },
     active(identity, context) {
-      if (!identity || (context.publicRequest && identity.admin)) return false;
+      if (!identity || (context.publicRequest && identity.admin && !identity.publicAdmin)) return false;
       if ((identity.expiresAt && Date.parse(identity.expiresAt) <= now()) || (identity.sessionId && !current.sessions.some(session => session.tokenHash === identity.sessionId && Date.parse(session.expiresAt) > now()))) return false;
       if (identity.kind === 'master') return context.masterAllowed;
       if (identity.kind === 'account') return !!accountPrincipal(identity);

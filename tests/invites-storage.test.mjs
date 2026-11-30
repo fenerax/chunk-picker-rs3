@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
-import { openInviteStore, validateInviteStore, MAX_SESSIONS_PER_LOGIN, MAX_GLOBAL_SESSIONS } from '../app/storage/invites.mjs';
+import { openInviteStore, validateInviteStore, parseAdminAccountIds, MAX_SESSIONS_PER_LOGIN, MAX_GLOBAL_SESSIONS } from '../app/storage/invites.mjs';
 import { clientAddress, isPrivateClient, requestContext, checkRequestOrigin, createRateLimits, normalizePublicOrigin } from '../app/security/request.mjs';
 
 const root = fileURLToPath(new URL('../.local/invite-tests/', import.meta.url));
@@ -307,4 +307,115 @@ test('in-flight join reservations prevent parallel brute force and successful jo
   assert.throws(() => limits.beginJoin('A'), { status: 429 });
   another(false);
   assert.doesNotThrow(() => limits.beginJoin('B'));
+});
+
+test('parseAdminAccountIds validates UUID allowlists and rejects malformed values', () => {
+  const first = randomUUID();
+  const second = randomUUID();
+  assert.deepEqual([...parseAdminAccountIds(undefined)], []);
+  assert.deepEqual([...parseAdminAccountIds('')], []);
+  assert.deepEqual([...parseAdminAccountIds(` ${first.toUpperCase()} , ${second} `)], [first, second]);
+  assert.deepEqual([...parseAdminAccountIds([first, second])], [first, second]);
+  for (const invalid of ['not-a-uuid', `${first},invalid`, 42, [123]]) {
+    assert.throws(() => parseAdminAccountIds(invalid), TypeError);
+  }
+});
+
+test('allowlisted OAuth accounts get publicAdmin on legacy-shared only while static admin credentials stay private', async t => {
+  const adminAccountId = randomUUID();
+  const regularAccountId = randomUUID();
+  const legacyPickerId = `p_${'a'.repeat(32)}`;
+  const defaultPickerId = `p_${'b'.repeat(32)}`;
+  const legacyCharId = `c_${'1'.repeat(32)}`;
+  const defaultCharId = `c_${'2'.repeat(32)}`;
+  const dataDirRoot = await mkdtemp(path.join(root, 'public-admin-'));
+  t.after(() => rm(dataDirRoot, { recursive: true, force: true }));
+  const accountMemberships = new Map();
+  const accounts = {
+    get: id => accountMemberships.has(id) ? { id, memberships: accountMemberships.get(id), identities: [{ provider: 'discord', subject: `sub-${id}` }] } : null,
+  };
+  let inviteStore;
+  const pickerRegistry = {
+    isAccountDeleted: () => false,
+    listPickers: () => [
+      { id: legacyPickerId, kind: 'legacy-shared', lifecycle: 'active', provisioning: 'ready' },
+      { id: defaultPickerId, kind: 'default', lifecycle: 'active', provisioning: 'ready' },
+    ],
+    getPicker: id => id === legacyPickerId
+      ? { id: legacyPickerId, kind: 'legacy-shared', lifecycle: 'active', provisioning: 'ready' }
+      : id === defaultPickerId
+        ? { id: defaultPickerId, kind: 'default', lifecycle: 'active', provisioning: 'ready' }
+        : null,
+    getAccount: id => id === adminAccountId ? {
+      id: adminAccountId,
+      identities: [{ provider: 'discord', subject: 'sub-admin' }],
+      memberships: [
+        { pickerId: legacyPickerId, memberId: 'player1', role: 'owner' },
+        { pickerId: defaultPickerId, memberId: 'player1', role: 'owner' },
+      ],
+    } : id === regularAccountId ? {
+      id: regularAccountId,
+      identities: [{ provider: 'discord', subject: 'sub-regular' }],
+      memberships: [{ pickerId: legacyPickerId, memberId: 'player2', role: 'player' }],
+    } : null,
+    selectCharacter: (accountId, charId, pickerId) => {
+      if (accountId === adminAccountId) {
+        if (charId === legacyCharId || pickerId === legacyPickerId) return { id: legacyCharId, runescapeName: 'AdminDuo', placement: { pickerId: legacyPickerId, memberId: 'player1' } };
+        if (charId === defaultCharId || pickerId === defaultPickerId) return { id: defaultCharId, runescapeName: 'AdminSolo', placement: { pickerId: defaultPickerId, memberId: 'player1' } };
+        return { id: defaultCharId, runescapeName: 'AdminSolo', placement: { pickerId: defaultPickerId, memberId: 'player1' } };
+      }
+      if (accountId === regularAccountId) return { id: `c_${'3'.repeat(32)}`, runescapeName: 'Regular', placement: { pickerId: legacyPickerId, memberId: 'player2' } };
+      return null;
+    },
+    listCharacters: () => [],
+  };
+  inviteStore = await openInviteStore({ dataDir: dataDirRoot, masterToken, masterLabel: 'Test administrator', accounts, pickerRegistry, adminAccountIds: adminAccountId });
+  t.after(() => inviteStore.close());
+  const { invite: adminLegInvite } = await inviteStore.create({ label: 'AdminDuo', memberId: 'player1' });
+  const { invite: regLegInvite } = await inviteStore.create({ label: 'Regular', memberId: 'player2' });
+  const { invite: staticAdminInvite, token: staticAdminToken } = await inviteStore.create({ label: 'StaticAdmin', admin: true });
+  accountMemberships.set(adminAccountId, [{ id: 'm-admin', inviteId: adminLegInvite.id, memberId: 'player1', role: 'player' }]);
+  accountMemberships.set(regularAccountId, [{ id: 'm-reg', inviteId: regLegInvite.id, memberId: 'player2', role: 'player' }]);
+  await inviteStore.claim(adminLegInvite.id, adminAccountId);
+  await inviteStore.claim(regLegInvite.id, regularAccountId);
+
+  const adminSession = await inviteStore.issueRegistrySession(adminAccountId, 'discord');
+  const regularSession = await inviteStore.issueRegistrySession(regularAccountId, 'discord');
+  const onLegacy = inviteStore.authenticate({ ...cookieRequest(adminSession), url: `/api/session?character=${legacyCharId}` }, publicContext);
+  assert.equal(onLegacy.admin, true);
+  assert.equal(onLegacy.publicAdmin, true);
+  assert.equal(inviteStore.active(onLegacy, publicContext), true);
+
+  const onDefault = inviteStore.authenticate({ ...cookieRequest(adminSession), url: `/api/session?character=${defaultCharId}` }, publicContext);
+  assert.equal(onDefault.admin, false);
+  assert.equal(onDefault.publicAdmin, undefined);
+
+  // Server-level admin routes without character selector resolve to legacy-shared even when default picker is remembered.
+  const onTimings = inviteStore.authenticate({ ...cookieRequest(adminSession), url: '/admin/live-timings' }, publicContext);
+  assert.equal(onTimings.admin, true);
+  assert.equal(onTimings.publicAdmin, true);
+  assert.equal(onTimings.pickerId, legacyPickerId);
+
+  const onGallery = inviteStore.authenticate({ ...cookieRequest(adminSession), url: '/gallery' }, publicContext);
+  assert.equal(onGallery.admin, true);
+  assert.equal(onGallery.publicAdmin, true);
+
+  const regular = inviteStore.authenticate({ ...cookieRequest(regularSession), url: '/api/session' }, publicContext);
+  assert.equal(regular.admin, false);
+  assert.equal(regular.publicAdmin, undefined);
+
+  assert.throws(() => inviteStore.authenticate({ headers: { authorization: `Bearer ${masterToken}` } }, publicContext), { status: 403 });
+  const staticAdminSession = await inviteStore.join(staticAdminToken, privateContext);
+  assert.equal(staticAdminInvite.admin, true);
+  assert.throws(() => inviteStore.authenticate(cookieRequest(staticAdminSession), publicContext), { status: 403 });
+});
+
+test('Linux runtimeEnvironment forwards RS3_ADMIN_ACCOUNT_IDS to serving children only', async t => {
+  const { runtimeEnvironment } = await import('../scripts/linux/runtime.mjs');
+  const previous = process.env.RS3_ADMIN_ACCOUNT_IDS;
+  const sampleId = randomUUID();
+  process.env.RS3_ADMIN_ACCOUNT_IDS = sampleId;
+  t.after(() => { if (previous === undefined) delete process.env.RS3_ADMIN_ACCOUNT_IDS; else process.env.RS3_ADMIN_ACCOUNT_IDS = previous; });
+  assert.equal(runtimeEnvironment({ datasetId: 'open-f2p' }).RS3_ADMIN_ACCOUNT_IDS, sampleId);
+  assert.equal(runtimeEnvironment({ datasetId: 'open-f2p' }, { probe: true }).RS3_ADMIN_ACCOUNT_IDS, undefined);
 });
