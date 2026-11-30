@@ -6,7 +6,7 @@ const assets = new Map([['/admin/live-timings', ['live-timings.html', 'text/html
 export const isLiveTimingsRoute = route => assets.has(route) || ['/api/admin/live-timings', '/api/admin/cpu-profiles'].includes(route);
 export async function serveLiveTimings(request, response, { route, identity, security, timings, profiles }) {
   if (!isLiveTimingsRoute(route)) return false;
-  if (!identity?.admin || identity.readOnly || security.publicRequest || identity.kind === 'plugin') throw httpError(403, 'Administrator access requires a private connection.');
+  if (!identity?.admin || identity.readOnly || (security.publicRequest && !identity.publicAdmin) || identity.kind === 'plugin') throw httpError(403, 'Administrator access requires a private connection.');
   if (!timings || !profiles) throw httpError(503, 'Live timings unavailable.');
   if (['GET', 'HEAD'].includes(request.method)) {
     if (assets.has(route)) {

@@ -53,7 +53,7 @@ export function runtimeEnvironment(config, { probe = false } = {}) {
   assign('RS3_WORKER_IDLE_MS', config.runtimeOptions?.workerIdleMs);
   for (const key of ['RS3_STORE_MAX_BYTES', 'RS3_STORE_MAX_FILES', 'RS3_STORE_MIN_FREE_BYTES', 'RS3_LOGIN_MAX_MAPS']) assign(key, process.env[key]);
   if (!probe) {
-    for (const [key, value] of Object.entries(process.env)) if (/^RS3_(?:SIGNIN|(?:DISCORD|GOOGLE)_CLIENT_(?:ID|SECRET_FILE))$/.test(key)) assign(key, value);
+    for (const [key, value] of Object.entries(process.env)) if (/^RS3_(?:SIGNIN|ADMIN_ACCOUNT_IDS|(?:DISCORD|GOOGLE)_CLIENT_(?:ID|SECRET_FILE))$/.test(key)) assign(key, value);
     // The public listener must have an explicit public role, independent of headers.
     overrides.RS3_LOOPBACK_ROLE = 'public';
   } else overrides.RS3_SIGNIN = 'off';
