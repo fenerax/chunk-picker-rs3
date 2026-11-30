@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events';
 import { registerHooks } from 'node:module';
 import { effects, installEffects, chown, lstat, symlink } from './helpers/linux-ops-effects.mjs';
 import { copyFile, mkdtemp, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
 
 // Load production algorithms only after installing the same controlled disk,
 // process and lock boundary used by linux-tools-install. One runner hang guard.
@@ -1236,4 +1237,36 @@ test('MP15 refused stopped issuance repairs registry and ledger ownership', asyn
     assert.equal(owner.uid, service.uid); assert.equal(owner.gid, service.gid);
   }
   assert.equal(identityReads, 1);
+});
+
+test('start-check CLI evaluates multiPicker operator configs without top-level-await deadlock', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'linux-start-check-cli-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const controlDir = path.join(root, 'control');
+  await mkdir(controlDir);
+  await writeFile(path.join(controlDir, 'maintenance.json'), '{}\n');
+  const operatorFile = path.join(root, 'operator.json');
+  await writeFile(operatorFile, encode({
+    service: 'chunk-picker.service',
+    current: path.join(root, 'current.json'),
+    dataDir: path.join(root, 'legacy'),
+    controlDir,
+    scratchRoot: path.join(root, 'scratch'),
+    backupDir: path.join(root, 'backups'),
+    multiPicker: {
+      admission: 'invite-only',
+      registryDir: path.join(root, 'service', 'registry'),
+      pickerRoot: path.join(root, 'service', 'pickers'),
+      tombstoneDir: path.join(root, 'service', 'tombstones'),
+    },
+  }));
+  const result = spawnSync(process.execPath, [path.resolve('scripts/linux/start-check.mjs')], {
+    env: { ...process.env, RS3_OPERATOR_CONFIG: operatorFile },
+    encoding: 'utf8',
+    timeout: 15000,
+    windowsHide: true,
+  });
+  assert.equal(result.status, 1, `expected clean start-check refusal (status 1), got status=${result.status}, stderr=${result.stderr}`);
+  assert.match(result.stderr, /^Service start blocked;/);
+  assert.doesNotMatch(result.stderr, /unsettled top-level await/i);
 });

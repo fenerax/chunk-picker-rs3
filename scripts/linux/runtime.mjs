@@ -1,12 +1,22 @@
 import path from 'node:path';
 import { admissionMode } from '../../app/storage/beta-links.mjs';
+import { snapshotRoot } from '../../app/storage/snapshot.mjs';
 import { warmStoreAllowed } from '../../app/tasks/warm-store.mjs';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { isPrivateClient } from '../../app/security/request.mjs';
 import { sanitizeExecutionEnvironment } from '../private-companion/release-identity.mjs';
-import { encode, inventory, json, noLinks, sha } from './files.mjs';
+import { encode, inventory, json, noLinks, outside, sha } from './files.mjs';
 export { assertServiceAccess, serviceIdentity } from './service-access.mjs';
+
+export function validateServicePaths(settings) {
+  admissionMode(settings.multiPicker);
+  if (['registryDir', 'pickerRoot', 'tombstoneDir'].some(key => !path.isAbsolute(settings.multiPicker?.[key] ?? ''))) throw new Error('Complete absolute service roots required.');
+  const roots = [settings.dataDir, settings.multiPicker.registryDir, settings.multiPicker.pickerRoot,
+    settings.multiPicker.tombstoneDir, snapshotRoot(settings.dataDir), settings.controlDir, settings.scratchRoot, settings.backupDir].filter(Boolean);
+  if (roots.some(root => !path.isAbsolute(root))) throw new Error('Absolute service roots required.');
+  for (const [index, root] of roots.entries()) for (const other of roots.slice(index + 1)) { outside(root, other); outside(other, root); }
+}
 
 export async function readRelease(pointerFile, dataDir) {
   await noLinks(pointerFile);
@@ -56,7 +66,6 @@ export async function openApplication(config, dataDir, { probe = false } = {}) {
   if (!probe && (!isPrivateClient(config.host) || !Number.isInteger(config.port) || !Number.isInteger(config.loopbackPort)
     || config.port === config.loopbackPort)) throw new Error('Distinct explicit private and public listener configuration is required.');
   if (config.multiPicker) {
-    const { validateServicePaths } = await import('./service-checkpoint.mjs');
     validateServicePaths({ dataDir, multiPicker: config.multiPicker });
   }
   const environment = runtimeEnvironment(config, { probe });
@@ -87,7 +96,6 @@ export async function operatorSettings(file = process.env.RS3_OPERATOR_CONFIG) {
   settings.dataDir = path.resolve(settings.dataDir);
   if (settings.service !== 'chunk-picker.service') throw new Error('Unexpected service identity.');
   if (settings.multiPicker) {
-    const { validateServicePaths } = await import('./service-checkpoint.mjs');
     validateServicePaths(settings);
   }
   return settings;

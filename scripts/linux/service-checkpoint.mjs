@@ -1,5 +1,4 @@
 import path from 'node:path';
-import { admissionMode } from '../../app/storage/beta-links.mjs';
 import { copyFile, lstat, mkdir, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { packRelative } from '../../app/packs.mjs';
 import { capturePluginItemFiles, pluginItemFiles } from '../../app/plugin-items.mjs';
@@ -8,8 +7,10 @@ import { performance } from 'node:perf_hooks';
 import { snapshotPath, snapshotRoot, withDirectoryBarriers } from '../../app/storage/snapshot.mjs';
 import { checkStoreInitialization } from '../../app/storage/initialization.mjs';
 import { atomic, copyTree, directory, encode, exists, headroom, inventory, json, noLinks, outside, sha } from './files.mjs';
+import { validateServicePaths } from './runtime.mjs';
 import { recoverySources, withRecoveryLeases, captureOwnedClosure, verifyOwnedClosure } from './owned-recovery.mjs';
 import { readServiceLedger, verifyServiceLedger } from './service-ledger.mjs';
+export { validateServicePaths };
 
 export const serviceFormat = 'picker-service-recovery-v2';
 export const pickerId = id => /^p_[0-9a-f]{32}$/.test(id);
@@ -32,14 +33,6 @@ export async function syncRecoveryDirectory(root) {
   if (process.platform === 'win32') return;
   const handle = await open(root, 'r');
   try { await handle.sync(); } finally { await handle.close(); }
-}
-export function validateServicePaths(settings) {
-  admissionMode(settings.multiPicker);
-  if (['registryDir', 'pickerRoot', 'tombstoneDir'].some(key => !path.isAbsolute(settings.multiPicker?.[key] ?? ''))) throw new Error('Complete absolute service roots required.');
-  const roots = [settings.dataDir, settings.multiPicker.registryDir, settings.multiPicker.pickerRoot,
-    settings.multiPicker.tombstoneDir, snapshotRoot(settings.dataDir), settings.controlDir, settings.scratchRoot, settings.backupDir].filter(Boolean);
-  if (roots.some(root => !path.isAbsolute(root))) throw new Error('Absolute service roots required.');
-  for (const [index, root] of roots.entries()) for (const other of roots.slice(index + 1)) { outside(root, other); outside(other, root); }
 }
 // A strict gameplay allowlist prevents new credential sidecars from silently
 // entering the service export. Raw single-picker recoveries remain unchanged.

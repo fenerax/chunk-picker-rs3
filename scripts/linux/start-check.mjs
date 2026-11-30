@@ -44,6 +44,8 @@ export async function checkStartAccess(settings, { identity = serviceIdentity, r
   await access(release.config.coreRoot, account, ['app/server.mjs']);
 }
 if (isMain(import.meta.url)) {
-  try { const settings = await operatorSettings(); await checkStart(settings, { access: () => checkStartAccess(settings) }); }
-  catch { process.stderr.write('Service start blocked; reconcile maintenance evidence privately.\n'); process.exitCode = 1; }
+  void (async () => {
+    try { const settings = await operatorSettings(); await checkStart(settings, { access: () => checkStartAccess(settings) }); }
+    catch { process.stderr.write('Service start blocked; reconcile maintenance evidence privately.\n'); process.exitCode = 1; }
+  })();
 }
