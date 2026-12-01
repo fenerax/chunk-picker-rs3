@@ -244,3 +244,88 @@ test('multiPickerRuntimeWarnings stays silent for defaults and warns when beta c
 
   for (const bad of [0, -1, 1.5, '10']) assert.throws(() => multiPickerRuntimeWarnings({ maxOpenContexts: bad }), TypeError);
 });
+
+test('event stream leases release on error and socket close without leaking listeners, and writeEvent guards broken sockets', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { createStreamLimits, writeEvent } = await import('../app/security/request.mjs');
+  const limits = createPickerLimits({ streamsPerAccount: 1, streamsPerPicker: 1, streamsGlobal: 1 });
+  const makeResponse = () => {
+    const res = new EventEmitter();
+    res.socket = new EventEmitter();
+    res.destroyed = false;
+    res.writableEnded = false;
+    res.destroy = () => { res.destroyed = true; res.emit('close'); };
+    return res;
+  };
+
+  // Socket close releases the lease even if response never emitted close/finish.
+  const first = makeResponse();
+  assert.equal(limits.stream(account, A, first), true);
+  refused(() => limits.stream(account, A, makeResponse()));
+  first.socket.emit('close');
+
+  // Response error releases the lease and removes its socket listener.
+  const second = makeResponse();
+  assert.equal(limits.stream(account, A, second), true);
+  assert.equal(second.socket.listenerCount('close'), 1);
+  second.emit('error', new Error('broken pipe'));
+  assert.equal(second.socket.listenerCount('close'), 0);
+
+  // Clean finish removes its socket listener so keep-alive sockets do not accumulate listeners.
+  const third = makeResponse();
+  assert.equal(limits.stream(account, A, third), true);
+  third.emit('finish');
+  assert.equal(third.socket.listenerCount('close'), 0);
+
+  // Legacy createStreamLimits releases on socket close and writeEvent handles thrown writes cleanly.
+  const legacyStream = createStreamLimits({ streamsPerIdentity: 1, streamsGlobal: 1 });
+  const legacyRes = makeResponse();
+  assert.equal(legacyStream('acct-1', legacyRes), true);
+  legacyRes.write = () => { throw new Error('EPIPE'); };
+  assert.equal(writeEvent(legacyRes, ': keepalive\n\n'), false);
+  assert.equal(legacyRes.destroyed, true);
+  assert.equal(legacyStream('acct-1', makeResponse()), true);
+});
+
+test('screen-live closes EventSource on pagehide and reconnects on persisted pageshow', async () => {
+  const { createScreenLive } = await import('../app/web/screen-live.mjs');
+  const listeners = new Map();
+  const prevAdd = globalThis.addEventListener, prevRemove = globalThis.removeEventListener, prevES = globalThis.EventSource;
+  const created = [];
+  globalThis.addEventListener = (name, fn) => { listeners.set(name, fn); };
+  globalThis.removeEventListener = (name, fn) => { if (listeners.get(name) === fn) listeners.delete(name); };
+  globalThis.EventSource = class FakeEventSource {
+    constructor(url) { this.url = url; this.closed = false; this.readyState = 1; created.push(this); }
+    addEventListener() {}
+    close() { this.closed = true; this.readyState = 2; }
+  };
+  const disposers = [];
+  try {
+    const ctx = {
+      queue: Promise.resolve(),
+      recoverPendingCommand: async () => {},
+      saved: () => {},
+      showError: () => {},
+      panelContext: { pickerSession: { streamPath: () => '/api/events', registerStop: fn => disposers.push(fn) } },
+    };
+    createScreenLive(ctx);
+    ctx.connectEvents();
+    assert.equal(created.length, 1);
+    assert.equal(created[0].closed, false);
+
+    listeners.get('pagehide')({ persisted: true });
+    assert.equal(created[0].closed, true);
+
+    listeners.get('pageshow')({ persisted: true });
+    assert.equal(created.length, 2);
+    assert.equal(created[1].closed, false);
+
+    for (const stop of disposers) stop();
+    assert.equal(created[1].closed, true);
+    assert.equal(listeners.size, 0);
+  } finally {
+    globalThis.addEventListener = prevAdd;
+    globalThis.removeEventListener = prevRemove;
+    globalThis.EventSource = prevES;
+  }
+});

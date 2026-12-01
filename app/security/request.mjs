@@ -152,21 +152,26 @@ export function createStreamLimits({ streamsPerIdentity = 16, streamsGlobal = 64
     const count = identities.get(key) ?? 0;
     if (count >= streamsPerIdentity || total >= streamsGlobal) throw Object.assign(new Error('Too many event streams. Close an existing connection and retry.'), { status: 429, retryAfter: 20 });
     total++; identities.set(key, count + 1);
+    const socket = response.socket;
     let released = false;
     const release = () => {
       if (released) return;
       released = true; total--;
+      socket?.off?.('close', release);
       const remaining = identities.get(key) - 1;
       if (remaining) identities.set(key, remaining); else identities.delete(key);
     };
-    response.once('close', release); response.once('finish', release);
+    response.once('close', release); response.once('finish', release); response.once('error', release);
+    socket?.once?.('close', release);
     return true;
   };
 }
 
 /** Disconnect slow SSE consumers instead of accumulating buffered broadcasts. */
 export function writeEvent(response, bytes) {
-  if (response.destroyed) return false;
-  if (response.write(bytes)) return true;
+  if (response.destroyed || response.writableEnded || response.writable === false) return false;
+  try {
+    if (response.write(bytes)) return true;
+  } catch {}
   response.destroy(); return false;
 }

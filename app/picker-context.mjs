@@ -1595,16 +1595,25 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             if (workerEvent) response.write(workerEvent);
             const releaseSession = !identity.readOnly ? taskWorker?.openSession?.() : undefined;
             if (!identity.readOnly) { writableStreams++; notePickerActivity(); }
-            response.once('close', () => {
+            const socket = request.socket ?? response.socket;
+            let stopped = false;
+            const stop = () => {
+              if (stopped) return;
+              stopped = true;
+              clearInterval(heartbeat);
+              clients.delete(response);
+              clientCredentials.delete(response);
+              socket?.off?.('close', stop);
               releaseSession?.();
               if (!identity.readOnly) { writableStreams--; lastPickerActivity = schedulingClock.now(); }
-            });
+              if (!response.writableEnded && !response.destroyed) response.destroy();
+            };
             clients.add(response);
             clientCredentials.set(response, { request, security, workerEvent });
-            const heartbeat = setInterval(() => { endInactiveClients(); if (clients.has(response)) writeEvent(response, ': keepalive\n\n'); }, 20000);
+            const heartbeat = setInterval(() => { endInactiveClients(); if (clients.has(response) && !writeEvent(response, ': keepalive\n\n')) stop(); }, 20000);
             heartbeat.unref();
-            const stop = () => { clearInterval(heartbeat); clients.delete(response); clientCredentials.delete(response); };
-            request.once('close', stop); response.once('close', stop);
+            request.once('aborted', stop); response.once('close', stop); response.once('error', stop);
+            socket?.once?.('close', stop);
             return;
           }
         } else if (request.method === 'POST') {

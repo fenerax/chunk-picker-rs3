@@ -185,7 +185,11 @@ export function createPickerLimits(options = {}, { now = Date.now, onKeyCount = 
       if (response.destroyed || response.writableEnded) return false;
       const release = lease(streams, rows('streams', scope(identity, pickerId), config.streamsPerAccount, config.streamsPerPicker, config.streamsGlobal),
         'Too many event streams. Close an existing connection and retry.');
-      response.once('close', release); response.once('finish', release); return true;
+      const socket = response.socket;
+      const done = () => { socket?.off?.('close', done); release(); };
+      response.once('close', done); response.once('finish', done); response.once('error', done);
+      socket?.once?.('close', done);
+      return true;
     },
     coldStart(owner) { return lease(cold, rows('cold', owner, config.coldStartsPerAccount, 0, config.coldStartsGlobal), 'Pickers are opening. Wait a moment and retry.', 503); },
     invitation(identity, pickerId) { charge(rows('invites', scope(identity, pickerId), config.invitationsPerAccount, config.invitationsPerPicker, config.invitationsGlobal), 1, config.limitWindowMs, 'Too many invitations. Wait before creating another invite.'); },
