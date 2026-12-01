@@ -308,13 +308,18 @@ export async function createLiveSwapSupervisor({
   }
 
   function watchActiveChild(slot) {
-    slot.child.onExit((code, signal) => {
+    const onExit = (code, signal) => {
       if (closed || active !== slot || closingOldForHandover) return;
       void supervisor.close().finally(() => {
         if (typeof onUnexpectedExit === 'function') onUnexpectedExit({ code, signal });
         else process.exit(code || 1);
       });
-    });
+    };
+    if (slot.child.exited) {
+      setImmediate(() => onExit(1, null));
+      return;
+    }
+    slot.child.onExit(onExit);
   }
 
   let controlQueue = Promise.resolve();
@@ -377,8 +382,8 @@ export async function createLiveSwapSupervisor({
         const checkpoint = await oldSlot.child.call('freeze', { requireIdle: argument.requireIdle === true }, 10000);
         oldFrozen = true;
         closingOldForHandover = true;
-        await oldSlot.child.call('close', {}, 15000);
-        await oldSlot.child.waitForExit(10000).catch(() => oldSlot.child.kill('SIGKILL'));
+        await oldSlot.child.call('close', {}, 30000);
+        await oldSlot.child.waitForExit(15000);
         oldClosed = true;
         await waitStorageLocksReleased(settings, 5000);
         const activated = await nextSlot.child.call('activate', { checkpoint }, 15000);
@@ -402,10 +407,11 @@ export async function createLiveSwapSupervisor({
           freezeStartedMs = null;
           flushHeldQueue();
         } else {
-          // Old child already froze or closed: do not resume a frozen writer; mark oldClosed so operator recovers cleanly.
+          // Old child already froze or closed: never resume a frozen writer; clean up disposable standby
+          // and ask the old writer to drain gracefully via SIGTERM (never SIGKILL) while operator recovers.
           oldClosed = true;
-          nextSlot.child.kill('SIGKILL');
-          if (!oldSlot.child.exited) oldSlot.child.kill('SIGKILL');
+          nextSlot.child.kill('SIGTERM');
+          if (!oldSlot.child.exited) oldSlot.child.kill('SIGTERM');
           standby = null;
         }
         throw Object.assign(error, { oldClosed });
@@ -413,6 +419,18 @@ export async function createLiveSwapSupervisor({
     }
     if (method === 'commit-resume') {
       if (!swapping || !standby) throw Object.assign(new Error('No activated standby to commit.'), { code: 'LIVE_SWAP_NO_STANDBY' });
+      if (standby.child.exited) {
+        standby = null;
+        swapping = false;
+        closingOldForHandover = false;
+        setImmediate(() => {
+          void supervisor.close().finally(() => {
+            if (typeof onUnexpectedExit === 'function') onUnexpectedExit({ code: 1, signal: null });
+            else process.exit(1);
+          });
+        });
+        throw Object.assign(new Error('Activated standby exited before commit-resume.'), { code: 'LIVE_SWAP_CHILD_EXITED', oldClosed: true });
+      }
       active = standby;
       standby = null;
       swapping = false;
@@ -526,8 +544,16 @@ export async function createLiveSwapSupervisor({
       warmingChild?.kill('SIGKILL');
       warmingChild = null;
       const closeChildren = [];
-      for (const slot of [standby, active].filter(Boolean)) {
-        closeChildren.push((slot.child.exited ? Promise.resolve() : slot.child.call('close', {}, 15000)).catch(() => {}).finally(() => slot.child.kill('SIGKILL')));
+      if (standby) {
+        // Disposable standby holds no writer lock; bound its shutdown tightly.
+        closeChildren.push((standby.child.exited ? Promise.resolve() : standby.child.call('close', {}, 15000))
+          .catch(() => {}).finally(() => standby.child.kill('SIGKILL')));
+      }
+      if (active && !active.child.exited) {
+        // Active writer must drain gracefully without SIGKILL, matching systemd TimeoutStopSec=120 / SendSIGKILL=no.
+        closeChildren.push(active.child.call('close', {}, 110000)
+          .catch(() => { if (!active.child.exited) active.child.kill('SIGTERM'); })
+          .then(() => active.child.waitForExit(110000).catch(() => {})));
       }
       await Promise.all([
         ...closeChildren,

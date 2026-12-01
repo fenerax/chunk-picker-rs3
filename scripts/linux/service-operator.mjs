@@ -197,11 +197,29 @@ export async function deployServiceLiveSwap({
     if (!handoverComplete && error?.oldClosed !== true) {
       await supervisorCall(socketPath, 'abort-standby', {}, { timeoutMs: 10000 }).catch(() => {});
     } else {
-      // Old child closed before commit completed: recover cleanly on the old pointer.
+      // Old child closed before commit completed: stop cleanly, re-prove reverse
+      // compatibility if the candidate pointer was published (and may have served
+      // writes), then restore the old pointer and restart only after proof passes.
       try {
         await controller.stop();
         if (assertStopped) await assertStopped();
-        if (pointerSwapped) await atomic(settings.current, current.pointerBytes, 0o644);
+        if (pointerSwapped) {
+          const document = registryRecoveryDocument(await json(path.join(settings.multiPicker.registryDir, 'registry.json')));
+          for (const picker of document.pickers.filter(p => p.lifecycle === 'active')) {
+            const dataDir = pickerPath(settings, picker);
+            if (await exists(path.join(dataDir, 'operator-quarantine.json'))) continue;
+            if (await exists(path.join(dataDir, 'state.json'))) {
+              await check({
+                dataDir, scratchRoot: settings.scratchRoot, minFreeBytes: settings.minFreeBytes,
+                current: candidate, candidate: current,
+                assertStopped: assertStopped ?? (async () => assertReleased(dataDir)),
+                timings, phase: 'rollback',
+              });
+            }
+          }
+          if (sha(await readFile(settings.current)) !== sha(candidate.pointerBytes)) throw new Error('Rollback pointer ownership changed.');
+          await atomic(settings.current, current.pointerBytes, 0o644);
+        }
         await rm(path.join(settings.controlDir, 'activation.json'), { force: true });
         await controller.start(timings);
       } catch {}
