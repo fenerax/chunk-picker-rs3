@@ -23,7 +23,10 @@ export function createScreenStartup(c) {
   let feedbackSessionReady = false;
   function mapChunkClick(id, event) {
     c.closeChunkMenu();
-    if (event?.pointerType === 'touch') return c.showChunk(id);
+    if (event?.pointerType === 'touch') {
+      if (c.phoneLayout?.isPhone && !c.$('chunk-info').hidden) { c.$('chunk-close').click(); return; }
+      return c.showChunk(id);
+    }
     if (event?.ctrlKey || event?.metaKey) {
       if (!c.canWrite()) return c.notice('View-only link: you can’t change the roll pool.');
       if (c.sandbox.active) return c.notice('Leave Sandbox to change the roll pool.');
@@ -116,6 +119,10 @@ export function createScreenStartup(c) {
     if (!loaded.state.members.some(item => item.id === c.memberId)) c.memberId = loaded.state.members.find(item => item.id === c.sessionMember)?.id ?? loaded.state.members[0]?.id;
     try { gameStorage().setItem('duo-member', c.memberId); } catch { /* Display still works without preference storage. */ }
     c.map = new ChunkMap({ stage: c.$('map-stage'), baseCanvas: c.$('map-base'), stateCanvas: c.$('map-state'), pinCanvas: c.$('map-pins'), hoverCanvas: c.$('map-hover'), tooltip: c.$('map-tooltip'), deferFallback: true, onChunk: c.mapChunkClick,
+      onEmptyTap: event => {
+        c.closeChunkMenu();
+        if ((event?.pointerType === 'touch' || c.phoneLayout?.isPhone) && !c.$('chunk-info').hidden) c.$('chunk-close').click();
+      },
       canChunkHold: () => !document.documentElement.classList.contains('screenshot-mode'),
       onChunkHold: (id, point) => c.chunkMenu(id, point.clientX, point.clientY, 'touch'),
       onContext: (id, x, y, pointerType) => c.chunkMenu(id, x, y, pointerType) });

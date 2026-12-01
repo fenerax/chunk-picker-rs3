@@ -69,6 +69,7 @@ export function createScreenContext() {
     owners: undefined,
     panelContext: undefined,
     pendingChunkChanges: undefined,
+    phoneLayout: undefined,
     plain: undefined,
     planningRequests: undefined,
     planningResults: undefined,

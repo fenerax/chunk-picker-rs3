@@ -224,11 +224,12 @@ test('applying preferences on phone preserves active phone tab visibility instea
 });
 
 test('phone CSS keeps Completed Tasks copy aligned right, wraps expanded controls, and styles /characters inputs at 16px', async () => {
-  const [completedCss, phoneCss, signinCss, setupCss] = await Promise.all([
+  const [completedCss, phoneCss, signinCss, setupCss, styleCss] = await Promise.all([
     readFile(new URL('../app/web/completed-view.css', import.meta.url), 'utf8'),
     readFile(new URL('../app/web/phone-layout.css', import.meta.url), 'utf8'),
     readFile(new URL('../app/web/signin.css', import.meta.url), 'utf8'),
     readFile(new URL('../app/web/setup-guide.css', import.meta.url), 'utf8'),
+    readFile(new URL('../app/web/style.css', import.meta.url), 'utf8'),
   ]);
   assert.match(completedCss, /#completed-details>summary>\.list-copy-control\{margin-left:auto\}/);
   assert.match(phoneCss, /\.phone-layout \.map-toolbar\s*\{[^}]*flex-wrap:wrap/);
@@ -237,6 +238,7 @@ test('phone CSS keeps Completed Tasks copy aligned right, wraps expanded control
   assert.match(phoneCss, /\.group-toggle input\s*\{[^}]*height:44px/);
   assert.match(signinCss, /\.signin-page input:not\(\[type=checkbox\]\):not\(\[type=radio\]\)[^}]*font-size:16px/);
   assert.match(setupCss, /\.setup-guide-actions\{[^}]*position:sticky/);
+  assert.match(styleCss, /\.theme-switch-options button\{[^}]*text-align:center/);
 });
 
 test('phone layout flattens Settings and Feedback out of More and restores exact desktop order and labels', () => {

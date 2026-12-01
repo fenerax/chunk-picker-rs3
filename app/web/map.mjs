@@ -119,7 +119,7 @@ export function layoutStickerCluster(members, chunkId, size, scale = 1, flagLift
 
 /** Viewport-sized terrain, model state, independent pins, and pointer feedback. */
 export class ChunkMap {
-  constructor({ stage, baseCanvas, stateCanvas, pinCanvas, hoverCanvas, tooltip, onChunk, onContext, onChunkHold, canChunkHold, deferFallback = false }) {
+  constructor({ stage, baseCanvas, stateCanvas, pinCanvas, hoverCanvas, tooltip, onChunk, onEmptyTap, onContext, onChunkHold, canChunkHold, deferFallback = false }) {
     if (!stage || !baseCanvas || !stateCanvas || !hoverCanvas || !tooltip) {
       throw new TypeError('ChunkMap requires a stage, three canvases, and a tooltip.');
     }
@@ -134,6 +134,7 @@ export class ChunkMap {
     this.hoverCanvas = hoverCanvas;
     this.tooltip = tooltip;
     this.onChunk = typeof onChunk === 'function' ? onChunk : () => {};
+    this.onEmptyTap = typeof onEmptyTap === 'function' ? onEmptyTap : () => {};
     this.onContext = typeof onContext === 'function' ? onContext : () => {};
     this.width = this.height = 1;
     this.zoom = 0.16;
@@ -148,7 +149,7 @@ export class ChunkMap {
     this.isPhone = () => globalThis.matchMedia?.(PHONE_MEDIA_QUERY).matches === true;
     this.chunkHold = createChunkLongPress({ isPhone: this.isPhone,
       canHold: id => typeof onChunkHold === 'function' && typeof canChunkHold === 'function' && canChunkHold(id),
-      onHold: (id, point) => onChunkHold(id, point) });
+      onHold: (id, point) => { this.suppressGhostClick?.(point.clientX, point.clientY, 5000); onChunkHold(id, point); } });
     this.hoverId = null;
     this.dirty = { base: true, state: true, pins: true, hover: true };
     this.frame = null;
@@ -684,6 +685,39 @@ export class ChunkMap {
     this.setHover(this.drag?.moved ? null : this.chunkAt(this.pointer));
   }
 
+  suppressGhostClick(clientX, clientY, timeoutMs = 600, doc = globalThis.document) {
+    if (!doc?.addEventListener || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
+    this.clearGhostClick?.();
+    const near = event => Math.hypot((event.clientX ?? 0) - clientX, (event.clientY ?? 0) - clientY) <= 40;
+    const clear = () => {
+      doc.removeEventListener('click', blockClick, true);
+      doc.removeEventListener('contextmenu', blockContext, true);
+      doc.removeEventListener('pointerdown', onNextDown, true);
+      clearTimeout(timer);
+      if (this.clearGhostClick === clear) this.clearGhostClick = null;
+    };
+    const onNextDown = () => clear();
+    const blockContext = event => {
+      if (!near(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    const blockClick = event => {
+      // Leave keyboard / synthetic 0,0 clicks untouched; swallow touch compatibility clicks near the release point.
+      if (event.detail === 0 && event.clientX === 0 && event.clientY === 0) return;
+      if (!near(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation?.();
+      clear();
+    };
+    const timer = setTimeout(clear, timeoutMs);
+    this.clearGhostClick = clear;
+    doc.addEventListener('click', blockClick, true);
+    doc.addEventListener('contextmenu', blockContext, true);
+    doc.addEventListener('pointerdown', onNextDown, true);
+  }
+
   pointerUp(event) {
     const suppressTap = this.chunkHold.up(event);
     this.touchPointers.delete(event.pointerId);
@@ -696,11 +730,15 @@ export class ChunkMap {
     if (!this.drag || this.drag.pointerId !== event.pointerId) return;
     this.pointer = this.localPoint(event);
     this.applyPointer();
-    const id = !suppressTap && !this.drag.moved && this.drag.button !== 1 ? this.chunkAt(this.pointer) : null;
+    const tapped = !suppressTap && !this.drag.moved && this.drag.button !== 1;
+    const held = suppressTap;
+    const id = tapped ? this.chunkAt(this.pointer) : null;
     this.endDrag();
     if (this.hoverCanvas.hasPointerCapture(event.pointerId)) this.hoverCanvas.releasePointerCapture(event.pointerId);
+    if (event.pointerType === 'touch' && (tapped || held)) this.suppressGhostClick?.(event.clientX, event.clientY, 600);
     if (id) this.onChunk(id, { shiftKey: event.shiftKey === true, ctrlKey: event.ctrlKey === true || event.metaKey === true,
       ...(event.pointerType === 'touch' ? { pointerType: 'touch' } : {}) });
+    else if (tapped) this.onEmptyTap?.({ ...(event.pointerType === 'touch' ? { pointerType: 'touch' } : {}) });
   }
 
   endDrag() {
@@ -1371,6 +1409,7 @@ export class ChunkMap {
     if (this.disposed) return;
     this.disposed = true;
     this.cancelTouchGesture();
+    this.clearGhostClick?.();
     this.chunkHold.dispose();
     this.chunkTerrainListeners.clear();
     if (this.frame !== null) cancelAnimationFrame(this.frame);

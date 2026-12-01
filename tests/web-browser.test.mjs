@@ -4753,3 +4753,36 @@ test('multi-picker adopt displays RuneScape names, marks (You) in groups, and so
   await flush();
   assert.equal(h.run('globalThis.__openedAccount'), 1);
 });
+
+test('on phone, tapping another chunk or empty map space closes open Chunk Info', async () => {
+  const { h } = startupHarness();
+  h.map.setConnectionChunk = () => {};
+  await h.run('start()'); await flush();
+  h.nodes.get('chunk-close').click = () => h.nodes.get('chunk-close').emit('click');
+  h.run('phoneLayout = { isPhone: true }');
+  h.nodes.get('chunk-info').hidden = false;
+  h.run(`chunkId = '12341'`);
+  // Tapping another chunk on phone closes open Chunk Info instead of replacing it.
+  h.run(`mapChunkClick('12342', { pointerType: 'touch' });`);
+  await flush();
+  assert.equal(h.nodes.get('chunk-info').hidden, true);
+  // Tapping a chunk when Chunk Info is closed opens it normally.
+  h.run(`mapChunkClick('12342', { pointerType: 'touch' });`);
+  await flush();
+  assert.equal(h.nodes.get('chunk-info').hidden, false);
+  assert.equal(h.run('chunkId'), '12342');
+  // Tapping empty map space while Chunk Info is open also closes it.
+  h.context.mapOptions.onEmptyTap({ pointerType: 'touch' });
+  await flush();
+  assert.equal(h.nodes.get('chunk-info').hidden, true);
+  // Desktop mouse clicks still switch directly to another chunk instead of closing.
+  h.run('phoneLayout = { isPhone: false }');
+  h.run(`mapChunkClick('12341');`);
+  await flush();
+  assert.equal(h.nodes.get('chunk-info').hidden, false);
+  assert.equal(h.run('chunkId'), '12341');
+  h.run(`mapChunkClick('12342');`);
+  await flush();
+  assert.equal(h.nodes.get('chunk-info').hidden, false);
+  assert.equal(h.run('chunkId'), '12342');
+});

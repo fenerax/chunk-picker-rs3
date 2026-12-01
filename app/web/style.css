@@ -808,7 +808,7 @@ dialog:has(.rules-panel){width:min(1100px,calc(100vw - 2rem));height:min(850px,c
 .theme-switch{display:flex;flex-direction:column;gap:var(--space-3);padding:var(--space-4) var(--space-4) var(--space-3);border-top:var(--border-thin) solid var(--hairline);margin-top:var(--space-2)}
 .theme-switch>span{font-size:var(--type-xs);font-weight:var(--weight-bold);letter-spacing:.1em;text-transform:uppercase;color:var(--panel-muted,var(--muted))}
 .theme-switch-options{display:flex;gap:var(--space-legacy-2px);padding:var(--space-legacy-3px);border-radius:var(--radius-pill);background:var(--bg);border:var(--border-thin) solid var(--hairline)}
-.theme-switch-options button{flex:1;padding:var(--space-2) var(--space-3);font-size:var(--type-sm);border-radius:var(--radius-pill);background:transparent;color:var(--panel-muted,var(--muted));min-height:0}
+.theme-switch-options button{flex:1;text-align:center;padding:var(--space-2) var(--space-3);font-size:var(--type-sm);border-radius:var(--radius-pill);background:transparent;color:var(--panel-muted,var(--muted));min-height:0}
 .theme-switch-options button:hover{color:var(--panel-text,var(--text));background:transparent;filter:none}
 .theme-switch-options [aria-pressed=true]{background:var(--gold);color:var(--on-gold);font-weight:var(--weight-bold)}
 .theme-switch-options [aria-pressed=true]:hover{background:var(--gold-strong);color:var(--on-gold)}

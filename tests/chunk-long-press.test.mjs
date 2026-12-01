@@ -217,3 +217,47 @@ test('release movement and repeated multitouch never trigger a cancelled hold', 
   assert.equal(hold.up(touch(2)), true); assert.equal(hold.up(touch(3)), true); assert.equal(hold.up(touch(4)), true);
   assert.deepEqual(held, []);
 });
+
+test('touch tap and long-press suppress ghost clicks and contextmenu near release without blocking the next gesture', () => {
+  const { map, clock } = mapHarness();
+  const listeners = new Map();
+  const doc = {
+    addEventListener(type, fn) { (listeners.get(type) ?? listeners.set(type, new Set()).get(type)).add(fn); },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    emit(type, event) { for (const fn of [...(listeners.get(type) ?? [])]) fn(event); },
+  };
+  const clickEvent = (clientX, clientY, detail = 1) => {
+    const ev = { clientX, clientY, detail, prevented: false, stopped: false,
+      preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; }, stopImmediatePropagation() { this.stopped = true; } };
+    return ev;
+  };
+  // Touch tap suppresses the immediate synthetic click at the release point.
+  map.suppressGhostClick(150, 150, 600, doc);
+  const ctxEv = clickEvent(152, 148, 0);
+  doc.emit('contextmenu', ctxEv);
+  assert.equal(ctxEv.prevented, true, 'touch hold contextmenu is suppressed');
+  const kb = clickEvent(0, 0, 0);
+  doc.emit('click', kb);
+  assert.equal(kb.prevented, false, 'keyboard/synthetic (0,0) click is left untouched');
+  const ghost = clickEvent(152, 149, 1);
+  doc.emit('click', ghost);
+  assert.equal(ghost.prevented, true, 'ghost click at touch release point is swallowed');
+  assert.equal(ghost.stopped, true);
+  // Once consumed, subsequent deliberate clicks pass through.
+  const next = clickEvent(150, 150, 1);
+  doc.emit('click', next);
+  assert.equal(next.prevented, false);
+  // A fresh pointerdown clears any still-armed guard so fast deliberate taps work immediately.
+  map.suppressGhostClick(150, 150, 600, doc);
+  doc.emit('pointerdown', {});
+  const deliberate = clickEvent(150, 150, 1);
+  doc.emit('click', deliberate);
+  assert.equal(deliberate.prevented, false);
+  // Tapping empty map space notifies onEmptyTap.
+  const emptyTaps = [];
+  map.chunkAt = () => null;
+  map.onEmptyTap = event => emptyTaps.push(event);
+  map.pointerDown(touch(5, 40, 40)); map.pointerUp(touch(5, 40, 40));
+  assert.deepEqual(emptyTaps, [{ pointerType: 'touch' }]);
+  assert.equal(clock.pending, 0);
+});
