@@ -6,10 +6,14 @@ export function createScreenLive(c) {
     const ready = new Set();
     let stopped = false, expired = false, currentEvents, reconnectTimer, syncRetryTimer;
     const cancelTimer = timer => { if (timer !== undefined && typeof clearTimeout === 'function') clearTimeout(timer); };
+    const onPageHide = () => { currentEvents?.close?.(); cancelTimer(reconnectTimer); reconnectTimer = undefined; };
+    const onPageShow = event => { if (event?.persisted && !stopped && !expired) open(); };
     const expireSession = () => {
       if (expired) return;
       expired = true;
       stopped = true;
+      globalThis.removeEventListener?.('pagehide', onPageHide);
+      globalThis.removeEventListener?.('pageshow', onPageShow);
       currentEvents?.close?.();
       cancelTimer(reconnectTimer); reconnectTimer = undefined;
       cancelTimer(syncRetryTimer); syncRetryTimer = undefined;
@@ -17,7 +21,9 @@ export function createScreenLive(c) {
       c.saved('Sign in required', true);
       c.onSessionExpired?.();
     };
-    c.panelContext?.pickerSession?.registerStop(() => { stopped = true; currentEvents?.close(); cancelTimer(reconnectTimer); reconnectTimer = undefined; cancelTimer(syncRetryTimer); syncRetryTimer = undefined; ready.clear(); });
+    globalThis.addEventListener?.('pagehide', onPageHide);
+    globalThis.addEventListener?.('pageshow', onPageShow);
+    c.panelContext?.pickerSession?.registerStop(() => { stopped = true; globalThis.removeEventListener?.('pagehide', onPageHide); globalThis.removeEventListener?.('pageshow', onPageShow); currentEvents?.close(); cancelTimer(reconnectTimer); reconnectTimer = undefined; cancelTimer(syncRetryTimer); syncRetryTimer = undefined; ready.clear(); });
     let attempts = 0, syncAttempts = 0, latestRevisionEvent, opened = false, generation = 0;
     async function checkSessionOnClose(baseDelay, probeGeneration) {
       try {
