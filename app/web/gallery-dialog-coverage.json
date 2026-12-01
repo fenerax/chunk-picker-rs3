@@ -23,6 +23,9 @@
   "app/web/account-panel.mjs :: 'Add character'": {
     "reason": "Creating a character writes account/registry records and navigates to its exact map, which the read-only gallery cannot perform. Synthetic account-panel and character-registry tests cover the form, duplicate-name acknowledgement, refusal and exact navigation; an isolated generated-account browser walkthrough covers creation and switching."
   },
+  "app/web/account-panel.mjs :: 'Rename character'": {
+    "reason": "Renaming a character writes set-runescape-name, projects registry metadata and revokes exact plugin keys, which the read-only gallery forbids. Synthetic account-panel, character-renames and web-browser tests cover validation, duplicate-name confirmation, live label sync and authority checks."
+  },
   "app/web/accounts-panel.mjs :: 'Accounts'": {
     "reason": "Private account administration includes identity removal, session revocation and deletion. The gallery denies authentication writes; generated-account browser evidence covers this panel at desktop and phone widths."
   },
