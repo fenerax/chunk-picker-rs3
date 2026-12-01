@@ -257,20 +257,30 @@ test('past maps counts taskStatus challengeCompleted and custom tasks with reada
   const { memberCompletedTaskIds, indexSavedTasks, renderPastMaps } = await import('../app/web/past-maps.mjs');
   const state = {
     revision: 3,
-    identityRegistry: { 'legacy:task-1': 'rs3:task:1' },
+    identityRegistry: {
+      entries: {
+        'rs3:task:1': { label: 'Mine copper ore' },
+        'rs3:task:custom:solo-1': { label: 'Solo bank visit' },
+      },
+      aliases: {
+        'legacy:task-1': 'rs3:task:1',
+        'custom:solo-1': 'rs3:task:custom:solo-1',
+      },
+      unresolved: {},
+    },
     tasks: [
-      { id: 'rs3:task:1', title: 'Mine copper ore' },
-      { id: 'custom:solo-1', title: 'Solo bank visit' },
+      { id: 'rs3:task:1', label: 'Mine copper ore' },
+      { id: 'custom:solo-1', label: 'Solo bank visit' },
     ],
     members: [
       {
         id: 'owner',
         name: 'Explorer One',
         unlocked: ['12850'],
-        completedTasks: ['legacy:task-1'],
+        completedTasks: ['legacy:task-1', 'custom:solo-1'],
         taskStatus: {
           'rs3:task:1': { challengeCompleted: true },
-          'custom:solo-1': { challengeCompleted: true },
+          'rs3:task:custom:solo-1': { challengeCompleted: true },
           'custom:solo-2': { challengeCompleted: false, backlogged: true },
         },
         notes: {},
@@ -281,9 +291,10 @@ test('past maps counts taskStatus challengeCompleted and custom tasks with reada
     finishLine: null,
     history: [{ at: '2026-12-01T12:00:00.000Z', type: 'set-task-status', actor: { label: 'Explorer One' } }],
   };
-  assert.deepEqual(memberCompletedTaskIds(state.members[0], state), ['rs3:task:1', 'custom:solo-1']);
+  assert.deepEqual(memberCompletedTaskIds(state.members[0], state), ['rs3:task:1', 'rs3:task:custom:solo-1']);
   const labels = indexSavedTasks(state);
   assert.equal(labels.get('custom:solo-1'), 'Solo bank visit');
+  assert.equal(labels.get('rs3:task:custom:solo-1'), 'Solo bank visit');
 
   // Render into a minimal synthetic DOM and verify summary text + readable task labels.
   const makeNode = (tag, text = '') => {

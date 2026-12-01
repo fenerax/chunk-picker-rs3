@@ -3,8 +3,21 @@ const read = async route => { const r = await fetch(route, { credentials: 'same-
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 const formatAt = value => { const parsed = Date.parse(value); return Number.isFinite(parsed) ? new Date(parsed).toLocaleString() : String(value ?? ''); };
 
+function resolveSavedId(registry, id) {
+  if (!registry || typeof registry !== 'object') return id;
+  const saved = registry.aliases?.[id];
+  const raw = typeof saved === 'string' ? [saved] : Array.isArray(saved) ? [...saved] : [];
+  const entries = registry.entries;
+  const hasEntries = Boolean(entries && typeof entries === 'object' && !Array.isArray(entries));
+  const hasEntry = key => hasEntries && Boolean(entries[key] && typeof entries[key] === 'object' && !Array.isArray(entries[key]));
+  if (hasEntry(id)) raw.push(id);
+  const unique = [...new Set(raw)];
+  const matched = hasEntries ? unique.filter(hasEntry) : unique;
+  return matched.length === 1 ? matched[0] : id;
+}
+
 export function memberCompletedTaskIds(member, state = {}) {
-  const resolve = id => state?.identityRegistry?.[id] ?? id;
+  const resolve = id => resolveSavedId(state?.identityRegistry, id);
   const ids = new Set();
   for (const id of member?.completedTasks ?? []) if (typeof id === 'string' && id) ids.add(resolve(id));
   for (const [id, status] of Object.entries(member?.taskStatus ?? {})) {
@@ -14,11 +27,14 @@ export function memberCompletedTaskIds(member, state = {}) {
 }
 
 export function indexSavedTasks(state = {}) {
-  const resolve = id => state?.identityRegistry?.[id] ?? id;
+  const resolve = id => resolveSavedId(state?.identityRegistry, id);
   const byId = new Map();
+  for (const [id, entry] of Object.entries(state?.identityRegistry?.entries ?? {})) {
+    if (entry && typeof entry === 'object' && typeof entry.label === 'string' && entry.label) byId.set(id, entry.label);
+  }
   for (const task of state?.tasks ?? []) {
     if (!task?.id) continue;
-    const label = task.title || task.text || task.name || task.id;
+    const label = task.label || task.title || task.text || task.name || task.id;
     byId.set(task.id, label);
     byId.set(resolve(task.id), label);
   }
