@@ -155,7 +155,7 @@ async function activationReceipt(settings, timings, work) {
 export async function deployStopped(options) {
   return activationReceipt(options.settings, options.timings, timings => deployStoppedImpl({ ...options, timings }));
 }
-async function deployStoppedImpl({ settings, current, candidate, controller, candidateBinding, checkedIdentity, savedIdentityAdditions, check = checkStoppedCompatibility, request = privateRequest, wait = delay, timings }) {
+async function deployStoppedImpl({ settings, current, candidate, controller, candidateBinding, checkedIdentity, savedIdentityAdditions, check = checkStoppedCompatibility, request = privateRequest, wait = delay, timings, restartOnFailure = true }) {
   const stopped = () => assertStopped(controller, settings.dataDir);
   await timings.preflight();
   let originalBinding;
@@ -203,8 +203,10 @@ async function deployStoppedImpl({ settings, current, candidate, controller, can
       await assertSameRelease(current);
       if (sha(await readFile(settings.current)) !== sha(current.pointerBytes)) throw new Error('Old pointer changed; automatic restart refused.');
     }
-    await inPhase(timings, 'rollback:start-gate', () => controller.start(timings));
-    await inPhase(timings, 'rollback:started-to-ready', () => waitReady(current, request, wait, controller));
+    if (restartOnFailure) {
+      await inPhase(timings, 'rollback:start-gate', () => controller.start(timings));
+      await inPhase(timings, 'rollback:started-to-ready', () => waitReady(current, request, wait, controller));
+    }
     await rm(path.join(settings.controlDir, 'activation.json'), { force: true });
     throw error;
   }
@@ -349,7 +351,7 @@ async function runOperatorImpl(settings, command, argument, evidence, mode) {
   }, { skipBusy: command === 'health', maxBusyMs: command === 'health' ? 1800000 : Infinity });
 }
 if (isMain(import.meta.url)) {
-  try { const result = await runOperator(...process.argv.slice(2)); if (!result?.skipped) process.stdout.write(['list', 'inspect', 'quarantine-release', 'relink-code', 'beta-link-issue', 'beta-link-list', 'beta-link-revoke'].includes(process.argv[2]) ? encode(result) : 'Operator command completed.\n'); }
+  try { const result = await runOperator(...process.argv.slice(2)); if (!result?.skipped) process.stdout.write(['list', 'inspect', 'quarantine-release', 'relink-code', 'beta-link-issue', 'beta-link-list', 'beta-link-revoke', 'rollback'].includes(process.argv[2]) ? encode(result) : 'Operator command completed.\n'); }
   catch (error) {
     if (['LEGACY_RESTORE_INCOMPATIBLE', 'SERVICE_RECOVERY_LEDGER', 'OPERATOR_ACTION_REQUIRED'].includes(error.code)) process.stderr.write(error.message + '\n');
     else if (error.code === 'OPERATOR_LOCK_LONG_HELD') process.stderr.write('Operator lock held for over 30 minutes; inspect privately.\n');

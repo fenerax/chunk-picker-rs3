@@ -16,7 +16,109 @@ import { checkStoppedCompatibility, storeIdentity, writeBackupStatus } from './r
 import { reviewedDeploymentAdditions } from './deployment-receipt.mjs';
 import { retainReleaseDatasetEvidence, serviceEvidenceBinding } from './dataset-evidence.mjs';
 import { phaseReceipt, inPhase } from './phases.mjs';
-import { callSupervisor, defaultSupervisorSocket } from './live-swap-supervisor.mjs';
+import { callSupervisor, defaultSupervisorSocket, supportsLiveSwapCore } from './live-swap-supervisor.mjs';
+
+const PREVIOUS_RELEASE_FILE = 'previous-release.json';
+const actionRequired = message => Object.assign(new Error(message), { code: 'OPERATOR_ACTION_REQUIRED' });
+
+async function validPointerMatch(pointerPath, expectedSha256, currentPath) {
+  if (typeof pointerPath !== 'string' || !path.isAbsolute(pointerPath)) return null;
+  const resolved = path.resolve(pointerPath);
+  if (resolved === path.resolve(currentPath)) return null;
+  if (!await exists(resolved)) return null;
+  await noLinks(resolved);
+  return sha(await readFile(resolved)) === expectedSha256 ? resolved : null;
+}
+
+export async function recordPreviousRelease({ settings, previous, deployed, deployedPointer }) {
+  const recordPath = path.join(settings.controlDir, PREVIOUS_RELEASE_FILE);
+  const previousSha = sha(previous.pointerBytes);
+  let previousPointer = await validPointerMatch(
+    path.join(path.dirname(previous.pointer.config.path), 'pointer.json'),
+    previousSha,
+    settings.current,
+  );
+  if (!previousPointer && await exists(recordPath)) {
+    try {
+      await noLinks(recordPath);
+      const existing = await json(recordPath);
+      if (existing?.schemaVersion === 1) {
+        previousPointer = await validPointerMatch(existing.deployedPointer, previousSha, settings.current);
+      }
+    } catch {}
+  }
+  if (!previousPointer) {
+    await rm(recordPath, { force: true });
+    return null;
+  }
+  const record = {
+    schemaVersion: 1,
+    previousPointer,
+    previousReleaseId: previous.pointer.releaseId ?? null,
+    previousPointerSha256: previousSha,
+    previousIdentity: previous.identity,
+    deployedPointer: path.resolve(deployedPointer),
+    deployedReleaseId: deployed.pointer.releaseId ?? null,
+    deployedPointerSha256: sha(deployed.pointerBytes),
+    deployedIdentity: deployed.identity,
+    recordedAt: new Date().toISOString(),
+  };
+  await atomic(recordPath, encode(record));
+  return record;
+}
+
+export async function resolveRollbackTarget({ settings, current, explicitPointer }) {
+  if (sha(await readFile(settings.current)) !== sha(current.pointerBytes)) {
+    throw actionRequired('Current pointer changed; rerun rollback.');
+  }
+  if (explicitPointer !== undefined) {
+    if (typeof explicitPointer !== 'string' || !path.isAbsolute(explicitPointer)) {
+      throw actionRequired('Rollback target must be an absolute pointer path.');
+    }
+    const resolved = path.resolve(explicitPointer);
+    if (resolved === path.resolve(settings.current)) {
+      throw actionRequired('Rollback target must not be the live current pointer.');
+    }
+    const candidate = await readRelease(resolved, settings.dataDir);
+    if (candidate.identity === current.identity) {
+      throw actionRequired('Rollback target is already the active release.');
+    }
+    sameService(settings, candidate);
+    return { candidate, pointerPath: resolved };
+  }
+  const recordPath = path.join(settings.controlDir, PREVIOUS_RELEASE_FILE);
+  if (!await exists(recordPath)) {
+    throw actionRequired('No previous release recorded; pass an explicit release pointer path.');
+  }
+  await noLinks(recordPath);
+  let record;
+  try { record = await json(recordPath); }
+  catch { throw actionRequired('Recorded previous release metadata is invalid; pass an explicit release pointer path.'); }
+  if (record?.schemaVersion !== 1
+    || typeof record.previousPointer !== 'string' || !path.isAbsolute(record.previousPointer)
+    || path.resolve(record.previousPointer) === path.resolve(settings.current)
+    || !/^[a-f0-9]{64}$/.test(record.previousPointerSha256 ?? '')
+    || !/^[a-f0-9]{64}$/.test(record.deployedPointerSha256 ?? '')
+    || typeof record.previousIdentity !== 'string' || !record.previousIdentity) {
+    throw actionRequired('Recorded previous release metadata is invalid; pass an explicit release pointer path.');
+  }
+  if (sha(current.pointerBytes) !== record.deployedPointerSha256) {
+    throw actionRequired('Current pointer changed since the previous release was recorded; pass an explicit release pointer path.');
+  }
+  const matchedPointer = await validPointerMatch(record.previousPointer, record.previousPointerSha256, settings.current);
+  if (!matchedPointer) {
+    throw actionRequired('Recorded previous release pointer is missing or changed; pass an explicit release pointer path.');
+  }
+  const candidate = await readRelease(matchedPointer, settings.dataDir);
+  if (candidate.identity !== record.previousIdentity) {
+    throw actionRequired('Recorded previous release identity changed; pass an explicit release pointer path.');
+  }
+  if (candidate.identity === current.identity) {
+    throw actionRequired('Rollback target is already the active release.');
+  }
+  sameService(settings, candidate);
+  return { candidate, pointerPath: matchedPointer };
+}
 
 // Hands restored service files back to the service user. The tombstone
 // ledger is repaired explicitly: an operator that died after MP5 replaced it
@@ -144,6 +246,9 @@ export async function deployServiceLiveSwap({
   if (candidate.config.host !== current.config.host || candidate.config.port !== current.config.port || candidate.config.loopbackPort !== current.config.loopbackPort) {
     return { liveSwap: false };
   }
+  if (!(await supportsLiveSwapCore(current)) || !(await supportsLiveSwapCore(candidate))) {
+    return { liveSwap: false };
+  }
   if (await hasQuarantinedPicker(settings)) return { liveSwap: false };
   const ownedTimings = !timings;
   let status;
@@ -229,13 +334,20 @@ export async function deployServiceLiveSwap({
   }
 }
 
-export async function runServiceOperator({ settings, command, argument, evidence, release, controller, request, healthRecovery, deployStopped, serviceIdentity, supervisorCall = callSupervisor }) {
+export async function runServiceOperator({ settings, command, argument, evidence, release, controller, request, healthRecovery, deployStopped, serviceIdentity, supervisorCall = callSupervisor, capture = captureOnline, check = checkStoppedCompatibility }) {
   const initializeLedger = command === 'restore-clean';
   if (initializeLedger) command = 'restore';
   validateServicePaths(settings); sameService(settings, release);
+  if (command === 'rollback' && evidence !== undefined) {
+    throw actionRequired('Rollback does not accept a deployment receipt; pass at most one release pointer path.');
+  }
+  if (command === 'rollback' && argument !== undefined && (typeof argument !== 'string' || !path.isAbsolute(argument))) {
+    throw actionRequired('Rollback target must be an absolute pointer path.');
+  }
   // Refuse every unreviewed/tampered receipt before service queries, operation
   // evidence or maintenance publication, just as the single-picker operator does.
-  const candidate = command === 'deploy' ? await readRelease(argument, settings.dataDir) : null;
+  let candidate = command === 'deploy' ? await readRelease(argument, settings.dataDir) : null;
+  let targetPointer = command === 'deploy' ? path.resolve(argument) : null;
   let savedIdentityAdditions;
   let candidateBinding;
   if (candidate) {
@@ -292,7 +404,14 @@ export async function runServiceOperator({ settings, command, argument, evidence
       await serviceBackupWarnings(settings);
       return healthRecovery({ settings, release, controller, request, assertStopped: stopped });
     }
-    if (!['backup', 'restore', 'quarantine-release', 'deploy'].includes(command)) throw new Error('Use health, backup, restore, deploy, list, inspect, relink-code or quarantine-release.');
+    if (!['backup', 'restore', 'quarantine-release', 'deploy', 'rollback'].includes(command)) throw new Error('Use health, backup, restore, deploy, rollback, list, inspect, relink-code or quarantine-release.');
+    if (command === 'rollback') {
+      const resolved = await resolveRollbackTarget({ settings, current: release, explicitPointer: argument });
+      candidate = resolved.candidate;
+      targetPointer = resolved.pointerPath;
+      candidateBinding = await serviceEvidenceBinding(release, candidate);
+      savedIdentityAdditions = [];
+    }
     const wasActive = (await controller.state()).active;
     if (['restore', 'quarantine-release'].includes(command) && wasActive) throw new Error('Recovery requires a deliberately stopped service.');
     if (command === 'backup' && argument && argument !== '--stopped') throw new Error('Use backup or backup --stopped.');
@@ -319,8 +438,8 @@ export async function runServiceOperator({ settings, command, argument, evidence
       if (liveSwapEligible) {
         try {
           const swapped = await deployServiceLiveSwap({
-            settings, current: release, candidate, argument, candidateBinding, savedIdentityAdditions,
-            controller, request, supervisorCall, assertStopped: stopped,
+            settings, current: release, candidate, argument: targetPointer, candidateBinding, savedIdentityAdditions,
+            controller, request, capture, check, supervisorCall, assertStopped: stopped,
           });
           if (swapped.liveSwap) { result = swapped; }
         } catch (error) {
@@ -336,7 +455,7 @@ export async function runServiceOperator({ settings, command, argument, evidence
           try {
             await precheckedTimings.preflight();
             onlineIdentities = await precheckServiceOnline({
-              settings, current: release, candidate, candidateBinding, savedIdentityAdditions, request, timings: precheckedTimings,
+              settings, current: release, candidate, candidateBinding, savedIdentityAdditions, request, capture, check, timings: precheckedTimings,
             });
           } catch (error) {
             await precheckedTimings.finish('failed');
@@ -346,7 +465,7 @@ export async function runServiceOperator({ settings, command, argument, evidence
         }
         // Every store whose identity changed since online pre-check (or all stores
         // when stopped) is probed sequentially while stopped.
-        const check = async options => {
+        const checkAll = async options => {
           await stopped();
           const document = registryRecoveryDocument(await json(path.join(settings.multiPicker.registryDir, 'registry.json')));
           for (const picker of document.pickers.filter(p => p.lifecycle === 'active')) {
@@ -355,12 +474,12 @@ export async function runServiceOperator({ settings, command, argument, evidence
             if (await exists(path.join(dataDir, 'state.json'))) {
               const matched = onlineIdentities?.has(picker.id)
                 && onlineIdentities.get(picker.id) === encode(await gameplayStoreIdentity(dataDir)).toString('utf8');
-              if (!matched) await checkStoppedCompatibility({ ...options, dataDir, assertStopped: stopped });
+              if (!matched) await check({ ...options, dataDir, assertStopped: stopped });
             }
           }
         };
         const retain = async options => {
-          await check(options);
+          await checkAll(options);
           // All stores must pass before any live proof metadata is published.
           const document = registryRecoveryDocument(await json(path.join(settings.multiPicker.registryDir, 'registry.json')));
           for (const picker of document.pickers.filter(p => p.lifecycle === 'active')) {
@@ -372,7 +491,8 @@ export async function runServiceOperator({ settings, command, argument, evidence
         try {
           result = await deployStopped({
             settings, current: release, candidate, candidateBinding, controller, request, check: retain,
-            savedIdentityAdditions, ...(precheckedTimings ? { timings: precheckedTimings } : {}),
+            savedIdentityAdditions, restartOnFailure: wasActive,
+            ...(precheckedTimings ? { timings: precheckedTimings } : {}),
           });
           if (precheckedTimings) await precheckedTimings.finish('success');
         } catch (error) {
@@ -381,6 +501,15 @@ export async function runServiceOperator({ settings, command, argument, evidence
           if (error.code === 'PHASE_RECEIPT_UNWRITABLE') await rm(pause);
           throw error;
         }
+      }
+      try { await recordPreviousRelease({ settings, previous: release, deployed: candidate, deployedPointer: targetPointer }); } catch {}
+      if (command === 'rollback') {
+        result = {
+          rolledBack: true,
+          fromReleaseId: release.pointer.releaseId ?? null,
+          toReleaseId: candidate.pointer.releaseId ?? null,
+          ...result,
+        };
       }
     }
     if (['restore', 'quarantine-release'].includes(command)) await repairServiceOwnership({ settings, ...await serviceIdentity() });

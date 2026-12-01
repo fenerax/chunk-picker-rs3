@@ -13,10 +13,12 @@ const { createServer } = await import('../app/server.mjs');
 const { selectedDataset } = await import('../app/dataset-runtime.mjs');
 const { createGroupState } = await import('../app/core/state.mjs');
 const { bindDatasetStorage } = await import('../app/dataset-binding.mjs');
-const { createLiveSwapSupervisor, callSupervisor } = await import('../scripts/linux/live-swap-supervisor.mjs');
-const { deployServiceLiveSwap } = await import('../scripts/linux/service-operator.mjs');
-const { encode, sha, json } = await import('../scripts/linux/files.mjs');
+const { createLiveSwapSupervisor, callSupervisor, supportsLiveSwapCore } = await import('../scripts/linux/live-swap-supervisor.mjs');
+const { deployServiceLiveSwap, runServiceOperator } = await import('../scripts/linux/service-operator.mjs');
+const { openRegistry } = await import('../app/storage/registry.mjs');
+const { encode, exists, sha, json } = await import('../scripts/linux/files.mjs');
 const { readRelease } = await import('../scripts/linux/runtime.mjs');
+const { digestValue } = await import('../scripts/private-companion/release-identity.mjs');
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const definitions = {
@@ -467,4 +469,372 @@ test('unexpected active-child exit during standby warming closes supervisor and 
   await warming;
   for (let i = 0; i < 40 && !unexpectedExit; i++) await new Promise(resolve => setTimeout(resolve, 25));
   assert.ok(unexpectedExit, 'supervisor must trigger unexpected-exit recovery when active child crashes during standby warming');
+});
+
+test('runServiceOperator deploy records previous-release.json and rollback hot-swaps back and forth while preserving saves', { timeout: 60000 }, async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'mp-liveswap-rollback-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dataDir = path.join(dir, 'game');
+  const controlDir = path.join(dir, 'control');
+  const scratchRoot = path.join(dir, 'scratch');
+  const multiPicker = {
+    admission: 'invite-only',
+    registryDir: path.join(dir, 'service', 'registry'),
+    pickerRoot: path.join(dir, 'service', 'pickers'),
+    tombstoneDir: path.join(dir, 'service', 'tombstones'),
+  };
+  await mkdir(controlDir, { recursive: true });
+  await mkdir(scratchRoot, { recursive: true });
+  const publicOriginFile = path.join(dir, 'public-origin');
+  await writeFile(publicOriginFile, 'https://picker.example\n');
+
+  const seed = await createServer({
+    dataset: selectedDataset, dataDir,
+    initialState: createGroupState([
+      { id: 'actor1', name: 'Player One', unlocked: ['11825'] },
+      { id: 'actor2', name: 'Player Two', unlocked: ['11569'] },
+    ]),
+    definitions, taskMap: {},
+    host: '127.0.0.1', port: 0, loopbackPort: 0, loopbackRole: 'public',
+    publicOrigin: 'https://picker.example', multiPicker, predictionPrewarm: false,
+  });
+  const token = seed.store.getAccessToken();
+  await seed.close();
+  await bindDatasetStorage(dataDir, selectedDataset);
+
+  async function writeRelease(name) {
+    const relDir = path.join(dir, name);
+    const coreDir = path.join(relDir, 'core');
+    await mkdir(coreDir, { recursive: true });
+    await writeFile(path.join(coreDir, 'marker.txt'), `release-${name}\n`);
+    const cfgPath = path.join(relDir, 'config.json');
+    const cfgBytes = encode({
+      schemaVersion: 1,
+      datasetId: 'open-f2p',
+      coreRoot: coreDir,
+      dataDir,
+      host: '127.0.0.1',
+      port: 0,
+      loopbackPort: 0,
+      publicOriginFile,
+      multiPicker,
+    });
+    await writeFile(cfgPath, cfgBytes);
+    const pointerPath = path.join(relDir, 'pointer.json');
+    await writeFile(pointerPath, encode({
+      schemaVersion: 2,
+      releaseId: name,
+      config: { path: cfgPath, sha256: sha(cfgBytes) },
+    }));
+    return { pointerPath, cfgPath };
+  }
+  const relA = await writeRelease('rel-a');
+  const relB = await writeRelease('rel-b');
+  const currentPointer = path.join(dir, 'current.json');
+  await writeFile(currentPointer, await readFile(relA.pointerPath));
+
+  const socketPath = pipeOrSocket(dir);
+  const settings = {
+    service: 'chunk-picker.service',
+    current: currentPointer,
+    dataDir,
+    controlDir,
+    scratchRoot,
+    backupDir: path.join(dir, 'backups'),
+    minFreeBytes: 0,
+    liveSwap: { socket: socketPath },
+    multiPicker,
+  };
+
+  const childInstances = new Set();
+  function spawnInProcessChild() {
+    let server, exited = false, releaseExit;
+    const exitListeners = [];
+    const exitPromise = new Promise(resolve => { releaseExit = resolve; });
+    return {
+      pid: Math.floor(10000 + Math.random() * 50000),
+      get exited() { return exited; },
+      onExit(fn) { exitListeners.push(fn); },
+      waitForExit() { return exitPromise; },
+      async call(type, payload) {
+        if (type === 'boot') {
+          server = await createServer({
+            dataset: selectedDataset, dataDir: payload.dataDir, definitions, taskMap: {},
+            host: '127.0.0.1', port: 0, loopbackPort: 0, loopbackRole: 'public',
+            publicOrigin: 'https://picker.example', multiPicker, predictionPrewarm: false,
+            liveSwap: { standby: payload.standby, strict: payload.standby, version: payload.version },
+          });
+          await server.listen();
+          childInstances.add(server);
+          const info = server.store.getInfo();
+          return {
+            privatePort: server.address().port,
+            publicPort: server.loopbackAddress().port,
+            revision: info.revision,
+            saveSchemaVersion: info.schemaVersion,
+            version: payload.version,
+            standby: payload.standby,
+          };
+        }
+        if (type === 'freeze') return await server.freeze({ requireIdle: payload.requireIdle });
+        if (type === 'activate') return await server.activate(payload.checkpoint);
+        if (type === 'close') {
+          if (server) { await server.close(); childInstances.delete(server); server = null; }
+          exited = true;
+          releaseExit({ code: 0, signal: null });
+          for (const fn of exitListeners.splice(0)) fn(0, null);
+          return { closed: true };
+        }
+        throw new Error(`Unexpected child call ${type}`);
+      },
+      kill() {
+        if (!exited) {
+          exited = true;
+          void server?.close().catch(() => {});
+          releaseExit({ code: 1, signal: 'SIGKILL' });
+        }
+      },
+    };
+  }
+  t.after(async () => { for (const s of childInstances) await s.close().catch(() => {}); });
+
+  const initialRelease = await readRelease(currentPointer, dataDir);
+  const candidateRelease = await readRelease(relB.pointerPath, dataDir);
+  const supervisor = await createLiveSwapSupervisor({
+    settings,
+    initialRelease,
+    socketPath,
+    spawnChild: spawnInProcessChild,
+    memoryAvailable: async () => 8 * 1024 ** 3,
+  });
+  t.after(() => supervisor.close());
+
+  const privateOrigin = `http://127.0.0.1:${supervisor.address().port}`;
+  const auth = { Authorization: `Bearer ${token}` };
+  const activeController = {
+    state: async () => ({ active: true, stopped: false }),
+    stop: async () => { throw new Error('Hot-swap must not stop systemd'); },
+    start: async () => { throw new Error('Hot-swap must not start systemd'); },
+  };
+  let checkCount = 0;
+  const fakeCapture = async () => {
+    const snap = await mkdtemp(path.join(scratchRoot, 'snap-'));
+    const regBytes = await readFile(path.join(multiPicker.registryDir, 'registry.json'));
+    await writeFile(path.join(snap, 'registry.json'), regBytes);
+    const regDoc = JSON.parse(regBytes);
+    for (const picker of regDoc.pickers ?? []) {
+      const pDir = path.join(snap, 'pickers', picker.id);
+      await mkdir(pDir, { recursive: true });
+      await writeFile(path.join(pDir, 'state.json'), await readFile(path.join(dataDir, 'state.json')));
+      await writeFile(pDir + '.dataset.json', await readFile(dataDir + '.dataset.json'));
+    }
+    return { serviceDir: snap, heldMs: 1, cleanup: () => rm(snap, { recursive: true, force: true }) };
+  };
+  const fakeCheck = async () => { checkCount++; };
+
+  // Refuses rollback before any previous release is recorded, without writing maintenance.json.
+  await assert.rejects(
+    runServiceOperator({
+      settings, command: 'rollback', release: initialRelease, controller: activeController,
+      request: async () => ({}), deployStopped: async () => assert.fail('must not deploy'),
+      supervisorCall: callSupervisor, capture: fakeCapture, check: fakeCheck,
+    }),
+    error => error.code === 'OPERATOR_ACTION_REQUIRED' && /No previous release recorded/.test(error.message),
+  );
+  assert.equal(await exists(path.join(controlDir, 'maintenance.json')), false);
+
+  // Deploy rel-a -> rel-b via runServiceOperator and verify previous-release.json is recorded.
+  const receiptFile = path.join(dir, 'verified.json');
+  await writeFile(receiptFile, encode({
+    pointer: relB.pointerPath,
+    candidateIdentity: candidateRelease.identity,
+    previousPointerSha256: sha(initialRelease.pointerBytes),
+    savedIdentityAdditionsReviewed: true,
+    savedIdentityAdditions: [],
+    savedIdentityAdditionsDigest: digestValue([]),
+  }));
+  const deployed = await runServiceOperator({
+    settings, command: 'deploy', argument: relB.pointerPath, evidence: receiptFile,
+    release: initialRelease, controller: activeController,
+    request: async () => ({}), deployStopped: async () => assert.fail('expected hot-swap deploy'),
+    supervisorCall: callSupervisor, capture: fakeCapture, check: fakeCheck,
+  });
+  assert.equal(deployed.liveSwap, true);
+  assert.equal((await json(currentPointer)).releaseId, 'rel-b');
+  const recorded = await json(path.join(controlDir, 'previous-release.json'));
+  assert.equal(recorded.previousReleaseId, 'rel-a');
+  assert.equal(recorded.deployedReleaseId, 'rel-b');
+  assert.equal(recorded.previousPointer, path.resolve(relA.pointerPath));
+
+  // Write a save mutation while running rel-b.
+  const writeOnB = await httpRequest(privateOrigin, '/api/command', {
+    method: 'POST', headers: auth,
+    body: { expectedRevision: 0, command: { type: 'set-rule', ruleId: 'access.shared', value: false } },
+  });
+  assert.equal(writeOnB.status, 200);
+  assert.equal(writeOnB.json().state.revision, 1);
+
+  // Refuses explicit rollback to the currently active release.
+  const currentB = await readRelease(currentPointer, dataDir);
+  await assert.rejects(
+    runServiceOperator({
+      settings, command: 'rollback', argument: relB.pointerPath, release: currentB, controller: activeController,
+      request: async () => ({}), deployStopped: async () => assert.fail('must not deploy'),
+      supervisorCall: callSupervisor, capture: fakeCapture, check: fakeCheck,
+    }),
+    error => error.code === 'OPERATOR_ACTION_REQUIRED' && /already the active release/.test(error.message),
+  );
+  assert.equal(await exists(path.join(controlDir, 'maintenance.json')), false);
+
+  // Rollback with NO argument automatically hot-swaps back to rel-a and preserves the rel-b save!
+  const checksBeforeRollback = checkCount;
+  const rolledBack = await runServiceOperator({
+    settings, command: 'rollback', release: currentB, controller: activeController,
+    request: async () => ({}), deployStopped: async () => assert.fail('expected hot-swap rollback'),
+    supervisorCall: callSupervisor, capture: fakeCapture, check: fakeCheck,
+  });
+  assert.equal(rolledBack.rolledBack, true);
+  assert.equal(rolledBack.fromReleaseId, 'rel-b');
+  assert.equal(rolledBack.toReleaseId, 'rel-a');
+  assert.equal(rolledBack.liveSwap, true);
+  assert.ok(checkCount > checksBeforeRollback, 'rollback must run compatibility checks');
+  assert.equal((await json(currentPointer)).releaseId, 'rel-a');
+  assert.equal(await exists(path.join(controlDir, 'maintenance.json')), false);
+
+  const healthA = await httpRequest(privateOrigin, '/api/health', { headers: auth });
+  assert.equal(healthA.status, 200);
+  assert.match(healthA.json().version, /^rel-a-/);
+  assert.equal(healthA.json().revision, 1, 'save written on rel-b must remain intact after rollback to rel-a');
+
+  // previous-release.json now points back to rel-b, so running rollback again flips cleanly forward.
+  const recordedAfter = await json(path.join(controlDir, 'previous-release.json'));
+  assert.equal(recordedAfter.previousReleaseId, 'rel-b');
+  assert.equal(recordedAfter.deployedReleaseId, 'rel-a');
+  const currentA = await readRelease(currentPointer, dataDir);
+  const rolledForward = await runServiceOperator({
+    settings, command: 'rollback', release: currentA, controller: activeController,
+    request: async () => ({}), deployStopped: async () => assert.fail('expected hot-swap roll-forward'),
+    supervisorCall: callSupervisor, capture: fakeCapture, check: fakeCheck,
+  });
+  assert.equal(rolledForward.fromReleaseId, 'rel-a');
+  assert.equal(rolledForward.toReleaseId, 'rel-b');
+  assert.equal((await httpRequest(privateOrigin, '/api/health', { headers: auth })).json().revision, 1);
+
+  // Tampering with previous-release.json makes default rollback fail closed without touching maintenance.json.
+  const latest = await json(path.join(controlDir, 'previous-release.json'));
+  await writeFile(path.join(controlDir, 'previous-release.json'), encode({ ...latest, deployedPointerSha256: '0'.repeat(64) }));
+  await assert.rejects(
+    runServiceOperator({
+      settings, command: 'rollback', release: await readRelease(currentPointer, dataDir), controller: activeController,
+      request: async () => ({}), deployStopped: async () => assert.fail('must not deploy'),
+      supervisorCall: callSupervisor, capture: fakeCapture, check: fakeCheck,
+    }),
+    error => error.code === 'OPERATOR_ACTION_REQUIRED' && /Current pointer changed/.test(error.message),
+  );
+  assert.equal(await exists(path.join(controlDir, 'maintenance.json')), false);
+});
+
+test('rollback falls back to stopped deploy for pre-hot-swap targets and crashed/stopped services', { timeout: 30000 }, async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'mp-liveswap-rb-fallback-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dataDir = path.join(dir, 'game');
+  const controlDir = path.join(dir, 'control');
+  const scratchRoot = path.join(dir, 'scratch');
+  const multiPicker = {
+    admission: 'invite-only',
+    registryDir: path.join(dir, 'service', 'registry'),
+    pickerRoot: path.join(dir, 'service', 'pickers'),
+    tombstoneDir: path.join(dir, 'service', 'tombstones'),
+  };
+  await mkdir(controlDir, { recursive: true });
+  await mkdir(scratchRoot, { recursive: true });
+  await mkdir(multiPicker.registryDir, { recursive: true });
+  await mkdir(multiPicker.pickerRoot, { recursive: true });
+  await mkdir(multiPicker.tombstoneDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  await writeFile(path.join(dataDir, 'state.json'), encode({ format: 'rs3-chunk-picker', state: { members: [] } }));
+  await writeFile(dataDir + '.dataset.json', encode({ datasetId: 'open-f2p' }));
+  const reg = await openRegistry({ ...multiPicker, legacyDir: dataDir });
+  await reg.close();
+  const publicOriginFile = path.join(dir, 'public-origin');
+  await writeFile(publicOriginFile, 'https://picker.example\n');
+
+  async function writeCoreRelease(name, modern) {
+    const relDir = path.join(dir, name);
+    const appDir = path.join(relDir, 'core', 'app');
+    await mkdir(appDir, { recursive: true });
+    await writeFile(path.join(appDir, 'server.mjs'), modern ? 'export function createServer({ liveSwap }) {}\n' : 'export function createServer() {}\n');
+    await writeFile(path.join(appDir, 'picker-router.mjs'), modern ? 'export function createPickerRouter() { return { async freeze() {} }; }\n' : 'export function createPickerRouter() { return {}; }\n');
+    const cfgPath = path.join(relDir, 'config.json');
+    const cfgBytes = encode({
+      schemaVersion: 1, datasetId: 'open-f2p', coreRoot: path.join(relDir, 'core'),
+      dataDir, host: '127.0.0.1', port: 0, loopbackPort: 0, publicOriginFile, multiPicker,
+    });
+    await writeFile(cfgPath, cfgBytes);
+    const pointerPath = path.join(relDir, 'pointer.json');
+    await writeFile(pointerPath, encode({ schemaVersion: 2, releaseId: name, config: { path: cfgPath, sha256: sha(cfgBytes) } }));
+    return { pointerPath, release: await readRelease(pointerPath, dataDir) };
+  }
+
+  const legacy = await writeCoreRelease('rel-legacy', false);
+  const modern = await writeCoreRelease('rel-modern', true);
+  assert.equal(await supportsLiveSwapCore(legacy.release), false);
+  assert.equal(await supportsLiveSwapCore(modern.release), true);
+
+  const currentPointer = path.join(dir, 'current.json');
+  await writeFile(currentPointer, await readFile(modern.pointerPath));
+  const settings = {
+    service: 'chunk-picker.service', current: currentPointer, dataDir, controlDir, scratchRoot,
+    backupDir: path.join(dir, 'backups'), minFreeBytes: 0, liveSwap: true, multiPicker,
+  };
+
+  // Case 1: Service is stopped/crashed (wasActive === false) -> rollback runs stopped deploy directly with restartOnFailure=false.
+  const deployCalls = [];
+  const stoppedResult = await runServiceOperator({
+    settings,
+    command: 'rollback',
+    argument: legacy.pointerPath,
+    release: await readRelease(currentPointer, dataDir),
+    controller: { state: async () => ({ active: false, stopped: true }), stop: async () => {}, start: async () => {} },
+    request: async () => assert.fail('stopped rollback must not call online HTTP request'),
+    deployStopped: async opts => {
+      deployCalls.push({ restartOnFailure: opts.restartOnFailure, to: opts.candidate.pointer.releaseId });
+      await writeFile(currentPointer, opts.candidate.pointerBytes);
+      return { activated: true };
+    },
+    supervisorCall: async () => assert.fail('stopped rollback must not call live-swap supervisor'),
+  });
+  assert.equal(stoppedResult.rolledBack, true);
+  assert.equal(stoppedResult.fromReleaseId, 'rel-modern');
+  assert.equal(stoppedResult.toReleaseId, 'rel-legacy');
+  assert.deepEqual(deployCalls, [{ restartOnFailure: false, to: 'rel-legacy' }]);
+  assert.equal((await json(path.join(controlDir, 'previous-release.json'))).previousReleaseId, 'rel-modern');
+
+  // Case 2: Service is active on rel-modern, rolling back to pre-hot-swap rel-legacy -> skips hot-swap and uses online-prechecked deployStopped!
+  await writeFile(currentPointer, await readFile(modern.pointerPath));
+  deployCalls.length = 0;
+  let supervisorCalled = false;
+  const activeFallback = await runServiceOperator({
+    settings,
+    command: 'rollback',
+    argument: legacy.pointerPath,
+    release: await readRelease(currentPointer, dataDir),
+    controller: { state: async () => ({ active: true, stopped: false }), stop: async () => {}, start: async () => {} },
+    request: async () => ({}),
+    capture: async () => {
+      const snap = await mkdtemp(path.join(scratchRoot, 'snap-'));
+      await writeFile(path.join(snap, 'registry.json'), await readFile(path.join(multiPicker.registryDir, 'registry.json')));
+      return { serviceDir: snap, heldMs: 1, cleanup: () => rm(snap, { recursive: true, force: true }) };
+    },
+    deployStopped: async opts => {
+      deployCalls.push({ restartOnFailure: opts.restartOnFailure, to: opts.candidate.pointer.releaseId, hasTimings: Boolean(opts.timings) });
+      await writeFile(currentPointer, opts.candidate.pointerBytes);
+      return { activated: true };
+    },
+    supervisorCall: async () => { supervisorCalled = true; throw new Error('must not call supervisor for pre-hot-swap target'); },
+  });
+  assert.equal(supervisorCalled, false);
+  assert.equal(activeFallback.rolledBack, true);
+  assert.equal(activeFallback.toReleaseId, 'rel-legacy');
+  assert.deepEqual(deployCalls, [{ restartOnFailure: true, to: 'rel-legacy', hasTimings: true }]);
 });
