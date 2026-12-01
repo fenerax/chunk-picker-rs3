@@ -524,13 +524,36 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
         }
       } finally { request.off('aborted', disconnected); response.off('close', disconnected); if (receiving.get(receivingId) === request) receiving.delete(receivingId); bindBody?.release(); releaseCheckpoint?.(); releaseImport?.(); releaseImportUser?.(); if (entry) { entry.active--; if (entries.get(entry.id) === entry) idle(entry); } }
     },
-    async freeze({ requireIdle = false } = {}) {
+    async freeze(options = {}) {
       if (closed) throw new Error('A closed picker router cannot freeze.');
-      if (requireIdle && (checkpoint.counts().checkpoint || receiving.size > 0 || waiters.size > 0
-        || [...entries.values()].some(entry => entry.active > 0))) {
+      const requireIdle = options?.requireIdle === true;
+      if (checkpoint.counts().checkpoint || receiving.size > 0 || waiters.size > 0
+        || (requireIdle && [...entries.values()].some(entry => entry.active > 0))) {
         throw Object.assign(new Error('A picker operation is still running. Please try again in a moment.'), { status: 503, code: 'LIVE_SWAP_BUSY' });
       }
       frozen = true;
+      const frozenEntries = [];
+      try {
+        // Freeze every resident owned picker through its live-swap admission
+        // barrier BEFORE eviction so admitted ordinary commands drain cleanly
+        // and excluded/slow work refuses safely without aborting in-flight writes.
+        for (const entry of [...entries.values()]) {
+          if (entry.opening) await entry.opening.catch(() => {});
+          if (entry.context && !entry.closing && !entry.deleting) {
+            await entry.context.freeze(options);
+            frozenEntries.push(entry);
+          }
+        }
+      } catch (error) {
+        frozen = false;
+        // Evict only entries that already froze cleanly so their next request
+        // lazy-reopens writable; leave the busy entry untouched and serving.
+        if (frozenEntries.length) {
+          const toEvict = await serialize(() => frozenEntries.filter(e => entries.get(e.id) === e && !e.closing).map(e => { e.closing = true; return e; }));
+          await Promise.all(toEvict.map(evict));
+        }
+        throw error;
+      }
       for (const entry of entries.values()) {
         clearTimeout(entry.timer);
         for (const stream of entry.streams) stream.end();

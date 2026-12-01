@@ -184,10 +184,12 @@ export async function createLiveSwapSupervisor({
 
   let active = null; // { child, release, privatePort, publicPort, version, revision, saveSchemaVersion }
   let standby = null; // { child, release, privatePort, publicPort, version, revision, saveSchemaVersion }
-  let holding = false, freezeStartedMs = null, swapping = false, closed = false;
+  let warmingChild = null;
+  let holding = false, freezeStartedMs = null, swapping = false, closingOldForHandover = false, closed = false;
   let activeRequests = 0;
   const heldQueue = [];
   const clientSockets = new Set();
+  const controlSockets = new Set();
   const upstreamRequests = new Set();
 
   function proxyRequest(request, response, lane) {
@@ -279,6 +281,7 @@ export async function createLiveSwapSupervisor({
 
   async function bootChild(release, { isStandby }) {
     const child = spawnChild();
+    if (isStandby) warmingChild = child;
     const version = `${release.pointer.releaseId ?? 'release'}-${release.identity.slice(0, 12)}`;
     try {
       const booted = await child.call('boot', {
@@ -287,6 +290,7 @@ export async function createLiveSwapSupervisor({
         standby: isStandby,
         version,
       }, bootTimeoutMs);
+      if (isStandby && warmingChild === child) warmingChild = null;
       return {
         child,
         release,
@@ -297,6 +301,7 @@ export async function createLiveSwapSupervisor({
         saveSchemaVersion: booted.saveSchemaVersion,
       };
     } catch (error) {
+      if (isStandby && warmingChild === child) warmingChild = null;
       child.kill('SIGKILL');
       throw error;
     }
@@ -304,7 +309,7 @@ export async function createLiveSwapSupervisor({
 
   function watchActiveChild(slot) {
     slot.child.onExit((code, signal) => {
-      if (closed || active !== slot || swapping) return;
+      if (closed || active !== slot || closingOldForHandover) return;
       void supervisor.close().finally(() => {
         if (typeof onUnexpectedExit === 'function') onUnexpectedExit({ code, signal });
         else process.exit(code || 1);
@@ -337,6 +342,9 @@ export async function createLiveSwapSupervisor({
       }
       const candidate = await readRelease(argument.candidatePointer, settings.dataDir);
       assertOperatorService(settings, candidate);
+      if (candidate.config.host !== bindHost || candidate.config.port !== privatePort || candidate.config.loopbackPort !== publicPort) {
+        throw Object.assign(new Error('Hot-swap requires unchanged listener bindings.'), { code: 'LIVE_SWAP_LISTENER_CHANGED' });
+      }
       swapping = true;
       const startedAt = performance.now();
       try {
@@ -367,6 +375,7 @@ export async function createLiveSwapSupervisor({
       let oldClosed = false;
       try {
         const checkpoint = await oldSlot.child.call('freeze', { requireIdle: argument.requireIdle === true }, 10000);
+        closingOldForHandover = true;
         await oldSlot.child.call('close', {}, 15000);
         await oldSlot.child.waitForExit(10000).catch(() => oldSlot.child.kill('SIGKILL'));
         oldClosed = true;
@@ -384,6 +393,7 @@ export async function createLiveSwapSupervisor({
       } catch (error) {
         if (!oldClosed && !oldSlot.child.exited) {
           // Old child never closed (e.g. LIVE_SWAP_BUSY): discard standby and resume old child immediately.
+          closingOldForHandover = false;
           nextSlot.child.kill('SIGKILL');
           standby = null;
           swapping = false;
@@ -399,6 +409,7 @@ export async function createLiveSwapSupervisor({
       active = standby;
       standby = null;
       swapping = false;
+      closingOldForHandover = false;
       const totalHoldMs = freezeStartedMs == null ? 0 : Math.round(performance.now() - freezeStartedMs);
       freezeStartedMs = null;
       holding = false;
@@ -419,12 +430,20 @@ export async function createLiveSwapSupervisor({
         standby = null;
       }
       swapping = false;
+      closingOldForHandover = false;
       if (active && !active.child.exited) {
         holding = false;
         freezeStartedMs = null;
         flushHeldQueue();
         return { aborted: true, activeIntact: true };
       }
+      // Active child is dead: do not stay alive holding traffic; exit so systemd restarts cleanly.
+      setImmediate(() => {
+        void supervisor.close().finally(() => {
+          if (typeof onUnexpectedExit === 'function') onUnexpectedExit({ code: 1, signal: null });
+          else process.exit(1);
+        });
+      });
       return { aborted: true, activeIntact: false };
     }
     throw Object.assign(new Error('Unknown supervisor command.'), { code: 'LIVE_SWAP_UNKNOWN_METHOD' });
@@ -443,6 +462,8 @@ export async function createLiveSwapSupervisor({
       await rm(socketPath, { force: true });
     }
     controlServer = net.createServer(socket => {
+      controlSockets.add(socket);
+      socket.once('close', () => controlSockets.delete(socket));
       socket.setEncoding('utf8');
       let input = '';
       socket.on('data', chunk => {
@@ -494,9 +515,12 @@ export async function createLiveSwapSupervisor({
       rejectHeldQueue();
       for (const req of upstreamRequests) req.destroy();
       for (const sock of clientSockets) sock.destroy();
+      for (const sock of controlSockets) sock.destroy();
+      warmingChild?.kill('SIGKILL');
+      warmingChild = null;
       const closeChildren = [];
       for (const slot of [standby, active].filter(Boolean)) {
-        closeChildren.push(slot.child.call('close', {}, 15000).catch(() => {}).finally(() => slot.child.kill('SIGKILL')));
+        closeChildren.push((slot.child.exited ? Promise.resolve() : slot.child.call('close', {}, 15000)).catch(() => {}).finally(() => slot.child.kill('SIGKILL')));
       }
       await Promise.all([
         ...closeChildren,

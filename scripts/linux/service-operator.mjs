@@ -7,7 +7,7 @@ import { lockRegistry } from '../../app/storage/registry-lock.mjs';
 import { assertReleased, atomic, directory, encode, exists, headroom, inventory, json, noLinks, sha } from './files.mjs';
 import { assertSameRelease, assertOperatorService, readRelease } from './runtime.mjs';
 import { runBetaLinkCommand } from './beta-link-operator.mjs';
-import { captureServiceCheckpoint, pickerPath, publishServiceBackup, validateServicePaths } from './service-checkpoint.mjs';
+import { captureServiceCheckpoint, gameplayRoots, pickerPath, publishServiceBackup, validateServicePaths } from './service-checkpoint.mjs';
 import { listServicePickers, releaseServiceQuarantine, restoreServiceStopped, reconcileServiceRecoveryTombstones } from './service-recovery.mjs';
 import { recordStatus } from './ops-status.mjs';
 import { captureOnline } from './online.mjs';
@@ -97,6 +97,21 @@ export async function serviceBackup({ settings, release, request, stopped = fals
     return await publishServiceBackup({ source: snapshot.serviceDir, settings, release, assertRelease: assertSameRelease });
   } finally { await snapshot.cleanup(); }
 }
+async function gameplayStoreIdentity(dataDir) {
+  const full = await storeIdentity(dataDir);
+  return { files: full.files.filter(row => gameplayRoots.has(row.path.split('/')[0])), binding: full.binding };
+}
+
+async function hasQuarantinedPicker(settings) {
+  const registryFile = path.join(settings.multiPicker.registryDir, 'registry.json');
+  if (!await exists(registryFile)) return false;
+  const document = registryRecoveryDocument(await json(registryFile));
+  for (const picker of document.pickers.filter(p => p.lifecycle === 'active')) {
+    if (await exists(path.join(pickerPath(settings, picker), 'operator-quarantine.json'))) return true;
+  }
+  return false;
+}
+
 async function precheckServiceOnline({ settings, current, candidate, candidateBinding, savedIdentityAdditions, request, capture = captureOnline, check = checkStoppedCompatibility, timings }) {
   const snapshot = await inPhase(timings, 'online:copy', () => capture({ settings, release: current, request }));
   const onlineIdentities = new Map();
@@ -105,13 +120,13 @@ async function precheckServiceOnline({ settings, current, candidate, candidateBi
     for (const picker of document.pickers.filter(p => p.lifecycle === 'active')) {
       const snapDir = path.join(snapshot.serviceDir, 'pickers', picker.id);
       if (!await exists(path.join(snapDir, 'state.json'))) continue;
-      const before = await inPhase(timings, 'online:identity-hash', () => storeIdentity(snapDir));
+      const before = await inPhase(timings, 'online:identity-hash', () => gameplayStoreIdentity(snapDir));
       await check({
         dataDir: snapDir, scratchRoot: settings.scratchRoot, minFreeBytes: settings.minFreeBytes,
         current, candidate, candidateBinding, savedIdentityAdditions,
         assertStopped: () => assertReleased(snapDir), timings, phase: 'online',
       });
-      if (encode(before) !== encode(await storeIdentity(snapDir))) throw new Error('Checked snapshot changed.');
+      if (encode(before) !== encode(await gameplayStoreIdentity(snapDir))) throw new Error('Checked snapshot changed.');
       onlineIdentities.set(picker.id, encode(before).toString('utf8'));
     }
     return onlineIdentities;
@@ -126,6 +141,10 @@ export async function deployServiceLiveSwap({
   supervisorCall = callSupervisor, socketPath = defaultSupervisorSocket(settings),
   assertStopped, timings,
 }) {
+  if (candidate.config.host !== current.config.host || candidate.config.port !== current.config.port || candidate.config.loopbackPort !== current.config.loopbackPort) {
+    return { liveSwap: false };
+  }
+  if (await hasQuarantinedPicker(settings)) return { liveSwap: false };
   const ownedTimings = !timings;
   let status;
   try { status = await supervisorCall(socketPath, 'status', {}, { timeoutMs: 5000 }); }
@@ -294,7 +313,7 @@ export async function runServiceOperator({ settings, command, argument, evidence
       if (!result) {
         let onlineIdentities = null;
         let precheckedTimings;
-        if (wasActive) {
+        if (wasActive && !(await hasQuarantinedPicker(settings))) {
           precheckedTimings = await phaseReceipt(settings.controlDir, 'activate');
           try {
             await precheckedTimings.preflight();
@@ -317,7 +336,7 @@ export async function runServiceOperator({ settings, command, argument, evidence
             if (await exists(path.join(dataDir, 'operator-quarantine.json'))) continue;
             if (await exists(path.join(dataDir, 'state.json'))) {
               const matched = onlineIdentities?.has(picker.id)
-                && onlineIdentities.get(picker.id) === encode(await storeIdentity(dataDir)).toString('utf8');
+                && onlineIdentities.get(picker.id) === encode(await gameplayStoreIdentity(dataDir)).toString('utf8');
               if (!matched) await checkStoppedCompatibility({ ...options, dataDir, assertStopped: stopped });
             }
           }

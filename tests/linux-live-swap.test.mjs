@@ -378,4 +378,86 @@ test('supervisor hot-swap holds concurrent requests across handover with zero 50
     socketPath: pipeOrSocket(dir),
   });
   assert.deepEqual(missing, { liveSwap: false });
+
+  // Verify listener changes are rejected from hot-swap and routed to stopped fallback.
+  const changedPortCfgPath = path.join(dir, 'rel-port', 'config.json');
+  await mkdir(path.dirname(changedPortCfgPath), { recursive: true });
+  const changedPortCfgBytes = encode({ ...candidateRelease.config, port: 8899 });
+  await writeFile(changedPortCfgPath, changedPortCfgBytes);
+  const changedPortPointer = path.join(dir, 'rel-port', 'pointer.json');
+  await writeFile(changedPortPointer, encode({ schemaVersion: 2, releaseId: 'rel-port', config: { path: changedPortCfgPath, sha256: sha(changedPortCfgBytes) } }));
+  const changedPortRelease = await readRelease(changedPortPointer, dataDir);
+  assert.deepEqual(await deployServiceLiveSwap({
+    settings, current: candidateRelease, candidate: changedPortRelease, argument: changedPortPointer, socketPath,
+  }), { liveSwap: false });
+  await assert.rejects(
+    callSupervisor(socketPath, 'prepare-standby', { candidatePointer: changedPortPointer }),
+    error => error.code === 'LIVE_SWAP_LISTENER_CHANGED',
+  );
+});
+
+test('unexpected active-child exit during standby warming closes supervisor and triggers recovery exit', { timeout: 30000 }, async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'mp-liveswap-crash-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dataDir = path.join(dir, 'game');
+  const multiPicker = {
+    admission: 'invite-only',
+    registryDir: path.join(dir, 'service', 'registry'),
+    pickerRoot: path.join(dir, 'service', 'pickers'),
+    tombstoneDir: path.join(dir, 'service', 'tombstones'),
+  };
+  await mkdir(dataDir, { recursive: true });
+  const publicOriginFile = path.join(dir, 'public-origin');
+  await writeFile(publicOriginFile, 'https://picker.example\n');
+  const cfgPath = path.join(dir, 'config.json');
+  const cfgBytes = encode({ schemaVersion: 1, datasetId: 'open-f2p', coreRoot: REPO_ROOT, dataDir, host: '127.0.0.1', port: 0, loopbackPort: 0, publicOriginFile, multiPicker });
+  await writeFile(cfgPath, cfgBytes);
+  const pointerPath = path.join(dir, 'pointer.json');
+  await writeFile(pointerPath, encode({ schemaVersion: 2, releaseId: 'rel-a', config: { path: cfgPath, sha256: sha(cfgBytes) } }));
+  const release = await readRelease(pointerPath, dataDir);
+
+  let crashActive, releaseStandbyBoot, unexpectedExit = null;
+  let spawnCount = 0;
+  const supervisor = await createLiveSwapSupervisor({
+    settings: { service: 'chunk-picker.service', current: pointerPath, dataDir, controlDir: path.join(dir, 'control'), scratchRoot: dir, backupDir: dir, liveSwap: true, multiPicker },
+    initialRelease: release,
+    socketPath: pipeOrSocket(dir),
+    memoryAvailable: async () => 8 * 1024 ** 3,
+    onUnexpectedExit: info => { unexpectedExit = info; },
+    spawnChild() {
+      const idx = ++spawnCount;
+      let exited = false;
+      const listeners = [];
+      const triggerExit = (code = 1) => {
+        if (exited) return;
+        exited = true;
+        for (const fn of listeners.splice(0)) fn(code, null);
+      };
+      if (idx === 1) crashActive = () => triggerExit(1);
+      return {
+        pid: 1000 + idx,
+        get exited() { return exited; },
+        onExit(fn) { listeners.push(fn); },
+        waitForExit: async () => ({ code: 0, signal: null }),
+        async call(type) {
+          if (type === 'boot' && idx === 1) return { privatePort: 1, publicPort: 2, revision: 0, saveSchemaVersion: 1, version: 'rel-a', standby: false };
+          if (type === 'boot' && idx === 2) {
+            await new Promise(resolve => { releaseStandbyBoot = resolve; });
+            return { privatePort: 3, publicPort: 4, revision: 0, saveSchemaVersion: 1, version: 'rel-b', standby: true };
+          }
+          return { closed: true };
+        },
+        kill() { triggerExit(1); },
+      };
+    },
+  });
+  t.after(() => supervisor.close());
+
+  const warming = callSupervisor(supervisor.socketPath, 'prepare-standby', { candidatePointer: pointerPath }).catch(err => err);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  crashActive();
+  releaseStandbyBoot?.();
+  await warming;
+  for (let i = 0; i < 40 && !unexpectedExit; i++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(unexpectedExit, 'supervisor must trigger unexpected-exit recovery when active child crashes during standby warming');
 });
