@@ -79,11 +79,18 @@ export function createScreenControls(c) {
     document.querySelector('.topbar nav').addEventListener('click', event => { if (event.target.closest('button, a')) c.closeTopMenus(); });
     document.addEventListener('click', event => { for (const menu of menus) if (!menu.contains(event.target)) menu.open = false; });
     const screenBars = observeScreenBars(document);
-    const toolbarLayout = new ResizeObserver(() => {
+    const toolbar = document.querySelector('.map-toolbar'), panel = c.$('map-panel');
+    const syncToolbarLayout = () => {
       if (c.panelContext?.pickerSession?.stopped) return;
-      c.$('map-panel')?.style.setProperty('--map-toolbar-height', `${document.querySelector('.map-toolbar')?.getBoundingClientRect().height ?? 0}px`);
-    });
-    toolbarLayout.observe(document.querySelector('.map-toolbar'));
+      const panelHeight = panel?.getBoundingClientRect?.().height ?? 0;
+      panel?.classList?.toggle('compact-toolbar', panelHeight > 0 && panelHeight < 460);
+      panel?.style.setProperty('--map-toolbar-height', `${toolbar?.getBoundingClientRect().height ?? 0}px`);
+      c.mapControlDiscovery?.syncMore?.();
+    };
+    const toolbarLayout = new ResizeObserver(syncToolbarLayout);
+    if (toolbar) toolbarLayout.observe(toolbar);
+    if (panel) toolbarLayout.observe(panel);
+    syncToolbarLayout();
     c.panelContext?.pickerSession?.registerStop(() => { toolbarLayout.disconnect(); screenBars.disconnect(); });
     c.phoneLayout?.mount();
   }

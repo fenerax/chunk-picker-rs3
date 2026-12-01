@@ -32,7 +32,7 @@
   .phone-layout .map-toolbar::-webkit-scrollbar-thumb { background:var(--gold);border-radius:var(--radius-sm); }
   .phone-layout .map-toolbar .toolbar-group { flex:0 1 auto;max-width:100%;flex-wrap:wrap; }
   .phone-layout .map-dock { position:absolute;top:calc(var(--map-toolbar-height,56px) + 4.75rem);bottom:4rem;left:calc(.5rem + env(safe-area-inset-left,0px));right:calc(.5rem + env(safe-area-inset-right,0px));width:auto;max-width:none;margin:0;min-height:0; }
-  .phone-layout .map-panel:has(#map-toolbar[hidden], #pending-panel:not([hidden])) .map-dock { top:4.25rem; }
+  .phone-layout .map-panel:has(#map-toolbar[hidden]) .map-dock { top:4.25rem; }
   .phone-layout .map-dock-panels { max-height:100%; }
   .phone-layout .task-sidebar { height:100%;max-height:none;min-height:0;border-top:0;overscroll-behavior:contain;padding-inline:max(var(--space-6),env(safe-area-inset-left,0px)) max(var(--space-6),env(safe-area-inset-right,0px));padding-bottom:calc(var(--space-7) + env(safe-area-inset-bottom,0px)); }
   .phone-layout .map-toolbar .toolbar-undo { flex-basis:auto; }
@@ -74,11 +74,13 @@
   .phone-layout.screenshot-mode .workspace { height:100dvh; }
 }
 
-/* In ultra-short viewports (e.g. touch landscape), keep the expanded toolbar to one scrollable row so pending roll cards keep vertical room. */
+/* In short map viewports (touch landscape or large text zoom with banners), keep the expanded toolbar to one scrollable row so docked panels keep vertical room without overlapping the toolbar. */
 @media (max-height:500px) {
   .phone-layout .map-toolbar { flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--gold) var(--panel); }
   .phone-layout .map-toolbar .toolbar-group { flex:none;flex-wrap:nowrap; }
 }
+.phone-layout .map-panel.compact-toolbar .map-toolbar { flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--gold) var(--panel); }
+.phone-layout .map-panel.compact-toolbar .map-toolbar .toolbar-group { flex:none;flex-wrap:nowrap; }
 
 /* Touch tablets keep their columns, with the same targets as phones. */
 @media (max-width:720px), (pointer:coarse) {

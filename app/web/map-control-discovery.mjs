@@ -81,18 +81,19 @@ export function createMapControlDiscovery(c, { document = globalThis.document, m
     if (media.matches) historyHost.append(history);
     else historyParent.insertBefore(history, historyNext);
   }
+  const more = c.$('phone-map-controls');
+  function syncMore() {
+    if (!more) return;
+    if (toolbar.clientWidth > 0) more.hidden = toolbar.scrollWidth <= toolbar.clientWidth + 2;
+    const atEnd = toolbar.scrollLeft + toolbar.clientWidth >= toolbar.scrollWidth - 2;
+    more.textContent = atEnd ? 'First controls' : 'More controls';
+  }
   function mount() {
     if (mounted || !media) return;
     mounted = true;
     createPhoneMapControls(c, { media, document, storage, closeLegend: close });
     trigger.addEventListener('click', () => sheet.hidden ? open() : close({ restoreFocus: true }));
     c.$('phone-legend-close').addEventListener('click', () => close({ restoreFocus: true }));
-    const more = c.$('phone-map-controls');
-    const syncMore = () => {
-      if (toolbar.clientWidth > 0) more.hidden = toolbar.scrollWidth <= toolbar.clientWidth + 2;
-      const atEnd = toolbar.scrollLeft + toolbar.clientWidth >= toolbar.scrollWidth - 2;
-      more.textContent = atEnd ? 'First controls' : 'More controls';
-    };
     more.addEventListener('click', scrollControls);
     toolbar.addEventListener('scroll', syncMore, { passive: true });
     c.$('phone-controls-toggle')?.addEventListener('click', syncMore);
@@ -103,5 +104,5 @@ export function createMapControlDiscovery(c, { document = globalThis.document, m
     });
     media.addEventListener('change', adapt); adapt();
   }
-  return { mount, open, close, isOpen: () => !sheet.hidden };
+  return { mount, open, close, syncMore, isOpen: () => !sheet.hidden };
 }
