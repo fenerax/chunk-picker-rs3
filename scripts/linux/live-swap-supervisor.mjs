@@ -372,9 +372,10 @@ export async function createLiveSwapSupervisor({
       const nextSlot = standby;
       holding = true;
       freezeStartedMs = performance.now();
-      let oldClosed = false;
+      let oldFrozen = false, oldClosed = false;
       try {
         const checkpoint = await oldSlot.child.call('freeze', { requireIdle: argument.requireIdle === true }, 10000);
+        oldFrozen = true;
         closingOldForHandover = true;
         await oldSlot.child.call('close', {}, 15000);
         await oldSlot.child.waitForExit(10000).catch(() => oldSlot.child.kill('SIGKILL'));
@@ -391,8 +392,8 @@ export async function createLiveSwapSupervisor({
           freezeElapsedMs: Math.round(performance.now() - freezeStartedMs),
         };
       } catch (error) {
-        if (!oldClosed && !oldSlot.child.exited) {
-          // Old child never closed (e.g. LIVE_SWAP_BUSY): discard standby and resume old child immediately.
+        if (!oldFrozen && !oldSlot.child.exited) {
+          // Old child never froze (e.g. LIVE_SWAP_BUSY / drain timeout): discard standby and resume old child immediately.
           closingOldForHandover = false;
           nextSlot.child.kill('SIGKILL');
           standby = null;
@@ -400,6 +401,12 @@ export async function createLiveSwapSupervisor({
           holding = false;
           freezeStartedMs = null;
           flushHeldQueue();
+        } else {
+          // Old child already froze or closed: do not resume a frozen writer; mark oldClosed so operator recovers cleanly.
+          oldClosed = true;
+          nextSlot.child.kill('SIGKILL');
+          if (!oldSlot.child.exited) oldSlot.child.kill('SIGKILL');
+          standby = null;
         }
         throw Object.assign(error, { oldClosed });
       }
