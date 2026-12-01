@@ -201,6 +201,7 @@ export async function createLiveSwapSupervisor({
     const upstream = http.request({
       host: '127.0.0.1',
       port: targetPort,
+      agent: false,
       method: request.method,
       path: request.url,
       headers: forwardHeadersForLane(request, lane, bindHost),
@@ -384,9 +385,6 @@ export async function createLiveSwapSupervisor({
         const freezeMs = Math.round(performance.now() - freezeStart);
         oldFrozen = true;
         closingOldForHandover = true;
-        // All ordinary mutations have finished and SSE streams ended during freeze;
-        // close remaining proxy upstream sockets so oldSlot.close() does not wait on idle keep-alives.
-        for (const upstream of [...upstreamRequests]) upstream.destroy();
         const closeStart = performance.now();
         await oldSlot.child.call('close', {}, 30000);
         await oldSlot.child.waitForExit(15000);
