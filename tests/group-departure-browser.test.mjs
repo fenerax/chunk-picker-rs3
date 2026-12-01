@@ -35,8 +35,8 @@ for (const failure of ['stale-review refusal', 'failed request', 'lost success r
     // The guide closes only after its own preference save settles. A badge
     // can still say Saved before that queued command starts.
     await until(() => browser.evaluate(`!document.querySelector('dialog[open]')`));
-    await until(() => browser.evaluate(`!!document.querySelector('summary[aria-label="Discord account"]')`));
-    await browser.evaluate(`if(innerWidth<600)[...document.querySelectorAll('button')].find(b=>b.textContent==='More'&&b.getBoundingClientRect().width).click(); document.querySelector('summary[aria-label="Discord account"]').click(); [...document.querySelectorAll('button')].find(b=>b.textContent==='Leave or remove member').click()`);
+    await until(() => browser.evaluate(`!!document.querySelector('summary[aria-label="Account · Signed in with Discord"]')`));
+    await browser.evaluate(`if(innerWidth<600)[...document.querySelectorAll('button')].find(b=>b.textContent==='More'&&b.getBoundingClientRect().width).click(); document.querySelector('summary[aria-label="Account · Signed in with Discord"]').click(); [...document.querySelectorAll('button')].find(b=>b.textContent==='Leave or remove member').click()`);
     await until(() => browser.evaluate(`!!document.querySelector('dialog[open] input[type=checkbox]')`));
     if (!networkFailure) {
       const headers = { 'X-Picker-Id': pickerId, 'X-Character-Id': ownerId }, state = (await f.send('/api/state', owner.cookie, undefined, headers)).json().state;
@@ -62,7 +62,7 @@ for (const failure of ['stale-review refusal', 'failed request', 'lost success r
     if (networkFailure) {
       // Dismissing and reopening must retain the uncertain receipt and its
       // paused polling gate, including when the server already committed it.
-      await browser.evaluate(`document.querySelector('dialog[open] button[aria-label="Close dialog"]').click(); if(innerWidth<600&&!document.querySelector('summary[aria-label="Discord account"]').getBoundingClientRect().width)[...document.querySelectorAll('button')].find(b=>b.textContent==='More'&&b.getBoundingClientRect().width).click(); const summary=document.querySelector('summary[aria-label="Discord account"]');if(!summary.parentElement.open)summary.click(); [...document.querySelectorAll('button')].find(b=>b.textContent==='Leave or remove member').click()`);
+      await browser.evaluate(`document.querySelector('dialog[open] button[aria-label="Close dialog"]').click(); if(innerWidth<600&&!document.querySelector('summary[aria-label="Account · Signed in with Discord"]').getBoundingClientRect().width)[...document.querySelectorAll('button')].find(b=>b.textContent==='More'&&b.getBoundingClientRect().width).click(); const summary=document.querySelector('summary[aria-label="Account · Signed in with Discord"]');if(!summary.parentElement.open)summary.click(); [...document.querySelectorAll('button')].find(b=>b.textContent==='Leave or remove member').click()`);
       assert.equal(await browser.evaluate(`document.querySelector('dialog[open] input[type=checkbox]').checked`), true);
       await browser.evaluate(`[...document.querySelector('dialog[open]').querySelectorAll('button')].find(b=>b.textContent==='Confirm leave').click()`);
       await until(() => posts.length === 2); assert.deepEqual(posts[1], posts[0]);

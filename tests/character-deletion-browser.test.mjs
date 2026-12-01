@@ -25,8 +25,8 @@ for (const width of [2560, 390]) test(`final-character deletion confirms both ta
     await until(() => browser.evaluate(`!![...document.querySelectorAll('button')].find(b=>b.textContent==='Skip setup')`));
     await browser.evaluate(`[...document.querySelectorAll('button')].find(b=>b.textContent==='Skip setup').click()`);
     await until(() => browser.evaluate(`!document.querySelector('dialog[open]')`));
-    await until(() => browser.evaluate(`!!document.querySelector('summary[aria-label="Discord account"]')`));
-    const open = `(()=>{if(innerWidth<600&&!document.querySelector('summary[aria-label="Discord account"]').getBoundingClientRect().width)[...document.querySelectorAll('button')].find(b=>b.textContent==='More'&&b.getBoundingClientRect().width).click();const summary=document.querySelector('summary[aria-label="Discord account"]');if(!summary.parentElement.open)summary.click();[...document.querySelectorAll('button')].find(b=>b.textContent==='Delete character').click()})()`;
+    await until(() => browser.evaluate(`!!document.querySelector('summary[aria-label="Account · Signed in with Discord"]')`));
+    const open = `(()=>{if(innerWidth<600&&!document.querySelector('summary[aria-label="Account · Signed in with Discord"]').getBoundingClientRect().width)[...document.querySelectorAll('button')].find(b=>b.textContent==='More'&&b.getBoundingClientRect().width).click();const summary=document.querySelector('summary[aria-label="Account · Signed in with Discord"]');if(!summary.parentElement.open)summary.click();[...document.querySelectorAll('button')].find(b=>b.textContent==='Delete character').click()})()`;
     await browser.evaluate(open);
     await until(() => browser.evaluate(`document.querySelectorAll('dialog[open] input[type=checkbox]').length===2`));
     const review = await browser.evaluate(`({text:document.querySelector('dialog[open]').innerText,overflow:document.documentElement.scrollWidth>innerWidth})`);
