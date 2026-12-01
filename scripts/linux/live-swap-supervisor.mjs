@@ -397,8 +397,9 @@ export async function createLiveSwapSupervisor({
           freezeElapsedMs: Math.round(performance.now() - freezeStartedMs),
         };
       } catch (error) {
-        if (!oldFrozen && !oldSlot.child.exited) {
-          // Old child never froze (e.g. LIVE_SWAP_BUSY / drain timeout): discard standby and resume old child immediately.
+        const recoverableFreeze = !oldFrozen && ['LIVE_SWAP_BUSY', 'LIVE_SWAP_DRAIN_TIMEOUT'].includes(error?.code);
+        if (recoverableFreeze && !oldSlot.child.exited) {
+          // Old child explicitly refused freeze and restored admission: discard standby and resume immediately.
           closingOldForHandover = false;
           nextSlot.child.kill('SIGKILL');
           standby = null;
