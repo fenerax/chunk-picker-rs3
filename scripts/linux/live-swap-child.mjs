@@ -14,6 +14,14 @@ async function handle(command) {
       liveSwap: standby ? { standby: true, strict: true, version } : { standby: false, strict: false, version },
     });
     app = await started.ready;
+    started.server?.once('close', () => {
+      if (closing) return;
+      closing = true;
+      void started.close().catch(() => {}).finally(() => {
+        if (process.connected) process.disconnect();
+        process.exit(0);
+      });
+    });
     const info = app.store.getInfo();
     return {
       privatePort: started.address().port,
