@@ -32,6 +32,8 @@ export function createScreenMap(c) {
       const node = c.button(item.name, () => { if (item.id === c.memberId) return; dropdown.value = item.id; dropdown.dispatchEvent(new Event('change')); });
       memberDisplay(node, [item]); node.setAttribute('aria-pressed', String(item.id === c.memberId)); return node;
     }));
+    const groupToggle = c.$('group-view')?.closest?.('.group-toggle');
+    if (groupToggle) groupToggle.hidden = c.state.members.length < 2;
     c.pool = c.statePools[c.memberId] ?? { eligible: [], excluded: [], accessible: [] };
     c.syncPredictionIntents();
     c.renderMapState();
@@ -81,7 +83,7 @@ export function createScreenMap(c) {
   function renderMapState() {
     const projected = projectChunkState(c.state, c.pendingChunkChanges), owner = projected.members.find(item => item.id === c.memberId);
     if (!owner) return;
-    c.map.setModel({ world: c.world, state: projected, memberId: c.memberId, groupView: c.$('group-view').checked, pool: c.pool, preferences: c.preferences(), sandbox: c.sandbox.markers() });
+    c.map.setModel({ world: c.world, state: projected, memberId: c.memberId, groupView: projected.members.length > 1 && c.$('group-view').checked, pool: c.pool, preferences: c.preferences(), sandbox: c.sandbox.markers() });
     c.questMap?.refresh();
     void c.activityLayers.refresh();
     c.mapAvailability.refresh();

@@ -124,7 +124,7 @@ export function createSetupGuide(ctx) {
       }
       if (!current()) return;
       const pools = setupStartPools(data, state), banks = pools[0]?.banks ?? [];
-      if (!banks.length) { status.textContent = 'This game has no starting-bank list yet, so there is nothing to roll. You can skip this step.'; return; }
+      if (!banks.length) { status.textContent = 'This game has no starting-bank list yet. Finish setup, then choose a random starting chunk or import a map on the main screen.'; return; }
       status.textContent = '';
       body.append(el('p', `Rolls for: ${waiting.map(owner => owner.name).join(' and ')}.`));
       const list = el('details', undefined, 'setup-guide-banks'), names = el('ul');
@@ -169,9 +169,14 @@ export function createSetupGuide(ctx) {
       return;
     }
     body.append(list, el('h3', ctx.state().members.length === 2 ? 'Invite your partner' : 'Invite friends'));
-    if (ctx.isAdmin?.()) {
+    if (ctx.isGroupOwner?.()) {
+      body.append(el('p', 'Make a player invitation link from your account menu (Invite players). Each link is private: send it only to the friend you want to invite.'));
+      body.append(button('Finish and open player invitations', async () => { await dismiss('finished', false); ctx.openGroupInvites?.(); }));
+    } else if (ctx.isAdmin?.()) {
       body.append(el('p', 'Make a player link for them in Admin → Invite links. Each link is private: send it only to them.'));
       body.append(button('Finish and open invite links', async () => { await dismiss('finished', false); ctx.openInvites?.(); }));
+    } else if (ctx.isMultiPicker?.()) {
+      body.append(el('p', 'Ask the group owner to send them a player invitation link from their account menu (Invite players).'));
     } else body.append(el('p', 'Ask whoever runs the picker to send them a player link from Admin → Invite links.'));
   }
 
@@ -188,7 +193,7 @@ export function createSetupGuide(ctx) {
     node.dataset.step = step;
     node.append(el('p', `Step ${index + 1} of ${STEPS.length} · For ${member()?.name ?? 'you'}`, 'setup-guide-progress'), body);
     const actions = el('div', undefined, 'setup-guide-actions');
-    actions.append(button('Skip setup', () => dismiss('skipped'), 'setup-guide-skip'));
+    if (index < STEPS.length - 1) actions.append(button('Skip setup', () => dismiss('skipped'), 'setup-guide-skip'));
     if (index > 0) actions.append(button('Back', () => navigate(index - 1)));
     actions.append(index < STEPS.length - 1 ? button('Next', () => navigate(index + 1), 'primary-action') : button('Finish', () => dismiss('finished'), 'primary-action'));
     node.append(actions);
@@ -233,7 +238,8 @@ export function createScreenSetupGuide(c) {
     canWrite: c.canWrite, sandboxActive: () => !!c.sandbox?.active, advanced: c.advanced, supportsFeature: c.supportsFeature,
     world: () => c.world, plain: c.plain, centerOnChunk: id => c.map?.centerOnChunk(id), showError: c.showError,
     control: id => c.$(id), isPhone: () => !c.$('phone-tabs')?.hidden, isAdmin: () => c.sessionAdmin, guest: () => c.panelContext.guest === true,
-    openInvites: () => c.$('invites-open')?.click(),
+    isGroupOwner: () => c.panelContext?.account?.isOwner?.() === true, isMultiPicker: () => c.panelContext?.account?.isMultiPicker?.() === true,
+    openInvites: () => c.$('invites-open')?.click(), openGroupInvites: () => c.panelContext?.account?.openInvites?.(),
   });
   c.setupGuide = guide;
   if (c.panelContext) c.panelContext.setupGuide = guide.open;

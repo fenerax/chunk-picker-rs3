@@ -345,6 +345,7 @@ details[open]>summary::before{transform:rotate(45deg)}
 :root[data-scheme=light] .map-toolbar [aria-pressed=true]{color:var(--panel-link,var(--link))}
 .map-toolbar .pick-action{background:var(--gold);color:var(--on-gold);font-weight:var(--weight-bold);letter-spacing:.01em}
 .map-toolbar .pick-action:hover{background:var(--gold-strong)}
+.map-toolbar .pick-action:disabled,.map-toolbar .pick-action:disabled:hover{background:var(--surface);color:var(--panel-muted,var(--muted));opacity:.6;cursor:default;filter:none}
 .zoom-group{display:inline-flex}
 .map-corner{position:absolute;right:.75rem;bottom:.75rem;z-index:3;display:flex;flex-direction:column;align-items:flex-end;gap:var(--space-3);pointer-events:none}
 .map-corner .zoom-group{flex-direction:column}

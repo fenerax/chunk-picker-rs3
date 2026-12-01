@@ -158,7 +158,11 @@ test('signed-out deep links survive both providers and still enforce picker acce
       const link = page.text.match(new RegExp(`href="(/auth/${provider}[^\"]*)"`))[1].replaceAll('&amp;', '&');
       assert.equal(new URL(link, origin).searchParams.get('returnTo'), target);
       assert.ok(page.headers['set-cookie'].every(value => /Max-Age=0/.test(value)), 'Page rendering creates no attempt');
-      const asset = await f.send('/favicon.ico');
+      const favicon = await f.send('/favicon.ico');
+      assert.equal(favicon.status, 204); assert.equal(favicon.headers['set-cookie'], undefined);
+      const faviconSvg = await f.send('/favicon.svg');
+      assert.equal(faviconSvg.status, 200); assert.match(faviconSvg.headers['content-type'], /image\/svg\+xml/); assert.equal(faviconSvg.headers['set-cookie'], undefined);
+      const asset = await f.send('/style.css');
       assert.equal(asset.status, 401); assert.equal(asset.headers['set-cookie'], undefined);
       const completed = await (await f.begin(provider === 'discord' ? '101' : '201', undefined, link))();
       assert.equal(completed.status, 303, completed.text); assert.equal(completed.headers.location, target);

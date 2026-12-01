@@ -15,6 +15,7 @@ export function renderSignInPage({ providers = [], heading = 'Sign in', message,
   <meta name="color-scheme" content="dark">
   <meta name="referrer" content="no-referrer">
   <title>${escape(heading)} · Chunk Picker RS3</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/auth/signin.css">
   ${betaBootstrap ? '<script type="module" src="/auth/beta.mjs"></script>' : ''}
 </head>

@@ -243,7 +243,7 @@ export function createScreenTasks(c) {
     else c.grouped(c.$('completed-tasks'), tasks, jobs, generation);
   }
 
-  function duoEnabled() { return c.$('group-view').checked && !c.sandbox.active; }
+  function duoEnabled() { return c.$('group-view').checked && !c.sandbox.active && (c.state?.members?.length ?? 2) > 1; }
 
   function duoResults() {
     return c.duoResultCache ??= createDuoResultCache({
@@ -504,7 +504,7 @@ export function createScreenTasks(c) {
     // A failed refresh keeps its message and Retry; nothing is updating then.
     if (view && view.stateRevision !== c.state.revision && !c.sandbox.active && !c.taskLoadError) c.$('task-engine-status').textContent = 'Updating… · Last known tasks';
     const countLine = c.$('task-engine-status').firstChild;
-    if (view?.metrics && view.memberId === c.memberId && view.stateRevision === c.state.revision && / possible tasks/.test(countLine?.textContent)) {
+    if (view?.metrics && view.memberId === c.memberId && view.stateRevision === c.state.revision && / possible tasks?/.test(countLine?.textContent)) {
       countLine.textContent = c.taskEngineCount(view) + (countLine.textContent.match(/ · .*/)?.[0] ?? '');
     }
     c.map.setConnections?.(view?.partnerConnections);

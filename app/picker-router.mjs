@@ -4,6 +4,7 @@ import { createPickerAdmission, COLD_OPEN_ADMISSION } from './picker-admission.m
 import { setTimeout as admissionDelay } from 'node:timers/promises';
 import { createPickerCheckpoint } from './picker-router-checkpoint.mjs';
 import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { isImportRoute, readBackupRequest, receiveBackupRequest } from './backup-transfer.mjs';
 import { reserveImportUser } from './import-jobs.mjs';
 import { routedBody, rememberRoutedBody, httpError, json, bodyJSON } from './picker-context-http.mjs';
@@ -419,6 +420,15 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
         const security = listener.ingressRole === 'public' ? requestContext(request, options) : requestContextFor(request, options);
         bindBody = pickerLimits?.body(request);
         const target = new URL(request.url, 'http://localhost');
+        if (['GET', 'HEAD'].includes(request.method) && (target.pathname === '/favicon.ico' || target.pathname === '/favicon.svg')) {
+          if (target.pathname === '/favicon.ico') {
+            response.writeHead(204, { 'Cache-Control': 'public, max-age=86400' });
+            response.end(); return;
+          }
+          const bytes = await readFile(new URL('./web/favicon.svg', import.meta.url));
+          response.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': 'public, max-age=86400' });
+          response.end(request.method === 'HEAD' ? undefined : bytes); return;
+        }
         const registryOnly = ['/api/deletion', '/api/character/delete', '/api/picker/delete', '/api/account/delete', '/api/group-departure', '/past-maps', '/api/past-maps', '/past-maps.mjs', '/past-maps.css', '/api/group-handover', '/api/group-invites', '/characters', '/api/characters'].includes(target.pathname)
           || target.pathname.startsWith('/past-maps/') || target.pathname.startsWith('/api/past-maps/') || /^\/characters\/[^/]+$/.test(target.pathname);
         if (registryOnly) {

@@ -27,6 +27,7 @@
   .phone-map-primary #phone-roll-host { min-width:0;flex:0 1 auto; }
   .phone-map-primary #pick { background:var(--gold);color:var(--on-gold);font-weight:var(--weight-bold);max-width:100%;overflow-wrap:anywhere; }
   .phone-map-primary #pick:hover { background:var(--gold-strong); }
+  .phone-map-primary #pick:disabled,.phone-map-primary #pick:disabled:hover { background:var(--surface);color:var(--panel-muted,var(--muted));opacity:.6;cursor:default;filter:none; }
   :root[data-read-only=true] :is(#phone-roll-host,#phone-undo-host,.toolbar-roll) { display:none; }
   .phone-layout .map-toolbar::-webkit-scrollbar { display:block;height:6px; }
   .phone-layout .map-toolbar::-webkit-scrollbar-thumb { background:var(--gold);border-radius:var(--radius-sm); }

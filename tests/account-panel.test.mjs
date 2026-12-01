@@ -44,7 +44,7 @@ test('deletion review names all targets, requires final-group confirmation, and 
 
 test('departure review never allocates for a solo and clearly offers Join another group', async () => {
   const sent = [], root = departureControls({ el, characterId: 'solo', fetch: async (url, options) => { sent.push(options); return { ok: true, json: async () => ({ solo: true }) }; } });
-  await walk(root).find(n => n.textContent === 'Refresh departure review').listeners.click();
+  await walk(root).find(n => n.textContent === 'Refresh details').listeners.click();
   assert.match(text(root), /Join another group/); assert.equal(sent.some(o => o.method === 'POST'), false);
 });
 
@@ -55,9 +55,10 @@ test('departure confirmation scopes the chosen member and preserves its request 
       sent.push(options); if (options.body) { if (offline) { offline = false; throw new Error('Offline'); } return { ok: true, json: async () => ({ character: { href: '/characters/member' } }) }; }
       return { ok: true, json: async () => ({ ownerCharacterId: 'owner', revision: 7, roster: [{ id: 'owner', owner: true }, { id: 'member', owner: false }], backups: { message: 'Configured retention disclosure' } }) };
     } });
-  await walk(root).find(n => n.textContent === 'Refresh departure review').listeners.click();
+  await walk(root).find(n => n.textContent === 'Refresh details').listeners.click();
   assert.match(text(root), /read-only and exportable/); assert.match(text(root), /Configured retention disclosure/);
   const select = walk(root).find(n => n.tag === 'select'); select.value = 'member';
+  assert.equal(walk(select).find(n => n.tag === 'option').textContent, 'Unnamed character');
   const confirm = walk(root).find(n => n.textContent === 'Confirm leave'); await confirm.listeners.click(); assert.equal(sent.some(o => o.body), false);
   walk(root).find(n => n.type === 'checkbox').checked = true;
   await confirm.listeners.click();
@@ -100,11 +101,13 @@ test('only the addressed character sees accept/decline; proposer sees cancellati
 
 test('group invitation review offers New character, disables progressed maps and requires confirmation', async () => {
   const root = el('div'), error = el('p'), sent = [], destinations = [];
-  const value = { invite: { status: 'pending' }, reviewToken: 'review', characters: [
+  const value = { invite: { status: 'pending', playerCount: 1 }, reviewToken: 'review', characters: [
     { id: 'progressed', eligible: false, reason: 'This character already has a map in progress. Choose a new character, or wait until moving characters is available.' },
-    { id: 'untouched', eligible: true, runescapeName: 'Sample' }], review: { unlocked: ['12341'], blacklisted: [], rules: {}, taskRules: {}, startingChunk: '12341' } };
+    { id: 'untouched', eligible: true, runescapeName: 'Sample' }], review: { ownerName: 'HostHero', playerCount: 1, unlocked: ['12341'], blacklisted: [], rules: {}, taskRules: {}, startingChunk: '12341' } };
   await renderAcceptance({ root, error, el: (...args) => Object.assign(el(...args), { style: {} }), location: { assign: href => destinations.push(href) },
     fetch: async (url, options) => { sent.push([url, options.body && JSON.parse(options.body)]); return { ok: true, json: async () => options.body ? { character: { href: '/characters/joined' } } : value }; } });
+  assert.match(text(root), /Joining HostHero’s group \(1 player\)/);
+  assert.match(text(root), /1 unlocked chunk:/);
   assert.match(text(root), /map in progress.*new character/); assert.match(text(root), /New character/); assert.match(text(root), /Destination map and rules/);
   const nodes = walk(root), options = nodes.filter(n => n.tag === 'option'); assert.equal(options.find(n => n.value === 'progressed').disabled, true);
   const form = nodes.find(n => n.tag === 'form'), confirm = nodes.find(n => n.required === true), select = nodes.find(n => n.tag === 'select');
