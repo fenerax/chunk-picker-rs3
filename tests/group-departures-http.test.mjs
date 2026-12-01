@@ -252,3 +252,75 @@ for (const rejoin of [false, true]) for (const seam of ['departure-keys', 'depar
   const result = await f.send(rejoin ? '/auth/group-invite/accept' : '/api/group-departure', player.cookie, body, rejoin ? {} : headers); assert.equal(result.status, 200, result.text);
   if (rejoin) assert.equal((await f.document()).characters.find(c => c.id === playerId).placement.pickerId, pickerId);
 });
+
+test('past maps counts taskStatus challengeCompleted and custom tasks with readable titles', async () => {
+  const { memberCompletedTaskIds, indexSavedTasks, renderPastMaps } = await import('../app/web/past-maps.mjs');
+  const state = {
+    revision: 3,
+    identityRegistry: {
+      entries: {
+        'rs3:task:1': { label: 'Mine copper ore' },
+        'rs3:task:custom:solo-1': { label: 'Solo bank visit' },
+      },
+      aliases: {
+        'legacy:task-1': 'rs3:task:1',
+        'custom:solo-1': 'rs3:task:custom:solo-1',
+      },
+      unresolved: {},
+    },
+    tasks: [
+      { id: 'rs3:task:1', label: 'Mine copper ore' },
+      { id: 'custom:solo-1', label: 'Solo bank visit' },
+    ],
+    members: [
+      {
+        id: 'owner',
+        name: 'Explorer One',
+        unlocked: ['12850'],
+        completedTasks: ['legacy:task-1', 'custom:solo-1'],
+        taskStatus: {
+          'rs3:task:1': { challengeCompleted: true },
+          'rs3:task:custom:solo-1': { challengeCompleted: true },
+          'custom:solo-2': { challengeCompleted: false, backlogged: true },
+        },
+        notes: {},
+      },
+    ],
+    rules: {},
+    groupGoals: [],
+    finishLine: null,
+    history: [{ at: '2026-12-01T12:00:00.000Z', type: 'set-task-status', actor: { label: 'Explorer One' } }],
+  };
+  assert.deepEqual(memberCompletedTaskIds(state.members[0], state), ['rs3:task:1', 'rs3:task:custom:solo-1']);
+  const labels = indexSavedTasks(state);
+  assert.equal(labels.get('custom:solo-1'), 'Solo bank visit');
+  assert.equal(labels.get('rs3:task:custom:solo-1'), 'Solo bank visit');
+
+  // Render into a minimal synthetic DOM and verify summary text + readable task labels.
+  const makeNode = (tag, text = '') => {
+    const node = { tag, textContent: text, children: [], attrs: {}, append(...items) { this.children.push(...items); }, replaceChildren(...items) { this.children = [...items]; }, setAttribute(k, v) { this.attrs[k] = v; } };
+    return node;
+  };
+  const prevDoc = globalThis.document, prevFetch = globalThis.fetch;
+  globalThis.document = {
+    createElement: tag => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag),
+  };
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({ metadata: { id: 'pm-1', reason: 'rejoined', memberId: 'owner', createdAt: '2026-12-01T12:05:00.000Z' }, document: { state } }),
+  });
+  try {
+    const root = makeNode('div');
+    await renderPastMaps(root, 'pm-1');
+    const flatten = n => [n.textContent, ...(n.children ?? []).flatMap(flatten)].filter(Boolean);
+    const texts = flatten(root);
+    assert.ok(texts.some(t => t.includes('1 unlocked chunk · 2 completed tasks · Your former slot')), `Unexpected summary: ${JSON.stringify(texts)}`);
+    assert.ok(texts.includes('Completed tasks (2)'));
+    assert.ok(texts.includes('Mine copper ore'));
+    assert.ok(texts.includes('Solo bank visit'));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
+});
