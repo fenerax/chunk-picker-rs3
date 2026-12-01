@@ -257,7 +257,7 @@ export async function openSignIn({ publicOrigin, mode = 'off', accounts, invites
       ingress(security);
       if (request.method === 'POST') checkFormOrigin(request, security, checkRequestOrigin);
       if (pickerRegistry && route === '/auth/beta' && request.method === 'GET') {
-        page(response, { heading: 'Welcome to the beta', message: 'Checking your invitation…', help: false, betaBootstrap: true }); return true;
+        page(response, { heading: 'Welcome to the beta', message: 'Checking your invitation…', help: false, betaBootstrap: true, signedIn: identity?.kind === 'account' }); return true;
       }
       if (pickerRegistry && route === '/auth/beta.mjs' && request.method === 'GET') {
         response.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' });

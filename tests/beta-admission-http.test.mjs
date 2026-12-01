@@ -47,6 +47,12 @@ test('beta link survives OAuth, admits once, and existing login plus second prov
   const doc = await f.registry(); assert.equal(doc.accounts.length, 1); assert.equal(doc.accounts[0].identities.length, 2);
   assert.equal(doc.pickers.filter(p => p.kind === 'default').length, 1);
   const replay = await f.send('/auth/beta', null, { body: { secret: new URL(issued.link).hash.slice(1) } }); assert.equal(replay.status, 403);
+  const signedOutBetaPage = await f.send('/auth/beta');
+  assert.match(signedOutBetaPage.text, /id="beta-recovery"[^>]*hidden/);
+  assert.match(signedOutBetaPage.text, /href="\/auth\/signin"/);
+  const signedInBetaPage = await f.send('/auth/beta', signedIn);
+  assert.match(signedInBetaPage.text, /id="beta-recovery"[^>]*hidden/);
+  assert.match(signedInBetaPage.text, /href="\/">Open your map</);
   assert.deepEqual(await f.registry(), doc);
   await f.restart(); assert.ok(await f.login('77010'));
 });

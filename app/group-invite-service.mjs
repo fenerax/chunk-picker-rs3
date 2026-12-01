@@ -64,7 +64,23 @@ export function createGroupInviteService({ registry, acquire, release, point = a
   return {
     async review(secret, accountId) {
       const invite = registry.previewGroupInvite(secret);
-      if (invite.status !== 'pending') return { invite, characters: [], review: null };
+      if (invite.status !== 'pending') {
+        const accepted = invite.status === 'accepted';
+        const acceptingCharacter = accepted ? registry.getCharacter(invite.acceptingCharacterId) : null;
+        const sameAccount = Boolean(acceptingCharacter && acceptingCharacter.accountId === accountId);
+        const canRecover = accepted && Boolean(
+          (invite.joining && (!acceptingCharacter || sameAccount))
+          || (sameAccount && acceptingCharacter.placement?.pickerId === invite.pickerId)
+        );
+        const rejoinRequiresFreshInvite = accepted && !invite.joining && sameAccount && !canRecover;
+        return {
+          invite: canRecover ? invite : { ...invite, acceptingCharacterId: null },
+          canRecover,
+          rejoinRequiresFreshInvite,
+          characters: [],
+          review: null,
+        };
+      }
       return using(invite.pickerId, async destination => {
         const state = destination.store.getCalculationSnapshot().readState;
         const m = state.members.find(m => m.id === template(invite.pickerId));

@@ -123,3 +123,41 @@ test('interrupted admission fences destination edits until a same-character retr
   const state = (await f.send('/api/state', owner.cookie)).json().state;
   assert.equal(state.members.length, 2); assert.equal(state.members[0].journal ?? '', '');
 });
+
+test('reopening an accepted group invite reports canRecover while present and rejoinRequiresFreshInvite after leaving', async t => {
+  const f = await groupHttpFixture(t), owner = await f.login('101'), player = await f.login('102'), destOwner = await f.login('103'), outsider = await f.login('104');
+  const invite = (await f.send('/api/group-invites', owner.cookie, {})).json();
+  const opened = await f.send(new URL(invite.link).pathname, player.cookie), cookie = f.cookies(opened, player.cookie);
+  const initialReview = (await f.send('/auth/group-invite/review', cookie)).json();
+  const charId = initialReview.characters[0].id;
+  assert.equal((await f.send('/auth/group-invite/accept', cookie, { confirmed: true, reviewToken: initialReview.reviewToken, characterId: charId })).status, 200);
+
+  // While still in the group, reopening the same invite marks it recoverable for the accepting account.
+  const samePresent = await f.send(new URL(invite.link).pathname, player.cookie);
+  const presentReview = (await f.send('/auth/group-invite/review', f.cookies(samePresent, player.cookie))).json();
+  assert.equal(presentReview.invite.status, 'accepted');
+  assert.equal(presentReview.canRecover, true);
+  assert.equal(presentReview.rejoinRequiresFreshInvite, false);
+  assert.equal(presentReview.invite.acceptingCharacterId, charId);
+
+  // A different account opening the accepted invite cannot recover and does not see acceptingCharacterId.
+  const otherOpen = await f.send(new URL(invite.link).pathname, outsider.cookie);
+  const otherReview = (await f.send('/auth/group-invite/review', f.cookies(otherOpen, outsider.cookie))).json();
+  assert.equal(otherReview.invite.status, 'accepted');
+  assert.equal(otherReview.canRecover, false);
+  assert.equal(otherReview.rejoinRequiresFreshInvite, false);
+  assert.equal(otherReview.invite.acceptingCharacterId, null);
+
+  // After moving out of the group, reopening the original invite flags rejoinRequiresFreshInvite upfront.
+  const destInvite = (await f.send('/api/group-invites', destOwner.cookie, {})).json();
+  const destOpen = await f.send(new URL(destInvite.link).pathname, player.cookie), destCookie = f.cookies(destOpen, player.cookie);
+  const destReview = (await f.send('/auth/group-invite/review', destCookie)).json();
+  assert.equal((await f.send('/auth/group-invite/accept', destCookie, { confirmed: true, reviewToken: destReview.reviewToken, characterId: charId })).status, 200);
+
+  const afterLeaveOpen = await f.send(new URL(invite.link).pathname, player.cookie);
+  const afterLeaveReview = (await f.send('/auth/group-invite/review', f.cookies(afterLeaveOpen, player.cookie))).json();
+  assert.equal(afterLeaveReview.invite.status, 'accepted');
+  assert.equal(afterLeaveReview.canRecover, false);
+  assert.equal(afterLeaveReview.rejoinRequiresFreshInvite, true);
+  assert.equal(afterLeaveReview.invite.acceptingCharacterId, null);
+});
