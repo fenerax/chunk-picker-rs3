@@ -162,3 +162,30 @@ test('Extra tasks name the group that added them; other categories do not', () =
   const quest = renderTaskHover({ id: 'q:1', label: 'Fixture quest', category: 'Quest', status: 'available', record: { Label: 'Fixture series' } }, { document: h.document });
   assert(!text(quest).includes('Fixture series'));
 });
+
+test('quick touch tap does not leave a focus hover card stuck open, while keyboard navigation still opens it', async () => {
+  const h = harness();
+  const checkbox = new Node('input');
+  h.row.append(checkbox);
+  // Tapping the task button briefly focuses it after pointerup; must not open a stuck focus card.
+  await h.document.emit('pointerdown', { pointerType: 'touch', target: h.target });
+  await h.row.emit('pointerdown', { pointerType: 'touch', target: h.target, clientX: 5, clientY: 5 });
+  await h.row.emit('pointerup', { pointerType: 'touch' });
+  await h.row.emit('focusin', { target: h.target });
+  await h.row.emit('click', { preventDefault() {}, stopImmediatePropagation() {} });
+  await h.fire(250);
+  await h.fire(500);
+  assert.equal(h.hover.element.hidden, true);
+  // Tapping the checkbox inside the row also keeps the hover card hidden.
+  await h.document.emit('pointerdown', { pointerType: 'touch', target: checkbox });
+  await h.row.emit('pointerdown', { pointerType: 'touch', target: checkbox, clientX: 2, clientY: 2 });
+  await h.row.emit('pointerup', { pointerType: 'touch' });
+  await h.row.emit('focusin', { target: checkbox });
+  await h.fire(250);
+  assert.equal(h.hover.element.hidden, true);
+  // Subsequent keyboard navigation restores normal focus hover behavior.
+  await h.document.emit('keydown', { key: 'Tab' });
+  await h.row.emit('focusin', { target: h.target });
+  await h.fire(250);
+  assert.equal(h.hover.element.hidden, false);
+});

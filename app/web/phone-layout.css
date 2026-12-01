@@ -19,7 +19,7 @@
   .phone-layout .workspace { display:block;height:max(28rem,calc(100dvh - var(--topbar-height,110px) - var(--phone-tabs-height)));min-height:0; }
   .phone-layout .map-panel { height:100%; }
   .phone-layout .map-stage { position:absolute;inset:0;height:100%;min-height:0; }
-  .phone-layout .map-toolbar { top:4.25rem;left:calc(.5rem + env(safe-area-inset-left,0px));right:calc(.5rem + env(safe-area-inset-right,0px));flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--gold) var(--panel);pointer-events:auto;padding-bottom:var(--space-legacy-2px); }
+  .phone-layout .map-toolbar { top:4.25rem;left:calc(.5rem + env(safe-area-inset-left,0px));right:calc(.5rem + env(safe-area-inset-right,0px));flex-wrap:wrap;overflow-x:visible;pointer-events:auto;padding-bottom:var(--space-legacy-2px); }
   .phone-map-primary { position:absolute;z-index:5;top:.5rem;left:calc(.5rem + env(safe-area-inset-left,0px));right:calc(.5rem + env(safe-area-inset-right,0px));display:flex;gap:var(--space-2);align-items:start;pointer-events:none; }
   .phone-map-primary button { font-size:var(--type-sm);padding:var(--space-2) var(--space-3);background:transparent;color:var(--panel-text,var(--text)); }
   .phone-map-primary button:hover { background:var(--surface); }
@@ -30,11 +30,11 @@
   :root[data-read-only=true] :is(#phone-roll-host,#phone-undo-host,.toolbar-roll) { display:none; }
   .phone-layout .map-toolbar::-webkit-scrollbar { display:block;height:6px; }
   .phone-layout .map-toolbar::-webkit-scrollbar-thumb { background:var(--gold);border-radius:var(--radius-sm); }
-  .phone-layout .map-toolbar .toolbar-group { flex:none; }
+  .phone-layout .map-toolbar .toolbar-group { flex:0 1 auto;max-width:100%;flex-wrap:wrap; }
   .phone-layout .map-dock { position:absolute;top:calc(var(--map-toolbar-height,56px) + 4.75rem);bottom:4rem;left:calc(.5rem + env(safe-area-inset-left,0px));right:calc(.5rem + env(safe-area-inset-right,0px));width:auto;max-width:none;margin:0;min-height:0; }
   .phone-layout .map-panel:has(#map-toolbar[hidden]) .map-dock { top:4.25rem; }
   .phone-layout .map-dock-panels { max-height:100%; }
-  .phone-layout .task-sidebar { height:100%;max-height:none;min-height:0;border-top:0;overscroll-behavior:contain;padding-inline:max(var(--space-6),env(safe-area-inset-left,0px)) max(var(--space-6),env(safe-area-inset-right,0px)); }
+  .phone-layout .task-sidebar { height:100%;max-height:none;min-height:0;border-top:0;overscroll-behavior:contain;padding-inline:max(var(--space-6),env(safe-area-inset-left,0px)) max(var(--space-6),env(safe-area-inset-right,0px));padding-bottom:calc(var(--space-7) + env(safe-area-inset-bottom,0px)); }
   .phone-layout .map-toolbar .toolbar-undo { flex-basis:auto; }
   .phone-layout .map-toolbar .toolbar-undo #undo { width:auto;max-width:13rem; }
   .phone-layout .map-toolbar .toolbar-undo #undo-own { flex-basis:auto; }
@@ -53,7 +53,7 @@
   #phone-tabs button { flex:1;background:transparent;color:var(--panel-muted,var(--muted));font-weight:var(--weight-semibold); }
   #phone-tabs button[aria-selected=true] { background:var(--surface);color:var(--gold); }
   :root:not([data-theme=dark]) #phone-tabs button[aria-selected=true] { color:var(--surface-link,var(--link)); }
-  .phone-more { height:100%;overflow:auto;padding:var(--space-6) max(var(--space-5),env(safe-area-inset-right,0px)) var(--space-6) max(var(--space-5),env(safe-area-inset-left,0px));overscroll-behavior:contain;background:var(--panel);color:var(--panel-text,var(--text)); }
+  .phone-more { height:100%;overflow:auto;padding:var(--space-6) max(var(--space-5),env(safe-area-inset-right,0px)) calc(var(--space-7) + var(--phone-tabs-height)) max(var(--space-5),env(safe-area-inset-left,0px));overscroll-behavior:contain;background:var(--panel);color:var(--panel-text,var(--text)); }
   .phone-more h2 { margin-bottom:var(--space-5); }
   #phone-tools nav { display:flex;flex-wrap:wrap;gap:var(--space-4);white-space:normal; }
   #phone-tools nav>button { flex:1 1 40%; }
@@ -88,14 +88,18 @@
   :root label:has(input[type=checkbox]),:root label:has(input[type=radio]),:root .checkbox-field { min-height:44px; }
   :root input[type=checkbox],:root input[type=radio] { width:44px;height:44px;min-width:44px;min-height:44px; }
   :root label>input[type=radio] { width:20px;height:20px;min-width:20px;min-height:20px;margin:12px;accent-color:var(--gold); }
+  :root .feedback-kind input { width:1px;height:1px;min-width:1px;min-height:1px;margin:0; }
+  :root .feedback-kind .filter-chip { display:inline-flex;align-items:center;min-height:44px;padding:var(--space-2) var(--space-5);font-size:var(--type-sm); }
   :root input[type=checkbox]:not([role=switch]) { background:transparent;border-color:transparent; }
   :root input[type=checkbox]:not([role=switch])::before { content:"";grid-area:1/1;width:20px;height:20px;border:var(--border-check) solid color-mix(in srgb,var(--muted) var(--border-legacy-75),transparent);border-radius:var(--radius-check); }
   :root input[type=checkbox]:not([role=switch]):checked::before { background:var(--gold);border-color:var(--gold); }
   :root input[type=checkbox]:not([role=switch])::after { grid-area:1/1;justify-self:center;align-self:center; }
-  :root .group-toggle input { width:44px;height:26px;min-height:26px; }
+  :root .group-toggle input { width:44px;height:44px;min-height:44px;background:transparent;border-color:transparent; }
+  :root .group-toggle input::before { content:"";position:absolute;left:0;top:9px;width:44px;height:26px;border-radius:var(--radius-pill);background:var(--surface);border:var(--border-thin) solid var(--border);box-sizing:border-box; }
+  :root .group-toggle input:checked::before { background:color-mix(in srgb,var(--gold) 35%,var(--surface));border-color:var(--gold); }
   :root .group-toggle { min-height:44px; }
-  :root .group-toggle input::after { width:20px;height:20px;top:2px;left:2px; }
-  :root .group-toggle input:checked::after { left:calc(100% - 22px); }
+  :root .group-toggle input::after { width:20px;height:20px;top:12px;left:3px; }
+  :root .group-toggle input:checked::after { left:calc(100% - 23px); }
   :root .member-switch button { padding-inline:var(--space-5); }
   :root .map-toolbar { gap:var(--space-2); }
   :root .map-toolbar button { padding:var(--space-2) var(--space-3); }

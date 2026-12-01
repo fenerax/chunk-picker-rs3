@@ -21,12 +21,14 @@
 .signin-help{margin:1.5rem 0 0;color:var(--muted);font-size:.9rem}
 .signin-page ::selection{background:var(--gold);color:var(--on-gold)}
 .signin-content a{color:var(--gold)}
-.invite-form{display:grid;gap:1.25rem}
-.invite-form label{display:grid;gap:.5rem}
-.invite-form input:not([type=checkbox]),.invite-form select{width:100%;min-height:46px;padding:.65rem .75rem;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);font:inherit}
-.invite-form input:focus-visible,.invite-form select:focus-visible,.invite-form summary:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
-.invite-form .invite-check{display:flex;align-items:flex-start;gap:.75rem;cursor:pointer}
-.invite-check input{flex:none;width:20px;height:20px;margin:.15rem 0;accent-color:var(--gold)}
+.signin-content p>a:not(.signin-provider){display:inline-flex;align-items:center;min-height:44px;padding:.25rem 0}
+.signin-page input:not([type=checkbox]):not([type=radio]),.signin-page select,.signin-page textarea{width:100%;min-height:46px;padding:.65rem .75rem;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);font:inherit;font-size:16px}
+.signin-page input:focus-visible,.signin-page select:focus-visible,.signin-page textarea:focus-visible,.signin-page summary:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
+.signin-page summary{cursor:pointer;min-height:44px;display:flex;align-items:center;color:var(--gold)}
+.invite-form,.signin-page .character-form{display:grid;gap:1.25rem}
+.invite-form label,.signin-page .character-form label{display:grid;gap:.5rem}
+.invite-form .invite-check,.signin-page .character-form .invite-check{display:flex;align-items:flex-start;gap:.75rem;min-height:44px;padding:.25rem 0;cursor:pointer}
+.invite-check input{flex:none;width:24px;height:24px;margin:.1rem 0;accent-color:var(--gold)}
 .invite-form section{border-block:1px solid var(--border);padding:1rem 0;overflow-wrap:anywhere}
 .invite-form h2{font-family:Georgia,serif;font-size:1.25rem;margin:0 0 .75rem}
 .invite-form summary{cursor:pointer;padding:.5rem 0;color:var(--gold)}

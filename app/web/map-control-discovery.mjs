@@ -88,11 +88,15 @@ export function createMapControlDiscovery(c, { document = globalThis.document, m
     trigger.addEventListener('click', () => sheet.hidden ? open() : close({ restoreFocus: true }));
     c.$('phone-legend-close').addEventListener('click', () => close({ restoreFocus: true }));
     const more = c.$('phone-map-controls');
-    more.addEventListener('click', scrollControls);
-    toolbar.addEventListener('scroll', () => {
+    const syncMore = () => {
+      if (toolbar.clientWidth > 0) more.hidden = toolbar.scrollWidth <= toolbar.clientWidth + 2;
       const atEnd = toolbar.scrollLeft + toolbar.clientWidth >= toolbar.scrollWidth - 2;
       more.textContent = atEnd ? 'First controls' : 'More controls';
-    }, { passive: true });
+    };
+    more.addEventListener('click', scrollControls);
+    toolbar.addEventListener('scroll', syncMore, { passive: true });
+    c.$('phone-controls-toggle')?.addEventListener('click', syncMore);
+    syncMore();
     document.addEventListener('pointerdown', event => {
       if (!sheet.hidden && !sheet.contains(event.target) && !trigger.contains(event.target)) close();
     });

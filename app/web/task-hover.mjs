@@ -60,7 +60,7 @@ let sequence = 0;
 /** One controller reuses the existing full-result cache. It never loads while rendering rows. */
 export function createTaskHover({ document = globalThis.document, viewport = globalThis.window, getScope = () => '', getDetails, getContext = () => ({}), setTimeout: later = globalThis.setTimeout, clearTimeout: cancel = globalThis.clearTimeout } = {}) {
   const card = document.createElement('aside'); card.className = 'task-hover'; card.id = `task-hover-${++sequence}`; card.hidden = true; card.setAttribute('role', 'tooltip');
-  let active, timer, version = 0, suppressClick = false, touchStart;
+  let active, timer, version = 0, suppressClick = false, touchStart, lastInputTouch = false;
   function hide() {
     cancel(timer); timer = undefined; version++;
     if (active) {
@@ -107,23 +107,31 @@ export function createTaskHover({ document = globalThis.document, viewport = glo
   function attach(row, target, task) {
     row.addEventListener('pointerenter', event => { if (event.pointerType !== 'touch') schedule(row, target, task, 'pointer'); });
     row.addEventListener('pointerleave', event => { if (event.pointerType !== 'touch' && active?.row === row) hide(); });
-    row.addEventListener('focusin', event => { if (active?.mode !== 'touch') schedule(row, event.target ?? target, task, 'focus'); });
+    row.addEventListener('focusin', event => { if (!lastInputTouch && active?.mode !== 'touch') schedule(row, event.target ?? target, task, 'focus'); });
     row.addEventListener('focusout', event => { if (!row.contains(event.relatedTarget) && active?.row === row) hide(); });
     row.addEventListener('pointerdown', event => {
-      if (event.pointerType !== 'touch' || !target.contains(event.target)) return;
+      if (event.pointerType === 'touch') lastInputTouch = true;
+      if (event.pointerType !== 'touch') return;
+      if (!target.contains(event.target)) { hide(); return; }
       suppressClick = false; schedule(row, target, task, 'touch'); touchStart = { x: event.clientX, y: event.clientY };
     });
     row.addEventListener('pointermove', event => { if (touchStart && Math.hypot(event.clientX - touchStart.x, event.clientY - touchStart.y) > 10) { suppressClick = false; hide(); } });
     row.addEventListener('pointerup', event => { if (event.pointerType === 'touch') { touchStart = undefined; if (card.hidden) hide(); } });
     row.addEventListener('pointercancel', hide);
     row.addEventListener('contextmenu', event => { if (active?.mode === 'touch') event.preventDefault(); });
-    row.addEventListener('click', event => { if (suppressClick && active?.row === row) { suppressClick = false; event.preventDefault(); event.stopImmediatePropagation(); } }, true);
+    row.addEventListener('click', event => {
+      if (suppressClick && active?.row === row) { suppressClick = false; event.preventDefault(); event.stopImmediatePropagation(); }
+      else if (active?.row === row) hide();
+    }, true);
   }
-  const escape = event => { if (event.key === 'Escape' && active) hide(); };
-  const outside = event => { if (active && !active.row.contains(event.target)) { suppressClick = false; hide(); } };
-  document.addEventListener?.('keydown', escape);
-  document.addEventListener?.('pointerdown', outside, true);
+  const onKeyDown = event => { lastInputTouch = false; if (event.key === 'Escape' && active) hide(); };
+  const onPointerDown = event => {
+    lastInputTouch = event.pointerType === 'touch';
+    if (active && !active.row.contains(event.target)) { suppressClick = false; hide(); }
+  };
+  document.addEventListener?.('keydown', onKeyDown);
+  document.addEventListener?.('pointerdown', onPointerDown, true);
   viewport?.addEventListener?.('scroll', hide, true);
   viewport?.addEventListener?.('resize', hide);
-  return { attach, hide, element: card, dispose() { hide(); card.remove(); document.removeEventListener?.('keydown', escape); document.removeEventListener?.('pointerdown', outside, true); viewport?.removeEventListener?.('scroll', hide, true); viewport?.removeEventListener?.('resize', hide); } };
+  return { attach, hide, element: card, dispose() { hide(); card.remove(); document.removeEventListener?.('keydown', onKeyDown); document.removeEventListener?.('pointerdown', onPointerDown, true); viewport?.removeEventListener?.('scroll', hide, true); viewport?.removeEventListener?.('resize', hide); } };
 }

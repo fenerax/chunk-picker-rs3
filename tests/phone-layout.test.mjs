@@ -188,4 +188,53 @@ test('chunk deep links and Settings map display reveal the map without changing 
   c.phoneLayout.select('more'); c.panelContext.mapDisplay();
   assert.equal(c.phoneLayout.tab, 'map'); assert.deepEqual(displays, ['open']);
   c.phoneLayout.select('more'); nodes.get('map-image-open').emit('click'); assert.equal(c.phoneLayout.tab, 'map');
+  // Touch hint stays touch-oriented via defaultMapHint on phone and switches back on desktop.
+  assert.match(c.defaultMapHint(), /Pinch to zoom.*Tap for chunk info/);
+  h.media.matches = false; h.media.emit('change');
+  assert.match(c.defaultMapHint(), /Scroll to zoom.*Click for chunk info/);
+});
+
+test('applying preferences on phone preserves active phone tab visibility instead of unhiding Tasks', async () => {
+  const settingsSource = (await readFile(new URL('../app/web/screen-settings.mjs', import.meta.url), 'utf8')).replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '');
+  const taskSidebar = new Node(); taskSidebar.hidden = true;
+  const workspace = new Node(), root = new Node(); root.style = { setProperty() {} };
+  const ids = new Map();
+  const nodeFor = id => { if (!ids.has(id)) { const n = new Node(); n.id = id; n.after = () => {}; ids.set(id, n); } return ids.get(id); };
+  const c = {
+    $: nodeFor,
+    memberId: 'owner',
+    state: { members: [{ id: 'owner', preferences: { chunkTasks: true, taskSearchbar: true, theme: 'dark', hideChecked: true, topButtons: true, roll2: true, unpick: true, recent: true, info: true } }] },
+    canWrite: () => true,
+    sandbox: { active: false },
+    phoneLayout: { isPhone: true, tab: 'more' },
+  };
+  const document = {
+    documentElement: root,
+    querySelector: sel => sel === '.task-sidebar' ? taskSidebar : sel === '.workspace' ? workspace : new Node(),
+  };
+  const context = createContext({ c, document, applyTheme() {}, gameStorage: () => ({ getItem: () => null, setItem() {} }), originalSettings: {}, createStreamSafe: () => ({}) });
+  runInContext(settingsSource + '\ncreateScreenSettings(c);', context);
+  c.applyPreferences();
+  assert.equal(taskSidebar.hidden, true, 'phone tab visibility must not be overridden by applyPreferences');
+  // Switching to desktop restores chunkTasks preference ownership.
+  c.phoneLayout.isPhone = false;
+  c.preferenceSignature = '';
+  c.applyPreferences();
+  assert.equal(taskSidebar.hidden, false);
+});
+
+test('phone CSS keeps Completed Tasks copy aligned right, wraps expanded controls, and styles /characters inputs at 16px', async () => {
+  const [completedCss, phoneCss, signinCss, setupCss] = await Promise.all([
+    readFile(new URL('../app/web/completed-view.css', import.meta.url), 'utf8'),
+    readFile(new URL('../app/web/phone-layout.css', import.meta.url), 'utf8'),
+    readFile(new URL('../app/web/signin.css', import.meta.url), 'utf8'),
+    readFile(new URL('../app/web/setup-guide.css', import.meta.url), 'utf8'),
+  ]);
+  assert.match(completedCss, /#completed-details>summary>\.list-copy-control\{margin-left:auto\}/);
+  assert.match(phoneCss, /\.phone-layout \.map-toolbar\s*\{[^}]*flex-wrap:wrap/);
+  assert.match(phoneCss, /\.phone-more\s*\{[^}]*--phone-tabs-height/);
+  assert.match(phoneCss, /\.feedback-kind \.filter-chip\s*\{[^}]*min-height:44px/);
+  assert.match(phoneCss, /\.group-toggle input\s*\{[^}]*height:44px/);
+  assert.match(signinCss, /\.signin-page input:not\(\[type=checkbox\]\):not\(\[type=radio\]\)[^}]*font-size:16px/);
+  assert.match(setupCss, /\.setup-guide-actions\{[^}]*position:sticky/);
 });

@@ -191,7 +191,7 @@ export function createScreenAreaCheck(c) {
   toggle.id = 'area-check-toggle'; toggle.setAttribute('aria-pressed', 'false');
   toggle.title = `Compare tasks and training in an area of up to ${AREA_CHECK_CAP} chunks. Nothing is saved.`;
   group.append(toggle); document.querySelector('.map-toolbar').append(group);
-  const normalHint = () => { c.$('map-hint').textContent = 'Drag to pan · Scroll to zoom · Click for chunk info'; };
+  const normalHint = () => { c.$('map-hint').textContent = c.defaultMapHint ? c.defaultMapHint() : 'Drag to pan · Scroll to zoom · Click for chunk info'; };
   c.$('map-hover').addEventListener('pointercancel', () => selection?.cancel());
   document.addEventListener('keydown', event => {
     if (!selection?.active) return;

@@ -5,8 +5,13 @@
 .top-bar-overflow>.menu-heading:last-child:not(:first-child){display:none}
 .top-bar-settings .top-bar-intro>button{max-width:none;white-space:nowrap}
 .account-glyph{flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;margin-right:var(--space-2)}
-.account-menu-status{margin:0;padding:var(--space-3) var(--space-4);font-size:var(--type-sm);color:var(--panel-muted,var(--muted));white-space:nowrap}
+.account-menu-details{display:flex;flex-direction:column;gap:var(--space-2);min-width:0}
+.account-menu-details h3{margin:0;padding:var(--space-2) var(--space-4) 0;font-family:var(--font-sans);font-size:var(--type-xs);font-weight:var(--weight-bold);letter-spacing:.08em;text-transform:uppercase;color:var(--panel-muted,var(--muted))}
+.account-menu-details .field-help{margin-top:0;padding:0 var(--space-4);font-size:var(--type-xs);overflow-wrap:anywhere}
+.account-menu-details .field-help:empty{display:none}
+.account-menu-status{margin:0;padding:var(--space-2) var(--space-4);font-size:var(--type-sm);color:var(--panel-muted,var(--muted));white-space:nowrap}
 .account-menu-actions{display:flex;flex-direction:column;gap:var(--space-legacy-1px)}
 .account-menu-actions form{margin:0}
-.account-menu-actions button{width:100%}
+.account-menu-actions button,.account-menu-details button{width:100%;min-height:32px;padding:var(--space-2) var(--space-4)}
+.account-menu-actions a{min-height:32px;padding:var(--space-2) var(--space-4)}
 .phone-layout .account-menu-actions a{display:flex;align-items:center;min-height:44px}

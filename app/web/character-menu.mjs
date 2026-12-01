@@ -8,11 +8,11 @@ export function createCharacterForm({ el, accountId, onCreated, fetch = globalTh
   let draft;
   try { draft = JSON.parse(storage?.getItem(key) ?? 'null'); } catch {}
   draft ??= { requestId: randomId(), runescapeName: '', acknowledgeDuplicate: false };
-  const form = el('form'), label = el('label', 'RuneScape name (optional)'), input = el('input');
+  const form = el('form', undefined, 'form-stack character-form'), label = el('label', 'RuneScape name (optional)'), input = el('input');
   input.name = 'runescapeName'; input.maxLength = 12; input.value = draft.runescapeName; input.autocomplete = 'off'; label.append(input);
   input.disabled = draft.pending === true;
   const help = el('p', 'Start a new solo map. You can play without entering a RuneScape name.', 'field-help');
-  const duplicate = el('label'), acknowledge = el('input'); acknowledge.type = 'checkbox'; acknowledge.checked = draft.acknowledgeDuplicate; duplicate.hidden = !draft.acknowledgeDuplicate;
+  const duplicate = el('label', undefined, 'invite-check'), acknowledge = el('input'); acknowledge.type = 'checkbox'; acknowledge.checked = draft.acknowledgeDuplicate; duplicate.hidden = !draft.acknowledgeDuplicate;
   duplicate.append(acknowledge, el('span', 'Create a separate character with the same name.'));
   const error = el('p'); error.setAttribute('role', 'alert');
   const submit = el('button', 'Add character'); submit.type = 'submit';
