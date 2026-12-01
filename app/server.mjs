@@ -456,74 +456,88 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
       backups: backupDeletionDisclosure(backupRetentionMs) }, characterId: identity.characterId ?? null,
       characters: pickerRegistry.listCharacters(identity.accountId), datasetId: dataset.datasetId, datasetDigest: dataset.digest };
   }
+  function buildLegacyPickerRouting() {
+    return {
+      registry: pickerRegistry, syncLegacy,
+      groupInvites: { review: (...args) => pickerRouter.groupInvites.review(...args), accept: (...args) => pickerRouter.groupInvites.accept(...args) },
+      revokeMemberPluginKeys: memberId => pickerRegistry.revokeMemberPluginKeys('legacy', memberId),
+      syncCharacterNames: members => pickerRegistry.updateCharacterNames('legacy', members),
+      hasDuplicateCharacterName: (accountId, characterId, name) => pickerRegistry.hasDuplicateCharacterName(accountId, characterId, name),
+      sessionView: ownerSessionView,
+      reclaimIdentity: (...args) => pickerRouter.reclaimIdentity(...args),
+    };
+  }
+  async function attachMultiPickerRouter() {
+    await reconcileTombstones({ registry: pickerRegistry, revokeSessions: scope => context.revokeDeletionSessions(scope),
+      revokeAccount: id => context.revokeDeletedAccount(id) });
+    await syncLegacy();
+    await pickerLimits.initialize(pickerRegistry);
+    pickerRouter = createPickerRouter({ registry: pickerRegistry, legacy: context, pickerLimits,
+      publicOrigin, requestContextFor, backupRetentionMs, onAdmission: multiPicker.onAdmission, admissionClock: schedulingClock,
+      importBodyClock: multiPicker.importBodyClock, onImportBodyChunk: multiPicker.onImportBodyChunk, coldOpenAdmission: multiPicker.coldOpenAdmission, unauthenticated: key => limits.unauthenticated(key), maxOpenContexts: multiPicker.maxOpenContexts, idleCloseMs: multiPicker.idleCloseMs, maxConcurrentImports: multiPicker.maxConcurrentImports,
+      openContext: async pickerId => {
+        const picker = pickerRegistry.getPicker(pickerId);
+        if (picker?.kind !== 'default' || picker.lifecycle !== 'active' || picker.provisioning !== 'ready') throw httpError(403, 'Picker access denied.');
+        const directory = pickerRegistry.pickerDirectory(pickerId);
+        const openDiagnostics = beginOpenDiagnostics(multiPicker.onContextOpen, pickerId);
+        const verifyStarted = openDiagnostics && performance.now();
+        let opened;
+        try {
+          await checkStoreInitialization(directory);
+          const pinned = ownedServing ? await selectOwnedServingPicker(ownedServing, pickerId, directory) : undefined;
+          const pickerDataset = await datasetWithEvidenceHistory(directory, pinned ? { ...dataset, datasetId: pinned.base.dataset.id,
+            datasetContractVersion: pinned.base.dataset.contractVersion, digest: pinned.base.dataset.digest } : dataset);
+          const pickerRuntime = { ...runtime, dataset: pickerDataset, ...(pinned ? { ownedBase: pinned.base, migrateState: createPinnedOwnedMigration(runtime, pinned.base) } : {}) };
+          const binding = await verifyDatasetBinding(directory, dataset, { evidenceOnly: true });
+          if (!binding.bound) {
+            if ((await readdir(directory)).length) throw httpError(503, 'Picker dataset binding is missing.');
+            await bindDatasetStorage(directory, dataset);
+          }
+          if (openDiagnostics) openDiagnostics.timingMs.registryDatasetVerifyMs = performance.now() - verifyStarted;
+          const initial = createGroupState(picker.memberIds.map(id => {
+            const character = pickerRegistry.getCharacter(picker.seats.find(s => s.memberId === id)?.characterId);
+            return { id, name: character?.runescapeName ?? 'Unnamed character', ...(character?.runescapeName ? { runescapeName: character.runescapeName } : {}) };
+          }), ruleRegistry);
+          initial.provenance = { dataset: { id: dataset.datasetId, contractVersion: dataset.datasetContractVersion, digest: dataset.digest } };
+          opened = await createPickerContext({ pickerId, dataDir: directory, runtime: pickerRuntime, prepareStateResponse: false, testEventTransform,
+            ownedFormat2: pinned?.ownedFormat2 ?? false,
+            openDiagnostics,
+            initialState: initial, now, random, beforeCommit: Object.assign(async change => {
+              await beforeCommit?.(change);
+              if (change.operation === 'roster' || change.operation === 'departure') await pickerRegistry.groupInvitePoint(change.operation === 'departure' ? 'departure-roster-prepared' : 'invite-roster-prepared', pickerId);
+              if (change.operation === 'replace') await pickerRegistry.reserveTransferMembers(pickerId, change.state.members.map(m => m.id));
+            }, { operations: beforeCommit ? undefined : Object.freeze(['replace', 'roster', 'departure']) }), retention, runeMetrics, progressSources, originalSync,
+            prepareState: prepareOwnedPickerState(pickerDataset, pickerRegistry, pickerId),
+            idleMemoryOptions, predictionPrewarm, schedulingClock, publicOrigin,
+            pickerRouting: { historicalMemberIds: () => pickerRegistry.getPicker(pickerId)?.memberIds, groupOperationPoint: name => pickerRegistry.groupInvitePoint(name, pickerId), writeBlocked: () => pickerRegistry.getPicker(pickerId)?.lifecycle !== 'active' || pickerRegistry.pickerAdmissionPending(pickerId), revokeMemberPluginKeys: memberId => pickerRegistry.revokeMemberPluginKeys(pickerId, memberId), syncCharacterNames: members => pickerRegistry.updateCharacterNames(pickerId, members), hasDuplicateCharacterName: (accountId, characterId, name) => pickerRegistry.hasDuplicateCharacterName(accountId, characterId, name), requiredMemberIds: () => pickerRegistry.listAccounts().flatMap(a => a.memberships.filter(m => m.pickerId === pickerId && m.role !== 'viewer').map(m => m.memberId)), sessionView: ownerSessionView, authenticate: pickerRouter.authenticate, indexKey: pickerRouter.indexKey, removeKey: pickerRouter.removeKey,
+              authenticateKey: (request, memberId) => pickerRouter.authenticateKey(request, pickerId, memberId) },
+            transport: { savingConnections: transport.savingConnections, requestClose: transport.requestClose } });
+          const actual = opened.store.getCalculationSnapshot().members.map(member => member.id);
+          if (actual.some(id => !pickerRegistry.getPicker(pickerId).memberIds.includes(id))) throw httpError(503, 'Picker membership does not match its registry.');
+          openDiagnostics?.finish('completed'); return opened;
+        } catch (error) { openDiagnostics?.finish('failed', error.code ?? error.name); await opened?.close(); throw error; }
+      } });
+    await pickerRouter.departures.recover();
+    await pickerRouter.groupInvites.recover();
+    await pickerRouter.deletion.recover();
+  }
   try {
     if (ownedServing) verifyOwnedRuntimeRelease(ownedServing, await prepareOwnedServingRelease({ dataset, migrateState, registry: ruleRegistry }));
     if (multiPicker) {
       await mkdir(dataDir, { recursive: true, mode: 0o700 });
       backupDeletionDisclosure(backupRetentionMs);
-      pickerRegistry = await openRegistry({ ...multiPicker, admission: admissionMode(multiPicker), legacyDir: dataDir });
-      await reconcileTombstones({ registry: pickerRegistry });
+      if (!liveSwap?.standby) {
+        pickerRegistry = await openRegistry({ ...multiPicker, admission: admissionMode(multiPicker), legacyDir: dataDir });
+        await reconcileTombstones({ registry: pickerRegistry });
+      }
     }
     context = await createPickerContext({ pickerId: 'legacy', dataDir, runtime, testEventTransform,
       initialState, prepareState, beforeCommit, now, random, retention, initialImport,
       runeMetrics, progressSources, originalSync, idleMemoryOptions, predictionPrewarm,
       schedulingClock, publicOrigin, signIn, signInProvider, adminAccountIds, liveSwap, pluginItemsBetaAsLive,
       startupSignal, startupTimingMs, transport,
-      pickerRouting: pickerRegistry ? { registry: pickerRegistry, syncLegacy, groupInvites: { review: (...args) => pickerRouter.groupInvites.review(...args), accept: (...args) => pickerRouter.groupInvites.accept(...args) }, revokeMemberPluginKeys: memberId => pickerRegistry.revokeMemberPluginKeys('legacy', memberId), syncCharacterNames: members => pickerRegistry.updateCharacterNames('legacy', members), hasDuplicateCharacterName: (accountId, characterId, name) => pickerRegistry.hasDuplicateCharacterName(accountId, characterId, name), sessionView: ownerSessionView, reclaimIdentity: (...args) => pickerRouter.reclaimIdentity(...args) } : undefined });
-    if (pickerRegistry) {
-      await reconcileTombstones({ registry: pickerRegistry, revokeSessions: scope => context.revokeDeletionSessions(scope),
-        revokeAccount: id => context.revokeDeletedAccount(id) });
-      await syncLegacy();
-      await pickerLimits.initialize(pickerRegistry);
-      pickerRouter = createPickerRouter({ registry: pickerRegistry, legacy: context, pickerLimits,
-        publicOrigin, requestContextFor, backupRetentionMs, onAdmission: multiPicker.onAdmission, admissionClock: schedulingClock,
-        importBodyClock: multiPicker.importBodyClock, onImportBodyChunk: multiPicker.onImportBodyChunk, coldOpenAdmission: multiPicker.coldOpenAdmission, unauthenticated: key => limits.unauthenticated(key), maxOpenContexts: multiPicker.maxOpenContexts, idleCloseMs: multiPicker.idleCloseMs, maxConcurrentImports: multiPicker.maxConcurrentImports,
-        openContext: async pickerId => {
-          const picker = pickerRegistry.getPicker(pickerId);
-          if (picker?.kind !== 'default' || picker.lifecycle !== 'active' || picker.provisioning !== 'ready') throw httpError(403, 'Picker access denied.');
-          const directory = pickerRegistry.pickerDirectory(pickerId);
-          const openDiagnostics = beginOpenDiagnostics(multiPicker.onContextOpen, pickerId);
-          const verifyStarted = openDiagnostics && performance.now();
-          let opened;
-          try {
-            await checkStoreInitialization(directory);
-            const pinned = ownedServing ? await selectOwnedServingPicker(ownedServing, pickerId, directory) : undefined;
-            const pickerDataset = await datasetWithEvidenceHistory(directory, pinned ? { ...dataset, datasetId: pinned.base.dataset.id,
-              datasetContractVersion: pinned.base.dataset.contractVersion, digest: pinned.base.dataset.digest } : dataset);
-            const pickerRuntime = { ...runtime, dataset: pickerDataset, ...(pinned ? { ownedBase: pinned.base, migrateState: createPinnedOwnedMigration(runtime, pinned.base) } : {}) };
-            const binding = await verifyDatasetBinding(directory, dataset, { evidenceOnly: true });
-            if (!binding.bound) {
-              if ((await readdir(directory)).length) throw httpError(503, 'Picker dataset binding is missing.');
-              await bindDatasetStorage(directory, dataset);
-            }
-            if (openDiagnostics) openDiagnostics.timingMs.registryDatasetVerifyMs = performance.now() - verifyStarted;
-            const initial = createGroupState(picker.memberIds.map(id => {
-              const character = pickerRegistry.getCharacter(picker.seats.find(s => s.memberId === id)?.characterId);
-              return { id, name: character?.runescapeName ?? 'Unnamed character', ...(character?.runescapeName ? { runescapeName: character.runescapeName } : {}) };
-            }), ruleRegistry);
-            initial.provenance = { dataset: { id: dataset.datasetId, contractVersion: dataset.datasetContractVersion, digest: dataset.digest } };
-            opened = await createPickerContext({ pickerId, dataDir: directory, runtime: pickerRuntime, prepareStateResponse: false, testEventTransform,
-              ownedFormat2: pinned?.ownedFormat2 ?? false,
-              openDiagnostics,
-              initialState: initial, now, random, beforeCommit: Object.assign(async change => {
-                await beforeCommit?.(change);
-                if (change.operation === 'roster' || change.operation === 'departure') await pickerRegistry.groupInvitePoint(change.operation === 'departure' ? 'departure-roster-prepared' : 'invite-roster-prepared', pickerId);
-                if (change.operation === 'replace') await pickerRegistry.reserveTransferMembers(pickerId, change.state.members.map(m => m.id));
-              }, { operations: beforeCommit ? undefined : Object.freeze(['replace', 'roster', 'departure']) }), retention, runeMetrics, progressSources, originalSync,
-              prepareState: prepareOwnedPickerState(pickerDataset, pickerRegistry, pickerId),
-              idleMemoryOptions, predictionPrewarm, schedulingClock, publicOrigin,
-              pickerRouting: { historicalMemberIds: () => pickerRegistry.getPicker(pickerId)?.memberIds, groupOperationPoint: name => pickerRegistry.groupInvitePoint(name, pickerId), writeBlocked: () => pickerRegistry.getPicker(pickerId)?.lifecycle !== 'active' || pickerRegistry.pickerAdmissionPending(pickerId), revokeMemberPluginKeys: memberId => pickerRegistry.revokeMemberPluginKeys(pickerId, memberId), syncCharacterNames: members => pickerRegistry.updateCharacterNames(pickerId, members), hasDuplicateCharacterName: (accountId, characterId, name) => pickerRegistry.hasDuplicateCharacterName(accountId, characterId, name), requiredMemberIds: () => pickerRegistry.listAccounts().flatMap(a => a.memberships.filter(m => m.pickerId === pickerId && m.role !== 'viewer').map(m => m.memberId)), sessionView: ownerSessionView, authenticate: pickerRouter.authenticate, indexKey: pickerRouter.indexKey, removeKey: pickerRouter.removeKey,
-                authenticateKey: (request, memberId) => pickerRouter.authenticateKey(request, pickerId, memberId) },
-              transport: { savingConnections: transport.savingConnections, requestClose: transport.requestClose } });
-            const actual = opened.store.getCalculationSnapshot().members.map(member => member.id);
-            if (actual.some(id => !pickerRegistry.getPicker(pickerId).memberIds.includes(id))) throw httpError(503, 'Picker membership does not match its registry.');
-            openDiagnostics?.finish('completed'); return opened;
-          } catch (error) { openDiagnostics?.finish('failed', error.code ?? error.name); await opened?.close(); throw error; }
-        } });
-      await pickerRouter.departures.recover();
-      await pickerRouter.groupInvites.recover();
-      await pickerRouter.deletion.recover();
-    }
+      pickerRouting: pickerRegistry ? buildLegacyPickerRouting() : undefined });
+    if (pickerRegistry) await attachMultiPickerRouter();
   } catch (error) { await deepProfiles.close(); await pickerRouter?.close(); await context?.close(); await pickerRegistry?.close(); await taskWorker?.close(); await timings.close(); throw error; }
   // Preserve the original synchronous dispatcher when routing is disabled.
   function contextFor(request) { return context; }
@@ -594,8 +608,40 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
     server, store: context.store, world: indexedWorld, dataset,
     getStartupTimingMs: () => ({ ...startupTimingMs }),
     getRuntimeWarnings: () => runtimeWarnings.map(warning => ({ ...warning })),
-    activate: async checkpoint => { const result = await context.activate(checkpoint); await timings.resume(); return result; },
-    freeze: async options => { const result = await context.freeze(options); await timings.pause(); await deepProfiles.stop(); return result; },
+    activate: async checkpoint => {
+      if (multiPicker && !pickerRegistry) {
+        pickerRegistry = await openRegistry({ ...multiPicker, admission: admissionMode(multiPicker), legacyDir: dataDir });
+        try {
+          await reconcileTombstones({ registry: pickerRegistry });
+          context.setPickerRouting(buildLegacyPickerRouting());
+          const result = await context.activate(checkpoint);
+          await attachMultiPickerRouter();
+          await timings.resume();
+          return result;
+        } catch (error) {
+          await pickerRouter?.close().catch(() => {});
+          pickerRouter = undefined;
+          await pickerRegistry?.close().catch(() => {});
+          pickerRegistry = undefined;
+          throw error;
+        }
+      }
+      const result = await context.activate(checkpoint); await timings.resume(); return result;
+    },
+    freeze: async options => {
+      if (pickerRouter) {
+        await pickerRouter.freeze(options);
+        try {
+          const result = await context.freeze(options);
+          await timings.pause(); await deepProfiles.stop();
+          return result;
+        } catch (error) {
+          if (error?.code === 'LIVE_SWAP_BUSY') pickerRouter.unfreeze();
+          throw error;
+        }
+      }
+      const result = await context.freeze(options); await timings.pause(); await deepProfiles.stop(); return result;
+    },
     address: () => server.address(), loopbackAddress: () => loopbackServer?.address() ?? null,
     get inviteUrl() {
       const address = server.address(), hostname = host.includes(':') ? `[${host}]` : host;

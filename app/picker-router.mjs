@@ -41,7 +41,7 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
   // context is acquired, so a slow body never pins residency. One receipt per
   // picker; deletion cuts off the deleted picker's receipt.
   const receiving = new Map();
-  let queue = Promise.resolve(), closed = false, closing;
+  let queue = Promise.resolve(), closed = false, frozen = false, closing;
   async function using(id, work) {
     const entry = await acquire(id, pickerLimits?.scope({ accountId: registry.getPicker(id)?.ownerAccountId }, id));
     try { if (closed) throw retry(); return await work(entry.context); }
@@ -412,9 +412,9 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
       request.once('aborted', disconnected); response.once('close', disconnected);
       if (request.aborted || response.destroyed) controller.abort();
       try {
-        if (closed) throw retry();
+        if (closed || frozen) throw retry();
         releaseCheckpoint = await checkpoint.enter();
-        if (closed) throw retry();
+        if (closed || frozen) throw retry();
         const options = { ...listener, publicOrigin };
         const security = listener.ingressRole === 'public' ? requestContext(request, options) : requestContextFor(request, options);
         bindBody = pickerLimits?.body(request);
@@ -523,6 +523,24 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
           await json(request, response, error.status ?? (badInput ? 400 : 503), { message: error.status ? error.message : badInput ? 'Invalid request.' : 'The picker is unavailable. Retry in a moment.', ...(['DUPLICATE_CHARACTER_NAME', 'LOGIN_STORAGE_BUDGET_EXCEEDED'].includes(error.code) ? { code: error.code } : {}) });
         }
       } finally { request.off('aborted', disconnected); response.off('close', disconnected); if (receiving.get(receivingId) === request) receiving.delete(receivingId); bindBody?.release(); releaseCheckpoint?.(); releaseImport?.(); releaseImportUser?.(); if (entry) { entry.active--; if (entries.get(entry.id) === entry) idle(entry); } }
+    },
+    async freeze({ requireIdle = false } = {}) {
+      if (closed) throw new Error('A closed picker router cannot freeze.');
+      if (requireIdle && (checkpoint.counts().checkpoint || receiving.size > 0 || waiters.size > 0
+        || [...entries.values()].some(entry => entry.active > 0))) {
+        throw Object.assign(new Error('A picker operation is still running. Please try again in a moment.'), { status: 503, code: 'LIVE_SWAP_BUSY' });
+      }
+      frozen = true;
+      for (const entry of entries.values()) {
+        clearTimeout(entry.timer);
+        for (const stream of entry.streams) stream.end();
+        entry.streams.clear();
+      }
+      const reserved = await serialize(() => [...entries.values()].map(entry => { entry.closing = true; return entry; }));
+      await Promise.all(reserved.map(evict));
+    },
+    unfreeze() {
+      if (!closed) frozen = false;
     },
     close() {
       if (closing) return closing;

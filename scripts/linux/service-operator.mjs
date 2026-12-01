@@ -4,7 +4,7 @@ import { chown, readFile, rm } from 'node:fs/promises';
 import { snapshotPath } from '../../app/storage/snapshot.mjs';
 import { openRegistry, registryRecoveryDocument } from '../../app/storage/registry.mjs';
 import { lockRegistry } from '../../app/storage/registry-lock.mjs';
-import { assertReleased, atomic, directory, encode, exists, headroom, inventory, json, noLinks } from './files.mjs';
+import { assertReleased, atomic, directory, encode, exists, headroom, inventory, json, noLinks, sha } from './files.mjs';
 import { assertSameRelease, assertOperatorService, readRelease } from './runtime.mjs';
 import { runBetaLinkCommand } from './beta-link-operator.mjs';
 import { captureServiceCheckpoint, pickerPath, publishServiceBackup, validateServicePaths } from './service-checkpoint.mjs';
@@ -12,9 +12,11 @@ import { listServicePickers, releaseServiceQuarantine, restoreServiceStopped, re
 import { recordStatus } from './ops-status.mjs';
 import { captureOnline } from './online.mjs';
 import { serviceOperation } from './service-lock.mjs';
-import { checkStoppedCompatibility, writeBackupStatus } from './recovery.mjs';
+import { checkStoppedCompatibility, storeIdentity, writeBackupStatus } from './recovery.mjs';
 import { reviewedDeploymentAdditions } from './deployment-receipt.mjs';
 import { retainReleaseDatasetEvidence, serviceEvidenceBinding } from './dataset-evidence.mjs';
+import { phaseReceipt, inPhase } from './phases.mjs';
+import { callSupervisor, defaultSupervisorSocket } from './live-swap-supervisor.mjs';
 
 // Hands restored service files back to the service user. The tombstone
 // ledger is repaired explicitly: an operator that died after MP5 replaced it
@@ -95,7 +97,102 @@ export async function serviceBackup({ settings, release, request, stopped = fals
     return await publishServiceBackup({ source: snapshot.serviceDir, settings, release, assertRelease: assertSameRelease });
   } finally { await snapshot.cleanup(); }
 }
-export async function runServiceOperator({ settings, command, argument, evidence, release, controller, request, healthRecovery, deployStopped, serviceIdentity }) {
+async function precheckServiceOnline({ settings, current, candidate, candidateBinding, savedIdentityAdditions, request, capture = captureOnline, check = checkStoppedCompatibility, timings }) {
+  const snapshot = await inPhase(timings, 'online:copy', () => capture({ settings, release: current, request }));
+  const onlineIdentities = new Map();
+  try {
+    const document = registryRecoveryDocument(await json(path.join(snapshot.serviceDir, 'registry.json')));
+    for (const picker of document.pickers.filter(p => p.lifecycle === 'active')) {
+      const snapDir = path.join(snapshot.serviceDir, 'pickers', picker.id);
+      if (!await exists(path.join(snapDir, 'state.json'))) continue;
+      const before = await inPhase(timings, 'online:identity-hash', () => storeIdentity(snapDir));
+      await check({
+        dataDir: snapDir, scratchRoot: settings.scratchRoot, minFreeBytes: settings.minFreeBytes,
+        current, candidate, candidateBinding, savedIdentityAdditions,
+        assertStopped: () => assertReleased(snapDir), timings, phase: 'online',
+      });
+      if (encode(before) !== encode(await storeIdentity(snapDir))) throw new Error('Checked snapshot changed.');
+      onlineIdentities.set(picker.id, encode(before).toString('utf8'));
+    }
+    return onlineIdentities;
+  } finally {
+    await snapshot.cleanup();
+  }
+}
+
+export async function deployServiceLiveSwap({
+  settings, current, candidate, argument, candidateBinding, savedIdentityAdditions,
+  controller, request, capture = captureOnline, check = checkStoppedCompatibility,
+  supervisorCall = callSupervisor, socketPath = defaultSupervisorSocket(settings),
+  assertStopped, timings,
+}) {
+  const ownedTimings = !timings;
+  let status;
+  try { status = await supervisorCall(socketPath, 'status', {}, { timeoutMs: 5000 }); }
+  catch (error) {
+    if (['ENOENT', 'ECONNREFUSED', 'ENOTSOCK', 'LIVE_SWAP_CONTROL_ERROR'].includes(error?.code)) return { liveSwap: false };
+    throw error;
+  }
+  if (!status || status.activeIdentity !== current.identity) return { liveSwap: false };
+
+  timings ??= await phaseReceipt(settings.controlDir, 'activate');
+  let handoverComplete = false, pointerSwapped = false;
+  try {
+    await timings.preflight();
+    await precheckServiceOnline({ settings, current, candidate, candidateBinding, savedIdentityAdditions, request, capture, check, timings });
+    await inPhase(timings, 'release-hash', async () => { await assertSameRelease(current); await assertSameRelease(candidate); });
+    const prepared = await inPhase(timings, 'live-swap:standby', () => supervisorCall(socketPath, 'prepare-standby', { candidatePointer: argument }, { timeoutMs: 240000 }));
+    await inPhase(timings, 'live-swap:handover', () => supervisorCall(socketPath, 'handover', { requireIdle: false }, { timeoutMs: 30000 }));
+    handoverComplete = true;
+    const activationFile = path.join(settings.controlDir, 'activation.json');
+    await inPhase(timings, 'pointer', async () => {
+      await atomic(activationFile, encode({
+        phase: 'prepared',
+        previousPointerBase64: current.pointerBytes.toString('base64'),
+        candidatePointerSha256: sha(candidate.pointerBytes),
+        mode: 'live-swap',
+      }));
+      if (sha(await readFile(settings.current)) !== sha(current.pointerBytes)) throw new Error('Current pointer changed before activation.');
+      await atomic(settings.current, candidate.pointerBytes, 0o644);
+      pointerSwapped = true;
+    });
+    const resumed = await inPhase(timings, 'live-swap:resume', () => supervisorCall(socketPath, 'commit-resume', {}, { timeoutMs: 15000 }));
+    await rm(activationFile, { force: true });
+    const document = registryRecoveryDocument(await json(path.join(settings.multiPicker.registryDir, 'registry.json')));
+    for (const picker of document.pickers.filter(p => p.lifecycle === 'active')) {
+      const dataDir = pickerPath(settings, picker);
+      if (!await exists(path.join(dataDir, 'operator-quarantine.json')) && await exists(path.join(dataDir, 'state.json'))) {
+        await retainReleaseDatasetEvidence(dataDir, current, candidate);
+      }
+    }
+    if (ownedTimings) await timings.finish('success');
+    return {
+      activated: true,
+      liveSwap: true,
+      standbyMs: prepared.standbyMs,
+      totalHoldMs: resumed.totalHoldMs,
+      phaseReceipt: timings.file,
+    };
+  } catch (error) {
+    if (handoverComplete) error.oldClosed = true;
+    if (!handoverComplete && error?.oldClosed !== true) {
+      await supervisorCall(socketPath, 'abort-standby', {}, { timeoutMs: 10000 }).catch(() => {});
+    } else {
+      // Old child closed before commit completed: recover cleanly on the old pointer.
+      try {
+        await controller.stop();
+        if (assertStopped) await assertStopped();
+        if (pointerSwapped) await atomic(settings.current, current.pointerBytes, 0o644);
+        await rm(path.join(settings.controlDir, 'activation.json'), { force: true });
+        await controller.start(timings);
+      } catch {}
+    }
+    if (ownedTimings) await timings.finish('failed');
+    throw error;
+  }
+}
+
+export async function runServiceOperator({ settings, command, argument, evidence, release, controller, request, healthRecovery, deployStopped, serviceIdentity, supervisorCall = callSupervisor }) {
   const initializeLedger = command === 'restore-clean';
   if (initializeLedger) command = 'restore';
   validateServicePaths(settings); sameService(settings, release);
@@ -181,34 +278,72 @@ export async function runServiceOperator({ settings, command, argument, evidence
     } else if (command === 'quarantine-release') {
       result = await releaseServiceQuarantine({ settings, id: argument, release, assertStopped: stopped });
     } else {
-      // Every store is probed sequentially while stopped. No per-picker heap is
-      // left alive across iterations. The existing pointer CAS/rollback remains.
-      const check = async options => {
-        await stopped();
-        const document = registryRecoveryDocument(await json(path.join(settings.multiPicker.registryDir, 'registry.json')));
-        for (const picker of document.pickers.filter(p => p.lifecycle === 'active')) {
-          const dataDir = pickerPath(settings, picker);
-          if (await exists(path.join(dataDir, 'operator-quarantine.json'))) continue;
-          if (await exists(path.join(dataDir, 'state.json'))) {
-            await checkStoppedCompatibility({ ...options, dataDir, assertStopped: stopped });
+      const liveSwapEligible = wasActive && Boolean(settings.liveSwap) && !candidateBinding && (!savedIdentityAdditions || savedIdentityAdditions.length === 0);
+      if (liveSwapEligible) {
+        try {
+          const swapped = await deployServiceLiveSwap({
+            settings, current: release, candidate, argument, candidateBinding, savedIdentityAdditions,
+            controller, request, supervisorCall, assertStopped: stopped,
+          });
+          if (swapped.liveSwap) { result = swapped; }
+        } catch (error) {
+          if (error.code === 'PHASE_RECEIPT_UNWRITABLE' || error.oldClosed !== true) await rm(pause, { force: true });
+          throw error;
+        }
+      }
+      if (!result) {
+        let onlineIdentities = null;
+        let precheckedTimings;
+        if (wasActive) {
+          precheckedTimings = await phaseReceipt(settings.controlDir, 'activate');
+          try {
+            await precheckedTimings.preflight();
+            onlineIdentities = await precheckServiceOnline({
+              settings, current: release, candidate, candidateBinding, savedIdentityAdditions, request, timings: precheckedTimings,
+            });
+          } catch (error) {
+            await precheckedTimings.finish('failed');
+            await rm(pause, { force: true });
+            throw error;
           }
         }
-      };
-      const retain = async options => {
-        await check(options);
-        // All stores must pass before any live proof metadata is published.
-        const document = registryRecoveryDocument(await json(path.join(settings.multiPicker.registryDir, 'registry.json')));
-        for (const picker of document.pickers.filter(p => p.lifecycle === 'active')) {
-          const dataDir = pickerPath(settings, picker);
-          if (!await exists(path.join(dataDir, 'operator-quarantine.json')) && await exists(path.join(dataDir, 'state.json')))
-            await retainReleaseDatasetEvidence(dataDir, options.current, options.candidate);
+        // Every store whose identity changed since online pre-check (or all stores
+        // when stopped) is probed sequentially while stopped.
+        const check = async options => {
+          await stopped();
+          const document = registryRecoveryDocument(await json(path.join(settings.multiPicker.registryDir, 'registry.json')));
+          for (const picker of document.pickers.filter(p => p.lifecycle === 'active')) {
+            const dataDir = pickerPath(settings, picker);
+            if (await exists(path.join(dataDir, 'operator-quarantine.json'))) continue;
+            if (await exists(path.join(dataDir, 'state.json'))) {
+              const matched = onlineIdentities?.has(picker.id)
+                && onlineIdentities.get(picker.id) === encode(await storeIdentity(dataDir)).toString('utf8');
+              if (!matched) await checkStoppedCompatibility({ ...options, dataDir, assertStopped: stopped });
+            }
+          }
+        };
+        const retain = async options => {
+          await check(options);
+          // All stores must pass before any live proof metadata is published.
+          const document = registryRecoveryDocument(await json(path.join(settings.multiPicker.registryDir, 'registry.json')));
+          for (const picker of document.pickers.filter(p => p.lifecycle === 'active')) {
+            const dataDir = pickerPath(settings, picker);
+            if (!await exists(path.join(dataDir, 'operator-quarantine.json')) && await exists(path.join(dataDir, 'state.json')))
+              await retainReleaseDatasetEvidence(dataDir, options.current, options.candidate);
+          }
+        };
+        try {
+          result = await deployStopped({
+            settings, current: release, candidate, candidateBinding, controller, request, check: retain,
+            savedIdentityAdditions, ...(precheckedTimings ? { timings: precheckedTimings } : {}),
+          });
+          if (precheckedTimings) await precheckedTimings.finish('success');
+        } catch (error) {
+          if (precheckedTimings) await precheckedTimings.finish('failed');
+          // Receipt preflight happens before drain; this invocation owns the pause.
+          if (error.code === 'PHASE_RECEIPT_UNWRITABLE') await rm(pause);
+          throw error;
         }
-      };
-      try { result = await deployStopped({ settings, current: release, candidate, candidateBinding, controller, request, check: retain, savedIdentityAdditions }); }
-      catch (error) {
-        // Receipt preflight happens before drain; this invocation owns the pause.
-        if (error.code === 'PHASE_RECEIPT_UNWRITABLE') await rm(pause);
-        throw error;
       }
     }
     if (['restore', 'quarantine-release'].includes(command)) await repairServiceOwnership({ settings, ...await serviceIdentity() });

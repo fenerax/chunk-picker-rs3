@@ -30,6 +30,8 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/chunk-picker
+RuntimeDirectory=chunk-picker
+RuntimeDirectoryMode=0700
 StandardOutput=journal
 StandardError=journal
 

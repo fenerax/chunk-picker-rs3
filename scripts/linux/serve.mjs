@@ -14,7 +14,15 @@ try {
   let app, stopping = false;
   const stop = async () => { stopping = true; if (app) await app.close(); };
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
-  app = await openApplication(release.config, settings.dataDir);
-  if (stopping) await app.close();
-  else { await app.ready; process.stdout.write('Picker ready.\n'); }
+  if (settings.liveSwap && process.env.RS3_DIRECT_SERVE !== '1') {
+    const { createLiveSwapSupervisor } = await import('./live-swap-supervisor.mjs');
+    const minFreeBytes = typeof settings.liveSwap === 'object' && Number.isSafeInteger(settings.liveSwap.minFreeBytes) ? settings.liveSwap.minFreeBytes : undefined;
+    app = await createLiveSwapSupervisor({ settings, initialRelease: release, ...(minFreeBytes ? { minFreeBytes } : {}) });
+    if (stopping) await app.close();
+    else process.stdout.write('Picker ready.\n');
+  } else {
+    app = await openApplication(release.config, settings.dataDir);
+    if (stopping) await app.close();
+    else { await app.ready; process.stdout.write('Picker ready.\n'); }
+  }
 } catch { process.stderr.write('Picker startup refused.\n'); process.exitCode = 1; }
