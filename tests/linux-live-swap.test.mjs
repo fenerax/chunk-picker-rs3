@@ -177,7 +177,11 @@ test('supervisor hot-swap holds concurrent requests across handover with zero 50
   await seed.close();
   await bindDatasetStorage(dataDir, selectedDataset);
 
-  // Write two release configs (rel-a and rel-b) pointing at the repo coreRoot.
+  // Write two release configs (rel-a and rel-b) with an isolated temp coreRoot
+  // so parallel test shards touching checkout files never trip assertSameRelease.
+  const isolatedCore = path.join(dir, 'core');
+  await mkdir(isolatedCore, { recursive: true });
+  await writeFile(path.join(isolatedCore, 'marker.txt'), 'synthetic-release\n');
   async function writeRelease(name) {
     const relDir = path.join(dir, name);
     await mkdir(relDir, { recursive: true });
@@ -185,7 +189,7 @@ test('supervisor hot-swap holds concurrent requests across handover with zero 50
     const cfgBytes = encode({
       schemaVersion: 1,
       datasetId: 'open-f2p',
-      coreRoot: REPO_ROOT,
+      coreRoot: isolatedCore,
       dataDir,
       host: '127.0.0.1',
       port: 0,
@@ -409,8 +413,11 @@ test('unexpected active-child exit during standby warming closes supervisor and 
   await mkdir(dataDir, { recursive: true });
   const publicOriginFile = path.join(dir, 'public-origin');
   await writeFile(publicOriginFile, 'https://picker.example\n');
+  const isolatedCore = path.join(dir, 'core');
+  await mkdir(isolatedCore, { recursive: true });
+  await writeFile(path.join(isolatedCore, 'marker.txt'), 'synthetic-release\n');
   const cfgPath = path.join(dir, 'config.json');
-  const cfgBytes = encode({ schemaVersion: 1, datasetId: 'open-f2p', coreRoot: REPO_ROOT, dataDir, host: '127.0.0.1', port: 0, loopbackPort: 0, publicOriginFile, multiPicker });
+  const cfgBytes = encode({ schemaVersion: 1, datasetId: 'open-f2p', coreRoot: isolatedCore, dataDir, host: '127.0.0.1', port: 0, loopbackPort: 0, publicOriginFile, multiPicker });
   await writeFile(cfgPath, cfgBytes);
   const pointerPath = path.join(dir, 'pointer.json');
   await writeFile(pointerPath, encode({ schemaVersion: 2, releaseId: 'rel-a', config: { path: cfgPath, sha256: sha(cfgBytes) } }));
