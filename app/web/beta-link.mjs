@@ -14,36 +14,60 @@ export function initBetaLink({
   const message = document.querySelector?.('.signin-message') ?? null;
   const heading = document.getElementById?.('signin-title') ?? document.querySelector?.('h1') ?? null;
   const recovery = document.getElementById?.('beta-recovery') ?? null;
-  let activeRun = 0;
+  let running = false;
+  let queuedSecret = null;
+  let hasQueued = false;
+  let activeDrain = Promise.resolve();
 
-  async function validateCurrentHash() {
-    const run = ++activeRun;
-    const secret = location.hash.slice(1);
-    history.replaceState(null, '', location.pathname);
+  function showChecking() {
     if (heading) heading.textContent = DEFAULT_HEADING;
     if ('title' in document) document.title = `${DEFAULT_HEADING} · Chunk Picker RS3`;
     if (message) message.textContent = 'Checking your invitation…';
     if (recovery) recovery.hidden = true;
+  }
+
+  async function drain() {
+    running = true;
     try {
-      if (!/^bet_[A-Za-z0-9_-]{43}$/.test(secret)) throw new Error(UNAVAILABLE_MESSAGE);
-      const result = await fetch('/auth/beta', {
-        method: 'POST',
-        credentials: 'same-origin',
-        redirect: 'error',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ secret }),
-      });
-      const body = await result.json().catch(() => ({}));
-      if (run !== activeRun) return;
-      if (!result.ok) throw new Error(body.message || UNAVAILABLE_MESSAGE);
-      location.replace('/auth/beta/signin');
-    } catch (error) {
-      if (run !== activeRun) return;
-      if (heading) heading.textContent = ERROR_HEADING;
-      if ('title' in document) document.title = `${ERROR_HEADING} · Chunk Picker RS3`;
-      if (message) message.textContent = error?.message || UNAVAILABLE_MESSAGE;
-      if (recovery) recovery.hidden = false;
+      while (hasQueued) {
+        const secret = queuedSecret;
+        queuedSecret = null;
+        hasQueued = false;
+        showChecking();
+        try {
+          if (!/^bet_[A-Za-z0-9_-]{43}$/.test(secret)) throw new Error(UNAVAILABLE_MESSAGE);
+          const result = await fetch('/auth/beta', {
+            method: 'POST',
+            credentials: 'same-origin',
+            redirect: 'error',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ secret }),
+          });
+          const body = await result.json().catch(() => ({}));
+          if (hasQueued) continue;
+          if (!result.ok) throw new Error(body.message || UNAVAILABLE_MESSAGE);
+          location.replace('/auth/beta/signin');
+          return;
+        } catch (error) {
+          if (hasQueued) continue;
+          if (heading) heading.textContent = ERROR_HEADING;
+          if ('title' in document) document.title = `${ERROR_HEADING} · Chunk Picker RS3`;
+          if (message) message.textContent = error?.message || UNAVAILABLE_MESSAGE;
+          if (recovery) recovery.hidden = false;
+        }
+      }
+    } finally {
+      running = false;
     }
+  }
+
+  function validateCurrentHash() {
+    queuedSecret = location.hash.slice(1);
+    hasQueued = true;
+    history.replaceState(null, '', location.pathname);
+    showChecking();
+    if (!running) activeDrain = drain();
+    return activeDrain;
   }
 
   const onHashChange = () => {

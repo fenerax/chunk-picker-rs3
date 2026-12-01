@@ -239,6 +239,41 @@ test('beta link bootstrap updates heading/recovery on error and re-validates on 
   controller.dispose();
 });
 
+test('beta link bootstrap serializes overlapping hashchange validations before redirecting', async () => {
+  const heading = el('h1', 'Welcome to the beta'), message = el('p', 'Checking…'), recovery = el('div');
+  const listeners = {}, replaced = [], started = [];
+  let inFlight = 0, maxConcurrent = 0, releaseFirst;
+  const loc = { hash: `#bet_${'c'.repeat(43)}`, pathname: '/auth/beta', replace: url => replaced.push(url) };
+  const doc = { title: '', querySelector: sel => sel === '.signin-message' ? message : null, getElementById: id => id === 'signin-title' ? heading : id === 'beta-recovery' ? recovery : null };
+  const win = { addEventListener: (k, fn) => { listeners[k] = fn; }, removeEventListener: k => { delete listeners[k]; } };
+  const controller = initBetaLink({
+    location: loc,
+    history: { replaceState: () => { loc.hash = ''; } },
+    document: doc,
+    window: win,
+    fetch: async (url, options) => {
+      const secret = JSON.parse(options.body).secret;
+      started.push(secret);
+      inFlight++;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      if (secret.startsWith('bet_c')) await new Promise(resolve => { releaseFirst = resolve; });
+      inFlight--;
+      return { ok: true, json: async () => ({ next: '/auth/beta/signin' }) };
+    },
+  });
+  // Paste a replacement link while the first POST /auth/beta is still in flight.
+  loc.hash = `#bet_${'d'.repeat(43)}`;
+  listeners.hashchange();
+  assert.equal(started.length, 1);
+  assert.equal(maxConcurrent, 1);
+  releaseFirst();
+  await controller.initial;
+  assert.equal(maxConcurrent, 1);
+  assert.deepEqual(started, [`bet_${'c'.repeat(43)}`, `bet_${'d'.repeat(43)}`]);
+  assert.deepEqual(replaced, ['/auth/beta/signin']);
+  controller.dispose();
+});
+
 test('character menu disambiguates, marks current and unavailable characters, and pauses affected deletion', async () => {
   const moves = [], scopes = [], panel = createAccountPanel({ el, openDialog() {}, beforeSwitch: async () => scopes.push('drained'), location: { assign: href => moves.push(href) } });
   panel.setSession({ account: { id: 'sample', providers: ['google'] }, multiPicker: true, characterId: 'one', characters: [
