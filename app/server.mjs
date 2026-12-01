@@ -520,6 +520,32 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
     await pickerRouter.departures.recover();
     await pickerRouter.groupInvites.recover();
     await pickerRouter.deletion.recover();
+    // Idempotently import any pre-upgrade feedback saved inside owned picker directories
+    // into the shared operator feedback store so neither admins nor authors lose prior notes.
+    if (context.feedback) {
+      const migrated = [];
+      for (const picker of pickerRegistry.listPickers()) {
+        if (picker.kind !== 'default' || picker.lifecycle !== 'active') continue;
+        let doc;
+        try { doc = JSON.parse(await readFile(path.join(pickerRegistry.pickerDirectory(picker.id), 'feedback.json'), 'utf8')); }
+        catch { continue; }
+        if (doc?.schemaVersion !== 1 || !Array.isArray(doc.items) || !doc.items.length) continue;
+        for (const item of doc.items) {
+          if (!item || typeof item !== 'object') continue;
+          const from = item.from && typeof item.from === 'object' ? { ...item.from } : { label: 'Unknown' };
+          if (!from.accountId) {
+            const byInvite = typeof from.inviteId === 'string' && pickerRegistry.getAccount(from.inviteId)?.id;
+            const seatCharId = typeof from.memberId === 'string' ? picker.seats?.find(s => s.memberId === from.memberId)?.characterId : undefined;
+            const bySeat = seatCharId ? pickerRegistry.getCharacter(seatCharId)?.accountId : undefined;
+            const resolvedAccount = byInvite || bySeat || (from.memberId === 'owner' ? picker.ownerAccountId : undefined);
+            if (resolvedAccount) from.accountId = resolvedAccount;
+          }
+          from.pickerId = picker.id;
+          migrated.push({ ...item, from });
+        }
+      }
+      if (migrated.length) await context.feedback.importItems(migrated);
+    }
   }
   try {
     if (ownedServing) verifyOwnedRuntimeRelease(ownedServing, await prepareOwnedServingRelease({ dataset, migrateState, registry: ruleRegistry }));

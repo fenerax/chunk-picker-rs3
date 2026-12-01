@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -870,4 +870,25 @@ test('multi-picker allowlisted OAuth admin works on legacy-shared and keeps solo
   assert.equal(markDone.status, 200);
   const betaOwnAfter = await (await beta.request(`/pickers/${betaChar.placement.pickerId}/api/feedback/own?character=${betaChar.id}`)).json();
   assert.equal(betaOwnAfter.items[0].status, 'done');
+
+  // Pre-upgrade feedback stored inside an owned picker directory is idempotently imported on startup.
+  const preUpgradeId = randomUUID();
+  const preUpgradePath = path.join(path.dirname(f.dataDir), 'pickers', betaChar.placement.pickerId, 'feedback.json');
+  await writeFile(preUpgradePath, JSON.stringify({
+    schemaVersion: 1,
+    items: [{
+      id: preUpgradeId,
+      at: '2026-11-30T10:00:00.000Z',
+      kind: 'bug',
+      text: 'Pre-upgrade owned picker report',
+      from: { label: 'BetaOne', kind: 'invite', memberId: 'owner' },
+      status: 'new',
+    }],
+  }));
+  await f.restart('required', { adminAccountIds: initial.accountId });
+  await f.restart('required', { adminAccountIds: initial.accountId });
+  const adminAfterUpgrade = await (await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/feedback?character=${legacyChar.id}`)).json();
+  assert.equal(adminAfterUpgrade.items.filter(i => i.id === preUpgradeId).length, 1);
+  const betaOwnMigrated = await (await beta.request(`/pickers/${betaChar.placement.pickerId}/api/feedback/own?character=${betaChar.id}`)).json();
+  assert.ok(betaOwnMigrated.items.some(i => i.id === preUpgradeId && i.text === 'Pre-upgrade owned picker report'));
 });

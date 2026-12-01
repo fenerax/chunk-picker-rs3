@@ -157,6 +157,28 @@ export async function openFeedbackStore({ dataDir, now = Date.now, hourlyLimit =
         return structuredClone(item);
       });
     },
+    async importItems(items) {
+      if (!Array.isArray(items) || !items.length) return 0;
+      const existing = new Set(current.items.map(item => item.id));
+      const fresh = items.filter(item => item && typeof item.id === 'string' && !existing.has(item.id)
+        && KINDS.has(item.kind) && typeof item.text === 'string' && ['new', 'done'].includes(item.status)
+        && (item.issueUrl === undefined || validIssueUrl(item.issueUrl)));
+      if (!fresh.length) return 0;
+      return mutate(next => {
+        const seenIds = new Set(next.items.map(item => item.id));
+        let added = 0;
+        for (const item of fresh) {
+          if (seenIds.has(item.id)) continue;
+          seenIds.add(item.id);
+          next.items.push(structuredClone(item));
+          added++;
+        }
+        if (!added) return 0;
+        next.items.sort((a, b) => String(a.at ?? '').localeCompare(String(b.at ?? '')));
+        if (next.items.length > MAX_ITEMS) next.items.splice(0, next.items.length - MAX_ITEMS);
+        return added;
+      });
+    },
     async close() { closed = true; await queue; },
   };
 }
