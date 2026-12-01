@@ -4,6 +4,9 @@
 .setup-guide-progress{font-size:var(--type-sm);color:var(--panel-muted,var(--muted))}
 .setup-guide-body{display:flex;flex-direction:column;gap:var(--space-5);min-width:0}
 .setup-guide-body .section-intro{margin-bottom:0}
+.setup-guide-name-form label{display:flex;flex-direction:column;gap:var(--space-2);font-weight:var(--weight-semibold)}
+.setup-guide-name-form .invite-check{flex-direction:row;align-items:center;font-weight:var(--weight-regular)}
+.setup-guide-name-form input[type=text]{max-width:20rem}
 .setup-guide-group{margin:0;padding:var(--space-5) var(--space-6);border:var(--border-thin) solid var(--hairline);border-radius:var(--radius-sm);min-width:0}
 .setup-guide-group legend{font-weight:var(--weight-bold);padding:0 var(--space-2)}
 .setup-guide-choice{display:flex;align-items:flex-start;gap:var(--space-5);padding:var(--space-3) 0;cursor:pointer}

@@ -238,3 +238,63 @@ test('phone CSS keeps Completed Tasks copy aligned right, wraps expanded control
   assert.match(signinCss, /\.signin-page input:not\(\[type=checkbox\]\):not\(\[type=radio\]\)[^}]*font-size:16px/);
   assert.match(setupCss, /\.setup-guide-actions\{[^}]*position:sticky/);
 });
+
+test('phone layout flattens Settings and Feedback out of More and restores exact desktop order and labels', () => {
+  const root = new Node(), tabBar = new Node(), buttons = Object.fromEntries(['map', 'tasks', 'more'].map(tab => [tab, new Node()]));
+  const panels = Object.fromEntries(['map', 'tasks', 'more'].map(tab => [tab, new Node()]));
+  for (const tab of ['map', 'tasks', 'more']) buttons[tab].id = `phone-tab-${tab}`;
+  const header = new Node(), dock = new Node(), tools = new Node(), recent = new Node(), summary = new Node();
+  header.append(tools); dock.append(recent); dock.append(summary);
+  const search = new Node(), moreMenu = new Node(), moreSummary = new Node(), moreList = new Node(), account = new Node();
+  moreSummary.textContent = 'More';
+  moreMenu.append(moreSummary); moreMenu.append(moreList);
+  const helpBtn = new Node(), settingsBtn = new Node(), accountBtn = new Node(), feedbackBtn = new Node(), mapHeading = new Node();
+  moreList.append(helpBtn); moreList.append(settingsBtn); moreList.append(accountBtn); moreList.append(feedbackBtn); moreList.append(mapHeading);
+  tools.append(search); tools.append(moreMenu); tools.append(account);
+  tools.menus = [moreMenu, account];
+  const moreTools = new Node(), moreMap = new Node(), media = new Node(); media.matches = true;
+  const accountLabel = new Node(); accountLabel.textContent = 'Account';
+  const controller = createPhoneLayout({
+    root, tabBar, buttons, panels,
+    tools, moreTools, moreMap, recent, summary,
+    leadingTool: account,
+    promotedTools: [{ node: settingsBtn, before: moreMenu }, { node: feedbackBtn, before: moreMenu }],
+    phoneLabels: [
+      { node: moreSummary, phone: 'Map, Saves & About', desktop: 'More' },
+      { node: accountLabel, phone: 'Account & characters', desktop: 'Account', datasetHost: account, datasetKey: 'phoneAccountLabel' },
+    ],
+    media, storage: null,
+  });
+  controller.mount();
+  // On phone: Settings and Feedback sit directly in tools before More, with phone labels.
+  assert.deepEqual(tools.children, [account, search, settingsBtn, feedbackBtn, moreMenu]);
+  assert.deepEqual(moreList.children, [helpBtn, accountBtn, mapHeading]);
+  assert.equal(moreSummary.textContent, 'Map, Saves & About');
+  assert.equal(accountLabel.textContent, 'Account & characters');
+  assert.equal(account.dataset.phoneAccountLabel, 'Account & characters');
+  // Switching back to desktop restores exact DOM positions and desktop labels.
+  media.matches = false; media.emit('change');
+  assert.deepEqual(tools.children, [search, moreMenu, account]);
+  assert.deepEqual(moreList.children, [helpBtn, settingsBtn, accountBtn, feedbackBtn, mapHeading]);
+  assert.equal(moreSummary.textContent, 'More');
+  assert.equal(accountLabel.textContent, 'Account');
+  assert.equal(account.dataset.phoneAccountLabel, undefined);
+});
+
+test('memberLabel prefers RuneScape name on multi-picker, disambiguates unnamed players, and marks (You) in groups', async () => {
+  const { memberLabel } = await import('../app/web/screen-ui.mjs');
+  const soloUnnamed = [{ id: 'owner', name: 'Unnamed character' }];
+  assert.equal(memberLabel(soloUnnamed[0], soloUnnamed, { multiPicker: true, selfMemberId: 'owner', includeYou: true }), 'Unnamed character');
+  const soloRenamed = [{ id: 'owner', name: 'Unnamed character', runescapeName: 'Scout' }];
+  assert.equal(memberLabel(soloRenamed[0], soloRenamed, { multiPicker: true, selfMemberId: 'owner', includeYou: true }), 'Scout');
+  const duoUnnamed = [{ id: 'owner', name: 'Unnamed character' }, { id: 'p2', name: 'Unnamed character' }];
+  assert.equal(memberLabel(duoUnnamed[0], duoUnnamed, { multiPicker: true, selfMemberId: 'owner', includeYou: true }), 'Player 1 (You)');
+  assert.equal(memberLabel(duoUnnamed[1], duoUnnamed, { multiPicker: true, selfMemberId: 'owner', includeYou: true }), 'Player 2');
+  assert.equal(memberLabel(duoUnnamed[0], duoUnnamed, { multiPicker: true, selfMemberId: 'owner', includeYou: false }), 'Player 1');
+  const duoNamed = [{ id: 'owner', name: 'Unnamed character', runescapeName: 'Scout' }, { id: 'p2', name: 'Unnamed character', runescapeName: 'Birch' }];
+  assert.equal(memberLabel(duoNamed[0], duoNamed, { multiPicker: true, selfMemberId: 'owner', includeYou: true }), 'Scout (You)');
+  assert.equal(memberLabel(duoNamed[1], duoNamed, { multiPicker: true, selfMemberId: 'owner', includeYou: true }), 'Birch');
+  // Legacy non-multiPicker preserves member.name even when runescapeName differs.
+  const legacy = [{ id: 'a', name: 'Ash', runescapeName: 'AshRS3' }, { id: 'b', name: 'Mina' }];
+  assert.equal(memberLabel(legacy[0], legacy, { multiPicker: false }), 'Ash');
+});

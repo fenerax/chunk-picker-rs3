@@ -4694,3 +4694,62 @@ test('save-transfer guide visibly lists every defaulted rule for review before i
   for (const key of resetRules) assert.ok(h.find('li', key), `${key} is listed without opening a disclosure`);
   assert.ok(h.find('button', 'Copy original rules'));
 });
+
+test('multi-picker adopt displays RuneScape names, marks (You) in groups, and solo pill click opens Account', async () => {
+  const h = harness();
+  let opened = 0, synced = [];
+  h.run(`
+    sessionMember = 'actor1';
+    panelContext.account = {
+      available: () => true,
+      isMultiPicker: () => true,
+      open: () => { globalThis.__openedAccount = (globalThis.__openedAccount ?? 0) + 1; },
+      syncCharacterName: name => { (globalThis.__syncedNames ??= []).push(name); },
+    };
+  `);
+  // Two unnamed players disambiguate to Player 1 (You) and Player 2 in #member-switch.
+  h.run(`
+    adopt({
+      ...state,
+      revision: state.revision + 1,
+      members: [
+        { ...state.members[0], name: 'Unnamed character', runescapeName: undefined },
+        { ...state.members[1], name: 'Unnamed character', runescapeName: undefined },
+      ],
+    }, statePools, undefined, false);
+  `);
+  assert.deepEqual(
+    h.nodes.get('member-switch').children.map(btn => btn.textContent),
+    ['Player 1 (You)', 'Player 2'],
+  );
+  // Renaming via runescapeName immediately displays the name in #member-switch and syncs Account.
+  h.run(`
+    adopt({
+      ...state,
+      revision: state.revision + 1,
+      members: [
+        { ...state.members[0], name: 'Unnamed character', runescapeName: 'Scout' },
+        { ...state.members[1], name: 'Unnamed character', runescapeName: undefined },
+      ],
+    }, statePools, undefined, false);
+  `);
+  assert.deepEqual(
+    h.nodes.get('member-switch').children.map(btn => btn.textContent),
+    ['Scout (You)', 'Unnamed character'],
+  );
+  assert.equal(h.run('globalThis.__syncedNames.at(-1)'), 'Scout');
+  // On a solo map with an account, clicking your own character pill opens Account.
+  h.run(`
+    adopt({
+      ...state,
+      revision: state.revision + 1,
+      members: [{ ...state.members[0], name: 'Unnamed character', runescapeName: 'Scout' }],
+    }, statePools, undefined, false);
+  `);
+  const soloPill = h.nodes.get('member-switch').children[0];
+  assert.equal(soloPill.textContent, 'Scout');
+  assert.equal(soloPill.title, 'Open account and characters');
+  await soloPill.emit('click');
+  await flush();
+  assert.equal(h.run('globalThis.__openedAccount'), 1);
+});

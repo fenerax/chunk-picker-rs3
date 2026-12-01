@@ -413,3 +413,50 @@ test('owned picker tour directs group owners to Invite players instead of Admin 
   await openBtn.events.click();
   assert.equal(opened, 1);
 });
+
+test('multi-picker Setup Guide opens with optional Step 1 naming, saves via set-runescape-name, and handles duplicates', async () => {
+  const initial = createGroupState([{ id: 'one', name: 'Unnamed character' }]);
+  const h = harness({ state: initial, data: {} });
+  let duplicateOnce = true;
+  const named = [];
+  h.ctx.canNameCharacter = () => true;
+  h.ctx.onCharacterNamed = (id, name) => named.push([id, name]);
+  const baseCommand = h.ctx.command, seenCommands = [];
+  h.ctx.command = async payload => {
+    seenCommands.push(payload);
+    if (payload.type === 'set-runescape-name' && duplicateOnce && !payload.acknowledgeDuplicate) {
+      duplicateOnce = false;
+      throw Object.assign(new Error('Already used on another character'), { code: 'DUPLICATE_CHARACTER_NAME' });
+    }
+    const { acknowledgeDuplicate, ...clean } = payload;
+    return baseCommand(clean);
+  };
+  h.guide.open();
+  assert.equal(h.step(), 'name');
+  assert.ok(h.nodes().some(node => node.textContent === 'Step 1 of 5'), 'omits redundant "For Unnamed character"');
+  assert.ok(h.button('Leave unnamed'), 'blank input shows Leave unnamed');
+  // Leaving blank advances directly to Roll without sending a command.
+  await h.button('Leave unnamed').events.click();
+  assert.equal(h.step(), 'roll');
+  assert.equal(h.calls.filter(c => c?.type === 'set-runescape-name').length, 0);
+  // Go Back to Step 1 and enter a name.
+  await h.button('Back').events.click();
+  assert.equal(h.step(), 'name');
+  const nameField = h.nodes().find(node => node.tag === 'input' && node.type === 'text');
+  const dupBox = h.nodes().find(node => node.tag === 'input' && node.type === 'checkbox');
+  const dupLabel = h.nodes().find(node => node.tag === 'label' && node.className === 'invite-check');
+  nameField.value = 'Ash';
+  nameField.events.input?.();
+  assert.ok(h.button('Save & next'), 'typed name switches primary button to Save & next');
+  // Duplicate-name error keeps user on Step 1 and reveals confirmation checkbox.
+  await h.button('Save & next').events.click();
+  assert.equal(h.step(), 'name');
+  assert.equal(dupLabel.hidden, false);
+  // Confirming duplicate saves and advances to Step 2.
+  dupBox.checked = true;
+  await h.button('Save & next').events.click();
+  assert.equal(h.step(), 'roll');
+  assert.equal(seenCommands.at(-1).acknowledgeDuplicate, true);
+  assert.deepEqual(named, [['one', 'Ash']]);
+  assert.equal(h.state().members[0].runescapeName, 'Ash');
+});

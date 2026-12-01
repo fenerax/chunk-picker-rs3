@@ -4,6 +4,7 @@ import { reviewedNoteRevision } from './info-panels.mjs';
 import { groupGoalCommandTypes } from '../core/group-goal-types.mjs';
 import { createCalculationFeedback, calculationLabel } from './calculation-feedback.mjs';
 import { createSaveRecovery } from './screen-save-recovery.mjs';
+import { memberLabel } from './screen-ui.mjs';
 
 // Main-screen commands; shared values and callbacks live in the explicit screen context.
 export function createScreenCommands(c, { commandClient: providedClient } = {}) {
@@ -294,7 +295,19 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     if (reuseResult) for (const [id, value] of c.normalPlayResults) {
       if (value.stateRevision === previousRevision) c.normalPlayResults.set(id, { ...value, stateRevision: next.revision });
     }
-    const previousMember = c.memberId; c.state = next; c.taskFactsCache = undefined; c.statePools = pools ?? {};
+    const previousMember = c.memberId;
+    const multiPicker = c.panelContext?.account?.isMultiPicker?.() === true;
+    const displayMembers = Array.isArray(next.members) ? next.members.map(member => {
+      const label = memberLabel(member, next.members, { multiPicker });
+      return label === member.name ? member : { ...member, name: label };
+    }) : next.members;
+    c.state = Array.isArray(displayMembers) && displayMembers.some((member, index) => member !== next.members[index]) ? { ...next, members: displayMembers } : next;
+    if (c.sessionMember) {
+      const own = next.members?.find(member => member.id === c.sessionMember);
+      if (own) c.panelContext?.account?.syncCharacterName?.(own.runescapeName ?? null);
+    }
+    if (previousRevision === undefined) c.panelContext?.account?.refreshMenu?.();
+    c.taskFactsCache = undefined; c.statePools = pools ?? {};
     c.duoLoadError = undefined; c.duoDetails.clear();
     for (const value of reusedDuo) c.duoResultCache.remember({ ...value, stateRevision: next.revision });
     if (!c.compatibleTaskRevision(previousRevision)) c.planningResults.clear();

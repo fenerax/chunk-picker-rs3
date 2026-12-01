@@ -356,7 +356,7 @@ test('top-bar account reuses configured missing-provider links and the POST sign
     panel.setSession({ account: { provider, providers }, signIn: { providers: configured } });
     assert.equal(menu.topMenu.hidden, false);
     const name = provider === 'discord' ? 'Discord' : 'Google', nodes = walk(menu.content);
-    assert.equal(menu.label.textContent, name); assert.equal(menu.summary.attributes['aria-label'], `${name} account`);
+    assert.equal(menu.label.textContent, 'Account'); assert.equal(menu.summary.attributes['aria-label'], `Account · Signed in with ${name}`);
     assert.match(text(menu.content), new RegExp(`Signed in with ${name}`));
     assert.deepEqual(nodes.filter(node => node.tag === 'a').map(node => node.href), expected);
     const form = nodes.find(node => node.tag === 'form');
@@ -465,4 +465,64 @@ test('account administration shows provider/member metadata and confirms deletio
   assert.match(text(content), /This cannot be undone/); assert.equal(calls.filter(([path]) => path.endsWith('/delete')).length, 0);
   await walk(content).filter(node => node.textContent === 'Delete account').at(-1).click();
   assert.deepEqual(calls.at(-1), ['/api/accounts/account-123456789/delete', {}]); assert.match(text(content), /No accounts yet/);
+});
+
+test('Account menu offers Rename beside the current character, handles duplicate confirmation, and syncs live labels', async () => {
+  const menu = accountMenu();
+  menu.topMenu.dataset = { phoneAccountLabel: 'Account & characters' };
+  let dialog, closed = 0, notices = [], savedCalls = [], allowRename = true, failDuplicateOnce = true;
+  const panel = createAccountPanel({
+    el, topMenu: menu.topMenu,
+    openDialog: (title, node) => { dialog = { title, node }; return 1; },
+    closeDialog: () => { closed++; },
+    notice: msg => notices.push(msg),
+    renameCharacter: {
+      canRename: () => allowRename,
+      currentName: () => '',
+      save: async (name, opts) => {
+        savedCalls.push([name, opts]);
+        if (failDuplicateOnce && !opts.acknowledgeDuplicate) {
+          failDuplicateOnce = false;
+          throw Object.assign(new Error('Duplicate name'), { code: 'DUPLICATE_CHARACTER_NAME' });
+        }
+      },
+    },
+  });
+  panel.setSession({
+    account: { id: 'acc-1', provider: 'discord', providers: ['discord'] },
+    multiPicker: true, pickerId: 'p1', characterId: 'c1', memberId: 'owner',
+    characters: [{ id: 'c1', runescapeName: null, groupLabel: 'Solo map', playerCount: 1, role: 'owner', available: true, href: '/p/p1/c1' }],
+  });
+  assert.equal(menu.label.textContent, 'Account & characters', 'preserves phone label on setSession');
+  const renameBtn = walk(menu.content).find(n => n.tag === 'button' && n.textContent === 'Rename');
+  assert.ok(renameBtn, 'Rename button sits beside current character');
+  renameBtn.listeners.click();
+  assert.equal(dialog.title, 'Rename character');
+  const form = dialog.node, nameInput = walk(form).find(n => n.tag === 'input' && n.name === 'runescapeName');
+  const dupCheckbox = walk(form).find(n => n.tag === 'input' && n.type === 'checkbox');
+  const dupLabel = walk(form).find(n => n.tag === 'label' && n.className === 'invite-check');
+  assert.equal(dupLabel.hidden, true);
+  // Empty submission refuses locally without saving.
+  nameInput.value = '   ';
+  await form.listeners.submit({ preventDefault() {} });
+  assert.equal(savedCalls.length, 0);
+  // Duplicate error reveals acknowledgement checkbox.
+  nameInput.value = 'Scout';
+  await form.listeners.submit({ preventDefault() {} });
+  assert.equal(savedCalls.length, 1);
+  assert.equal(dupLabel.hidden, false);
+  // Acknowledging saves, closes dialog, notifies, and updates menu label immediately.
+  dupCheckbox.checked = true;
+  await form.listeners.submit({ preventDefault() {} });
+  assert.deepEqual(savedCalls[1], ['Scout', { acknowledgeDuplicate: true }]);
+  assert.equal(closed, 1);
+  assert.deepEqual(notices, ['Character name saved.']);
+  assert.match(text(menu.content), /Scout · Character 1 · Current/);
+  // Undo / external sync updates the character name back to unnamed.
+  panel.syncCharacterName(null);
+  assert.match(text(menu.content), /Unnamed character · Character 1 · Current/);
+  // Hiding rename (e.g. Sandbox or read-only) omits the Rename button on refresh.
+  allowRename = false;
+  panel.refreshMenu();
+  assert.equal(walk(menu.content).find(n => n.tag === 'button' && n.textContent === 'Rename'), undefined);
 });

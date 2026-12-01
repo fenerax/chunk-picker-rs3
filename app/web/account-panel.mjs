@@ -6,11 +6,23 @@ import { deletionControls } from './character-deletion.mjs';
 const providerNames = { discord: 'Discord', google: 'Google' };
 const providersFor = account => [...new Set([...(account?.providers ?? []), ...(account?.identities ?? []).map(identity => identity.provider), account?.provider].filter(provider => Object.hasOwn(providerNames, provider)))];
 
-export function createAccountPanel({ el, openDialog, menuButton, topMenu, fetch = globalThis.fetch, location = globalThis.location, beforeSignOut = () => {}, beforeSwitch = beforeSignOut, beforeDeparture = async () => () => {}, beginAccountAction = async () => () => {}, dialogCurrent = () => true, ownerActions = {} }) {
+export function createAccountPanel({ el, openDialog, closeDialog = () => {}, notice = () => {}, menuButton, topMenu, fetch = globalThis.fetch, location = globalThis.location, beforeSignOut = () => {}, beforeSwitch = beforeSignOut, beforeDeparture = async () => () => {}, beginAccountAction = async () => () => {}, dialogCurrent = () => true, ownerActions = {}, renameCharacter = null }) {
   let session = {}, departurePanel, deletionPanels = {}, deletionGenerations = {};
   const deletionBinding = value => JSON.stringify([value.accountId ?? value.account?.id, value.pickerId, value.characterId, value.memberId, value.ownerControls?.role, value.ownerControls?.shared]);
   const available = () => Boolean(session.account) || (session.signIn?.providers?.length ?? 0) > 0;
   const signedInName = () => Object.hasOwn(providerNames, session.account?.provider) ? providerNames[session.account.provider] : providersFor(session.account).map(provider => providerNames[provider]).join(' and ');
+  function refreshMenu() {
+    if (topMenu && session.account) topMenu.querySelector('.more-tools-menu').replaceChildren(rows({ compact: true }));
+  }
+  function syncCharacterName(name) {
+    if (!session.multiPicker || !session.characterId || !Array.isArray(session.characters)) return;
+    const target = session.characters.find(character => character.id === session.characterId);
+    if (!target) return;
+    const normalized = name || null;
+    if ((target.runescapeName ?? null) === normalized) return;
+    target.runescapeName = normalized;
+    refreshMenu();
+  }
   function setSession(value) {
     if (deletionBinding(session) !== deletionBinding(value)) { departurePanel = undefined; deletionPanels = {}; deletionGenerations = {}; }
     session = value;
@@ -19,8 +31,8 @@ export function createAccountPanel({ el, openDialog, menuButton, topMenu, fetch 
       topMenu.hidden = !session.account;
       topMenu.open = false;
       const name = signedInName();
-      topMenu.querySelector('.account-provider').textContent = name || 'Account';
-      topMenu.querySelector('summary').setAttribute('aria-label', name ? `${name} account` : 'Account');
+      topMenu.querySelector('.account-provider').textContent = topMenu.dataset?.phoneAccountLabel || 'Account';
+      topMenu.querySelector('summary').setAttribute('aria-label', name ? `Account · Signed in with ${name}` : 'Account');
       topMenu.querySelector('.more-tools-menu').replaceChildren(...(session.account ? [rows({ compact: true })] : []));
     }
   }
@@ -49,7 +61,18 @@ export function createAccountPanel({ el, openDialog, menuButton, topMenu, fetch 
             });
             button.disabled = current || !character.available;
             button.setAttribute('aria-current', current ? 'true' : 'false');
-            const row = el('div'); row.append(button, el('p', `${characterDetails(character)}${character.available ? '' : ' · unavailable'}`, 'field-help')); content.append(row);
+            const row = el('div');
+            if (current && renameCharacter?.canRename?.()) {
+              const head = el('div', undefined, 'account-character-head');
+              const rename = actionButton('Rename', () => openRenameDialog(character));
+              rename.className = 'secondary-button account-rename-button';
+              rename.setAttribute('aria-label', 'Rename current character');
+              head.append(button, rename);
+              row.append(head, el('p', `${characterDetails(character)}${character.available ? '' : ' · unavailable'}`, 'field-help'));
+            } else {
+              row.append(button, el('p', `${characterDetails(character)}${character.available ? '' : ' · unavailable'}`, 'field-help'));
+            }
+            content.append(row);
           }
           content.append(status);
           actions.append(actionButton('Add character', () => {
@@ -124,6 +147,49 @@ export function createAccountPanel({ el, openDialog, menuButton, topMenu, fetch 
     openDialog('Player invitations', ownerInviteControls({ el, fetch,
       scopeHeaders: { 'X-Picker-Id': session.pickerId, 'X-Character-Id': session.characterId } }));
   }
+  function openRenameDialog(character) {
+    if (!renameCharacter?.canRename?.()) return;
+    if (topMenu) topMenu.open = false;
+    const form = el('form', undefined, 'form-stack character-form');
+    const label = el('label', 'RuneScape name'), input = el('input');
+    input.type = 'text'; input.name = 'runescapeName'; input.maxLength = 12; input.autocomplete = 'off';
+    input.value = renameCharacter.currentName?.() || character?.runescapeName || '';
+    label.append(input);
+    const help = el('p', 'Shown on your map, task list and character switcher.', 'field-help');
+    const duplicate = el('label', undefined, 'invite-check'), acknowledge = el('input');
+    acknowledge.type = 'checkbox'; duplicate.hidden = true;
+    duplicate.append(acknowledge, el('span', 'Keep this RuneScape name on both characters in my login.'));
+    const error = el('p', undefined, 'field-help'); error.setAttribute('role', 'alert'); error.hidden = true;
+    const formActions = el('div', undefined, 'form-actions');
+    const submit = el('button', 'Save name', 'primary-action'); submit.type = 'submit';
+    let generation;
+    const cancel = actionButton('Cancel', () => closeDialog(generation));
+    formActions.append(submit, cancel);
+    form.append(label, help, duplicate, error, formActions);
+    input.addEventListener('input', () => {
+      if (!duplicate.hidden) { acknowledge.checked = false; duplicate.hidden = true; }
+      if (!error.hidden) error.hidden = true;
+    });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      const value = input.value.trim();
+      if (!value) { error.textContent = 'Enter a RuneScape name (1–12 characters).'; error.hidden = false; return; }
+      submit.disabled = input.disabled = acknowledge.disabled = true; error.hidden = true;
+      try {
+        await renameCharacter.save(value, { acknowledgeDuplicate: acknowledge.checked });
+        syncCharacterName(value);
+        if (dialogCurrent(generation)) closeDialog(generation);
+        notice('Character name saved.');
+      } catch (failure) {
+        if (!dialogCurrent(generation)) return;
+        if (failure?.code === 'DUPLICATE_CHARACTER_NAME') duplicate.hidden = false;
+        error.textContent = failure?.message || 'Could not save character name.'; error.hidden = false;
+        submit.disabled = input.disabled = acknowledge.disabled = false;
+      }
+    });
+    generation = openDialog('Rename character', form);
+  }
   function deletionDialog(target) {
     if (!session.multiPicker || !session.account || !session.ownerControls || session.ownerControls.deletionPaused) return;
     deletionPanels[target] ??= deletionControls({ el, fetch, kind: target, characterId: session.characterId, pickerId: session.pickerId,
@@ -132,5 +198,5 @@ export function createAccountPanel({ el, openDialog, menuButton, topMenu, fetch 
     deletionGenerations[target] = openDialog('Delete character, group or login', deletionPanels[target]);
   }
   const open = () => { if (available()) openDialog('Account', rows()); };
-  return { setSession, available, rows, open, isOwner, openInvites, isMultiPicker: () => session.multiPicker === true };
+  return { setSession, available, rows, open, isOwner, openInvites, isMultiPicker: () => session.multiPicker === true, syncCharacterName, refreshMenu };
 }

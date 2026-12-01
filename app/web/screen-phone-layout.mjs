@@ -11,6 +11,11 @@ export function createScreenPhoneLayout(c) {
     tabBar: c.$('phone-tabs'), buttons: { map: c.$('phone-tab-map'), tasks: c.$('phone-tab-tasks'), more: c.$('phone-tab-more') },
     panels: { map: c.$('map-panel'), tasks: document.querySelector('.task-sidebar'), more: c.$('phone-more') },
     tools: document.querySelector('.topbar nav'), moreTools: c.$('phone-tools'), moreMap: c.$('phone-map-summary'), leadingTool: c.$('account-tools'),
+    promotedTools: ['settings-open', 'feedback-open'].map(id => ({ node: c.$(id), before: c.$('more-tools') })).filter(item => item.node),
+    phoneLabels: [
+      { node: c.$('more-tools')?.querySelector?.('summary'), phone: 'Map, Saves & About', desktop: 'More' },
+      { node: c.$('account-tools')?.querySelector?.('.account-provider'), phone: 'Account & characters', desktop: 'Account', datasetHost: c.$('account-tools'), datasetKey: 'phoneAccountLabel' },
+    ].filter(item => item.node),
     recent: c.$('recent-panel'), summary: document.querySelector('.map-summary'),
     onChange: (tab, phone) => {
       c.mapControlDiscovery?.close();

@@ -38,10 +38,12 @@ export function observeScreenBars(document, Observer = globalThis.ResizeObserver
 
 // Move the actual panels and tools, so their listeners and future menu entries
 // keep one owner. Their original positions are restored above the breakpoint.
-export function createPhoneLayout({ root, tabBar, buttons, panels, tools, moreTools, moreMap, recent, summary, leadingTool, media, storage, onChange = () => {} }) {
+export function createPhoneLayout({ root, tabBar, buttons, panels, tools, moreTools, moreMap, recent, summary, leadingTool, promotedTools = [], phoneLabels = [], media, storage, onChange = () => {} }) {
   let chosen = 'map', mounted = false;
   try { const saved = storage?.getItem(PHONE_TAB_KEY); if (tabs.includes(saved)) chosen = saved; } catch {}
   const moves = [[tools, moreTools], [recent, moreMap], [summary, moreMap]].map(([node, host]) => ({ node, host, parent: node.parentNode, next: node.nextSibling }));
+  const promoted = promotedTools.filter(item => item?.node?.parentNode).map(({ node, before }) => ({ node, before, parent: node.parentNode, next: node.nextSibling }));
+  const labels = phoneLabels.filter(item => item?.node);
   const panelSemantics = Object.fromEntries(tabs.map(tab => [tab, {
     role: panels[tab].getAttribute('role'), labelledby: panels[tab].getAttribute('aria-labelledby'),
   }]));
@@ -75,6 +77,18 @@ export function createPhoneLayout({ root, tabBar, buttons, panels, tools, moreTo
     for (const { node, host, parent, next } of moves) {
       if (media.matches) host.append(node);
       else parent.insertBefore(node, next);
+    }
+    if (media.matches) {
+      for (const { node, before } of promoted) tools.insertBefore(node, before?.parentNode === tools ? before : null);
+    } else {
+      for (const { node, parent, next } of [...promoted].reverse()) parent.insertBefore(node, next?.parentNode === parent ? next : null);
+    }
+    for (const { node, phone, desktop, datasetHost, datasetKey } of labels) {
+      node.textContent = media.matches ? phone : desktop;
+      if (datasetHost?.dataset && datasetKey) {
+        if (media.matches) datasetHost.dataset[datasetKey] = phone;
+        else delete datasetHost.dataset[datasetKey];
+      }
     }
     // Keep visual, keyboard and reading order together when Account leads More.
     if (leadingTool) tools.insertBefore(leadingTool, media.matches ? tools.children[0] : null);

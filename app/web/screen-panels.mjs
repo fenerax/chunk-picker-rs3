@@ -84,6 +84,6 @@ export function createScreenPanels(c) {
       if (c.memberId !== requestedMember || c.state.revision !== revision) throw new Error('The saved map changed while opening Sandbox. Try again.');
     },
     display: snapshot => { ({ state: c.state, statePools: c.statePools, result: c.result, fullResult: c.fullResult, shownResult: c.shownResult } = snapshot); c.taskFactsCache = undefined; c.planningResults.clear(); c.shownChunkSignature = undefined; c.renderState(); const count = c.result?.metrics.availableCount ?? 0; c.$('task-engine-status').textContent = `${c.sandbox.active ? 'Sandbox · ' : ''}${count.toLocaleString()} possible ${count === 1 ? 'task' : 'tasks'}`; },
-    onModeChange: active => { c.taskRequest++; c.taskController?.abort(); clearTimeout(c.syncTimer); c.syncTimer = null; c.taskHover?.hide(); c.closeDialog(); c.closeChunkMenu(); c.disposeAccessSections(); if (active) c.map?.setDeathMarkers?.(new Map()); else c.deathChunks.refresh(); },
+    onModeChange: active => { c.taskRequest++; c.taskController?.abort(); clearTimeout(c.syncTimer); c.syncTimer = null; c.taskHover?.hide(); c.closeDialog(); c.closeChunkMenu(); c.disposeAccessSections(); c.panelContext?.account?.refreshMenu?.(); if (active) c.map?.setDeathMarkers?.(new Map()); else c.deathChunks.refresh(); },
   });
 }

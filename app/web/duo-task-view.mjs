@@ -14,7 +14,7 @@ export function duoTaskFocusKey(entry) {
 
 /** Duo rows keep their task owner separate from the selected map. */
 export function createDuoTaskView({ document, getState, getSelectedMember, command, backlog, showTask, attachHover, openSlayerLock,
-  getClaimMember = getSelectedMember, appendWhy = () => {}, getViewerId = () => 'viewer', getStorage = () => gameStorage(), actingForMember = () => false, appendIcon = () => {}, appendPin = () => {}, appendEdit = () => {}, showError, readOnly = () => false, canEdit = () => true, canComplete = canEdit, canInspect = canEdit, onFilter = () => {} }) {
+  getClaimMember = getSelectedMember, getSelfMember = () => null, appendWhy = () => {}, getViewerId = () => 'viewer', getStorage = () => gameStorage(), actingForMember = () => false, appendIcon = () => {}, appendPin = () => {}, appendEdit = () => {}, showError, readOnly = () => false, canEdit = () => true, canComplete = canEdit, canInspect = canEdit, onFilter = () => {} }) {
   const el = (tag, text, cls) => { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (cls) node.className = cls; return node; };
   const button = (text, action, cls) => { const node = el('button', text, cls); node.type = 'button'; node.addEventListener('click', event => Promise.resolve().then(() => action(event)).catch(showError)); return node; };
   let ownerFilter = 'all', enabled = false, chipSignature;
@@ -41,9 +41,10 @@ export function createDuoTaskView({ document, getState, getSelectedMember, comma
       chips.replaceChildren(...choices.map(owner => button(owner.name, () => { ownerFilter = owner.id; refresh(); onFilter(); }, 'duo-task-chip')));
       chipSignature = signature;
     }
+    const selfId = owners.length > 1 ? getSelfMember() : null;
     choices.forEach((owner, index) => {
       const chip = chips.children[index];
-      chip.textContent = owner.name; memberDisplay(chip, owners);
+      chip.textContent = selfId && owner.id === selfId ? `${owner.name} (You)` : owner.name; memberDisplay(chip, owners);
       chip.setAttribute('aria-pressed', String(owner.id === ownerFilter));
     });
     const name = owners.find(owner => owner.id === getSelectedMember())?.name ?? 'selected player';

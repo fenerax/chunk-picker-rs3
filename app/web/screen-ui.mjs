@@ -72,6 +72,26 @@ export function shortMemberName(name) {
   return characters.length > 20 ? characters.slice(0, 20).join('') + '…' : String(name);
 }
 
+// Prefer a character's RuneScape name on multi-picker accounts, disambiguate
+// multiple unnamed slots as Player 1 / Player 2, and optionally mark (You).
+export function memberLabel(member, members = [], { multiPicker = false, selfMemberId = null, includeYou = false } = {}) {
+  if (!member) return 'selected player';
+  const isUnnamed = item => !item?.name || item.name === 'Unnamed character';
+  const raw = multiPicker
+    ? (member.runescapeName || (isUnnamed(member) ? '' : member.name))
+    : (isUnnamed(member) ? (member.runescapeName || '') : member.name);
+  let base = raw;
+  if (!base) {
+    const unnamed = members.filter(item => isUnnamed(item) && !item.runescapeName);
+    if (unnamed.length > 1) {
+      const idx = unnamed.findIndex(item => item.id === member.id);
+      base = `Player ${idx >= 0 ? idx + 1 : 1}`;
+    } else base = 'Unnamed character';
+  }
+  if (includeYou && members.length > 1 && selfMemberId && member.id === selfMemberId) return `${base} (You)`;
+  return base;
+}
+
 /** Compact bars, chips and control labels retain their full accessible text. */
 // Elements whose role accepts aria-label; generic span/strong text ignores it.
 const NAMEABLE = /^(BUTTON|OPTION|A|SELECT|INPUT|SUMMARY)$/;

@@ -393,7 +393,7 @@ export function createScreenTasks(c) {
     if (!c.duoTaskView) {
       c.duoTaskView = createDuoTaskView({ document, getState: () => c.state, getSelectedMember: () => c.memberId,
         getStorage: () => gameStorage(), getViewerId: () => c.sessionMember ?? (c.canWrite() ? 'admin' : 'viewer'),
-        getClaimMember: () => c.sessionMember ?? c.memberId, actingForMember: () => !c.sessionMember,
+        getClaimMember: () => c.sessionMember ?? c.memberId, getSelfMember: () => c.sessionMember, actingForMember: () => !c.sessionMember,
         command: c.command, backlog: c.backlogForm, showTask: c.showTask, attachHover: c.attachDuoHover, appendWhy, appendIcon: (body, task) => c.taskIconPainter.append(body, task),
         openSlayerLock: c.infoPanels?.activityInfo ? ownerId => {
           if (ownerId && c.memberId !== ownerId && c.state?.members?.some(owner => owner.id === ownerId)) {

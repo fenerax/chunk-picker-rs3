@@ -1,4 +1,4 @@
-import { memberDisplay, memberSelect, shortMemberName } from './screen-ui.mjs';
+import { memberDisplay, memberLabel, memberSelect, shortMemberName } from './screen-ui.mjs';
 import { gameStorage } from './screen-save-status.mjs';
 import { projectChunkState } from './command-state.mjs';
 import { chunkColourLegend } from './chunk-colour-picker.mjs';
@@ -26,11 +26,19 @@ export function createScreenMap(c) {
     c.syncViewCache?.();
     c.originalSync.refresh();
     c.applyPreferences();
-    const dropdown = c.$('member'); dropdown.replaceChildren(...c.state.members.map(item => { const node = c.el('option', item.name); node.value = item.id; return node; })); dropdown.value = c.memberId; memberSelect(dropdown, c.state.members);
+    const multiPicker = c.panelContext?.account?.isMultiPicker?.() === true;
+    const labelFor = item => memberLabel(item, c.state.members, { multiPicker, selfMemberId: c.sessionMember, includeYou: true });
+    const dropdown = c.$('member'); dropdown.replaceChildren(...c.state.members.map(item => { const node = c.el('option', labelFor(item)); node.value = item.id; return node; })); dropdown.value = c.memberId; memberSelect(dropdown, c.state.members);
     // The visible switch drives the same select, so its change handler stays the single code path.
+    const soloAccount = c.state.members.length === 1 && c.panelContext?.account?.available?.() === true;
     c.$('member-switch').replaceChildren(...c.state.members.map(item => {
-      const node = c.button(item.name, () => { if (item.id === c.memberId) return; dropdown.value = item.id; dropdown.dispatchEvent(new Event('change')); });
-      memberDisplay(node, [item]); node.setAttribute('aria-pressed', String(item.id === c.memberId)); return node;
+      const node = c.button(labelFor(item), () => {
+        if (item.id === c.memberId) { if (soloAccount) c.panelContext.account.open(); return; }
+        dropdown.value = item.id; dropdown.dispatchEvent(new Event('change'));
+      });
+      memberDisplay(node, [item]);
+      if (soloAccount && !node.title) node.title = 'Open account and characters';
+      node.setAttribute('aria-pressed', String(item.id === c.memberId)); return node;
     }));
     const groupToggle = c.$('group-view')?.closest?.('.group-toggle');
     if (groupToggle) groupToggle.hidden = c.state.members.length < 2;

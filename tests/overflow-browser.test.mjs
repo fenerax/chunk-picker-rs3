@@ -181,7 +181,7 @@ test('permanent native overflow gate', { timeout: 120000 }, async t => {
     for (const [width,height,coarse] of [[1440,900,false],[844,390,true]]) for (const members of [2,3]) await check('long-name header ' + members + '/' + width, async () => {
       await load('main',width,height,coarse,members);
       assert.equal(await browser.evaluate("document.querySelectorAll('#member-switch button').length"), members);
-      assert.deepEqual(await browser.evaluate("[...document.querySelector('.topbar nav, #phone-tools nav').children].map(n=>n.id)"), coarse ? ['account-tools','helper-open','search-open','info-tools','runemetrics-open','admin-tools','more-tools'] : ['helper-open','search-open','info-tools','runemetrics-open','admin-tools','more-tools','account-tools']);
+      assert.deepEqual(await browser.evaluate("[...document.querySelector('.topbar nav, #phone-tools nav').children].map(n=>n.id)"), coarse ? ['account-tools','helper-open','search-open','info-tools','runemetrics-open','admin-tools','settings-open','feedback-open','more-tools'] : ['helper-open','search-open','info-tools','runemetrics-open','admin-tools','more-tools','account-tools']);
       await shot(`DA2-04-${members}__${width}x${height}`);
       if(members===2)await shot(`DA2-04__${width}x${height}`);
       await scan('header-' + members + '-' + width, '.topbar');

@@ -78,6 +78,54 @@ export function createSetupGuide(ctx) {
     group.append(status); return group;
   }
 
+  const steps = () => ctx.canNameCharacter?.(memberId) === true ? ['name', ...STEPS] : STEPS;
+
+  function nameStep(body, nextButton, current, advance) {
+    body.append(el('h3', 'Name your character'), el('p', 'Enter your RuneScape name, or leave it blank for now. You can change it anytime in Account.', 'section-intro'));
+    const savedName = member()?.runescapeName ?? '';
+    const form = el('form', undefined, 'form-stack setup-guide-name-form');
+    const label = el('label', 'RuneScape name (optional)'), field = input('text');
+    field.name = 'runescapeName'; field.maxLength = 12; field.autocomplete = 'off'; field.placeholder = 'e.g. Ash'; field.value = savedName;
+    label.append(field);
+    const duplicate = el('label', undefined, 'invite-check'), acknowledge = input('checkbox');
+    duplicate.hidden = true;
+    duplicate.append(acknowledge, el('span', 'Keep this RuneScape name on both characters in my login.'));
+    const status = el('p', undefined, 'setup-guide-status'); status.setAttribute('role', 'status');
+    form.append(label, duplicate, status);
+    body.append(form);
+    let busy = false;
+    const syncNextLabel = () => {
+      const value = field.value.trim();
+      nextButton.textContent = value && value !== savedName ? 'Save & next' : !savedName && !value ? 'Leave unnamed' : 'Next';
+    };
+    field.addEventListener('input', () => {
+      if (!duplicate.hidden) { acknowledge.checked = false; duplicate.hidden = true; }
+      if (status.textContent) status.textContent = '';
+      syncNextLabel();
+    });
+    syncNextLabel();
+    const submit = async () => {
+      if (busy || !current()) return;
+      const value = field.value.trim();
+      if (!value || value === savedName) { advance(); return; }
+      busy = true; field.disabled = acknowledge.disabled = nextButton.disabled = true;
+      status.textContent = 'Saving…';
+      try {
+        await ctx.command({ type: 'set-runescape-name', memberId, name: value, ...(acknowledge.checked ? { acknowledgeDuplicate: true } : {}) });
+        if (!current()) return;
+        ctx.onCharacterNamed?.(memberId, value);
+        advance();
+      } catch (error) {
+        if (!current()) return;
+        if (error?.code === 'DUPLICATE_CHARACTER_NAME') duplicate.hidden = false;
+        status.textContent = error?.message || String(error);
+        busy = false; field.disabled = acknowledge.disabled = nextButton.disabled = false;
+      }
+    };
+    form.addEventListener('submit', event => { event.preventDefault(); void submit(); });
+    return submit;
+  }
+
   function rollStep(body) {
     body.append(el('h3', 'How do you want to roll?'), el('p', 'Roll 1 unlocks one chunk. Roll 2 shows two chunks and you keep one. You can change this later in Settings.', 'section-intro'));
     if (!definition('roll2')) { body.append(el('p', 'This game has no roll style setting.', 'field-help')); return; }
@@ -189,19 +237,24 @@ export function createSetupGuide(ctx) {
 
   function render(index, focusStep = false) {
     if (!allowed()) return;
-    const step = STEPS[index], node = el('div', undefined, 'setup-guide'), body = el('div', undefined, 'setup-guide-body');
+    const stepList = steps(), step = stepList[index], node = el('div', undefined, 'setup-guide'), body = el('div', undefined, 'setup-guide-body');
     node.dataset.step = step;
-    node.append(el('p', `Step ${index + 1} of ${STEPS.length} · For ${member()?.name ?? 'you'}`, 'setup-guide-progress'), body);
+    const who = member()?.name;
+    const forLabel = who && who !== 'Unnamed character' ? ` · For ${who}` : '';
+    node.append(el('p', `Step ${index + 1} of ${stepList.length}${forLabel}`, 'setup-guide-progress'), body);
     const actions = el('div', undefined, 'setup-guide-actions');
-    if (index < STEPS.length - 1) actions.append(button('Skip setup', () => dismiss('skipped'), 'setup-guide-skip'));
+    if (index < stepList.length - 1) actions.append(button('Skip setup', () => dismiss('skipped'), 'setup-guide-skip'));
     if (index > 0) actions.append(button('Back', () => navigate(index - 1)));
-    actions.append(index < STEPS.length - 1 ? button('Next', () => navigate(index + 1), 'primary-action') : button('Finish', () => dismiss('finished'), 'primary-action'));
+    let onNext = () => navigate(index + 1);
+    const nextButton = index < stepList.length - 1 ? button('Next', () => onNext(), 'primary-action') : button('Finish', () => dismiss('finished'), 'primary-action');
+    actions.append(nextButton);
     node.append(actions);
     root = node; settled = false;
     const generation = ctx.openDialog('Setup guide', node);
     const current = () => root === node && (ctx.dialogCurrent?.(generation) ?? true);
     let pending;
-    if (step === 'roll') rollStep(body);
+    if (step === 'name') onNext = nameStep(body, nextButton, current, () => navigate(index + 1));
+    else if (step === 'roll') rollStep(body);
     else if (step === 'theme') themeStep(body);
     else if (step === 'start') pending = startStep(body, current);
     else tourStep(body);
@@ -239,6 +292,8 @@ export function createScreenSetupGuide(c) {
     world: () => c.world, plain: c.plain, centerOnChunk: id => c.map?.centerOnChunk(id), showError: c.showError,
     control: id => c.$(id), isPhone: () => !c.$('phone-tabs')?.hidden, isAdmin: () => c.sessionAdmin, guest: () => c.panelContext.guest === true,
     isGroupOwner: () => c.panelContext?.account?.isOwner?.() === true, isMultiPicker: () => c.panelContext?.account?.isMultiPicker?.() === true,
+    canNameCharacter: id => c.panelContext?.account?.isMultiPicker?.() === true && c.panelContext?.canRenameMember?.(id) === true && c.supportsFeature?.('externalNames') !== false,
+    onCharacterNamed: (_id, name) => c.panelContext?.account?.syncCharacterName?.(name),
     openInvites: () => c.$('invites-open')?.click(), openGroupInvites: () => c.panelContext?.account?.openInvites?.(),
   });
   c.setupGuide = guide;

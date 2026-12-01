@@ -59,10 +59,15 @@ export function createScreenStartup(c) {
     });
     c.backupStatus = createBackupStatus({ api: c.api, el: c.el, button: c.button, document, isAdmin: () => c.sessionAdmin, advanced: c.advanced, menuLine: c.$('backup-status-menu'), banner: c.$('backup-status-notice'), openBackup: c.backupDialog });
     const invites = createInvites({ api: c.api, el: c.el, button: c.button, input: c.input, field: c.field, openDialog: c.openDialog, dialogCurrent: c.dialogCurrent, dialog: c.$('tool-dialog'), menuButton: c.$('invites-open'), members: () => c.state?.members ?? [], streamSafe: c.streamSafe });
-    const account = createAccountPanel({ el: c.el, openDialog: c.openDialog, menuButton: c.$('account-open'), topMenu: c.$('account-tools'), beforeSignOut: () => c.panelContext?.pickerSession?.beforeSignOut(),
+    const account = createAccountPanel({ el: c.el, openDialog: c.openDialog, closeDialog: c.closeDialog, notice: c.notice, menuButton: c.$('account-open'), topMenu: c.$('account-tools'), beforeSignOut: () => c.panelContext?.pickerSession?.beforeSignOut(),
       beforeSwitch: () => c.panelContext.pickerSession.beforeSwitch(),
       beforeDeparture: () => c.panelContext.pickerSession.beforeDeparture(),
       beginAccountAction: () => c.panelContext.pickerSession.beginAccountAction(), dialogCurrent: c.dialogCurrent,
+      renameCharacter: {
+        canRename: () => Boolean(c.sessionMember) && c.panelContext?.canRenameMember?.(c.sessionMember) === true && c.supportsFeature?.('externalNames') !== false,
+        currentName: () => c.state?.members?.find(member => member.id === c.sessionMember)?.runescapeName ?? '',
+        save: (name, { acknowledgeDuplicate = false } = {}) => c.command({ type: 'set-runescape-name', memberId: c.sessionMember, name, ...(acknowledgeDuplicate ? { acknowledgeDuplicate: true } : {}) }),
+      },
       ownerActions: { 'Rules': () => c.rulesDialog(), 'Preferences': () => c.settingsPanels.settings(),
         'Export or restore gameplay': () => c.backupDialog(), 'Plugin keys': () => c.gamePlugin.open() } });
     c.panelContext.account = account;
