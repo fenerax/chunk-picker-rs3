@@ -74,7 +74,7 @@ export function createScreenSettings(c) {
       c.$('task-filter').after(restoreSearch);
     }
     if (restoreSearch) { restoreSearch.hidden = !!prefs.taskSearchbar; restoreSearch.disabled = !c.canWrite() || c.sandbox.active; }
-    document.querySelector('.task-sidebar').hidden = !prefs.chunkTasks;
+    if (!c.phoneLayout?.isPhone) document.querySelector('.task-sidebar').hidden = !prefs.chunkTasks;
     document.querySelector('.workspace').dataset.sidebar = prefs.chunkTasks ? prefs.taskSidebar ? 'expanded' : 'compact' : 'hidden';
     c.$('bis-open').hidden = c.$('activity-open').hidden = !prefs.topButtons;
     c.$('roll-two').hidden = !prefs.roll2;

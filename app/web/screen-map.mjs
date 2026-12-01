@@ -72,7 +72,7 @@ export function createScreenMap(c) {
     c.refreshChunkNotes();
     c.refreshChunkSummary();
     c.renderTasks();
-    c.$('map-hint').textContent = c.sandbox.active ? 'Sandbox: click chunks to lock or unlock · Right-click or Search for details' : 'Drag to pan · Scroll to zoom · Click for chunk info';
+    c.$('map-hint').textContent = c.defaultMapHint ? c.defaultMapHint() : (c.sandbox.active ? 'Sandbox: click chunks to lock or unlock · Right-click or Search for details' : 'Drag to pan · Scroll to zoom · Click for chunk info');
     c.areaCheck?.refreshRevision();
     c.sandbox.refreshChrome();
     c.applyDatasetControls?.();

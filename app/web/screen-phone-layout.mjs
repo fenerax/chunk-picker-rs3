@@ -3,6 +3,9 @@ import { createPhoneLayout, PHONE_QUERY } from './phone-layout.mjs';
 export function createScreenPhoneLayout(c) {
   if (!globalThis.matchMedia) return;
   const root = document.documentElement;
+  c.defaultMapHint = (phone = c.phoneLayout?.isPhone) => c.sandbox?.active
+    ? (phone ? 'Sandbox: tap chunks to lock or unlock · Hold or use Search for details' : 'Sandbox: click chunks to lock or unlock · Right-click or Search for details')
+    : (phone ? 'Drag to pan · Pinch to zoom · Tap for chunk info · Hold for chunk menu' : 'Drag to pan · Scroll to zoom · Click for chunk info');
   c.phoneLayout = createPhoneLayout({
     root, media: matchMedia(PHONE_QUERY), storage: (() => { try { return localStorage; } catch { return null; } })(),
     tabBar: c.$('phone-tabs'), buttons: { map: c.$('phone-tab-map'), tasks: c.$('phone-tab-tasks'), more: c.$('phone-tab-more') },
@@ -13,9 +16,7 @@ export function createScreenPhoneLayout(c) {
       c.mapControlDiscovery?.close();
       c.closeChunkMenu(); c.stickerPicker?.close(); c.map?.cancelTouchGesture();
       const hint = c.$('map-hint');
-      if (hint && !c.map?.pointerTool?.active) hint.textContent = phone
-        ? `Drag to pan · Pinch to zoom · Tap for chunk info · Hold for chunk menu`
-        : 'Drag to pan · Scroll to zoom · Click for chunk info';
+      if (hint && !c.map?.pointerTool?.active) hint.textContent = c.defaultMapHint(phone);
     }
   });
   const showChunk = c.showChunk;
