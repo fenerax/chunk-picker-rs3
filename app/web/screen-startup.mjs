@@ -59,7 +59,7 @@ export function createScreenStartup(c) {
     });
     c.backupStatus = createBackupStatus({ api: c.api, el: c.el, button: c.button, document, isAdmin: () => c.sessionAdmin, advanced: c.advanced, menuLine: c.$('backup-status-menu'), banner: c.$('backup-status-notice'), openBackup: c.backupDialog });
     const invites = createInvites({ api: c.api, el: c.el, button: c.button, input: c.input, field: c.field, openDialog: c.openDialog, dialogCurrent: c.dialogCurrent, dialog: c.$('tool-dialog'), menuButton: c.$('invites-open'), members: () => c.state?.members ?? [], streamSafe: c.streamSafe });
-    const account = createAccountPanel({ el: c.el, openDialog: c.openDialog, closeDialog: c.closeDialog, notice: c.notice, menuButton: c.$('account-open'), topMenu: c.$('account-tools'), beforeSignOut: () => c.panelContext?.pickerSession?.beforeSignOut(),
+    const account = createAccountPanel({ el: c.el, openDialog: c.openDialog, closeDialog: (...args) => c.closeDialog?.(...args), notice: (...args) => c.notice?.(...args), menuButton: c.$('account-open'), topMenu: c.$('account-tools'), beforeSignOut: () => c.panelContext?.pickerSession?.beforeSignOut(),
       beforeSwitch: () => c.panelContext.pickerSession.beforeSwitch(),
       beforeDeparture: () => c.panelContext.pickerSession.beforeDeparture(),
       beginAccountAction: () => c.panelContext.pickerSession.beginAccountAction(), dialogCurrent: c.dialogCurrent,

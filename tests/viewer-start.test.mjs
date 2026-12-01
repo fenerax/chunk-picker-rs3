@@ -42,7 +42,7 @@ function launch({ remembered = null, session = { admin: false, memberId: 'reed' 
     createAccountPanel: () => ({ setSession() {}, open() {} }),
     createAccountsPanel: () => ({ setSession() {}, open: async () => {} }),
     createOverlayPanel: () => ({ open: async () => { overlays.opens++; } }),
-    $: id => { if (!controls.has(id)) controls.set(id, { addEventListener(type, callback) { this[type] = callback; }, append() {} }); return controls.get(id); }, el: () => ({ setAttribute() {} }), button() {}, input() {}, field() {}, openDialog() {}, dialogCurrent() {},
+    $: id => { if (!controls.has(id)) controls.set(id, { addEventListener(type, callback) { this[type] = callback; }, append() {} }); return controls.get(id); }, el: () => ({ setAttribute() {} }), button() {}, input() {}, field() {}, openDialog() {}, closeDialog() {}, dialogCurrent() {}, notice() {},
     loadTerrainManifest: async () => null, loadArtStatus: async () => null, installPictureFallbacks() {}, observeArtStatus: listener => listener(null), hydrateDisplayWorld: data => data, createRuleRegistryFromDefinitions: rules => rules,
     startup: new AbortController(), setStartupSession() {}, read: route => context.api(route),
     showError: error => errors.push(error),
