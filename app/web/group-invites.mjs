@@ -5,24 +5,76 @@ async function request(url, body, fetcher = globalThis.fetch) {
   return value;
 }
 
+function formatExpiry(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '' : ` · expires ${date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}`;
+}
+
 export function ownerInviteControls({ el, fetch = globalThis.fetch, scopeHeaders = {}, clipboard = globalThis.navigator?.clipboard }) {
-  const root = el('div', undefined, 'form-stack'), error = el('p'), rows = el('div'), output = el('input'), copy = el('button', 'Copy invitation link', 'secondary-button');
-  error.setAttribute('role', 'alert'); output.readOnly = true; output.setAttribute('aria-label', 'Invitation link shown once'); output.hidden = true; copy.hidden = true; copy.type = 'button';
+  const root = el('div', undefined, 'form-stack'), error = el('p'), rows = el('div'), secretBox = el('div', undefined, 'form-stack invite-secret'), output = el('input'), copy = el('button', 'Copy invitation link', 'secondary-button');
+  error.setAttribute('role', 'alert'); output.readOnly = true; output.setAttribute('aria-label', 'Invitation link shown once'); secretBox.hidden = output.hidden = copy.hidden = true; copy.type = 'button';
+  secretBox.append(output, copy);
+  let shownInviteId = null;
   const scoped = (url, options) => fetch(url, { ...options, headers: { ...options.headers, ...scopeHeaders } });
-  root.append(el('p', 'Reserve a vacant player seat for seven days. Copy and share the link yourself. Links are shown once; replacing a lost link revokes it.'), rows, output, copy, error);
+  root.append(el('p', 'Reserve a vacant player seat for seven days. Copy and share the link yourself. Links are shown once; replacing a lost link revokes it.'), rows, secretBox, error);
   copy.addEventListener('click', async () => { try { await clipboard.writeText(output.value); copy.textContent = 'Copied'; } catch { error.textContent = 'Copy the selected link manually.'; output.select(); } });
   const button = (label, work) => { const b = el('button', label, 'secondary-button'); b.type = 'button'; b.addEventListener('click', async () => { b.disabled = true; error.textContent = ''; try { await work(); } catch (e) { error.textContent = e.message; } finally { b.disabled = false; } }); return b; };
+  function clearShownLink() {
+    shownInviteId = null;
+    output.value = '';
+    secretBox.hidden = output.hidden = copy.hidden = true;
+    copy.textContent = 'Copy invitation link';
+  }
   async function create(replaceId) {
-    output.value = ''; output.hidden = copy.hidden = true;
+    clearShownLink();
     const value = await request('/api/group-invites', replaceId ? { replaceId } : {}, scoped);
-    output.value = value.link; output.hidden = copy.hidden = false; copy.textContent = 'Copy invitation link'; await refresh();
+    shownInviteId = value.id ?? null;
+    output.value = value.link;
+    secretBox.hidden = output.hidden = copy.hidden = false;
+    copy.textContent = 'Copy invitation link';
+    await refresh();
   }
   async function refresh() {
     const value = await request('/api/group-invites', undefined, scoped); rows.replaceChildren();
+    if (shownInviteId && !value.invites.some(i => i.id === shownInviteId && i.status === 'pending')) clearShownLink();
     if (!value.invites.length) rows.append(el('p', 'No invitations yet.'));
     for (const [n, i] of value.invites.entries()) {
-      const row = el('div'); row.append(el('p', `Invitation ${n + 1} · ${i.status}${i.joining ? ' · completing admission' : ''} · expires ${new Date(i.expiresAt).toLocaleDateString()}`));
-      if (i.status === 'pending') row.append(button('Replace link', () => create(i.id)), button('Revoke', async () => { await request('/api/group-invites', { revokeId: i.id }, scoped); await refresh(); }));
+      const row = el('div', undefined, i.status === 'revoked' ? 'invite-row is-revoked' : 'invite-row');
+      const expiry = i.status === 'pending' ? formatExpiry(i.expiresAt) : '';
+      row.append(el('p', `Invitation ${n + 1} · ${i.status}${i.joining ? ' · completing admission' : ''}${expiry}`));
+      if (i.status === 'pending') {
+        const actions = el('div', undefined, 'form-actions');
+        const replace = button('Replace link', () => create(i.id));
+        const revoke = el('button', 'Revoke', 'secondary-button'); revoke.type = 'button';
+        revoke.addEventListener('click', () => {
+          actions.hidden = true;
+          error.textContent = '';
+          const confirmation = el('div', undefined, 'form-stack invite-confirmation');
+          confirmation.append(el('p', `Revoke Invitation ${n + 1}? Anyone with this link will no longer be able to join.`));
+          const controls = el('div', undefined, 'form-actions');
+          const cancel = el('button', 'Cancel', 'secondary-button'); cancel.type = 'button';
+          const confirm = el('button', 'Confirm revoke', 'secondary-button'); confirm.type = 'button';
+          cancel.addEventListener('click', () => { confirmation.remove(); actions.hidden = false; revoke.focus?.(); });
+          confirm.addEventListener('click', async () => {
+            confirm.disabled = cancel.disabled = true;
+            error.textContent = '';
+            try {
+              await request('/api/group-invites', { revokeId: i.id }, scoped);
+              if (!shownInviteId || shownInviteId === i.id) clearShownLink();
+              await refresh();
+            } catch (e) {
+              error.textContent = e.message;
+              confirm.disabled = cancel.disabled = false;
+            }
+          });
+          controls.append(cancel, confirm);
+          confirmation.append(controls);
+          row.append(confirmation);
+          cancel.focus?.();
+        });
+        actions.append(replace, revoke);
+        row.append(actions);
+      }
       rows.append(row);
     }
   }
@@ -33,11 +85,20 @@ export async function renderAcceptance({ root, error, el, fetch = globalThis.fet
   const value = await request('/auth/group-invite/review', undefined, fetch);
   root.replaceChildren();
   if (value.invite.status !== 'pending') {
-    root.append(el('p', `This invitation is ${value.invite.status}.`));
-    if (value.invite.status === 'accepted') {
-      root.append(el('p', 'If you already joined, choose the same character to recover your result.'));
+    if (value.canRecover) {
+      root.append(el('p', value.invite.joining
+        ? 'Your join is still finishing. Choose the button below to complete it and open your character.'
+        : 'This invitation was already accepted by your character.'));
       const retry = el('button', 'Already joined · open character', 'signin-provider');
       retry.type = 'button'; retry.addEventListener('click', async () => { try { const joined = await request('/auth/group-invite/accept', { reviewToken: value.reviewToken, confirmed: true, characterId: value.invite.acceptingCharacterId }, fetch); location.assign(joined.character.href); } catch (e) { error.textContent = e.message; } }); root.append(retry);
+    } else if (value.rejoinRequiresFreshInvite) {
+      root.append(el('p', 'This invitation was previously accepted, and that character is no longer in this group. Rejoining requires a fresh invitation from the group owner.'));
+    } else if (value.invite.status === 'accepted') {
+      root.append(el('p', 'This invitation has already been used. Ask the group owner for a new invitation link.'));
+    } else if (value.invite.status === 'expired') {
+      root.append(el('p', 'This invitation has expired. Ask the group owner for a new invitation link.'));
+    } else {
+      root.append(el('p', `This invitation is ${value.invite.status}. Ask the group owner for a new invitation link.`));
     }
     return;
   }

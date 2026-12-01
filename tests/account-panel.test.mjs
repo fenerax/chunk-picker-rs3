@@ -5,6 +5,7 @@ import { createAccountPanel } from '../app/web/account-panel.mjs';
 import { createAccountsPanel } from '../app/web/accounts-panel.mjs';
 import { createCharacterForm } from '../app/web/character-menu.mjs';
 import { renderAcceptance, ownerInviteControls } from '../app/web/group-invites.mjs';
+import { initBetaLink } from '../app/web/beta-link.mjs';
 import { handoverControls } from '../app/web/group-handover.mjs';
 import { departureControls } from '../app/web/group-departure.mjs';
 import { deletionControls } from '../app/web/character-deletion.mjs';
@@ -137,17 +138,140 @@ test('group invitation review explains established solo and multi-player group m
   assert.match(text(root), /Group ownership handover/);
 });
 
-test('owner controls return a link once for copying and send scoped revoke/replace requests', async () => {
+test('owner controls return a link once for copying, confirm revoke, and clear revoked links', async () => {
   const sent = [], copied = [];
+  let invites = [{ id: 'pending', status: 'pending', expiresAt: '2026-01-08T00:00:00Z' }];
   const root = ownerInviteControls({ el, scopeHeaders: { 'X-Character-Id': 'owner' }, clipboard: { writeText: async value => copied.push(value) },
-    fetch: async (url, options) => { sent.push(options); return { ok: true, json: async () => options.body ? { link: 'https://picker.example/join/synthetic' } : { invites: [{ id: 'pending', status: 'pending', expiresAt: '2026-01-08' }] } }; } });
+    fetch: async (url, options) => {
+      sent.push(options);
+      const body = options.body ? JSON.parse(options.body) : null;
+      if (body?.revokeId) invites = [{ id: 'pending', status: 'revoked', expiresAt: '2026-01-08T00:00:00Z' }];
+      return { ok: true, json: async () => body ? { id: 'pending', link: 'https://picker.example/join/synthetic' } : { invites } };
+    } });
   await walk(root).find(n => n.textContent === 'Create player invitation').listeners.click();
   assert.equal(sent.every(r => r.headers['X-Character-Id'] === 'owner'), true);
-  assert.equal(walk(root).find(n => n.tag === 'input').value, 'https://picker.example/join/synthetic');
-  await walk(root).find(n => n.textContent === 'Copy invitation link').listeners.click(); assert.deepEqual(copied, ['https://picker.example/join/synthetic']);
-  await walk(root).find(n => n.textContent === 'Replace link').listeners.click();
+  const input = walk(root).find(n => n.tag === 'input');
+  const copy = walk(root).find(n => n.textContent === 'Copy invitation link');
+  assert.equal(input.value, 'https://picker.example/join/synthetic');
+  assert.equal(input.hidden, false); assert.equal(copy.hidden, false);
+  await copy.listeners.click(); assert.deepEqual(copied, ['https://picker.example/join/synthetic']);
+  const replace = walk(root).find(n => n.textContent === 'Replace link');
+  const revoke = walk(root).find(n => n.textContent === 'Revoke');
+  assert.equal(replace.parent.className, 'form-actions');
+  assert.equal(revoke.parent, replace.parent);
+  await replace.listeners.click();
   assert.ok(sent.some(r => r.body === '{"replaceId":"pending"}'));
-  await walk(root).find(n => n.textContent === 'Revoke').listeners.click(); assert.ok(sent.some(r => r.body === '{"revokeId":"pending"}'));
+  // Clicking Revoke opens inline confirmation without sending a request yet.
+  await walk(root).find(n => n.textContent === 'Revoke').listeners.click();
+  assert.equal(sent.some(r => r.body === '{"revokeId":"pending"}'), false);
+  await walk(root).find(n => n.textContent === 'Cancel').listeners.click();
+  assert.equal(sent.some(r => r.body === '{"revokeId":"pending"}'), false);
+  assert.equal(input.hidden, false);
+  await walk(root).find(n => n.textContent === 'Revoke').listeners.click();
+  await walk(root).find(n => n.textContent === 'Confirm revoke').listeners.click();
+  assert.ok(sent.some(r => r.body === '{"revokeId":"pending"}'));
+  assert.equal(input.value, ''); assert.equal(input.hidden, true); assert.equal(copy.hidden, true);
+  assert.doesNotMatch(text(root), /expires/);
+});
+
+test('group invitation review distinguishes recoverable joins from post-leave reopens and used invites', async () => {
+  // Recoverable accepted invite keeps the open-character recovery button.
+  const recoverable = el('div'), err1 = el('p'), moves = [];
+  await renderAcceptance({ root: recoverable, error: err1, el, location: { assign: href => moves.push(href) },
+    fetch: async (url, options) => ({ ok: true, json: async () => options.body
+      ? { character: { href: '/characters/c_same' } }
+      : { invite: { status: 'accepted', acceptingCharacterId: 'c_same', joining: false }, canRecover: true, rejoinRequiresFreshInvite: false, reviewToken: 'tok' } }) });
+  const btn = walk(recoverable).find(n => n.textContent === 'Already joined · open character');
+  assert.ok(btn);
+  await btn.listeners.click();
+  assert.deepEqual(moves, ['/characters/c_same']);
+
+  // Post-leave reopen explains fresh-invite requirement upfront with no broken retry button.
+  const postLeave = el('div'), err2 = el('p');
+  await renderAcceptance({ root: postLeave, error: err2, el, location: { assign() {} },
+    fetch: async () => ({ ok: true, json: async () => ({ invite: { status: 'accepted', acceptingCharacterId: null, joining: false }, canRecover: false, rejoinRequiresFreshInvite: true, reviewToken: 'tok' }) }) });
+  assert.match(text(postLeave), /no longer in this group.*fresh invitation/i);
+  assert.equal(walk(postLeave).some(n => n.tag === 'button'), false);
+
+  // Accepted by someone else and revoked invites give clear next steps with no button.
+  const usedByOther = el('div');
+  await renderAcceptance({ root: usedByOther, error: el('p'), el, location: { assign() {} },
+    fetch: async () => ({ ok: true, json: async () => ({ invite: { status: 'accepted', acceptingCharacterId: null }, canRecover: false, rejoinRequiresFreshInvite: false, reviewToken: 'tok' }) }) });
+  assert.match(text(usedByOther), /already been used.*new invitation link/i);
+  assert.equal(walk(usedByOther).some(n => n.tag === 'button'), false);
+});
+
+test('beta link bootstrap updates heading/recovery on error and re-validates on same-tab hashchange', async () => {
+  const heading = el('h1', 'Welcome to the beta'), message = el('p', 'Checking…'), recovery = el('div');
+  recovery.hidden = true;
+  const listeners = {}, replaced = [], historyCalls = [], fetched = [];
+  const loc = { hash: `#bet_${'a'.repeat(43)}`, pathname: '/auth/beta', replace: url => replaced.push(url) };
+  const doc = {
+    title: 'Welcome to the beta · Chunk Picker RS3',
+    querySelector: sel => sel === '.signin-message' ? message : null,
+    getElementById: id => id === 'signin-title' ? heading : id === 'beta-recovery' ? recovery : null,
+  };
+  const win = { addEventListener: (k, fn) => { listeners[k] = fn; }, removeEventListener: k => { delete listeners[k]; } };
+  const controller = initBetaLink({
+    location: loc,
+    history: { replaceState: (...args) => { historyCalls.push(args); loc.hash = ''; } },
+    document: doc,
+    window: win,
+    fetch: async (url, options) => {
+      const secret = JSON.parse(options.body).secret;
+      fetched.push(secret);
+      if (secret.startsWith('bet_a')) return { ok: false, json: async () => ({ message: 'This beta link is unavailable. Ask for a new link.' }) };
+      return { ok: true, json: async () => ({ next: '/auth/beta/signin' }) };
+    },
+  });
+  await controller.initial;
+  assert.equal(heading.textContent, 'Beta link unavailable');
+  assert.match(message.textContent, /unavailable/i);
+  assert.equal(recovery.hidden, false);
+  assert.deepEqual(replaced, []);
+  // Pasting a replacement link into the same tab fires hashchange and succeeds without reload.
+  loc.hash = `#bet_${'b'.repeat(43)}`;
+  listeners.hashchange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(fetched, [`bet_${'a'.repeat(43)}`, `bet_${'b'.repeat(43)}`]);
+  assert.deepEqual(replaced, ['/auth/beta/signin']);
+  assert.equal(historyCalls.length, 2);
+  controller.dispose();
+});
+
+test('beta link bootstrap serializes overlapping hashchange validations before redirecting', async () => {
+  const heading = el('h1', 'Welcome to the beta'), message = el('p', 'Checking…'), recovery = el('div');
+  const listeners = {}, replaced = [], started = [];
+  let inFlight = 0, maxConcurrent = 0, releaseFirst;
+  const loc = { hash: `#bet_${'c'.repeat(43)}`, pathname: '/auth/beta', replace: url => replaced.push(url) };
+  const doc = { title: '', querySelector: sel => sel === '.signin-message' ? message : null, getElementById: id => id === 'signin-title' ? heading : id === 'beta-recovery' ? recovery : null };
+  const win = { addEventListener: (k, fn) => { listeners[k] = fn; }, removeEventListener: k => { delete listeners[k]; } };
+  const controller = initBetaLink({
+    location: loc,
+    history: { replaceState: () => { loc.hash = ''; } },
+    document: doc,
+    window: win,
+    fetch: async (url, options) => {
+      const secret = JSON.parse(options.body).secret;
+      started.push(secret);
+      inFlight++;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      if (secret.startsWith('bet_c')) await new Promise(resolve => { releaseFirst = resolve; });
+      inFlight--;
+      return { ok: true, json: async () => ({ next: '/auth/beta/signin' }) };
+    },
+  });
+  // Paste a replacement link while the first POST /auth/beta is still in flight.
+  loc.hash = `#bet_${'d'.repeat(43)}`;
+  listeners.hashchange();
+  assert.equal(started.length, 1);
+  assert.equal(maxConcurrent, 1);
+  releaseFirst();
+  await controller.initial;
+  assert.equal(maxConcurrent, 1);
+  assert.deepEqual(started, [`bet_${'c'.repeat(43)}`, `bet_${'d'.repeat(43)}`]);
+  assert.deepEqual(replaced, ['/auth/beta/signin']);
+  controller.dispose();
 });
 
 test('character menu disambiguates, marks current and unavailable characters, and pauses affected deletion', async () => {
