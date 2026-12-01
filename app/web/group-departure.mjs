@@ -25,7 +25,7 @@ export function departureControls({ el, fetch = globalThis.fetch, characterId, s
     const acknowledge = el('input'); acknowledge.type = 'checkbox'; const confirmation = el('label'); confirmation.append(acknowledge, el('span', 'I reviewed the empty solo, preserved Past map, group contribution changes and key revocation.'));
     if (value.backups?.message) {
       const backupText = /retention period is not configured/i.test(value.backups.message)
-        ? 'Previous map backups are kept automatically according to the server backup schedule.'
+        ? 'Server backups are not erased immediately and do not expire automatically on this server.'
         : value.backups.message;
       rows.append(el('p', backupText));
     }
