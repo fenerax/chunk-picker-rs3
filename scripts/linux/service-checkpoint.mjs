@@ -7,6 +7,7 @@ import { performance } from 'node:perf_hooks';
 import { snapshotPath, snapshotRoot, withDirectoryBarriers } from '../../app/storage/snapshot.mjs';
 import { checkStoreInitialization } from '../../app/storage/initialization.mjs';
 import { atomic, copyTree, directory, encode, exists, headroom, inventory, json, noLinks, outside, sha } from './files.mjs';
+import { recordStatus } from './ops-status.mjs';
 import { validateServicePaths } from './runtime.mjs';
 import { recoverySources, withRecoveryLeases, captureOwnedClosure, verifyOwnedClosure } from './owned-recovery.mjs';
 import { readServiceLedger, verifyServiceLedger } from './service-ledger.mjs';
@@ -348,7 +349,11 @@ export async function publishServiceBackup({ source, settings, release, assertRe
     }
     candidates.sort((a, b) => b.time - a.time);
     for (const old of candidates.slice(keep)) { await verifyServiceBackup(old.dir); await rm(old.dir, { recursive: true }); }
-    return { target, byteSize: size, pickerCount: manifest.pickers.length };
+    if (settings.controlDir && manifest.snapshotAt) {
+      await directory(settings.controlDir);
+      await recordStatus(settings.controlDir, 'backup', { result: 'success', snapshotAt: manifest.snapshotAt });
+    }
+    return { target, byteSize: size, pickerCount: manifest.pickers.length, ...(manifest.snapshotAt ? { snapshotAt: manifest.snapshotAt } : {}) };
   } finally { await rm(stage, { recursive: true, force: true }); }
 }
 import { STORE_IDENTITY_EXCLUSIONS } from '../../app/storage/store-identity-policy.mjs';

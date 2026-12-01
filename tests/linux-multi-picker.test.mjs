@@ -816,10 +816,18 @@ test('operator inspection validates IDs and stopped proof covers every store and
 
 test('stopped service backup uses a sanitized consistent checkpoint and preserves the external ledger', async t => {
   const f = await fixture(t); await f.close();
+  const { recordStatus, withStatus } = await import('../scripts/linux/ops-status.mjs');
+  await mkdir(f.settings.controlDir, { recursive: true });
+  await recordStatus(f.settings.controlDir, 'backup', { result: 'success', snapshotAt: '2026-01-01T00:00:00.000Z' });
   const ledger = await readFile(path.join(f.settings.multiPicker.tombstoneDir, 'ledger.json'));
-  const result = await serviceBackup({ settings: f.settings, release: f.release, stopped: true,
-    assertStopped: () => assertServiceStopped(f.settings, { state: async () => ({ stopped: true }) }) });
-  assert.equal((await verifyServiceBackup(result.target)).pickers.length, 3);
+  const result = await withStatus(f.settings.controlDir, 'backup', () => serviceBackup({ settings: f.settings, release: f.release, stopped: true,
+    assertStopped: () => assertServiceStopped(f.settings, { state: async () => ({ stopped: true }) }) }));
+  const manifest = await verifyServiceBackup(result.target);
+  assert.equal(manifest.pickers.length, 3);
+  assert.equal(result.snapshotAt, manifest.snapshotAt);
+  const status = await json(path.join(f.settings.controlDir, 'backup-status.json'));
+  assert.equal(status.result, 'success');
+  assert.equal(status.snapshotAt, manifest.snapshotAt);
   assert.deepEqual(await readFile(path.join(f.settings.multiPicker.tombstoneDir, 'ledger.json')), ledger);
 });
 

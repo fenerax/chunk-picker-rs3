@@ -24,6 +24,7 @@ export async function withStatus(controlDir, kind, action) {
   try {
     const result = await action();
     await recordStatus(controlDir, kind, { result: result?.skipped ? 'skipped' : 'success',
+      ...(result?.snapshotAt ? { snapshotAt: result.snapshotAt } : {}),
       faults: result?.skipped ? ['health-skipped'] : (await json(path.join(controlDir, kind + '-status.json'))).faults });
     return result;
   } catch (error) {
