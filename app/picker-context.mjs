@@ -96,7 +96,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   runeMetrics = {}, progressSources = {}, originalSync = {},
   idleMemoryOptions, predictionPrewarm = true, prepareStateResponse = true,
   schedulingClock = { now: () => performance.now(), setTimeout, clearTimeout },
-  publicOrigin, signIn = 'off', signInProvider, adminAccountIds, pickerRouting, liveSwap, pluginItemsBetaAsLive = false,
+  publicOrigin, signIn = 'off', signInProvider, adminAccountIds, pickerRouting, liveSwap, pluginItemsBetaAsLive = false, sharedFeedback,
   startupSignal, startupTimingMs = {}, openDiagnostics, testEventTransform,
   backupStatusDir = pickerId === 'legacy' ? path.dirname(path.resolve(dataDir)) : path.resolve(dataDir),
   transport = {},
@@ -226,16 +226,25 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   // The first map belongs to the master owner. Feedback aliases her private
   // master sessions to linked owner invitations without changing History actors.
   let feedbackOwnerId = store.getCalculationSnapshot().members[0]?.id;
-  const feedbackActor = identity => identity.kind === 'master' && feedbackOwnerId
-    ? { ...identity.actor, memberId: feedbackOwnerId } : identity.actor;
+  const feedbackActor = identity => {
+    const base = identity.kind === 'master' && feedbackOwnerId
+      ? { ...identity.actor, memberId: feedbackOwnerId } : identity.actor;
+    return {
+      ...base,
+      ...(identity.accountId ? { accountId: identity.accountId } : {}),
+      ...(pickerId ? { pickerId } : {}),
+    };
+  };
   let invites, accounts, signInFlow, feedback, overlays, usage, usageStorage, gamePlugin;
+  const activeFeedback = () => (typeof sharedFeedback === 'function' ? sharedFeedback() : sharedFeedback) ?? feedback;
+  const closeOwnedFeedback = () => (sharedFeedback ? Promise.resolve() : feedback?.close());
   async function openSidecars() {
     accounts = await openAccountStore({ dataDir });
     invites = await openInviteStore({ dataDir, masterToken: token, masterLabel: dataset.gameDefaults.masterLabel, accounts, signInMode: signIn, pickerRegistry: pickerRouting?.registry, adminAccountIds });
     if (pickerRouting?.authenticate) invites.authenticate = (request, security) => pickerRouting.authenticate(request, security, pickerId);
     signInFlow = await openSignIn({ publicOrigin, mode: signIn, accounts, invites, provider: signInProvider, guestModeEnabled,
       unauthenticated: key => limits.unauthenticated(key), checkRequestOrigin, serializeMutation, webRoot, pickerRegistry: pickerLimits && pickerRouting?.registry ? pickerLimits.provisioningRegistry(pickerRouting.registry) : pickerRouting?.registry, syncLegacy: pickerRouting?.syncLegacy, reclaimIdentity: pickerRouting?.reclaimIdentity, groupInvites: pickerRouting?.groupInvites });
-    feedback = await openFeedbackStore({ dataDir });
+    feedback = sharedFeedback ? undefined : await openFeedbackStore({ dataDir });
     const usageMembers = () => store.getCalculationSnapshot().members;
     usageStorage = await openUsageStore({ dataDir, readOnly: liveSwap?.standby === true,
       actors: () => usageMembers().map(member => member.id), now: usageClock,
@@ -268,8 +277,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       notify: () => broadcast('event: game-plugin\ndata: {}\n\n') });
   }
   try { await openSidecars(); }
-  catch (error) { await Promise.all([signInFlow?.close(), accounts?.close(), invites?.close(), feedback?.close(), usage?.close(), overlays?.close(), gamePlugin?.close(), store.close()]); throw error; }
-  if (startupSignal?.aborted) { await Promise.all([overlays.close(), gamePlugin.close()]); await Promise.all([store.close(), signInFlow.close(), accounts.close(), invites.close(), feedback.close(), usage.close()]); startupSignal.throwIfAborted(); }
+  catch (error) { await Promise.all([signInFlow?.close(), accounts?.close(), invites?.close(), closeOwnedFeedback(), usage?.close(), overlays?.close(), gamePlugin?.close(), store.close()]); throw error; }
+  if (startupSignal?.aborted) { await Promise.all([overlays.close(), gamePlugin.close()]); await Promise.all([store.close(), signInFlow.close(), accounts.close(), invites.close(), closeOwnedFeedback(), usage.close()]); startupSignal.throwIfAborted(); }
   startupTimingMs.authMs = performance.now() - authStarted;
   if (openDiagnostics) openDiagnostics.timingMs.sidecarsMs = startupTimingMs.authMs;
   startupPhase('create:sidecars');
@@ -1162,9 +1171,9 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
           }
           if (route === '/api/coordination') { await json(request, response, 200, coordinationView(store, identity)); return; }
           if (route === '/api/invites') { requireAdmin(); await json(request, response, 200, { invites: invites.list(), publicOrigin, ...(security.publicRequest ? { adminInvitesAllowed: false } : {}) }); return; }
-          if (route === '/api/feedback') { requireAdmin(); await json(request, response, 200, { items: redactInviteFields(feedback.list()), ...feedback.counts() }); return; }
-          if (route === '/api/feedback/summary') { await json(request, response, 200, feedback.summary(feedbackActor(identity), identity.admin)); return; }
-          if (route === '/api/feedback/own') { await json(request, response, 200, { items: redactInviteFields(feedback.own(feedbackActor(identity))) }); return; }
+          if (route === '/api/feedback') { requireAdmin(); await json(request, response, 200, { items: redactInviteFields(activeFeedback().list()), ...activeFeedback().counts() }); return; }
+          if (route === '/api/feedback/summary') { await json(request, response, 200, activeFeedback().summary(feedbackActor(identity), identity.admin)); return; }
+          if (route === '/api/feedback/own') { await json(request, response, 200, { items: redactInviteFields(activeFeedback().own(feedbackActor(identity))) }); return; }
           if (route === '/api/backup-status') { requireAdmin(); await json(request, response, 200, await readBackupStatus(dataDir, { directory: backupStatusDir })); return; }
           if (route === '/api/admin/master-link') { if (security.publicRequest) throw httpError(403, 'Administrator access requires a private connection.'); requireAdmin(); await json(request, response, 200, { link: transport.inviteUrl() }); return; }
           if (route === '/api/icons') {
@@ -1727,12 +1736,12 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
               await json(request, response, 200, { ...evaluation.result, rollPool: JSON.parse(pool.bytes.toString('utf8')), cache }); return;
             }
             // Players can read their own feedback; only admins read all or handle it.
-            if (route === '/api/feedback') { await json(request, response, 201, { item: await feedback.add(redactInviteFields(body), redactInviteFields(feedbackActor(identity))) }); return; }
-            if (route === '/api/feedback/seen') { await json(request, response, 200, await feedback.markSeen(body.ids, feedbackActor(identity), identity.admin)); return; }
+            if (route === '/api/feedback') { await json(request, response, 201, { item: await activeFeedback().add(redactInviteFields(body), redactInviteFields(feedbackActor(identity))) }); return; }
+            if (route === '/api/feedback/seen') { await json(request, response, 200, await activeFeedback().markSeen(body.ids, feedbackActor(identity), identity.admin)); return; }
             const feedbackStatus = /^\/api\/feedback\/([a-f0-9-]{36})\/status$/.exec(route);
-            if (feedbackStatus) { requireAdmin(); await json(request, response, 200, { item: redactInviteFields(await feedback.setStatus(feedbackStatus[1], body.status)) }); return; }
+            if (feedbackStatus) { requireAdmin(); await json(request, response, 200, { item: redactInviteFields(await activeFeedback().setStatus(feedbackStatus[1], body.status)) }); return; }
             const feedbackIssue = /^\/api\/feedback\/([a-f0-9-]{36})\/issue$/.exec(route);
-            if (feedbackIssue) { requireAdmin(); await json(request, response, 200, { item: redactInviteFields(await feedback.setIssueUrl(feedbackIssue[1], body.issueUrl)) }); return; }
+            if (feedbackIssue) { requireAdmin(); await json(request, response, 200, { item: redactInviteFields(await activeFeedback().setIssueUrl(feedbackIssue[1], body.issueUrl)) }); return; }
             const accountAction = /^\/api\/accounts\/([a-f0-9-]{36})\/(unlink|revoke-sessions|delete)$/.exec(route);
             if (accountAction) {
               requireAdmin();
@@ -2287,6 +2296,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       context.fenceDeletion();
       await Promise.all([invites.revokeDeletion({ all: true }), gamePlugin.revokeDeletion(), overlays.revokeDeletion()]);
     },
+    get feedback() { return activeFeedback(); },
     sessionView: (identity, security) => signInFlow.sessionView(identity, security),
     checkImportBody(request, check) { importBodyChecks.set(request, check); },
     admitImport(request, security) {
@@ -2320,7 +2330,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         try {
           await handover.freeze(liveSwap?.freezeDeadlineMs ?? 2000);
           let phaseStarted = performance.now();
-          await Promise.all([signInFlow.close(), accounts.close(), invites.close(), feedback.close(), usage.close(), overlays.close(), gamePlugin.close()]);
+          await Promise.all([signInFlow.close(), accounts.close(), invites.close(), closeOwnedFeedback(), usage.close(), overlays.close(), gamePlugin.close()]);
           reportActivationTiming(liveSwap?.onActivationTiming, 'app.sidecarsClose', phaseStarted);
           if (closed) throw new Error('Standby activation was cancelled by shutdown.');
           await store.activate(checkpoint);
@@ -2449,7 +2459,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         startupWarmup = undefined;
         unsubscribe(); unsubscribeWorker?.(); unsubscribeResidency?.(); unsubscribePredictions?.(); unsubscribePrepared?.();
         await overlays.close();
-        await Promise.all([signInFlow.close(), accounts.close(), invites.close(), feedback.close(), usage.close(), gamePlugin.close()]);
+        await Promise.all([signInFlow.close(), accounts.close(), invites.close(), closeOwnedFeedback(), usage.close(), gamePlugin.close()]);
         closeTiming('closeSidecarsMs', phaseStarted); phaseStarted = performance.now();
         progressClient.close(); originalSyncClient?.close();
         while (jobs.size) await Promise.allSettled([...jobs]);

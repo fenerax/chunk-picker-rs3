@@ -283,7 +283,7 @@ export function createFeedback({ api, el, button, input, field, openDialog, dial
     if (options.text && !conflict) draft = { text: options.text, kind: 'bug', include: true, context: requestedOrigin, taskDraft: true };
     const origin = (conflict || draft?.taskDraft) ? draft.context : requestedOrigin;
     const content = el('div', undefined, 'form-stack');
-    content.append(el('p', 'Found a bug or want something added? Send it here; the owner sees it in this same window.', 'section-intro'));
+    content.append(el('p', 'Found a bug or want something added? Send it here; the site admin receives it in their Feedback inbox.', 'section-intro'));
     let generation; const openedEpoch = epoch;
     const current = () => dialogCurrent(generation);
     if (conflict) {

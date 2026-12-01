@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -835,4 +835,60 @@ test('multi-picker allowlisted OAuth admin works on legacy-shared and keeps solo
   assert.equal((await owner.request('/admin/live-timings')).status, 200);
   assert.equal((await owner.request('/api/admin/live-timings')).status, 200);
   assert.equal((await owner.request('/gallery')).status, 200);
+
+  // Owned-picker feedback from an outside beta user lands in the global Admin Feedback inbox
+  // while remaining strictly private from other beta accounts' /api/feedback/own views.
+  const secondInvite = await f.invite({ label: 'BetaTester', memberId: 'reed' });
+  const beta = f.browser();
+  await signIn(f, beta, 'google', secondInvite);
+  const betaCharRes = await beta.request('/api/characters', { body: { requestId: 'beta-char-1', runescapeName: 'BetaOne' } });
+  assert.equal(betaCharRes.status, 200);
+  const { character: betaChar } = await betaCharRes.json();
+
+  const submitOwnerSolo = await owner.request(`/pickers/${soloChar.placement.pickerId}/api/feedback?character=${soloChar.id}`, {
+    body: { kind: 'idea', text: 'Owner solo report' },
+  });
+  assert.equal(submitOwnerSolo.status, 201);
+  const submitBeta = await beta.request(`/pickers/${betaChar.placement.pickerId}/api/feedback?character=${betaChar.id}`, {
+    body: { kind: 'bug', text: 'Outside beta bug report' },
+  });
+  assert.equal(submitBeta.status, 201);
+  const betaItem = (await submitBeta.json()).item;
+
+  // Beta user sees ONLY their own report and cannot access the admin inbox.
+  const betaOwn = await (await beta.request(`/pickers/${betaChar.placement.pickerId}/api/feedback/own?character=${betaChar.id}`)).json();
+  assert.deepEqual(betaOwn.items.map(i => i.text), ['Outside beta bug report']);
+  assert.equal((await beta.request(`/pickers/${betaChar.placement.pickerId}/api/feedback?character=${betaChar.id}`)).status, 403);
+
+  // Global admin sees BOTH owned-picker reports in Admin -> Feedback and unread summary, and can triage them.
+  const adminList = await (await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/feedback?character=${legacyChar.id}`)).json();
+  assert.deepEqual(adminList.items.map(i => i.text), ['Outside beta bug report', 'Owner solo report']);
+  const adminSummary = await (await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/feedback/summary?character=${legacyChar.id}`)).json();
+  assert.equal(adminSummary.unread, 2);
+
+  const markDone = await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/feedback/${betaItem.id}/status?character=${legacyChar.id}`, { body: { status: 'done' } });
+  assert.equal(markDone.status, 200);
+  const betaOwnAfter = await (await beta.request(`/pickers/${betaChar.placement.pickerId}/api/feedback/own?character=${betaChar.id}`)).json();
+  assert.equal(betaOwnAfter.items[0].status, 'done');
+
+  // Pre-upgrade feedback stored inside an owned picker directory is idempotently imported on startup.
+  const preUpgradeId = randomUUID();
+  const preUpgradePath = path.join(path.dirname(f.dataDir), 'pickers', betaChar.placement.pickerId, 'feedback.json');
+  await writeFile(preUpgradePath, JSON.stringify({
+    schemaVersion: 1,
+    items: [{
+      id: preUpgradeId,
+      at: '2026-11-30T10:00:00.000Z',
+      kind: 'bug',
+      text: 'Pre-upgrade owned picker report',
+      from: { label: 'BetaOne', kind: 'invite', memberId: 'owner' },
+      status: 'new',
+    }],
+  }));
+  await f.restart('required', { adminAccountIds: initial.accountId });
+  await f.restart('required', { adminAccountIds: initial.accountId });
+  const adminAfterUpgrade = await (await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/feedback?character=${legacyChar.id}`)).json();
+  assert.equal(adminAfterUpgrade.items.filter(i => i.id === preUpgradeId).length, 1);
+  const betaOwnMigrated = await (await beta.request(`/pickers/${betaChar.placement.pickerId}/api/feedback/own?character=${betaChar.id}`)).json();
+  assert.ok(betaOwnMigrated.items.some(i => i.id === preUpgradeId && i.text === 'Pre-upgrade owned picker report'));
 });
