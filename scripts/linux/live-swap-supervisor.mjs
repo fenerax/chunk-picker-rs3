@@ -12,7 +12,7 @@ import { clientAddress, isPrivateClient } from '../../app/security/request.mjs';
 
 const CHILD_SCRIPT = fileURLToPath(new URL('./live-swap-child.mjs', import.meta.url));
 const DEFAULT_MIN_FREE_BYTES = 2 * 1024 ** 3;
-const DEFAULT_HOLD_TIMEOUT_MS = 5000;
+const DEFAULT_HOLD_TIMEOUT_MS = 15000;
 const DEFAULT_BOOT_TIMEOUT_MS = 180000;
 const DEFAULT_RPC_TIMEOUT_MS = 30000;
 
@@ -201,6 +201,7 @@ export async function createLiveSwapSupervisor({
     const upstream = http.request({
       host: '127.0.0.1',
       port: targetPort,
+      agent: false,
       method: request.method,
       path: request.url,
       headers: forwardHeadersForLane(request, lane, bindHost),
@@ -379,14 +380,20 @@ export async function createLiveSwapSupervisor({
       freezeStartedMs = performance.now();
       let oldFrozen = false, oldClosed = false;
       try {
+        const freezeStart = performance.now();
         const checkpoint = await oldSlot.child.call('freeze', { requireIdle: argument.requireIdle === true }, 10000);
+        const freezeMs = Math.round(performance.now() - freezeStart);
         oldFrozen = true;
         closingOldForHandover = true;
+        const closeStart = performance.now();
         await oldSlot.child.call('close', {}, 30000);
         await oldSlot.child.waitForExit(15000);
         oldClosed = true;
         await waitStorageLocksReleased(settings, 5000);
+        const closeMs = Math.round(performance.now() - closeStart);
+        const activateStart = performance.now();
         const activated = await nextSlot.child.call('activate', { checkpoint }, 15000);
+        const activateMs = Math.round(performance.now() - activateStart);
         if (activated.revision !== checkpoint.revision) {
           throw Object.assign(new Error('Activated standby revision mismatch.'), { code: 'LIVE_SWAP_REVISION_MISMATCH' });
         }
@@ -394,6 +401,9 @@ export async function createLiveSwapSupervisor({
         return {
           checkpoint,
           activated,
+          freezeMs,
+          closeMs,
+          activateMs,
           freezeElapsedMs: Math.round(performance.now() - freezeStartedMs),
         };
       } catch (error) {
