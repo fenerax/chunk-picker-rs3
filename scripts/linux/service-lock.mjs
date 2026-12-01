@@ -1,8 +1,26 @@
 import path from 'node:path';
 import { hostname } from 'node:os';
-import { readFile, rm } from 'node:fs/promises';
+import { lstat, readFile, rm } from 'node:fs/promises';
 import { lockRegistry } from '../../app/storage/registry-lock.mjs';
 import { atomic, directory, encode, exists, noLinks } from './files.mjs';
+import { processIdentity } from './start-check.mjs';
+
+const HEALTH_MAX_LOCK_AGE_MS = 1800000;
+
+async function isLiveLockOwner(previous) {
+  if (!previous || typeof previous !== 'object') return false;
+  if (!Number.isSafeInteger(previous.pid) || previous.pid < 1) return false;
+  if (typeof previous.processIdentity === 'string') {
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:\d+$/.test(previous.processIdentity)) return false;
+    try { return await processIdentity(previous.pid) === previous.processIdentity; }
+    catch { return false; }
+  }
+  if (previous.host === hostname() || (process.platform !== 'linux' && previous.processIdentity === null)) {
+    try { process.kill(previous.pid, 0); return true; }
+    catch (error) { return error.code !== 'ESRCH'; }
+  }
+  return false;
+}
 
 // The existing registry lock supplies a kernel mutex and provably-dead local
 // owner recovery. Use a separate control namespace, never a restorable registry.
@@ -17,8 +35,25 @@ export async function serviceOperation(settings, command, work) {
   let owned;
   try {
     if (await exists(file)) {
-      await noLinks(file);
-      const previous = JSON.parse(await readFile(file, 'utf8'));
+      let info, raw;
+      try {
+        await noLinks(file);
+        info = await lstat(file);
+        raw = await readFile(file, 'utf8');
+      } catch (error) {
+        if (error.code === 'ENOENT' && command === 'health') return { skipped: true };
+        throw error;
+      }
+      if (command === 'health') {
+        if (Date.now() - info.mtimeMs > HEALTH_MAX_LOCK_AGE_MS) {
+          throw Object.assign(new Error('Operator lock held for over 30 minutes; inspect privately.'), { code: 'OPERATOR_LOCK_LONG_HELD' });
+        }
+        let previous;
+        try { previous = JSON.parse(raw); } catch { previous = null; }
+        if (await isLiveLockOwner(previous)) return { skipped: true };
+        throw new Error('Unverifiable operator evidence; inspect privately.');
+      }
+      const previous = JSON.parse(raw);
       if (!['restore', 'quarantine-release', 'tools-switch-recover'].includes(command) || previous.host !== hostname() || !Number.isSafeInteger(previous.pid) || previous.pid < 1) throw new Error('Unverifiable operator evidence; inspect privately.');
       try { process.kill(previous.pid, 0); throw new Error('Operator evidence still has a live owner.'); }
       catch (error) { if (error.code !== 'ESRCH') throw error; }

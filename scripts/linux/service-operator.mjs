@@ -19,7 +19,22 @@ import { phaseReceipt, inPhase } from './phases.mjs';
 import { callSupervisor, defaultSupervisorSocket, supportsLiveSwapCore } from './live-swap-supervisor.mjs';
 
 const PREVIOUS_RELEASE_FILE = 'previous-release.json';
+const PLANNED_STOP_WINDOW_MS = 15 * 60000;
 const actionRequired = message => Object.assign(new Error(message), { code: 'OPERATOR_ACTION_REQUIRED' });
+
+async function withReleaseWindow(controlDir, work) {
+  const file = path.join(controlDir, 'release-window.json');
+  const created = !await exists(file);
+  if (created) {
+    const now = Date.now();
+    await atomic(file, encode({
+      startedAt: new Date(now).toISOString(),
+      endsAt: new Date(now + PLANNED_STOP_WINDOW_MS).toISOString(),
+    }));
+  }
+  try { return await work(); }
+  finally { if (created) await rm(file, { force: true }); }
+}
 
 async function validPointerMatch(pointerPath, expectedSha256, currentPath) {
   if (typeof pointerPath !== 'string' || !path.isAbsolute(pointerPath)) return null;
@@ -419,15 +434,19 @@ export async function runServiceOperator({ settings, command, argument, evidence
     await atomic(pause, encode({ command: command === 'restore' ? 'service-restore' : command, ...(command === 'restore' ? { backup: path.resolve(argument) } : command === 'quarantine-release' ? { id: argument } : {}) }));
     let result;
     if (command === 'backup') {
-      if (argument === '--stopped') { await controller.stop(); await stopped(); }
-      // Same service-readable status the admin UI and single-duo backups use.
-      const at = new Date().toISOString();
-      await atomic(path.join(path.dirname(settings.dataDir), 'backup-destination'), 'managed\n', 0o644);
-      try {
-        result = await serviceBackup({ settings, release, request, stopped: argument === '--stopped', assertStopped: stopped });
-        await writeBackupStatus(settings.dataDir, { result: 'success', byteSize: result.byteSize, at });
-      } catch (error) { await writeBackupStatus(settings.dataDir, { result: 'failed', at }); throw error; }
-      finally { if (argument === '--stopped' && wasActive) { await stopped(); await controller.start(); } }
+      const runBackup = async () => {
+        if (argument === '--stopped') { await controller.stop(); await stopped(); }
+        // Same service-readable status the admin UI and single-duo backups use.
+        const at = new Date().toISOString();
+        await atomic(path.join(path.dirname(settings.dataDir), 'backup-destination'), 'managed\n', 0o644);
+        try {
+          result = await serviceBackup({ settings, release, request, stopped: argument === '--stopped', assertStopped: stopped });
+          await writeBackupStatus(settings.dataDir, { result: 'success', byteSize: result.byteSize, at });
+        } catch (error) { await writeBackupStatus(settings.dataDir, { result: 'failed', at }); throw error; }
+        finally { if (argument === '--stopped' && wasActive) { await stopped(); await controller.start(); } }
+      };
+      if (argument === '--stopped') await withReleaseWindow(settings.controlDir, runBackup);
+      else await runBackup();
     } else if (command === 'restore') {
       await stopped();
       result = await restoreServiceStopped({ settings, backup: argument, release, assertStopped: stopped, initializeLedger });
@@ -489,11 +508,11 @@ export async function runServiceOperator({ settings, command, argument, evidence
           }
         };
         try {
-          result = await deployStopped({
+          result = await withReleaseWindow(settings.controlDir, () => deployStopped({
             settings, current: release, candidate, candidateBinding, controller, request, check: retain,
             savedIdentityAdditions, restartOnFailure: wasActive,
             ...(precheckedTimings ? { timings: precheckedTimings } : {}),
-          });
+          }));
           if (precheckedTimings) await precheckedTimings.finish('success');
         } catch (error) {
           if (precheckedTimings) await precheckedTimings.finish('failed');
