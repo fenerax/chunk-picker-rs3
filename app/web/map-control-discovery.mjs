@@ -96,6 +96,7 @@ export function createMapControlDiscovery(c, { document = globalThis.document, m
     more.addEventListener('click', scrollControls);
     toolbar.addEventListener('scroll', syncMore, { passive: true });
     c.$('phone-controls-toggle')?.addEventListener('click', syncMore);
+    globalThis.window?.addEventListener?.('resize', syncMore);
     syncMore();
     document.addEventListener('pointerdown', event => {
       if (!sheet.hidden && !sheet.contains(event.target) && !trigger.contains(event.target)) close();

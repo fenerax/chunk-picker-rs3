@@ -74,6 +74,12 @@
   .phone-layout.screenshot-mode .workspace { height:100dvh; }
 }
 
+/* In ultra-short viewports (e.g. touch landscape), keep the expanded toolbar to one scrollable row so pending roll cards keep vertical room. */
+@media (max-height:500px) {
+  .phone-layout .map-toolbar { flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--gold) var(--panel); }
+  .phone-layout .map-toolbar .toolbar-group { flex:none;flex-wrap:nowrap; }
+}
+
 /* Touch tablets keep their columns, with the same targets as phones. */
 @media (max-width:720px), (pointer:coarse) {
   :root #notice { flex-wrap:wrap; }
