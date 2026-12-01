@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,8 +15,10 @@ const { createGroupState } = await import('../app/core/state.mjs');
 const { bindDatasetStorage } = await import('../app/dataset-binding.mjs');
 const { createLiveSwapSupervisor, callSupervisor, supportsLiveSwapCore } = await import('../scripts/linux/live-swap-supervisor.mjs');
 const { deployServiceLiveSwap, runServiceOperator } = await import('../scripts/linux/service-operator.mjs');
+const { serviceOperation } = await import('../scripts/linux/service-lock.mjs');
+const { releaseWindow } = await import('../scripts/linux/notify.mjs');
 const { openRegistry } = await import('../app/storage/registry.mjs');
-const { encode, exists, sha, json } = await import('../scripts/linux/files.mjs');
+const { encode, exclusive, exists, sha, json } = await import('../scripts/linux/files.mjs');
 const { readRelease } = await import('../scripts/linux/runtime.mjs');
 const { digestValue } = await import('../scripts/private-companion/release-identity.mjs');
 
@@ -837,4 +839,118 @@ test('rollback falls back to stopped deploy for pre-hot-swap targets and crashed
   assert.equal(activeFallback.rolledBack, true);
   assert.equal(activeFallback.toReleaseId, 'rel-legacy');
   assert.deepEqual(deployCalls, [{ restartOnFailure: true, to: 'rel-legacy', hasTimings: true }]);
+  assert.equal(await exists(path.join(controlDir, 'release-window.json')), false, 'planned release window must be cleaned up after stopped rollback');
+});
+
+test('serviceOperation health skips while a live operation.lock runs (offhost/review) and still fails on dead or overlong locks', { timeout: 15000 }, async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'mp-health-lock-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const controlDir = path.join(dir, 'control');
+  await mkdir(controlDir, { recursive: true });
+  const settings = { controlDir };
+  const lockFile = path.join(controlDir, 'operation.lock');
+
+  // While exclusive(operation.lock) is held by a live process (like offhost-backup or review),
+  // multi-picker health skips cleanly without failing or alerting.
+  await exclusive(lockFile, async () => {
+    const skipped = await serviceOperation(settings, 'health', () => assert.fail('health must skip while live operation.lock is held'));
+    assert.deepEqual(skipped, { skipped: true });
+  });
+
+  // If the live lock has been held longer than 30 minutes, health MUST alert (OPERATOR_LOCK_LONG_HELD).
+  await exclusive(lockFile, async () => {
+    const past = new Date(Date.now() - 31 * 60000);
+    await utimes(lockFile, past, past);
+    await assert.rejects(
+      serviceOperation(settings, 'health', () => assert.fail()),
+      error => error.code === 'OPERATOR_LOCK_LONG_HELD',
+    );
+  });
+
+  // A dead/abandoned operation.lock (non-existent PID) MUST still fail health so real abandoned locks alert.
+  await writeFile(lockFile, encode({ pid: 900000001, startedAt: new Date().toISOString(), processIdentity: '00000000-0000-4000-8000-000000000000:1' }));
+  await assert.rejects(
+    serviceOperation(settings, 'health', () => assert.fail()),
+    /Unverifiable operator evidence/,
+  );
+  await rm(lockFile, { force: true });
+});
+
+test('stopped service deploy/rollback publishes a bounded release-window.json during planned stop and cleans it up in finally', { timeout: 20000 }, async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'mp-release-win-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dataDir = path.join(dir, 'game');
+  const controlDir = path.join(dir, 'control');
+  const scratchRoot = path.join(dir, 'scratch');
+  const multiPicker = {
+    admission: 'invite-only',
+    registryDir: path.join(dir, 'service', 'registry'),
+    pickerRoot: path.join(dir, 'service', 'pickers'),
+    tombstoneDir: path.join(dir, 'service', 'tombstones'),
+  };
+  await mkdir(controlDir, { recursive: true });
+  await mkdir(scratchRoot, { recursive: true });
+  await mkdir(multiPicker.registryDir, { recursive: true });
+  await mkdir(multiPicker.pickerRoot, { recursive: true });
+  await mkdir(multiPicker.tombstoneDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  await writeFile(path.join(dataDir, 'state.json'), encode({ format: 'rs3-chunk-picker', state: { members: [] } }));
+  await writeFile(dataDir + '.dataset.json', encode({ datasetId: 'open-f2p' }));
+  const reg = await openRegistry({ ...multiPicker, legacyDir: dataDir });
+  await reg.close();
+  const publicOriginFile = path.join(dir, 'public-origin');
+  await writeFile(publicOriginFile, 'https://picker.example\n');
+
+  async function writeRel(name) {
+    const relDir = path.join(dir, name);
+    const coreDir = path.join(relDir, 'core');
+    await mkdir(coreDir, { recursive: true });
+    await writeFile(path.join(coreDir, 'marker.txt'), `${name}\n`);
+    const cfgPath = path.join(relDir, 'config.json');
+    const cfgBytes = encode({ schemaVersion: 1, datasetId: 'open-f2p', coreRoot: coreDir, dataDir, host: '127.0.0.1', port: 0, loopbackPort: 0, publicOriginFile, multiPicker });
+    await writeFile(cfgPath, cfgBytes);
+    const pointerPath = path.join(relDir, 'pointer.json');
+    await writeFile(pointerPath, encode({ schemaVersion: 2, releaseId: name, config: { path: cfgPath, sha256: sha(cfgBytes) } }));
+    return pointerPath;
+  }
+  const relA = await writeRel('rel-a');
+  const relB = await writeRel('rel-b');
+  const currentPointer = path.join(dir, 'current.json');
+  await writeFile(currentPointer, await readFile(relB));
+  const settings = { service: 'chunk-picker.service', current: currentPointer, dataDir, controlDir, scratchRoot, backupDir: path.join(dir, 'backups'), minFreeBytes: 0, liveSwap: false, multiPicker };
+  const windowFile = path.join(controlDir, 'release-window.json');
+
+  let observedWindow = null;
+  await runServiceOperator({
+    settings,
+    command: 'rollback',
+    argument: relA,
+    release: await readRelease(currentPointer, dataDir),
+    controller: { state: async () => ({ active: false, stopped: true }), stop: async () => {}, start: async () => {} },
+    request: async () => ({}),
+    deployStopped: async opts => {
+      observedWindow = await json(windowFile);
+      assert.equal(releaseWindow(observedWindow, Date.now()), true, 'release-window.json must be active during stopped deploy');
+      await writeFile(currentPointer, opts.candidate.pointerBytes);
+      return { activated: true };
+    },
+  });
+  assert.ok(observedWindow);
+  assert.equal(await exists(windowFile), false, 'release-window.json must be removed after deploy finishes');
+
+  // If deployStopped throws, release-window.json is still removed so real failures alert immediately.
+  await writeFile(currentPointer, await readFile(relB));
+  await assert.rejects(runServiceOperator({
+    settings,
+    command: 'rollback',
+    argument: relA,
+    release: await readRelease(currentPointer, dataDir),
+    controller: { state: async () => ({ active: false, stopped: true }), stop: async () => {}, start: async () => {} },
+    request: async () => ({}),
+    deployStopped: async () => {
+      assert.equal(await exists(windowFile), true);
+      throw new Error('simulated deploy failure');
+    },
+  }), /simulated deploy failure/);
+  assert.equal(await exists(windowFile), false, 'release-window.json must be removed even when deploy fails');
 });
