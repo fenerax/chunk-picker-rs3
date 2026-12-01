@@ -41,7 +41,7 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
   // context is acquired, so a slow body never pins residency. One receipt per
   // picker; deletion cuts off the deleted picker's receipt.
   const receiving = new Map();
-  let queue = Promise.resolve(), closed = false, closing;
+  let queue = Promise.resolve(), closed = false, frozen = false, closing, activeRegistryRequests = 0;
   async function using(id, work) {
     const entry = await acquire(id, pickerLimits?.scope({ accountId: registry.getPicker(id)?.ownerAccountId }, id));
     try { if (closed) throw retry(); return await work(entry.context); }
@@ -412,64 +412,71 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
       request.once('aborted', disconnected); response.once('close', disconnected);
       if (request.aborted || response.destroyed) controller.abort();
       try {
-        if (closed) throw retry();
+        if (closed || frozen) throw retry();
         releaseCheckpoint = await checkpoint.enter();
-        if (closed) throw retry();
+        if (closed || frozen) throw retry();
         const options = { ...listener, publicOrigin };
         const security = listener.ingressRole === 'public' ? requestContext(request, options) : requestContextFor(request, options);
         bindBody = pickerLimits?.body(request);
         const target = new URL(request.url, 'http://localhost');
-        if (['/api/deletion', '/api/character/delete', '/api/picker/delete', '/api/account/delete'].includes(target.pathname)) { await deletion.handle(request, response, security, bindBody); return; }
-        if (target.pathname === '/api/group-departure' || ['/past-maps', '/api/past-maps', '/past-maps.mjs', '/past-maps.css'].includes(target.pathname) || target.pathname.startsWith('/past-maps/') || target.pathname.startsWith('/api/past-maps/')) { await departureHTTP(request, response, security, bindBody); return; }
-        if (target.pathname === '/api/group-handover') { await handover(request, response, security, bindBody); return; }
-        if (target.pathname === '/api/group-invites') {
-          const identity = legacy.authenticate(request, security);
-          if (identity?.kind !== 'account' || !identity.characterId || registry.getPicker(identity.pickerId)?.ownerCharacterId !== identity.characterId) throw httpError(403, 'Select the group owner character to manage invitations.');
-          bindBody?.({ accountId: identity.accountId, pickerId: identity.pickerId });
-          if (request.method === 'GET') { await registry.cleanGroupInvites(); await json(request, response, 200, { invites: registry.listGroupInvites(identity.accountId, identity.pickerId) }); return; }
-          if (request.method !== 'POST') throw httpError(405, 'Use GET or POST.');
-          checkRequestOrigin(request, security);
-          if (!publicOrigin || new URL(publicOrigin).protocol !== 'https:') throw httpError(409, 'Player invitations require a configured HTTPS public origin.');
-          const body = await bodyJSON(request, 4096);
-          if (Object.keys(body).some(k => !['revokeId', 'replaceId'].includes(k)) || body.revokeId && body.replaceId) throw httpError(400, 'Invalid invitation request.');
-          if (body.revokeId) { await json(request, response, 200, await registry.revokeGroupInvite(identity.accountId, identity.pickerId, body.revokeId, identity.characterId)); return; }
-          pickerLimits?.invitation(identity, identity.pickerId);
-          const result = await registry.createGroupInvite(identity.accountId, identity.pickerId, body.replaceId, identity.characterId);
-          const { secret, ...meta } = result;
-          await json(request, response, 200, { ...meta, link: `${publicOrigin}/join/${secret}` }); return;
-        }
-        if (target.pathname === '/characters' || /^\/characters\/[^/]+$/.test(target.pathname) || target.pathname === '/api/characters') {
-          const identity = legacy.authenticate(request, security);
-          if (identity?.kind !== 'account') {
-            if (request.method === 'GET' && target.pathname.startsWith('/characters')) {
-              response.writeHead(303, { Location: `/auth/signin?returnTo=${encodeURIComponent(target.pathname + target.search)}`, 'Cache-Control': 'private, no-store' }); response.end(); return;
+        const registryOnly = ['/api/deletion', '/api/character/delete', '/api/picker/delete', '/api/account/delete', '/api/group-departure', '/past-maps', '/api/past-maps', '/past-maps.mjs', '/past-maps.css', '/api/group-handover', '/api/group-invites', '/characters', '/api/characters'].includes(target.pathname)
+          || target.pathname.startsWith('/past-maps/') || target.pathname.startsWith('/api/past-maps/') || /^\/characters\/[^/]+$/.test(target.pathname);
+        if (registryOnly) {
+          activeRegistryRequests++;
+          try {
+            if (['/api/deletion', '/api/character/delete', '/api/picker/delete', '/api/account/delete'].includes(target.pathname)) { await deletion.handle(request, response, security, bindBody); return; }
+            if (target.pathname === '/api/group-departure' || ['/past-maps', '/api/past-maps', '/past-maps.mjs', '/past-maps.css'].includes(target.pathname) || target.pathname.startsWith('/past-maps/') || target.pathname.startsWith('/api/past-maps/')) { await departureHTTP(request, response, security, bindBody); return; }
+            if (target.pathname === '/api/group-handover') { await handover(request, response, security, bindBody); return; }
+            if (target.pathname === '/api/group-invites') {
+              const identity = legacy.authenticate(request, security);
+              if (identity?.kind !== 'account' || !identity.characterId || registry.getPicker(identity.pickerId)?.ownerCharacterId !== identity.characterId) throw httpError(403, 'Select the group owner character to manage invitations.');
+              bindBody?.({ accountId: identity.accountId, pickerId: identity.pickerId });
+              if (request.method === 'GET') { await registry.cleanGroupInvites(); await json(request, response, 200, { invites: registry.listGroupInvites(identity.accountId, identity.pickerId) }); return; }
+              if (request.method !== 'POST') throw httpError(405, 'Use GET or POST.');
+              checkRequestOrigin(request, security);
+              if (!publicOrigin || new URL(publicOrigin).protocol !== 'https:') throw httpError(409, 'Player invitations require a configured HTTPS public origin.');
+              const body = await bodyJSON(request, 4096);
+              if (Object.keys(body).some(k => !['revokeId', 'replaceId'].includes(k)) || body.revokeId && body.replaceId) throw httpError(400, 'Invalid invitation request.');
+              if (body.revokeId) { await json(request, response, 200, await registry.revokeGroupInvite(identity.accountId, identity.pickerId, body.revokeId, identity.characterId)); return; }
+              pickerLimits?.invitation(identity, identity.pickerId);
+              const result = await registry.createGroupInvite(identity.accountId, identity.pickerId, body.replaceId, identity.characterId);
+              const { secret, ...meta } = result;
+              await json(request, response, 200, { ...meta, link: `${publicOrigin}/join/${secret}` }); return;
             }
-            throw httpError(401, 'Sign in to open your characters.');
-          }
-          bindBody?.({ accountId: identity.accountId, pickerId: identity.pickerId ?? 'legacy' });
-          if (target.pathname === '/api/characters') {
-            if (request.method === 'GET') {
-              const viewerMemberships = registry.getAccount(identity.accountId).memberships.filter(m => m.role === 'viewer').map(m => {
-                const picker = registry.getPicker(m.pickerId);
-                return { pickerId: m.pickerId, groupLabel: picker?.kind === 'legacy-shared' ? 'Shared game' : 'Group game',
-                  playerCount: picker?.seats.length ?? 0, available: picker?.lifecycle === 'active' && picker.provisioning === 'ready', href: `/pickers/${m.pickerId}/` };
-              });
-              await json(request, response, 200, { accountId: identity.accountId, characters: registry.listCharacters(identity.accountId), viewerMemberships }); return;
+            if (target.pathname === '/characters' || /^\/characters\/[^/]+$/.test(target.pathname) || target.pathname === '/api/characters') {
+              const identity = legacy.authenticate(request, security);
+              if (identity?.kind !== 'account') {
+                if (request.method === 'GET' && target.pathname.startsWith('/characters')) {
+                  response.writeHead(303, { Location: `/auth/signin?returnTo=${encodeURIComponent(target.pathname + target.search)}`, 'Cache-Control': 'private, no-store' }); response.end(); return;
+                }
+                throw httpError(401, 'Sign in to open your characters.');
+              }
+              bindBody?.({ accountId: identity.accountId, pickerId: identity.pickerId ?? 'legacy' });
+              if (target.pathname === '/api/characters') {
+                if (request.method === 'GET') {
+                  const viewerMemberships = registry.getAccount(identity.accountId).memberships.filter(m => m.role === 'viewer').map(m => {
+                    const picker = registry.getPicker(m.pickerId);
+                    return { pickerId: m.pickerId, groupLabel: picker?.kind === 'legacy-shared' ? 'Shared game' : 'Group game',
+                      playerCount: picker?.seats.length ?? 0, available: picker?.lifecycle === 'active' && picker.provisioning === 'ready', href: `/pickers/${m.pickerId}/` };
+                  });
+                  await json(request, response, 200, { accountId: identity.accountId, characters: registry.listCharacters(identity.accountId), viewerMemberships }); return;
+                }
+                if (request.method !== 'POST') throw httpError(405, 'Use GET or POST.');
+                checkRequestOrigin(request, security);
+                const body = await bodyJSON(request, 4096);
+                if (Object.keys(body).some(name => !['requestId', 'runescapeName', 'acknowledgeDuplicate'].includes(name)) || body.acknowledgeDuplicate !== undefined && typeof body.acknowledgeDuplicate !== 'boolean') throw httpError(400, 'Invalid character creation request.');
+                const result = await pickerLimits.provisioningRegistry(registry).addCharacter(identity.accountId, body);
+                await json(request, response, 200, { character: { ...result.character, href: `/characters/${result.character.id}` } }); return;
+              }
+              if (request.method !== 'GET') throw httpError(405, 'Use GET.');
+              if (target.pathname === '/characters') {
+                response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' }); response.end(characterMenuPage()); return;
+              }
+              const character = registry.selectCharacter(identity.accountId, target.pathname.slice('/characters/'.length));
+              await registry.rememberCharacter(identity.accountId, character.id);
+              response.writeHead(303, { Location: `/pickers/${character.placement.pickerId}/?character=${character.id}`, 'Cache-Control': 'private, no-store' }); response.end(); return;
             }
-            if (request.method !== 'POST') throw httpError(405, 'Use GET or POST.');
-            checkRequestOrigin(request, security);
-            const body = await bodyJSON(request, 4096);
-            if (Object.keys(body).some(name => !['requestId', 'runescapeName', 'acknowledgeDuplicate'].includes(name)) || body.acknowledgeDuplicate !== undefined && typeof body.acknowledgeDuplicate !== 'boolean') throw httpError(400, 'Invalid character creation request.');
-            const result = await pickerLimits.provisioningRegistry(registry).addCharacter(identity.accountId, body);
-            await json(request, response, 200, { character: { ...result.character, href: `/characters/${result.character.id}` } }); return;
-          }
-          if (request.method !== 'GET') throw httpError(405, 'Use GET.');
-          if (target.pathname === '/characters') {
-            response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' }); response.end(characterMenuPage()); return;
-          }
-          const character = registry.selectCharacter(identity.accountId, target.pathname.slice('/characters/'.length));
-          await registry.rememberCharacter(identity.accountId, character.id);
-          response.writeHead(303, { Location: `/pickers/${character.placement.pickerId}/?character=${character.id}`, 'Cache-Control': 'private, no-store' }); response.end(); return;
+          } finally { activeRegistryRequests--; }
         }
         // Mirrors the context's admitImport checks that need no context, so no
         // body is buffered for a request admitImport would refuse.
@@ -523,6 +530,47 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
           await json(request, response, error.status ?? (badInput ? 400 : 503), { message: error.status ? error.message : badInput ? 'Invalid request.' : 'The picker is unavailable. Retry in a moment.', ...(['DUPLICATE_CHARACTER_NAME', 'LOGIN_STORAGE_BUDGET_EXCEEDED'].includes(error.code) ? { code: error.code } : {}) });
         }
       } finally { request.off('aborted', disconnected); response.off('close', disconnected); if (receiving.get(receivingId) === request) receiving.delete(receivingId); bindBody?.release(); releaseCheckpoint?.(); releaseImport?.(); releaseImportUser?.(); if (entry) { entry.active--; if (entries.get(entry.id) === entry) idle(entry); } }
+    },
+    async freeze(options = {}) {
+      if (closed) throw new Error('A closed picker router cannot freeze.');
+      const requireIdle = options?.requireIdle === true;
+      if (checkpoint.counts().checkpoint || activeRegistryRequests > 0 || receiving.size > 0 || waiters.size > 0
+        || (requireIdle && [...entries.values()].some(entry => entry.active > 0))) {
+        throw Object.assign(new Error('A picker operation is still running. Please try again in a moment.'), { status: 503, code: 'LIVE_SWAP_BUSY' });
+      }
+      frozen = true;
+      const frozenEntries = [];
+      try {
+        // Freeze every resident owned picker through its live-swap admission
+        // barrier BEFORE eviction so admitted ordinary commands drain cleanly
+        // and excluded/slow work refuses safely without aborting in-flight writes.
+        for (const entry of [...entries.values()]) {
+          if (entry.opening) await entry.opening.catch(() => {});
+          if (entry.context && !entry.closing && !entry.deleting) {
+            await entry.context.freeze(options);
+            frozenEntries.push(entry);
+          }
+        }
+      } catch (error) {
+        frozen = false;
+        // Evict only entries that already froze cleanly so their next request
+        // lazy-reopens writable; leave the busy entry untouched and serving.
+        if (frozenEntries.length) {
+          const toEvict = await serialize(() => frozenEntries.filter(e => entries.get(e.id) === e && !e.closing).map(e => { e.closing = true; return e; }));
+          await Promise.all(toEvict.map(evict));
+        }
+        throw error;
+      }
+      for (const entry of entries.values()) {
+        clearTimeout(entry.timer);
+        for (const stream of entry.streams) stream.end();
+        entry.streams.clear();
+      }
+      const reserved = await serialize(() => [...entries.values()].map(entry => { entry.closing = true; return entry; }));
+      await Promise.all(reserved.map(evict));
+    },
+    unfreeze() {
+      if (!closed) frozen = false;
     },
     close() {
       if (closing) return closing;

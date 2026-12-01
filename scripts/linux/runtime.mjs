@@ -59,12 +59,15 @@ export function runtimeEnvironment(config, { probe = false } = {}) {
   } else overrides.RS3_SIGNIN = 'off';
   return sanitizeExecutionEnvironment(process.env, { overrides });
 }
-export async function openApplication(config, dataDir, { probe = false } = {}) {
+export async function openApplication(config, dataDir, { probe = false, liveSwap, host, port, loopbackPort } = {}) {
   const backupRetentionMs = backupRetention(config);
+  const bindHost = host ?? config.host;
+  const bindPort = port ?? config.port;
+  const bindLoopbackPort = loopbackPort !== undefined ? loopbackPort : (probe ? undefined : config.loopbackPort);
   // Process-owned runtime: serve/probe run as dedicated children; rehearse's
   // public API launches a child too. Do not call this in an operator process.
-  if (!probe && (!isPrivateClient(config.host) || !Number.isInteger(config.port) || !Number.isInteger(config.loopbackPort)
-    || config.port === config.loopbackPort)) throw new Error('Distinct explicit private and public listener configuration is required.');
+  if (!probe && (!isPrivateClient(bindHost) || !Number.isInteger(bindPort) || !Number.isInteger(bindLoopbackPort)
+    || (bindPort !== 0 && bindPort === bindLoopbackPort))) throw new Error('Distinct explicit private and public listener configuration is required.');
   if (config.multiPicker) {
     validateServicePaths({ dataDir, multiPicker: config.multiPicker });
   }
@@ -73,8 +76,8 @@ export async function openApplication(config, dataDir, { probe = false } = {}) {
   for (const key of Object.keys(process.env)) if (/^RS3_|^NODE_(?:OPTIONS|PATH)$/.test(key)) delete process.env[key];
   Object.assign(process.env, environment);
   const server = await import(pathToFileURL(path.join(config.coreRoot, 'app/server.mjs')).href);
-  const options = { dataDir, host: config.host, port: config.port, loopbackPort: probe ? undefined : config.loopbackPort,
-    loopbackRole: 'public', predictionPrewarm: !probe, backupRetentionMs,
+  const options = { dataDir, host: bindHost, port: bindPort, loopbackPort: bindLoopbackPort,
+    loopbackRole: 'public', predictionPrewarm: !probe, backupRetentionMs, ...(liveSwap ? { liveSwap } : {}),
     retention: Object.fromEntries(Object.entries({ backupDays: config.runtimeOptions?.backupDays, historyEntries: config.runtimeOptions?.historyEntries }).filter(([, value]) => value != null)) };
   if (!probe && config.multiPicker) options.multiPicker = { ...config.multiPicker, recoveryInputs: { ...config.packs,
     ...(config.selection ? { selection: config.selection } : {}), ...(config.profile ? { profile: config.profile } : {}), ...(config.addons ? { addons: config.addons } : {}) } };

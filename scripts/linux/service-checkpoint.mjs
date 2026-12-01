@@ -14,7 +14,7 @@ export { validateServicePaths };
 
 export const serviceFormat = 'picker-service-recovery-v2';
 export const pickerId = id => /^p_[0-9a-f]{32}$/.test(id);
-const gameplayRoots = new Set(['state.json', 'static', 'history', 'backups', 'dataset-evidence.json', 'plugin-achievements.json', ...pluginItemFiles]);
+export const gameplayRoots = new Set(['state.json', 'static', 'history', 'backups', 'dataset-evidence.json', 'plugin-achievements.json', ...pluginItemFiles]);
 export function pickerPath(settings, picker) {
   if (!pickerId(picker.id) || !['default', 'legacy-shared'].includes(picker.kind)) throw new Error('Invalid picker manifest.');
   return picker.kind === 'legacy-shared' ? settings.dataDir : path.join(settings.multiPicker.pickerRoot, picker.id);

@@ -195,7 +195,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   let store, renameHandler;
   const prepareImportState = prepareState;
   prepareState = preserveGameIdentity(dataset, prepareState);
-  store = await openStore({ dataDir, world: indexedWorld, registry: ruleRegistry, initialState, migrateState, prepareState, prepareImportState, beforeCommit, beforeMemberNameChange: changes => renameHandler?.(changes), afterRosterCommit: pickerRouting?.syncCharacterNames, now, random, retention, membersStartBanks, xpChoiceCatalogue, progressQuestPoints: createProgressQuestPoints(parsedDefinitions), rollPoolCache, computeRollPool: evaluatedRollPool,
+  store = await openStore({ dataDir, world: indexedWorld, registry: ruleRegistry, initialState, migrateState, prepareState, prepareImportState, beforeCommit, beforeMemberNameChange: changes => renameHandler?.(changes), afterRosterCommit: members => pickerRouting?.syncCharacterNames?.(members), now, random, retention, membersStartBanks, xpChoiceCatalogue, progressQuestPoints: createProgressQuestPoints(parsedDefinitions), rollPoolCache, computeRollPool: evaluatedRollPool,
     // Only rows carrying a level need a copy without it; generated goal rows are read as they are.
     taskCatalogue: taskWorker ? new Map([...(ownedBase?.tasks ?? taskWorker.catalogue), ...taskWorker.dynamicCatalogue].map(row => {
       if (!Object.hasOwn(row, 'level')) return [row.id, row];
@@ -2308,6 +2308,10 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       bodyRequests.add(request);
       try { return await requestHandler(request, response, listener); } finally { bodyRequests.delete(request); }
     }),
+    setPickerRouting(next) {
+      if (!liveSwap?.standby) throw new Error('Picker routing may only be attached to a standby context.');
+      pickerRouting = next;
+    },
     activate(checkpoint) {
       if (closed || !liveSwap?.standby) return Promise.reject(new Error('Only a prepared standby can activate.'));
       if (activationPending) return Promise.reject(new Error('Standby activation is already running.'));
@@ -2327,6 +2331,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
           await openSidecars();
           reportActivationTiming(liveSwap?.onActivationTiming, 'app.sidecarsOpen', phaseStarted);
           if (closed) throw new Error('Standby activation was cancelled by shutdown.');
+          await pickerRouting?.syncCharacterNames?.(store.getCalculationSnapshot().readState.members);
           stateResponseBuilds.clear(); responseCache.clear(); sandboxPools.clear(); rankingPools.clear(); calculationSnapshot = undefined;
           handover.cancelFreeze();
           schedulePredictions(10000);
