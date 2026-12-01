@@ -54,7 +54,7 @@ function httpRequest(origin, route, { method = 'GET', headers = {}, body } = {})
 function pipeOrSocket(dir) {
   return process.platform === 'win32'
     ? `\\\\.\\pipe\\rs3-live-swap-test-${randomUUID()}`
-    : path.join(dir, 'supervisor.sock');
+    : path.join(dir, `supervisor-${randomUUID().slice(0, 8)}.sock`);
 }
 
 test('multi-picker createServer supports standby boot alongside active writer and sub-second freeze -> activate handover', { timeout: 30000 }, async t => {
