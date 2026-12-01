@@ -84,7 +84,7 @@ export function createScreenControls(c) {
       if (c.panelContext?.pickerSession?.stopped) return;
       const panelHeight = panel?.getBoundingClientRect?.().height ?? 0;
       panel?.classList?.toggle('compact-toolbar', panelHeight > 0 && panelHeight < 460);
-      panel?.style.setProperty('--map-toolbar-height', `${toolbar?.getBoundingClientRect().height ?? 0}px`);
+      panel?.style?.setProperty?.('--map-toolbar-height', `${toolbar?.getBoundingClientRect?.().height ?? 0}px`);
       c.mapControlDiscovery?.syncMore?.();
     };
     const toolbarLayout = new ResizeObserver(syncToolbarLayout);
