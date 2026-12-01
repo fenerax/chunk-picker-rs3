@@ -126,6 +126,21 @@ test('remote derive requires explicit acceptance and never invokes deploy', asyn
   await assert.rejects(releaseVps('derive', { ...values, 'go-live': true }, execute), /cannot activate/);
 });
 
+test('remote rollback requires explicit --go-live, omits upload, and forwards optional target', async () => {
+  const values = { host: 'synthetic-alias', 'operator-config': '/etc/picker/operator.json', 'tools-root': '/opt/picker/tools', node: '/opt/node/bin/node' };
+  const calls = [], execute = (file, args) => calls.push({ file, args });
+  await assert.rejects(releaseVps('rollback', values, execute), /explicit/);
+  await releaseVps('rollback', { ...values, 'go-live': true }, execute);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, 'ssh');
+  assert.match(calls[0].args.at(-1), /operator\.mjs' 'rollback'$/);
+  await releaseVps('rollback', { ...values, 'go-live': true, target: '/opt/picker/releases/rel-prev' }, execute);
+  assert.match(calls[1].args.at(-1), /operator\.mjs' 'rollback' '\/opt\/picker\/releases\/rel-prev\/pointer\.json'$/);
+  await releaseVps('rollback', { ...values, 'go-live': true, target: '/opt/picker/releases/rel-prev/pointer.json' }, execute);
+  assert.match(calls[2].args.at(-1), /operator\.mjs' 'rollback' '\/opt\/picker\/releases\/rel-prev\/pointer\.json'$/);
+  await assert.rejects(releaseVps('rollback', { ...values, 'go-live': true, target: '/opt/picker/../unsafe' }, execute), /safe absolute/);
+});
+
 test('PC Quick-Release still derives and checks its additions through its existing probe chain', async t => {
   const f = await fixture(t), { before, after } = compatibilityReports();
   const steps = ['old', 'new', 'rollback', 'forward'].map(name => ({ name, config: {}, binding: Buffer.from('{}') }));

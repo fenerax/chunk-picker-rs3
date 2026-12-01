@@ -25,6 +25,16 @@ export function defaultSupervisorSocket(settings) {
   return path.join(path.dirname(settings.dataDir), 'live-swap', 'supervisor.sock');
 }
 
+export async function supportsLiveSwapCore(release) {
+  const serverFile = path.join(release.config.coreRoot, 'app', 'server.mjs');
+  const routerFile = path.join(release.config.coreRoot, 'app', 'picker-router.mjs');
+  const [hasServer, hasRouter] = await Promise.all([exists(serverFile), exists(routerFile)]);
+  if (!hasServer && !hasRouter) return true;
+  if (!hasServer || !hasRouter) return false;
+  const [serverSource, routerSource] = await Promise.all([readFile(serverFile, 'utf8'), readFile(routerFile, 'utf8')]);
+  return serverSource.includes('liveSwap') && routerSource.includes('async freeze(');
+}
+
 export async function availableMemoryBytes() {
   if (process.platform === 'linux') {
     try {
@@ -350,6 +360,9 @@ export async function createLiveSwapSupervisor({
       assertOperatorService(settings, candidate);
       if (candidate.config.host !== bindHost || candidate.config.port !== privatePort || candidate.config.loopbackPort !== publicPort) {
         throw Object.assign(new Error('Hot-swap requires unchanged listener bindings.'), { code: 'LIVE_SWAP_LISTENER_CHANGED' });
+      }
+      if (!(await supportsLiveSwapCore(candidate))) {
+        throw Object.assign(new Error('Candidate release does not support hot-swap.'), { code: 'LIVE_SWAP_UNSUPPORTED_CORE' });
       }
       swapping = true;
       const startedAt = performance.now();
