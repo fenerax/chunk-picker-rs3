@@ -100,7 +100,9 @@ export function createGroupInviteService({ registry, acquire, release, point = a
           characters.push({ id: c.id, runescapeName: c.runescapeName, eligible: true, rejoining: sourceMode !== 'onboarding',
             sourceMode, sourcePickerId: c.placement.pickerId, sourceRevision: sourceInfo.revision, reason: null });
         }
-        return { invite, characters, review: { revision: state.revision, unlocked: [...m.unlocked], blacklisted: [...m.blacklisted], rules: state.rules,
+        const ownerCharacter = registry.getCharacter(registry.getPicker(invite.pickerId)?.ownerCharacterId);
+        const ownerName = ownerCharacter?.runescapeName || (m?.name && m.name !== 'Unnamed character' ? m.name : null);
+        return { invite, characters, review: { revision: state.revision, ownerName, playerCount: invite.playerCount, unlocked: [...m.unlocked], blacklisted: [...m.blacklisted], rules: state.rules,
           taskRules: m.taskRules ?? {}, startingChunk: m.preferences?.startingChunk ?? null,
           sectionOverrides: m.sectionOverrides ?? {}, areaOverrides: m.areaOverrides ?? {},
           ruleRows: (destination.groupRuleDefinitions?.() ?? builtInRules).map(d => ({ label: d.label ?? d.id, value: state.rules[d.id] ?? d.default })),

@@ -9,6 +9,9 @@
 .account-menu-details h3{margin:0;padding:var(--space-2) var(--space-4) 0;font-family:var(--font-sans);font-size:var(--type-xs);font-weight:var(--weight-bold);letter-spacing:.08em;text-transform:uppercase;color:var(--panel-muted,var(--muted))}
 .account-menu-details .field-help{margin-top:0;padding:0 var(--space-4);font-size:var(--type-xs);overflow-wrap:anywhere}
 .account-menu-details .field-help:empty{display:none}
+.account-technical-ids{padding:0 var(--space-4)}
+.account-technical-ids>summary{font-size:var(--type-xs);color:var(--panel-muted,var(--muted));cursor:pointer;padding:var(--space-1) 0}
+.account-technical-ids .field-help{padding:var(--space-1) 0}
 .account-menu-status{margin:0;padding:var(--space-2) var(--space-4);font-size:var(--type-sm);color:var(--panel-muted,var(--muted));white-space:nowrap}
 .account-menu-actions{display:flex;flex-direction:column;gap:var(--space-legacy-1px)}
 .account-menu-actions form{margin:0}

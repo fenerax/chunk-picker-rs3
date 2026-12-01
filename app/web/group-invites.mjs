@@ -102,6 +102,12 @@ export async function renderAcceptance({ root, error, el, fetch = globalThis.fet
     }
     return;
   }
+  const playerCount = value.review?.playerCount ?? value.invite?.playerCount;
+  const ownerName = value.review?.ownerName;
+  const groupSummary = ownerName
+    ? `Joining ${ownerName}’s group${Number.isFinite(playerCount) ? ` (${playerCount} ${playerCount === 1 ? 'player' : 'players'})` : ''}.`
+    : Number.isFinite(playerCount) ? `Joining a group with ${playerCount} ${playerCount === 1 ? 'player' : 'players'}.` : '';
+  if (groupSummary) root.append(el('p', groupSummary));
   root.append(el('p', 'Choose a character. Joining uses this group’s map and shared rules; personal progress, notes and checks are not copied.'));
   const form = el('form', undefined, 'invite-form'), select = el('select'), label = el('label', 'Character'), nameLabel = el('label', 'New character name (optional)'), name = el('input'); name.maxLength = 12; name.autocomplete = 'off';
   const option = (text, id) => { const n = el('option', text); n.value = id; return n; };
@@ -127,7 +133,8 @@ export async function renderAcceptance({ root, error, el, fetch = globalThis.fet
   };
   select.addEventListener('change', update); update();
   const review = el('section'), heading = el('h2', 'Destination map and rules');
-  review.append(heading, el('p', `${value.review.unlocked.length} unlocked chunks: ${value.review.unlocked.join(', ') || 'None'}. Starting chunk: ${value.review.startingChunk ?? 'Not selected'}.`), el('p', `Blacklisted chunks: ${value.review.blacklisted.join(', ') || 'None'}.`));
+  const unlockedCount = value.review.unlocked.length;
+  review.append(heading, el('p', `${unlockedCount} unlocked ${unlockedCount === 1 ? 'chunk' : 'chunks'}: ${value.review.unlocked.join(', ') || 'None'}. Starting chunk: ${value.review.startingChunk ?? 'Not selected'}.`), el('p', `Blacklisted chunks: ${value.review.blacklisted.join(', ') || 'None'}.`));
   const display = value => typeof value === 'boolean' ? value ? 'On' : 'Off' : String(value);
   const listRules = (title, rows) => {
     const details = el('details'), list = el('dl', undefined, 'invite-rule-list'); details.append(el('summary', title));
@@ -150,7 +157,7 @@ export async function renderAcceptance({ root, error, el, fetch = globalThis.fet
     try {
       const joined = await request('/auth/group-invite/accept', { reviewToken: value.reviewToken, confirmed: true, ...(select.value ? { characterId: select.value } : { runescapeName: name.value, acknowledgeDuplicate: acknowledge.checked }) }, fetch);
       location.assign(joined.character.href);
-    } catch (e) { error.textContent = e.message + ' Reopen this page to review changes; retrying a completed join returns Already joined.'; submit.disabled = false; }
+    } catch (e) { error.textContent = e.message + ' Reopen this page to review the latest map before trying again.'; submit.disabled = false; }
   });
 }
 if (globalThis.document?.getElementById('group-invite')) {

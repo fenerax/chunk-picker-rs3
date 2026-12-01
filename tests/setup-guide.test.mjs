@@ -275,7 +275,7 @@ test('setup-start seeds sections, keeps other maps, and refuses when it has noth
 });
 
 test('skip and finish persist through the saved setupGuide preference', async () => {
-  for (const step of [0, 1, 2, 3]) {
+  for (const step of [0, 1, 2]) {
     const h = harness({ data: {} }); h.guide.open();
     for (let index = 0; index < step; index++) await h.button('Next').events.click();
     await h.button('Skip setup').events.click();
@@ -287,7 +287,7 @@ test('skip and finish persist through the saved setupGuide preference', async ()
   }
   const done = harness({ data: {} }); done.guide.open();
   for (let index = 0; index < 3; index++) await done.button('Next').events.click();
-  assert.equal(done.step(), 'tour'); assert.equal(done.button('Next'), undefined);
+  assert.equal(done.step(), 'tour'); assert.equal(done.button('Next'), undefined); assert.equal(done.button('Skip setup'), undefined);
   await done.button('Finish').events.click();
   assert.deepEqual(done.commands(), [{ type: 'set-preference', memberId: 'one', preferenceId: 'setupGuide', value: 'finished' }]);
   assert.equal(done.state().members[0].preferences.setupGuide, 'finished');
@@ -393,4 +393,23 @@ test('the guest tour explains browser exports instead of partner invitations', a
   assert.ok(h.nodes().some(node => /Export \/ Import downloads your save/.test(node.textContent)));
   assert.equal(h.nodes().some(node => node.textContent === 'Invite your partner'), false);
   assert.equal(h.button('Finish and open invite links'), undefined);
+  assert.equal(h.button('Skip setup'), undefined, 'final step omits redundant Skip setup beside Finish');
+});
+
+test('owned picker tour directs group owners to Invite players instead of Admin -> Invite links', async () => {
+  let opened = 0;
+  const h = harness({ data: {} });
+  h.ctx.isAdmin = () => false;
+  h.ctx.isGroupOwner = () => true;
+  h.ctx.isMultiPicker = () => true;
+  h.ctx.openGroupInvites = () => { opened++; };
+  h.guide.open();
+  for (let index = 0; index < 3; index++) await h.button('Next').events.click();
+  assert.ok(h.nodes().some(node => /Invite players/.test(node.textContent)));
+  assert.equal(h.nodes().some(node => /Admin → Invite links/.test(node.textContent)), false);
+  assert.equal(h.button('Skip setup'), undefined);
+  const openBtn = h.button('Finish and open player invitations');
+  assert.ok(openBtn);
+  await openBtn.events.click();
+  assert.equal(opened, 1);
 });

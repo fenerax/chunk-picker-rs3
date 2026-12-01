@@ -58,13 +58,13 @@ export function createAccountPanel({ el, openDialog, menuButton, topMenu, fetch 
             openDialog('Add character', form);
           }));
         }
-        content.append(el('p', `Account: ${session.accountId ?? session.account.id}`, 'field-help'));
         actions.append(link('Past maps', '/past-maps'));
-        content.append(el('p', `Picker: ${session.pickerId}`, 'field-help'));
         if (session.ownerControls?.role) content.append(el('p', `Role: ${session.ownerControls.role}`, 'field-help'));
+        const techIds = el('details', undefined, 'account-technical-ids');
+        techIds.append(el('summary', 'Technical IDs'), el('p', `Account: ${session.accountId ?? session.account.id}`, 'field-help'), el('p', `Picker: ${session.pickerId}`, 'field-help'));
+        content.append(techIds);
         if (isOwner()) for (const [label, action] of Object.entries(ownerActions)) actions.append(actionButton(label, action));
-        if (isOwner()) actions.append(actionButton('Invite players', () => openDialog('Player invitations', ownerInviteControls({ el, fetch,
-          scopeHeaders: { 'X-Picker-Id': session.pickerId, 'X-Character-Id': session.characterId } }))));
+        if (isOwner()) actions.append(actionButton('Invite players', openInvites));
         if (session.characterId && session.ownerControls?.shared === false) actions.append(actionButton('Group ownership', () => openDialog('Group ownership', handoverControls({ el, fetch, characterId: session.characterId,
           scopeHeaders: { 'X-Picker-Id': session.pickerId, 'X-Character-Id': session.characterId }, onChanged: async () => { await beforeSwitch(); location.reload(); } }))));
         if (session.characterId && session.ownerControls?.shared === false) actions.append(actionButton('Leave or remove member', () => {
@@ -119,6 +119,11 @@ export function createAccountPanel({ el, openDialog, menuButton, topMenu, fetch 
     node.addEventListener('click', action); return node;
   }
   function isOwner() { return session.multiPicker === true && session.ownerControls?.role === 'owner' && session.ownerControls.shared === false; }
+  function openInvites() {
+    if (!isOwner()) return;
+    openDialog('Player invitations', ownerInviteControls({ el, fetch,
+      scopeHeaders: { 'X-Picker-Id': session.pickerId, 'X-Character-Id': session.characterId } }));
+  }
   function deletionDialog(target) {
     if (!session.multiPicker || !session.account || !session.ownerControls || session.ownerControls.deletionPaused) return;
     deletionPanels[target] ??= deletionControls({ el, fetch, kind: target, characterId: session.characterId, pickerId: session.pickerId,
@@ -127,5 +132,5 @@ export function createAccountPanel({ el, openDialog, menuButton, topMenu, fetch 
     deletionGenerations[target] = openDialog('Delete character, group or login', deletionPanels[target]);
   }
   const open = () => { if (available()) openDialog('Account', rows()); };
-  return { setSession, available, rows, open, isOwner };
+  return { setSession, available, rows, open, isOwner, openInvites, isMultiPicker: () => session.multiPicker === true };
 }

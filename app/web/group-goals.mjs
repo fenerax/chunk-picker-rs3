@@ -174,6 +174,8 @@ export function createGroupGoals(c) {
     const restoreFocus = draft?.form.contains?.(focus);
     const selection = restoreFocus ? [focus.selectionStart, focus.selectionEnd] : undefined;
     const write = writable(), list = goals(), revision = c.state.revision;
+    if (c.state.members.length < 2 && !list.length && !draft) { root.hidden = true; root.replaceChildren(); return; }
+    root.hidden = false;
     const edits = new Map(); let add;
     const heading = c.el('div', undefined, 'group-goals-heading');
     const title = c.el('h2', 'Group goals'); title.id = 'group-goals-title';

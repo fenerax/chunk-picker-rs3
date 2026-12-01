@@ -50,12 +50,15 @@ export function createScreenLoading(c) {
     const status = c.$('task-engine-status');
     status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
     status.textContent = 'Updating… · Showing your last visit';
-    c.$('map-counts').textContent = `${saved.unlocked} chunks unlocked · ${saved.pool} in roll pool · Updating…`;
+    c.$('map-counts').textContent = `${saved.unlocked} ${saved.unlocked === 1 ? 'chunk' : 'chunks'} unlocked · ${saved.pool} in roll pool · Updating…`;
     renderStartupTasks(saved);
     c.perfMark('cached-shell-shown');
   }
   Object.assign(c, { rememberStartupView, paintStartupView, renderStartupTasks });
-  c.taskEngineCount = value => `${value.metrics.availableCount.toLocaleString()} possible tasks${c.duoEnabled?.() ? ` for ${c.member().name}` : ''}`;
+  c.taskEngineCount = value => {
+    const count = value.metrics.availableCount;
+    return `${count.toLocaleString()} possible ${count === 1 ? 'task' : 'tasks'}${c.duoEnabled?.() ? ` for ${c.member().name}` : ''}`;
+  };
   // Only the current gameplay epoch matters. A contiguous proof can span any
   // number of display saves without storing or forgetting individual edges.
   function rememberUnchangedTaskRevisions(from, to) {

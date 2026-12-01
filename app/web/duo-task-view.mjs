@@ -47,7 +47,7 @@ export function createDuoTaskView({ document, getState, getSelectedMember, comma
       chip.setAttribute('aria-pressed', String(owner.id === ownerFilter));
     });
     const name = owners.find(owner => owner.id === getSelectedMember())?.name ?? 'selected player';
-    secondary.replaceChildren(...[['group', 'Normal group tasks'], ['not-done', `Not done by ${name}`], ['only-player', `Only ${name} can do`]].map(([value, text]) => { const option = el('option', text); option.value = value; return option; }));
+    secondary.replaceChildren(...[['group', owners.length === 1 ? 'Normal tasks' : 'Normal group tasks'], ['not-done', `Not done by ${name}`], ['only-player', `Only ${name} can do`]].map(([value, text]) => { const option = el('option', text); option.value = value; return option; }));
     secondary.value = personalFilter; memberSelect(secondary, owners);
     hint.textContent = personalFilter === 'group' ? (owners.length === 1 ? 'Tasks from your own chunks.' : `Tasks from each player’s own chunks. Shared checks count for the ${owners.length === 2 ? 'duo' : 'group'}.`)
       : personalFilter === 'not-done' ? `Tasks ${name} can do now and has not personally completed${owners.length === 1 ? '.' : owners.length === 2 ? ', including tasks their partner has done.' : ', including tasks other players have done.'}`

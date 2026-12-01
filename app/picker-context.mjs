@@ -978,6 +978,15 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         // here) take the ordinary path: anonymous rate limiting and 401.
         if ((security.publicRequest && !admin?.publicAdmin) || (admin && (!admin.admin || admin.readOnly))) throw httpError(403, 'Administrator access required.');
       }
+      if (['GET', 'HEAD'].includes(request.method) && (route === '/favicon.ico' || route === '/favicon.svg')) {
+        if (route === '/favicon.ico') {
+          response.writeHead(204, { 'Cache-Control': 'public, max-age=86400' });
+          response.end(); return;
+        }
+        const bytes = await readFile(path.join(webRoot, 'favicon.svg'));
+        response.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': 'public, max-age=86400' });
+        response.end(request.method === 'HEAD' ? undefined : bytes); return;
+      }
       if (await gamePlugin.handle(request, response, { route, security, closed })) return;
       if (await overlays.handle(request, response, { route, security, closed })) return;
       const authRoute = route.startsWith('/auth/');

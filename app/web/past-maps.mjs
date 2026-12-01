@@ -48,7 +48,7 @@ export async function renderPastMaps(root, id) {
     if (!maps.length) root.append(el('p', 'No Past maps yet. Leaving or being removed from a group preserves a map here.'));
     for (const m of maps.slice().reverse()) {
       const row = el('article'), a = el('a', `${m.reason === 'removed' ? 'Removed from group' : m.reason === 'rejoined' ? 'Before joining another group' : 'Left group'} · ${formatAt(m.createdAt)}`); a.href = `/past-maps/${m.id}`;
-      row.append(a, el('p', `Character ${m.characterId.slice(-6)} · read only`)); root.append(row);
+      row.append(a, el('p', `${m.characterName || 'Unnamed character'} · read only`)); root.append(row);
     }
     return;
   }
