@@ -835,4 +835,39 @@ test('multi-picker allowlisted OAuth admin works on legacy-shared and keeps solo
   assert.equal((await owner.request('/admin/live-timings')).status, 200);
   assert.equal((await owner.request('/api/admin/live-timings')).status, 200);
   assert.equal((await owner.request('/gallery')).status, 200);
+
+  // Owned-picker feedback from an outside beta user lands in the global Admin Feedback inbox
+  // while remaining strictly private from other beta accounts' /api/feedback/own views.
+  const secondInvite = await f.invite({ label: 'BetaTester', memberId: 'reed' });
+  const beta = f.browser();
+  await signIn(f, beta, 'google', secondInvite);
+  const betaCharRes = await beta.request('/api/characters', { body: { requestId: 'beta-char-1', runescapeName: 'BetaOne' } });
+  assert.equal(betaCharRes.status, 200);
+  const { character: betaChar } = await betaCharRes.json();
+
+  const submitOwnerSolo = await owner.request(`/pickers/${soloChar.placement.pickerId}/api/feedback?character=${soloChar.id}`, {
+    body: { kind: 'idea', text: 'Owner solo report' },
+  });
+  assert.equal(submitOwnerSolo.status, 201);
+  const submitBeta = await beta.request(`/pickers/${betaChar.placement.pickerId}/api/feedback?character=${betaChar.id}`, {
+    body: { kind: 'bug', text: 'Outside beta bug report' },
+  });
+  assert.equal(submitBeta.status, 201);
+  const betaItem = (await submitBeta.json()).item;
+
+  // Beta user sees ONLY their own report and cannot access the admin inbox.
+  const betaOwn = await (await beta.request(`/pickers/${betaChar.placement.pickerId}/api/feedback/own?character=${betaChar.id}`)).json();
+  assert.deepEqual(betaOwn.items.map(i => i.text), ['Outside beta bug report']);
+  assert.equal((await beta.request(`/pickers/${betaChar.placement.pickerId}/api/feedback?character=${betaChar.id}`)).status, 403);
+
+  // Global admin sees BOTH owned-picker reports in Admin -> Feedback and unread summary, and can triage them.
+  const adminList = await (await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/feedback?character=${legacyChar.id}`)).json();
+  assert.deepEqual(adminList.items.map(i => i.text), ['Outside beta bug report', 'Owner solo report']);
+  const adminSummary = await (await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/feedback/summary?character=${legacyChar.id}`)).json();
+  assert.equal(adminSummary.unread, 2);
+
+  const markDone = await owner.request(`/pickers/${legacyChar.placement.pickerId}/api/feedback/${betaItem.id}/status?character=${legacyChar.id}`, { body: { status: 'done' } });
+  assert.equal(markDone.status, 200);
+  const betaOwnAfter = await (await beta.request(`/pickers/${betaChar.placement.pickerId}/api/feedback/own?character=${betaChar.id}`)).json();
+  assert.equal(betaOwnAfter.items[0].status, 'done');
 });

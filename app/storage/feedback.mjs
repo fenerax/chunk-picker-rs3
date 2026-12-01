@@ -33,13 +33,22 @@ function validate(document) {
 
 // Labels can collide or change. A linked player shares identity across links;
 // unlinked invitations and the master owner have stable, separate identities.
+// In multi-picker mode, owned pickers share the operator inbox while isolating
+// per-player visibility by accountId so different groups' 'owner' slots never collide.
 function actorKey(actor) {
+  if (actor?.accountId && actor?.pickerId && actor.pickerId !== 'legacy') return `account:${actor.accountId}`;
   if (actor?.memberId) return `member:${actor.memberId}`;
+  if (actor?.accountId) return `account:${actor.accountId}`;
   if (actor?.kind === 'master') return 'master';
   if (actor?.inviteId) return `invite:${actor.inviteId}`;
   throw error(400, 'A feedback identity is required.');
 }
 function owns(item, actor) {
+  const itemOwned = Boolean(item.from?.pickerId && item.from.pickerId !== 'legacy');
+  const actorOwned = Boolean(actor?.pickerId && actor.pickerId !== 'legacy');
+  if (itemOwned || actorOwned) {
+    return Boolean(item.from?.accountId && actor?.accountId && item.from.accountId === actor.accountId);
+  }
   if (item.from?.memberId) return item.from.memberId === actor?.memberId;
   if (item.from?.inviteId) return item.from.inviteId === actor?.inviteId;
   return item.from?.kind === 'master' && actor?.kind === 'master';
@@ -110,7 +119,7 @@ export async function openFeedbackStore({ dataDir, now = Date.now, hourlyLimit =
       if (text.length > MAX_TEXT) throw error(400, `Keep feedback under ${MAX_TEXT} characters.`);
       const context = cleanContext(input.context);
       // A light per-sender limit; the picker is private, this only stops accidental floods.
-      const key = from?.inviteId ?? from?.kind ?? 'unknown', hourAgo = now() - 3600000;
+      const key = from?.accountId ?? from?.inviteId ?? from?.kind ?? 'unknown', hourAgo = now() - 3600000;
       const times = (recent.get(key) ?? []).filter(time => time > hourAgo);
       if (times.length >= hourlyLimit) throw error(429, 'That’s a lot of feedback in an hour; please try again later.');
       times.push(now()); recent.set(key, times);
@@ -122,7 +131,9 @@ export async function openFeedbackStore({ dataDir, now = Date.now, hourlyLimit =
         }
         const item = { id: randomUUID(), at: new Date(now()).toISOString(), kind: input.kind, text, ...(context ? { context } : {}),
           from: { label: String(from?.label ?? 'Unknown').slice(0, 80), ...(from?.kind ? { kind: from.kind } : {}),
-            ...(from?.inviteId ? { inviteId: from.inviteId } : {}), ...(from?.memberId ? { memberId: from.memberId } : {}) }, status: 'new' };
+            ...(from?.inviteId ? { inviteId: from.inviteId } : {}), ...(from?.memberId ? { memberId: from.memberId } : {}),
+            ...(from?.accountId ? { accountId: String(from.accountId).slice(0, 80) } : {}),
+            ...(from?.pickerId && from.pickerId !== 'legacy' ? { pickerId: String(from.pickerId).slice(0, 80) } : {}) }, status: 'new' };
         next.items.push(item);
         return structuredClone(item);
       });

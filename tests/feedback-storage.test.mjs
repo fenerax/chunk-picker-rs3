@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -91,4 +92,29 @@ test('a linked player own-list acknowledgment preserves the same member admin se
   await f.restart();
   assert.deepEqual(f.store.summary(reed, true), { unread: 0 });
   await assert.rejects(f.store.markSeen([other.id], reed), { status: 400 });
+});
+
+test('shared operator inbox aggregates owned-picker feedback while isolating per-account own views', async t => {
+  const f = await fixture(t);
+  const legacyItem = await f.store.add({ kind: 'idea', text: 'Legacy note' }, { kind: 'invite', inviteId: 'leg-1', memberId: 'owner', label: 'Legacy Owner' });
+  const betaA = { kind: 'account', accountId: randomUUID(), pickerId: 'p_' + 'a'.repeat(32), memberId: 'owner', label: 'Unnamed character' };
+  const betaB = { kind: 'account', accountId: randomUUID(), pickerId: 'p_' + 'b'.repeat(32), memberId: 'owner', label: 'Unnamed character' };
+  const itemA = await f.store.add({ kind: 'bug', text: 'Beta A bug' }, betaA);
+  const itemB = await f.store.add({ kind: 'bug', text: 'Beta B bug' }, betaB);
+
+  // Admin sees all three reports across legacy + both owned pickers.
+  assert.deepEqual(f.store.list().map(i => i.id), [itemB.id, itemA.id, legacyItem.id]);
+  assert.deepEqual(f.store.summary(owner, true), { unread: 3 });
+
+  // Each owned-picker player sees ONLY their own feedback, never another group's or legacy's,
+  // even when all three have memberId === 'owner' and identical labels.
+  assert.deepEqual(f.store.own(betaA).map(i => i.id), [itemA.id]);
+  assert.deepEqual(f.store.own(betaB).map(i => i.id), [itemB.id]);
+  assert.deepEqual(f.store.own({ ...betaA, pickerId: 'p_' + 'c'.repeat(32) }).map(i => i.id), [itemA.id]);
+  assert.deepEqual(f.store.own({ kind: 'invite', inviteId: 'leg-1', memberId: 'owner', label: 'Legacy Owner' }).map(i => i.id), [legacyItem.id]);
+
+  // Admin triaging Beta A's report reflects back in Beta A's own list.
+  await f.store.setStatus(itemA.id, 'done');
+  assert.equal(f.store.own(betaA)[0].status, 'done');
+  await assert.rejects(f.store.markSeen([itemB.id], betaA), { status: 400 });
 });
