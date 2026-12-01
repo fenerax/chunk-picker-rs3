@@ -382,7 +382,7 @@ test('supervisor hot-swap holds concurrent requests across handover with zero 50
   // Verify listener changes are rejected from hot-swap and routed to stopped fallback.
   const changedPortCfgPath = path.join(dir, 'rel-port', 'config.json');
   await mkdir(path.dirname(changedPortCfgPath), { recursive: true });
-  const changedPortCfgBytes = encode({ ...candidateRelease.config, port: 8899 });
+  const changedPortCfgBytes = encode({ ...candidateRelease.config, host: '127.0.0.2' });
   await writeFile(changedPortCfgPath, changedPortCfgBytes);
   const changedPortPointer = path.join(dir, 'rel-port', 'pointer.json');
   await writeFile(changedPortPointer, encode({ schemaVersion: 2, releaseId: 'rel-port', config: { path: changedPortCfgPath, sha256: sha(changedPortCfgBytes) } }));
