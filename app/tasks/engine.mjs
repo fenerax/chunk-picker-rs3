@@ -2170,8 +2170,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       : "Outside your own chunks — only reachable through another group member's map, so it isn't required.";
     const hasPartnerTraining = trained.size > ownTraining.size;
     const rows = (proofSubject ? [proofSubject] : compiled).map(task => {
+      const blockers = valid.has(task.key) ? membershipByTask.get(task).slice() : check(task, true);
       const isValid = valid.has(task.key);
-      const blockers = isValid ? membershipByTask.get(task).slice() : check(task, true);
       const record = task.record;
       if (isValid && f2p && record['Not F2P']) blockers.push(canonicalBlocker('membership', 'This activity requires membership.'));
       const winner = record.Set ? setWinners.get(record.Set) : undefined;

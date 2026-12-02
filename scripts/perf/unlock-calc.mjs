@@ -228,9 +228,17 @@ async function instrument(scratch, appDir) {
   ].find(call => engine.includes(`return ${call};`));
   engine = replace(engine, `return ${evaluation};`, `return engineEvaluation(() => ${evaluation});`, 'engine evaluation');
   // Match complete indentation so every resume anchor is independently unique.
+  const resumeAnchors = engine.includes('\n    let processing = evaluation.next().value;')
+    ? [
+      ['\n    let processing = evaluation.next().value;', '\n    let processing = step(evaluation);'],
+      ['\n      processing = evaluation.next().value;', '\n      processing = step(evaluation);'],
+    ]
+    : [
+      ['\n    if (!evaluation) {\n      evaluation = evaluatePass(state, memberId, options, admitted, multiAdmitted, replay);\n      processing = evaluation.next().value;', '\n    if (!evaluation) {\n      evaluation = evaluatePass(state, memberId, options, admitted, multiAdmitted, replay);\n      processing = step(evaluation);'],
+      ['\n      retainedClosure = false;\n      evaluation = evaluatePass(state, memberId, options, admitted, multiAdmitted, replay);\n      processing = evaluation.next().value;', '\n      retainedClosure = false;\n      evaluation = evaluatePass(state, memberId, options, admitted, multiAdmitted, replay);\n      processing = step(evaluation);'],
+    ];
   for (const [index, [anchor, replacement]] of [
-    ['\n    let processing = evaluation.next().value;', '\n    let processing = step(evaluation);'],
-    ['\n      processing = evaluation.next().value;', '\n      processing = step(evaluation);'],
+    ...resumeAnchors,
     ['\n        result = evaluation.next().value;', '\n        result = step(evaluation);'],
     ['\n        result = finalEvaluation.next().value;', '\n        result = step(finalEvaluation);'],
     ['\n        processing = evaluation.next({ admitted }).value;', '\n        processing = step(evaluation, { admitted });'],
