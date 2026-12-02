@@ -32,7 +32,7 @@ function requestAction(request) {
     if (url.searchParams.get('projection') === 'duo-inspection-v1') return 'tasks-inspection';
     if (url.searchParams.get('projection') === 'duo-sidebar-v1') return 'tasks-sidebar';
     if (url.searchParams.get('lane') === 'duo-v1') return 'tasks-duo';
-    return url.searchParams.get('view') === 'play-v1' ? 'tasks-play' : 'tasks-full';
+    return ['play-v1', 'play-v2'].includes(url.searchParams.get('view')) ? 'tasks-play' : 'tasks-full';
   }
   if (route === '/api/state') return url.searchParams.get('view') === 'play-v1' ? 'state-play' : 'state-full';
   return ({ '/api/predict': 'preview-first', '/api/task-how': 'how', '/api/task-why': 'why', '/api/pool-ranking': 'pool-ranking', '/api/chunk-planning': 'chunk-planning', '/api/sandbox/evaluate': 'sandbox', '/api/command': 'command' })[route];

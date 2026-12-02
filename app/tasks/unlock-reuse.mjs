@@ -1,10 +1,27 @@
 import { createHash } from 'node:crypto';
-import { constants as zlibConstants, crc32, gzipSync, gunzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { constants as zlibConstants, crc32, gzipSync, gunzip, gunzipSync } from 'node:zlib';
 import { hasResidentIdentities } from '../core/resident-copy.mjs';
 import { identityJSONParts } from './identity-dictionary.mjs';
+import { PLAY_V2_FIELDS, PLAY_V2_DIGEST, isCatalogueDigest } from '../play-v2-fields.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value) ?? 'null').digest('hex');
 const staticFields = new Set(['tasks', 'identityRegistry', 'legacy']);
+const gunzipAsync = promisify(gunzip);
+const validPrefixMetadata = (value, raw) => value !== null && typeof value === 'object' && !Array.isArray(value)
+  && Object.keys(value).length === 2 && Object.hasOwn(value, 'crc32') && Object.hasOwn(value, 'rawLength')
+  && Number.isInteger(value.crc32) && value.crc32 >= 0 && value.crc32 <= 0xffffffff
+  && Number.isSafeInteger(value.rawLength) && value.rawLength === raw.byteLength - 1;
+// One stored projection: a synchronous read for existing callers and an
+// asynchronous one that request handlers await first, so inflating a retained
+// list never blocks the HTTP thread. Both fill the same memo.
+function inflater(buffer, finalByte, flushed) {
+  const options = flushed ? { finishFlush: zlibConstants.Z_SYNC_FLUSH } : {};
+  let bytes, pending;
+  const finish = prefix => bytes ??= finalByte === undefined ? prefix : Buffer.concat([prefix, Buffer.from([finalByte])]);
+  return { read: () => bytes ?? finish(gunzipSync(buffer, options)),
+    load: () => bytes ? Promise.resolve(bytes) : pending ??= gunzipAsync(buffer, options).then(finish) };
+}
 
 /** Calculation snapshots own immutable trees. Cache their large catalogue and
  * registry digests without retaining those trees. Everything else is hashed on
@@ -50,12 +67,39 @@ export const taskReuseInputKey = state => createTaskReuseFingerprint()(state);
 /** The prediction response cache and this cache divide one total byte budget.
  * Compress raw worker projections on the scheduler's main thread, releasing
  * their large shared buffers. Prepared main-thread gzip prefixes are accepted
- * unchanged. Inflate projections lazily and
- * evict complete prediction origins together.
+ * unchanged. Inflate projections lazily (`loadPlayJSON(key)` asynchronously)
+ * and evict complete prediction origins together. Digest-tagged compact play-v2
+ * twins are optional: the worker prepares their gzip prefixes, a shared buffer
+ * once, and they are counted with their entry. A twin that arrives unprepared
+ * or malformed is dropped, never compressed here. Twins never displace play-v1:
+ * over budget, admission strips them first and only then evicts or skips.
  * Priority: explicit Preview 3, pending roll 2, selected 1, bulk pool 0. */
 export function createUnlockResultCache({ limit, byteLimit }) {
   const entries = new Map();
   const projectionKeys = ['playJSON', 'duoJSON', 'duoSidebarJSON'];
+  const compactKeys = projectionKeys.map(key => PLAY_V2_FIELDS[key]);
+  // Compact twins arrive with worker-prepared gzip prefixes of their bytes
+  // without the final object brace, and that prefix's trailer metadata.
+  const compactTwins = message => {
+    if (!isCatalogueDigest(message[PLAY_V2_DIGEST])) return undefined;
+    const records = new Map(), twins = {};
+    for (const key of compactKeys) {
+      const shared = message[key];
+      if (shared === undefined) continue;
+      const prefix = message.gzipJSONPrefixes?.[key], metadata = message.gzipJSONPrefixMetadata?.[key];
+      if (!(shared instanceof SharedArrayBuffer) || !shared.byteLength || Buffer.from(shared).at(-1) !== 125
+        || !(prefix instanceof SharedArrayBuffer) || !prefix.byteLength || !validPrefixMetadata(metadata, shared)) return undefined;
+      if (!records.has(shared)) records.set(shared, { buffer: Buffer.from(new Uint8Array(prefix)), finalByte: 125,
+        metadata: { crc32: metadata.crc32, rawLength: metadata.rawLength }, rawLength: shared.byteLength });
+      twins[key] = records.get(shared);
+    }
+    return Object.keys(twins).length ? { digest: message[PLAY_V2_DIGEST], twins, records: [...records.values()] } : undefined;
+  };
+  const stripCompact = entry => {
+    if (!entry.compact) return;
+    entry.bytes -= entry.compactBytes; entry.rawBytes -= entry.compactRawBytes;
+    entry.compact = undefined; entry.compactBytes = 0; entry.compactRawBytes = 0;
+  };
   let bytes = 0, rawBytes = 0, hits = 0, admitted = 0, skipped = 0;
   const remove = key => {
     const entry = entries.get(key);
@@ -65,15 +109,13 @@ export function createUnlockResultCache({ limit, byteLimit }) {
   const valid = message => message && typeof message.taskInputKey === 'string' && /^[a-f0-9]{64}$/.test(message.taskInputKey)
     && typeof message.memberId === 'string' && Number.isSafeInteger(message.sourceRevision) && message.sourceRevision >= 0
     && projectionKeys.every(key => message[key] instanceof SharedArrayBuffer)
+    // Compact twin prefixes are checked by compactTwins, which drops only them.
     && (message.gzipJSONPrefixes === undefined || message.gzipJSONPrefixes !== null && typeof message.gzipJSONPrefixes === 'object'
-      && !Array.isArray(message.gzipJSONPrefixes) && Object.entries(message.gzipJSONPrefixes).every(([key, prefix]) =>
-        projectionKeys.includes(key) && prefix instanceof SharedArrayBuffer && prefix.byteLength > 0 && Buffer.from(message[key]).at(-1) === 125))
+      && !Array.isArray(message.gzipJSONPrefixes) && Object.entries(message.gzipJSONPrefixes).every(([key, prefix]) => compactKeys.includes(key)
+        || projectionKeys.includes(key) && prefix instanceof SharedArrayBuffer && prefix.byteLength > 0 && Buffer.from(message[key]).at(-1) === 125))
     && (message.gzipJSONPrefixMetadata === undefined || message.gzipJSONPrefixMetadata !== null && typeof message.gzipJSONPrefixMetadata === 'object'
-      && !Array.isArray(message.gzipJSONPrefixMetadata) && Object.entries(message.gzipJSONPrefixMetadata).every(([key, value]) =>
-        projectionKeys.includes(key) && message.gzipJSONPrefixes?.[key] instanceof SharedArrayBuffer
-        && value && Object.keys(value).length === 2 && Object.hasOwn(value, 'crc32') && Object.hasOwn(value, 'rawLength')
-        && Number.isInteger(value.crc32) && value.crc32 >= 0 && value.crc32 <= 0xffffffff
-        && Number.isSafeInteger(value.rawLength) && value.rawLength === message[key].byteLength - 1));
+      && !Array.isArray(message.gzipJSONPrefixMetadata) && Object.entries(message.gzipJSONPrefixMetadata).every(([key, value]) => compactKeys.includes(key)
+        || projectionKeys.includes(key) && message.gzipJSONPrefixes?.[key] instanceof SharedArrayBuffer && validPrefixMetadata(value, message[key])));
   const cache = {
     admit(message, priority = 0, predictionKey) { return cache.admitMany([message], priority, predictionKey); },
     admitMany(messages, priority = 0, predictionKey) {
@@ -104,9 +146,14 @@ export function createUnlockResultCache({ limit, byteLimit }) {
           return [key, gzipSync(prefix, { level: 1, finishFlush: zlibConstants.Z_SYNC_FLUSH })];
         }));
         const prefixMetadataBytes = Object.keys(prefixMetadata).length ? Buffer.byteLength(JSON.stringify(prefixMetadata)) : 0;
-        staged.set(key, { metadata, projections, finalBytes, prefixMetadata, predictionKey: retainedOrigin, priority: Math.max(priority, previous?.priority ?? 0),
-          bytes: metadataBytes + prefixMetadataBytes + Object.keys(finalBytes).length + projectionKeys.reduce((sum, key) => sum + projections[key].length, 0),
-          rawBytes: metadataBytes + projectionKeys.reduce((sum, key) => sum + message[key].byteLength, 0) });
+        const compact = compactTwins(message);
+        const compactBytes = compact ? Buffer.byteLength(JSON.stringify([compact.digest, Object.keys(compact.twins)]))
+          + compact.records.reduce((sum, record) => sum + record.buffer.length + 1 + Buffer.byteLength(JSON.stringify(record.metadata)), 0) : 0;
+        const compactRawBytes = compact?.records.reduce((sum, record) => sum + record.rawLength, 0) ?? 0;
+        staged.set(key, { metadata, projections, finalBytes, prefixMetadata, compact, compactBytes, compactRawBytes,
+          predictionKey: retainedOrigin, priority: Math.max(priority, previous?.priority ?? 0),
+          bytes: metadataBytes + prefixMetadataBytes + compactBytes + Object.keys(finalBytes).length + projectionKeys.reduce((sum, key) => sum + projections[key].length, 0),
+          rawBytes: metadataBytes + projectionKeys.reduce((sum, key) => sum + message[key].byteLength, 0) + compactRawBytes });
       }
       const incomingOrigins = new Set([...staged].map(([key, entry]) => origin(key, entry)));
       const groups = new Map();
@@ -127,6 +174,16 @@ export function createUnlockResultCache({ limit, byteLimit }) {
       }
       for (const [key, entry] of staged) entry.priority = originPriorities.get(origin(key, entry));
       nextBytes += [...staged.values()].reduce((sum, entry) => sum + entry.bytes, 0);
+      // Optional compact twins go before any play-v1 bytes: oldest retained
+      // entries first, then the incoming ones. Planned here, applied on commit.
+      const stripped = [];
+      for (const [key, entry] of [...[...entries].filter(([key]) => !staged.has(key)), ...staged]) {
+        if (nextBytes <= byteLimit) break;
+        if (!entry.compact) continue;
+        stripped.push([key, entry]); nextBytes -= entry.compactBytes;
+        const group = staged.has(key) ? undefined : groups.get(origin(key, entry));
+        if (group) group.bytes -= entry.compactBytes;
+      }
       const effectivePriority = Math.min(...[...staged.values()].map(entry => entry.priority));
       const prepared = [...incomingOrigins].some(id => (groups.get(id)?.keys.length ?? 0)
         + [...staged].filter(([key, entry]) => origin(key, entry) === id).length >= 2);
@@ -141,6 +198,11 @@ export function createUnlockResultCache({ limit, byteLimit }) {
         evicted.push(...victim[1].keys); nextCount -= victim[1].keys.length; nextBytes -= victim[1].bytes;
       }
       for (const key of evicted) remove(key);
+      for (const [key, entry] of stripped) {
+        if (staged.has(key)) { stripCompact(entry); continue; }
+        if (!entries.has(key)) continue;
+        bytes -= entry.compactBytes; rawBytes -= entry.compactRawBytes; stripCompact(entry);
+      }
       for (const [key, entry] of staged) {
         remove(key); entries.set(key, entry); bytes += entry.bytes; rawBytes += entry.rawBytes; admitted++;
       }
@@ -169,24 +231,42 @@ export function createUnlockResultCache({ limit, byteLimit }) {
     get(taskInputKey, memberId, revision) {
       const entry = entries.get(JSON.stringify([taskInputKey, memberId]));
       if (!entry || !Number.isSafeInteger(revision) || revision <= entry.metadata.sourceRevision) return undefined;
-      const gzipJSONPrefixes = {}, value = { ...entry.metadata };
+      const gzipJSONPrefixes = {}, value = { ...entry.metadata }, loaders = {};
       for (const key of projectionKeys) {
         const finalByte = entry.finalBytes[key];
         if (finalByte !== undefined) gzipJSONPrefixes[key] = Buffer.from(entry.projections[key]);
-        let inflated;
-        Object.defineProperty(value, key, { enumerable: true, get() {
-          if (inflated === undefined) {
-            const prefix = gunzipSync(entry.projections[key], entry.prefixMetadata[key] ? { finishFlush: zlibConstants.Z_SYNC_FLUSH } : {});
-            inflated = finalByte === undefined ? prefix : Buffer.concat([prefix, Buffer.from([finalByte])]);
-          }
-          return inflated;
-        } });
+        loaders[key] = inflater(entry.projections[key], finalByte, !!entry.prefixMetadata[key]);
+        Object.defineProperty(value, key, { enumerable: true, get: loaders[key].read });
       }
+      const prefixMetadata = Object.fromEntries(Object.entries(entry.prefixMetadata).map(([key, metadata]) => [key, { ...metadata }]));
+      if (entry.compact) {
+        const records = new Map();
+        for (const [key, record] of Object.entries(entry.compact.twins)) {
+          gzipJSONPrefixes[key] = Buffer.from(record.buffer); prefixMetadata[key] = { ...record.metadata };
+          if (!records.has(record)) records.set(record, inflater(record.buffer, record.finalByte, true));
+          loaders[key] = records.get(record);
+          Object.defineProperty(value, key, { enumerable: true, get: loaders[key].read });
+        }
+        value[PLAY_V2_DIGEST] = entry.compact.digest;
+      }
+      // Request handlers await this before reading a lazy projection.
+      Object.defineProperty(value, 'loadPlayJSON', { value: key => loaders[key]?.load() ?? Promise.resolve(undefined) });
       if (Object.keys(gzipJSONPrefixes).length) value.gzipJSONPrefixes = gzipJSONPrefixes;
-      if (Object.keys(entry.prefixMetadata).length) value.gzipJSONPrefixMetadata = Object.fromEntries(
-        Object.entries(entry.prefixMetadata).map(([key, metadata]) => [key, { ...metadata }]));
+      if (Object.keys(prefixMetadata).length) value.gzipJSONPrefixMetadata = prefixMetadata;
       hits++;
       return value;
+    },
+    stripCompact(targetReduction = Infinity) {
+      let freed = 0;
+      for (const entry of entries.values()) {
+        if (freed >= targetReduction) break;
+        if (!entry.compact) continue;
+        const delta = entry.compactBytes;
+        bytes -= delta; rawBytes -= entry.compactRawBytes;
+        stripCompact(entry);
+        freed += delta;
+      }
+      return freed;
     },
     supersede(revision) {
       for (const [key, entry] of entries) if (entry.metadata.sourceRevision < revision - 1) remove(key);

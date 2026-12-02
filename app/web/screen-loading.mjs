@@ -119,7 +119,8 @@ export function createScreenLoading(c) {
   function inlineTaskRequest() {
     if (!c.canWrite() || c.sandbox.active || !c.state || !c.state.members.some(owner => owner.id === c.memberId)) return undefined;
     const projection = c.foregroundProjection();
-    return { memberId: c.memberId, ...(projection ? { projection } : {}) };
+    const catalogue = c.taskCatalogue?.view() === 'play-v2' ? c.taskCatalogue.catalogueDigest?.() : undefined;
+    return { memberId: c.memberId, ...(projection ? { projection } : {}), ...(catalogue ? { view: 'play-v2', catalogue } : {}) };
   }
 
   function offerInlineTasks(requested, response) {
@@ -472,6 +473,7 @@ export function createScreenLoading(c) {
       cache: { hit: value.cache?.hit === true, ...(Number.isFinite(value.cache?.evaluationMs) ? { evaluationMs: value.cache.evaluationMs } : {}),
         ...(Number.isFinite(value.cache?.requestMs) ? { requestMs: value.cache.requestMs } : {}), timingMs } });
     c.rememberStartupView?.(value);
+    c.tasksPainted?.();
     c.deathChunks.refresh();
     if (c.chunkId && !c.$('chunk-info').hidden && !c.$('chunk-content').contains(document.activeElement)) c.showChunk(c.chunkId);
   }

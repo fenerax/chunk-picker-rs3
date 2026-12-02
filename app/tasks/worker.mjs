@@ -31,6 +31,9 @@ import { resolveDeathSettings } from '../core/death-settings.mjs';
 import { decodeLegacyText, hasGameplayMigration } from './migration.mjs';
 import { projectPlayResult, projectPlayTask } from '../play-view.mjs';
 import { projectDuoSidebarResult } from '../duo-play-view.mjs';
+import { buildTaskCatalogue, encodePlayV2JSON } from '../play-v2.mjs';
+import { PLAY_V2_FIELDS, PLAY_V2_DIGEST } from '../play-v2-fields.mjs';
+import { gzipJSONObjectPrefix } from './gzip-prefix.mjs';
 import { buildChunkPlanningIndex, buildChunkPlanningIndexIncremental } from './chunk-planning-index.mjs';
 import { projectMapTaskLocations } from './map-task-locations.mjs';
 import { createTaskReuseFingerprint } from './unlock-reuse.mjs';
@@ -128,6 +131,132 @@ const houseStorageCatalogue = engine.catalogue.filter(row => row.kind === 'house
 let derivedIds, sandboxCatalogue;
 const getDerivedIds = () => derivedIds ??= new Set([...equipmentCatalogue, ...getCollectionEngine().catalogue, ...houseStorageCatalogue, ...generatedTaskCatalogue].map(row => row.id));
 const getSandboxCatalogue = () => sandboxCatalogue ??= [...engine.catalogue, ...equipmentCatalogue, ...getCollectionEngine().catalogue, ...houseStorageCatalogue, ...generatedTaskCatalogue];
+const readyCatalogueRows = () => [...engine.catalogue.filter(row => row.kind !== 'house-storage'), ...equipmentCatalogue];
+// Compact play-v2 task lists: the same static catalogue the HTTP thread serves
+// (built from the ready catalogue rows and NeverShow facts), indexed here so
+// replies carry compact bytes encoded from the projected objects. It is built
+// once per worker, in idle time after a play reply; until then replies carry
+// play-v1 only and HTTP serves those. Every compact buffer is tagged with this
+// catalogue digest, so HTTP never pairs it with a different catalogue.
+let playV2Catalogue, playV2CatalogueQueued = false;
+const PLAY_V2_ENVELOPE_BYTES = 256;
+// Inline command replies wait at most 8 s from admission for their task list.
+// The scheduler sends the earliest waiting reply's wall-clock deadline as
+// playV2Deadline; compact work stops once less than PLAY_V2_RESERVE_MS remains
+// before it, so a play-v1 list never waits behind it and HTTP serves play-v1.
+// A request that has run PLAY_V2_LATE_MS in this worker also skips it: that
+// covers waiters that joined after dispatch, whose deadline was never sent.
+const PLAY_V2_LATE_MS = 6000, PLAY_V2_RESERVE_MS = 1000;
+const playV2Budget = (timingMs, started, deadline) => ({ timingMs, started, deadline: Number.isFinite(deadline) ? deadline : undefined });
+const playV2Open = budget => performance.now() - budget.started <= PLAY_V2_LATE_MS
+  && (budget.deadline === undefined || Date.now() + PLAY_V2_RESERVE_MS < budget.deadline);
+// The compact catalogue is indexed once per worker: in an idle turn after
+// ready or a play reply, or synchronously by the first encode that finds it
+// missing, so no reply is retained play-v1-only because it won that race.
+function playV2CatalogueIndex(timingMs) {
+  if (playV2Catalogue === undefined && workerData.playV2 !== false) {
+    timed(timingMs, 'playV2CatalogueMs', () => {
+      try {
+        const datasetDigest = workerData.datasetDigest ?? selectedDataset.digest;
+        const built = buildTaskCatalogue(readyCatalogueRows(), { datasetDigest,
+          neverShow: task => !!definitions.challenges?.[task.category]?.[task.rawLabel]?.NeverShow });
+        playV2Catalogue = { catalogueDigest: built.catalogueDigest, index: built.index };
+        // A scheduler retains these exact bytes and serves them from HTTP, so
+        // neither the HTTP thread nor a woken worker rebuilds the catalogue.
+        if (workerData.publishTaskCatalogue === true) {
+          const bytes = new SharedArrayBuffer(built.bytes.length); Buffer.from(bytes).set(built.bytes);
+          parentPort.postMessage({ type: 'task-catalogue', datasetDigest, catalogueDigest: built.catalogueDigest, bytes });
+        }
+      } catch { playV2Catalogue = null; }
+    });
+  }
+  return playV2Catalogue;
+}
+function queuePlayV2Catalogue() {
+  if (playV2Catalogue !== undefined || playV2CatalogueQueued || workerData.playV2 === false) return;
+  playV2CatalogueQueued = true;
+  setImmediate(() => playV2CatalogueIndex());
+}
+/** Digest-tagged compact twins for projected play-v1 values. `projections`
+ * maps a play-v1 field (playJSON, duoJSON, duoSidebarJSON) to [value, bytes];
+ * a value already encoded for another field shares its compact buffer. With
+ * `gzip`, each kept twin also carries a prepared gzip prefix and trailer
+ * metadata, so the parent's unlock cache never compresses it on its thread;
+ * a twin whose prefix the deadline skips is dropped. */
+function playV2Projections(projections, budget, { gzip = false } = {}) {
+  const { timingMs } = budget;
+  if (!playV2Open(budget) || !playV2CatalogueIndex(timingMs) || !playV2Open(budget)) return {};
+  const out = {}, encoded = new Map();
+  for (const [key, [value, plain]] of Object.entries(projections)) {
+    if (!value || !(plain instanceof SharedArrayBuffer)) continue;
+    if (!encoded.has(value) && !playV2Open(budget)) continue;
+    if (!encoded.has(value)) encoded.set(value, timed(timingMs, 'playV2EncodeMs', () => {
+      try {
+        // A compact form is carried unless it outgrows its play-v1 twin by more
+        // than its fixed envelope (format and catalogue digest): tiny lists stay
+        // consistently compact, and a pathological encoding falls back.
+        const bytes = encodePlayV2JSON(value, playV2Catalogue.index, plain.byteLength + PLAY_V2_ENVELOPE_BYTES);
+        if (!bytes) return undefined;
+        const shared = new SharedArrayBuffer(bytes.length); Buffer.from(shared).set(bytes);
+        return shared;
+      } catch { return undefined; }
+    }));
+    const shared = encoded.get(value);
+    if (shared) out[PLAY_V2_FIELDS[key]] = shared;
+  }
+  if (gzip) {
+    const prefixes = {}, metadata = {}, prepared = new Map();
+    for (const [key, shared] of Object.entries(out)) {
+      if (!prepared.has(shared)) prepared.set(shared, playV2Open(budget) ? timed(timingMs, 'playV2GzipMs', () => {
+        try {
+          const made = gzipJSONObjectPrefix(Buffer.from(shared));
+          if (!made) return undefined;
+          const buffer = new SharedArrayBuffer(made.prefix.length); Buffer.from(buffer).set(made.prefix);
+          return { buffer, metadata: made.metadata };
+        } catch { return undefined; }
+      }) : undefined);
+      const made = prepared.get(shared);
+      if (made) { prefixes[key] = made.buffer; metadata[key] = { ...made.metadata }; } else delete out[key];
+    }
+    if (!Object.keys(out).length) return {};
+    return { ...out, [PLAY_V2_DIGEST]: playV2Catalogue.catalogueDigest, gzipJSONPrefixes: prefixes, gzipJSONPrefixMetadata: metadata };
+  }
+  return Object.keys(out).length ? { ...out, [PLAY_V2_DIGEST]: playV2Catalogue.catalogueDigest } : {};
+}
+// A warm reply stored before this worker's catalogue was built (or under
+// another catalogue) gains current compact twins here, off the HTTP thread.
+function withPlayV2(value, budget, options) {
+  const { timingMs } = budget;
+  if (!value || !(value.playJSON instanceof SharedArrayBuffer) || value.cancelled || !playV2Open(budget)
+    || !playV2CatalogueIndex(timingMs) || value[PLAY_V2_DIGEST] === playV2Catalogue.catalogueDigest
+    || !playV2Open(budget)) return value;
+  const parsed = new Map(), projections = {};
+  for (const key of Object.keys(PLAY_V2_FIELDS)) {
+    const plain = value[key];
+    if (!(plain instanceof SharedArrayBuffer)) continue;
+    if (!parsed.has(plain)) {
+      if (!playV2Open(budget)) return value;
+      parsed.set(plain, timed(timingMs, 'playV2ParseMs', () => {
+        try { return JSON.parse(Buffer.from(plain).toString('utf8')); } catch { return undefined; }
+      }));
+    }
+    projections[key] = [parsed.get(plain), plain];
+  }
+  const twins = playV2Projections(projections, budget, options);
+  if (!Object.keys(twins).length) return value;
+  const out = { ...value };
+  for (const key of [...Object.values(PLAY_V2_FIELDS), PLAY_V2_DIGEST]) delete out[key];
+  // Prepared prefixes of the replaced twins go with them; play-v1 ones stay.
+  for (const field of ['gzipJSONPrefixes', 'gzipJSONPrefixMetadata']) if (out[field]) {
+    const kept = Object.fromEntries(Object.entries(out[field]).filter(([key]) => !Object.values(PLAY_V2_FIELDS).includes(key)));
+    if (Object.keys(kept).length) out[field] = kept; else delete out[field];
+  }
+  if (twins.gzipJSONPrefixes) {
+    twins.gzipJSONPrefixes = { ...out.gzipJSONPrefixes, ...twins.gzipJSONPrefixes };
+    twins.gzipJSONPrefixMetadata = { ...out.gzipJSONPrefixMetadata, ...twins.gzipJSONPrefixMetadata };
+  }
+  return { ...out, ...twins };
+}
 const sandboxTaskIndexes = new WeakMap();
 const progressRequests = new WeakMap();
 // Keep this head byte-identical: scripts/perf/unlock-calc.mjs patches it for heap sampling.
@@ -575,7 +704,7 @@ function serializedState({ stateJSON, stateJSONBytes, stateRevision, stateMember
   return state;
 }
 const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate', state, memberId, chunkId, draft, chunkIds = [], revision, input, snapshotKey, resultTransport, resultView = 'full', cancellation, predictionProgress = false, previewProgress = false,
-  stateTransport, stateJSON, stateJSONBytes, stateRevision, stateMemberIds, duoProjection = false, duoSidebarProjection = false, stateSnapshotInput, reportProgress = false, residentOnly = false, seedEligibility = false, proof, ownedDocument, ownedBase }) => {
+  stateTransport, stateJSON, stateJSONBytes, stateRevision, stateMemberIds, duoProjection = false, duoSidebarProjection = false, stateSnapshotInput, reportProgress = false, residentOnly = false, seedEligibility = false, proof, ownedDocument, ownedBase, playV2Deadline }) => {
   if (type === 'eligibility-seed') {
     const reply = requests.get(id)?.pickerId === pickerId ? requests.get(id).seedReply : undefined;
     if (reply) reply(proof); else releaseEligibilityChunk({ type, proof });
@@ -605,6 +734,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
   // Fixed stage names and durations never expose personal state.
   const timingMs = { engineMs: 0, collectionMs: 0, equipmentMs: 0, presentationMs: 0, currentBiSMs: 0, activityMs: 0, predictionMs: 0, deathMs: 0, totalMs: 0 };
   if (reportProgress) progressRequests.set(timingMs, { id, at: started });
+  const compactBudget = playV2Budget(timingMs, started, playV2Deadline);
   const request = { pickerId, cancelled: false, get latestRevision() { return pickerRevision(pickerId); } };
   const abandoned = () => request.cancelled || cancellation instanceof SharedArrayBuffer && Atomics.load(new Int32Array(cancellation), 0) !== 0;
   let eligibilitySeeded = false;
@@ -646,8 +776,10 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     // keep their previous cache keys, including revision-only inputs.
     if (pickerId !== 'legacy-shared') input = JSON.stringify([pickerId, input ?? state.revision]);
     const warmKey = warmResults?.key({ type, state, memberId, chunkId, draft, chunkIds, input, pickerId, resultTransport, resultView, duoProjection, duoSidebarProjection });
-    const restored = warmResults?.get(warmKey);
+    let restored = warmResults?.get(warmKey);
     if (restored && !abandoned() && state.revision >= pickerRevision(pickerId)) {
+      if (resultView === 'play-v1') restored = withPlayV2(restored, compactBudget);
+      else for (const key of ['unlockReuse', 'partnerUnlockReuse']) if (restored[key]) restored = { ...restored, [key]: withPlayV2(restored[key], compactBudget, { gzip: true }) };
       timingMs.totalMs = performance.now() - started;
       if (type === 'predict' && predictionProgress) {
         if (previewProgress) {
@@ -658,6 +790,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
       }
       notifyPredictionMetadata();
       parentPort.postMessage({ id, ...restored, evaluationMs: timingMs.totalMs, timingMs });
+      if (restored.playJSON || restored.unlockReuse) queuePlayV2Catalogue();
       return;
     }
     let result, unlockReuse, partnerUnlockReuse;
@@ -775,13 +908,15 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
         // The HTTP scheduler retains bounded compact bytes, not the full graph.
         const play = mapPlayResult(prediction.result);
         const member = state.members.find(owner => owner.id === memberId);
-        const duoSidebarJSON = sharedJSON(projectDuoSidebarResult(play, prediction.state, registry, memberId));
+        const duoSidebar = projectDuoSidebarResult(play, prediction.state, registry, memberId);
+        const playJSON = sharedJSON(play), duoSidebarJSON = sharedJSON(duoSidebar);
         // Native zlib construction can abort the process if this worker is
         // terminated before handle.init(). Send raw projections; the parent
         // unlock cache compresses their exact prefixes on admission instead.
         unlockReuse = { taskInputKey: taskReuseFingerprint(prediction.state), memberId, sourceRevision: state.revision,
           priority: member.pendingRoll.includes(chunkId) ? 2 : member.selected.includes(chunkId) ? 1 : 0,
-          playJSON: sharedJSON(play), duoJSON: duoSidebarJSON, duoSidebarJSON };
+          playJSON, duoJSON: duoSidebarJSON, duoSidebarJSON,
+          ...playV2Projections({ playJSON: [play, playJSON], duoJSON: [duoSidebar, duoSidebarJSON], duoSidebarJSON: [duoSidebar, duoSidebarJSON] }, compactBudget, { gzip: true }) };
         // Publish the owner's reusable task bytes first. A save during partner work
         // may reuse these exact bytes while the same worker finishes the pair.
         if (predictionProgress) parentPort.postMessage({ id, type: 'prediction-prepared', unlockReuse });
@@ -791,9 +926,11 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
           if (partner) {
             const peer = evaluateFull(prediction.state, partner.id, { includeViews: false, timingMs, pickerId });
             const peerPlay = mapPlayResult(peer);
-            const peerSidebarJSON = sharedJSON(projectDuoSidebarResult(peerPlay, prediction.state, registry, partner.id));
+            const peerSidebar = projectDuoSidebarResult(peerPlay, prediction.state, registry, partner.id);
+            const peerPlayJSON = sharedJSON(peerPlay), peerSidebarJSON = sharedJSON(peerSidebar);
             partnerUnlockReuse = { taskInputKey: unlockReuse.taskInputKey, memberId: partner.id, sourceRevision: state.revision,
-              priority: unlockReuse.priority, playJSON: sharedJSON(peerPlay), duoJSON: peerSidebarJSON, duoSidebarJSON: peerSidebarJSON };
+              priority: unlockReuse.priority, playJSON: peerPlayJSON, duoJSON: peerSidebarJSON, duoSidebarJSON: peerSidebarJSON,
+              ...playV2Projections({ playJSON: [peerPlay, peerPlayJSON], duoJSON: [peerSidebar, peerSidebarJSON], duoSidebarJSON: [peerSidebar, peerSidebarJSON] }, compactBudget, { gzip: true }) };
           }
         }
       }
@@ -806,20 +943,28 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     const playResult = type === 'evaluate' && resultTransport === 'json-shared-v1' ? mapPlayResult(result, false) : undefined;
     // Both group lanes need the owner's ordinary Completed and Backlog rows,
     // including completion families absent from the active presentation.
-    const duoSidebarJSON = playResult && resultView === 'play-v1' && (duoProjection || duoSidebarProjection)
-      ? sharedJSON(projectDuoSidebarResult(playResult, state, registry, memberId)) : undefined;
+    const duoSidebar = playResult && resultView === 'play-v1' && (duoProjection || duoSidebarProjection)
+      ? projectDuoSidebarResult(playResult, state, registry, memberId) : undefined;
+    const duoSidebarJSON = duoSidebar ? sharedJSON(duoSidebar) : undefined;
+    const playJSON = playResult ? sharedJSON(playResult) : undefined;
     const payload = type === 'sandbox' && resultTransport === 'json-shared-v1'
       ? { sandboxJSON: timed(timingMs, 'sandboxSerializationMs', () => sharedJSON({ ...result, cache: undefined })), resultCache: result.cache }
       : type === 'evaluate' && resultTransport === 'json-shared-v1'
-      ? { ...(resultView !== 'play-v1' ? { resultJSON: sharedJSON(result) } : {}), playJSON: sharedJSON(playResult),
+      ? { ...(resultView !== 'play-v1' ? { resultJSON: sharedJSON(result) } : {}), playJSON,
         ...(duoProjection && duoSidebarJSON ? { duoJSON: duoSidebarJSON } : {}),
-        ...(duoSidebarProjection && duoSidebarJSON ? { duoSidebarJSON } : {}), cancelled: !!result.cancelled }
+        ...(duoSidebarProjection && duoSidebarJSON ? { duoSidebarJSON } : {}), cancelled: !!result.cancelled,
+        // Browsers ask play-v1 task views for compact replies; full views stay full.
+        ...(resultView === 'play-v1' && !result.cancelled ? playV2Projections({ playJSON: [playResult, playJSON],
+          ...(duoProjection && duoSidebar ? { duoJSON: [duoSidebar, duoSidebarJSON] } : {}),
+          ...(duoSidebarProjection && duoSidebar ? { duoSidebarJSON: [duoSidebar, duoSidebarJSON] } : {}) }, compactBudget) : {}) }
       : { result };
     timingMs.totalMs = performance.now() - started;
     const reply = { ...payload, ...(unlockReuse ? { unlockReuse } : {}), ...(partnerUnlockReuse ? { partnerUnlockReuse } : {}) };
     if (!abandoned() && state.revision >= pickerRevision(pickerId)) warmResults?.put(warmKey, reply);
     notifyPredictionMetadata();
     parentPort.postMessage({ id, ...reply, evaluationMs: timingMs.totalMs, timingMs });
+    // The next play reply can carry compact bytes; never delay this one.
+    if (playJSON || unlockReuse) queuePlayV2Catalogue();
   } catch (error) {
     timingMs.totalMs = performance.now() - started;
     notifyPredictionMetadata();
@@ -854,5 +999,9 @@ setImmediate(() => {
   }
   const dynamicCatalogueBytes = serialize([...getCollectionEngine().catalogue, ...houseStorageCatalogue, ...generatedTaskCatalogue]);
   parentPort.postMessage({ type: 'ready', datasetDigest: selectedDataset.digest, supports,
-    catalogue: [...engine.catalogue.filter(row => row.kind !== 'house-storage'), ...equipmentCatalogue], dynamicCatalogueBytes, compileMs, ...preparation });
+    catalogue: readyCatalogueRows(), dynamicCatalogueBytes, compileMs, ...preparation });
+  // Foreground lanes index the compact catalogue in their first idle turn, so
+  // the first task reply can already carry play-v2. Advisory lanes wait for
+  // their first play reply.
+  queuePlayV2Catalogue();
 });

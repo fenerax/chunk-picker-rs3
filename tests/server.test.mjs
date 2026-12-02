@@ -15,6 +15,7 @@ import { duoFixture } from './fixtures/partner.mjs';
 import { buildEquipmentCatalogue } from '../app/tasks/presentation.mjs';
 import { createCollectionEngine } from '../app/tasks/collection.mjs';
 import { legacyTaskId } from '../app/tasks/identity.mjs';
+import { hydratePlayV2 } from '../app/play-v2-hydrate.mjs';
 
 const definitions = { chunks: { '100': {}, '101': {}, '102': {} }, walkableChunks: ['100', '101', '102'], walkableChunksF2P: ['100', '101', '102'] };
 const taskMap = { 'Example quest': 't_1' };
@@ -238,6 +239,7 @@ test('browser entry point and its module dependencies are served through exact a
   }
   for (const route of ['/main.mjs', '/core/state.mjs', '/core/planning.mjs']) await inspect(route);
   for (const route of ['/completed-range.mjs', '/completed-range-preference.mjs']) assert.ok(seen.has(route), `${route} must load with the completed review.`);
+  for (const route of ['/task-catalogue.mjs', '/play-v2-hydrate.mjs']) assert.ok(seen.has(route), `${route} must load with the compact task protocol.`);
   for (const route of ['/map.mjs', '/display-world.mjs', '/core/rule-registry.mjs', '/core/rules.mjs']) assert.ok(seen.has(route), `${route} must be reachable from the entry point or optional full-state tools.`);
   for (const route of ['/data/world.mjs', '/tasks/rates.mjs']) assert.equal((await api(route)).status, 200, `Optional full reference dependency ${route} remains served.`);
   assert.ok(seen.has('/tasks/migration.mjs'), 'The rules module migration dependency must be reachable.');
@@ -522,6 +524,37 @@ test('task catalogue preparation runs before caller hooks and worker task routes
   const rules = await (await api('/api/rules')).json();
   assert.equal(rules.settings['content.f2p'], false);
   assert.ok(rules.definitions.some(rule => rule.id === 'tasks.completion'));
+});
+
+test('task catalogue is read-authenticated, ETag-revalidated and digest-checked, and play-v2 task lists hydrate to play-v1', async t => {
+  const initialState = createGroupState([{ id: 'player1', name: 'Player 1' }, { id: 'player2', name: 'Player 2' }]);
+  initialState.members[0].unlocked = ['12341'];
+  const { api, origin } = await fixture(t, { definitions: taskDefinitions, initialState });
+  const digest = (await (await api('/api/dataset-runtime')).json()).dataset.digest;
+  const route = `/api/task-catalogue?digest=${digest}`;
+  assert.equal((await fetch(`${origin}${route}`)).status, 401);
+  const response = await api(route);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('cache-control'), /must-revalidate/);
+  const etag = response.headers.get('etag'), catalogue = await response.json();
+  assert.ok(etag);
+  assert.equal(catalogue.format, 'task-catalogue-v1'); assert.equal(catalogue.datasetDigest, digest);
+  assert.deepEqual(catalogue.labels.filter(label => /quest$/.test(label ?? '')).sort(), ['Example quest', 'Future quest']);
+  assert.equal((await api(route, undefined, { headers: { 'If-None-Match': etag } })).status, 304);
+  assert.equal((await api('/api/task-catalogue?digest=0000')).status, 409);
+  const strip = ({ cache, ...rest }) => rest;
+  const v1 = await (await api('/api/tasks?memberId=player1&view=play-v1')).json();
+  const identity = await api(route, undefined, { headers: { 'Accept-Encoding': 'identity' } }); await identity.arrayBuffer();
+  assert.equal(identity.headers.get('etag'), `"${catalogue.catalogueDigest}"`, 'the identity catalogue ETag is its own digest, shared across pickers');
+  const v2 = await (await api(`/api/tasks?memberId=player1&view=play-v2&catalogue=${catalogue.catalogueDigest}`)).json();
+  assert.equal(v2.format, 'play-v2'); assert.equal(v2.catalogueDigest, catalogue.catalogueDigest);
+  // A browser holding another catalogue gets play-v1 in the same reply.
+  const stale = await (await api(`/api/tasks?memberId=player1&view=play-v2&catalogue=${'0'.repeat(64)}`)).json();
+  assert.equal(stale.format, 'play-v1'); assert.deepEqual(strip(stale), strip(v1));
+  assert.equal(v2.stateRevision, 0); assert.equal(v2.memberId, 'player1'); assert.equal(typeof v2.cache, 'object');
+  assert.deepEqual(strip(hydratePlayV2(v2, catalogue)), strip(v1));
+  // play-v2 names only task lists; other routes keep their ordinary views.
+  assert.equal((await (await api('/api/state?view=play-v2')).json()).format, undefined);
 });
 
 test('display preference saves reuse task facts at the new revision while personal completion invalidates them', async t => {

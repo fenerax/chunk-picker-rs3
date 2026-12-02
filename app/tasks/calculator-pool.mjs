@@ -6,7 +6,7 @@ const profile = PROFILE_ENABLED ? await import('../profile-spans.mjs') : undefin
 
 // One server owns the physical calculators. Lanes borrow a slot for one job;
 // even a retiring calculator holds its slot until termination has completed.
-export function createCalculatorPool({ limit, workerFactory, workerData, onReady, onWorker, onCalculatorLifecycle, idleMs = 600000, startupDeadlineMs = 30000,
+export function createCalculatorPool({ limit, workerFactory, workerData, onReady, onTaskCatalogue, onWorker, onCalculatorLifecycle, idleMs = 600000, startupDeadlineMs = 30000,
   sessions, clock = { now: () => performance.now(), setTimeout, clearTimeout }, memoryUsage = worker => worker.rssBytes }) {
   const slots = new Set(), endpoints = new Set(), waiting = new Map(), turns = [];
   let ready, boot, closed = false, sequence = 0, peak = 0, pumping = false, evictions = 0, activityObserved = false;
@@ -122,6 +122,8 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         if (slot.worker.profileRetiring) void retire(slot, false, 'profile-retirement', 'profile-retired'); else idle(slot);
         pump(); return;
       }
+      // A calculator publishes its static task catalogue once, outside any job.
+      if (message.type === 'task-catalogue') { onTaskCatalogue?.(message); return; }
       const owner = slot.owner;
       if (!owner || message.id !== slot.id || message.pickerId !== undefined && message.pickerId !== slot.pickerId) { releaseEligibilityChunk(message); return; }
       if (message.type === 'progress' && message.ownedBaseInstalled) slot.ownedBases.add(message.ownedBaseInstalled);

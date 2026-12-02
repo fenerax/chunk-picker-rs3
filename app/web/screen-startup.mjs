@@ -140,7 +140,22 @@ export function createScreenStartup(c) {
     if (c.supportsFeature?.('mapMetadata') !== false) loadMapInformation().then(information => { if (information) c.map.setMapInformation(information); });
     c.$('chunk-close').addEventListener('click', () => { c.disposeAccessSections(); c.map.setConnectionChunk(null); });
     bindTaskViewPreferences(c.$);
-    c.adopt(loaded.state, loaded.pools, undefined, false); c.map.centerOnUnlocked(); c.saved('Saved', false, c.state.revision); void c.loadTasks();
+    c.adopt(loaded.state, loaded.pools, undefined, false); c.map.centerOnUnlocked(); c.saved('Saved', false, c.state.revision);
+    // The static task catalogue loads only once a task list has painted for the
+    // current revision, so it never competes with the first list, and a failed
+    // or superseded load does not fetch it. Later reads and rolls switch to
+    // compact play-v2 lists once it is ready and stay on play-v1 until then.
+    let catalogueQueued = false;
+    c.tasksPainted = () => {
+      if (catalogueQueued || !c.taskCatalogue || c.taskCatalogue.ready()) return;
+      catalogueQueued = true;
+      let started = false;
+      const load = () => { if (started) return; started = true; catalogueQueued = false; void c.taskCatalogue.load(); };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(load, 0));
+      // A hidden tab runs no animation frames; it still loads shortly after.
+      setTimeout(load, typeof requestAnimationFrame === 'function' ? 1000 : 0);
+    };
+    void c.loadTasks();
     c.duoCoordination = createDuoCoordination({ canWrite: c.canWrite, api: c.api, viewer: session ?? {}, getState: () => ({ revision: c.state.revision, members: c.state.members, sandboxActive: c.sandbox.active }),
       lookups: () => { const names = c.historyLookups(); return { ...names, chunkName: id => c.advanced() ? `${names.chunkName(id)} (${id})` : names.chunkName(id) }; }, el: c.el, button: c.button, openDialog: c.openDialog, closeDialog: c.closeDialog, command: c.command, openHistory: c.historyDialog,
       undoButton: c.$('undo'), undoFocusFallback: () => c.phoneLayout?.isPhone ? c.$('phone-tab-map') : c.$('info-tools')?.querySelector('summary'), ownHost: c.$('undo-own'), catchUpHost: c.$('duo-catchup'), liveHost: c.$('duo-live'),

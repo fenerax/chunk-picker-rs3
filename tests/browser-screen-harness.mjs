@@ -3,6 +3,7 @@ import { createViewCache, replaceView } from '../app/web/browser-state.mjs';
 import { createWhyChainDisclosure } from '../app/web/task-why-chain.mjs';
 import { loadTaskWhyEvidence } from '../app/web/task-why.mjs';
 import { createRequestReader, requestError } from '../app/web/live-swap-client.mjs';
+import { createTaskCatalogue, playV2RequestReader } from '../app/web/task-catalogue.mjs';
 import { retryStartupRead, withStartupTimeout, showStartupRetry, startupRetryAfter, setStartupSession } from '../app/startup-read.mjs';
 import { readFile } from 'node:fs/promises';
 import { runInContext, Script } from 'node:vm';
@@ -106,6 +107,8 @@ export function runScreenGraph(context, modules) {
   context.calculationLabel ??= calculationLabel;
   context.createRequestReader ??= options => createRequestReader({ ...options, now: () => context.Date?.now() ?? Date.now() });
   context.requestError ??= requestError;
+  context.createTaskCatalogue ??= createTaskCatalogue;
+  context.playV2RequestReader ??= playV2RequestReader;
   context.startupRetryAfter ??= startupRetryAfter;
   context.withStartupTimeout ??= (request, options) => withStartupTimeout(request, { ...options, setTimer: context.setTimeout, clearTimer: context.clearTimeout });
   context.retryStartupRead ??= (request, options) => retryStartupRead(request, { ...options, setTimer: context.setTimeout, clearTimer: context.clearTimeout,

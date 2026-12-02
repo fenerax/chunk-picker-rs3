@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { createServer } from 'node:http';
 import { createScreenCommands } from '../app/web/screen-commands.mjs';
+import { createTaskCatalogue, playV2RequestReader } from '../app/web/task-catalogue.mjs';
 import { createLiveSwapCommandClient, commandOutboxKey } from '../app/web/live-swap-client.mjs';
 import { createBackupUpload } from '../app/web/backup-transfer.mjs';
 import { createAccountPanel } from '../app/web/account-panel.mjs';
@@ -388,6 +389,7 @@ test('screen-level command closures held behind a queue cannot execute after log
   Object.assign(f.c, { queue: gate.promise, canWrite: () => !f.c.sessionReadOnly, sandbox: { active: false }, saved() {}, showError() {}, $: () => ({}),
     rememberUnchangedTaskRevisions() {} });
   Object.assign(f.context, { document: {}, createRequestReader: () => () => { throw new Error('unexpected transport'); },
+    createTaskCatalogue, playV2RequestReader,
     createLiveSwapCommandClient: () => ({ pending: () => null, stop() {} }), createSaveRecovery: () => () => {},
     createCalculationFeedback: () => ({ begin: () => () => {} }) });
   const source = await readFile(new URL('../app/web/screen-commands.mjs', import.meta.url), 'utf8');

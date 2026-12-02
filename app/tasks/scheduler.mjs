@@ -8,6 +8,7 @@ import { createSessionResidency } from './session-residency.mjs';
 import { createHash } from 'node:crypto';
 import { deserialize, serialize } from 'node:v8';
 import { createUnlockResultCache, taskReuseInputKey } from './unlock-reuse.mjs';
+import { PLAY_V2_FIELDS, PLAY_V2_DIGEST, isCatalogueDigest } from '../play-v2-fields.mjs';
 import { STATE_SNAPSHOT_LIMIT } from './state-transfer.mjs';
 import { serviceMemoryBudget, boundedMemoryOption } from '../service-memory-budget.mjs';
 import { TASK_WORKER_RESOURCE_LIMITS } from './worker-limits.mjs';
@@ -44,6 +45,10 @@ const nativeWorker = data => process.env.RS3_TASK_WORKER_MODE === 'thread'
 // Built-in advisory lanes never read the ready catalogue, so their workers skip
 // sending it. The flag is always overwritten: callers cannot strip foreground's.
 export const nativeWorkerInput = (workerData, includeReadyCatalogue) => ({ ...workerData, omitReadyCatalogue: !includeReadyCatalogue });
+// Scheduler-owned native workers publish their static task catalogue bytes
+// once, when they index it. Direct worker clients and custom factories, which
+// keep their exact workerData, receive no such unsolicited message.
+const scheduledWorkerInput = (workerData, includeReadyCatalogue) => ({ ...nativeWorkerInput(workerData, includeReadyCatalogue), publishTaskCatalogue: true });
 // Rules are included even for direct callers that omit the gameplay fingerprint.
 const predictionInput = (state, input) => createHash('sha256').update(JSON.stringify([input,
   state.rules, state.taskRules, state.members?.map(member => [member.id, member.taskRules, state.legacy?.maps?.[member.sourceMapId]?.rules,
@@ -61,8 +66,8 @@ const evaluationWith = (value, metadata) => {
 function unlockEvaluation(reused) {
   const value = { evaluationMs: 0, timingMs: {}, cancelled: false, resultCache: { unlockPredictionHit: true },
     get result() { return JSON.parse(value.playJSON.toString('utf8')); } };
-  return Object.defineProperties(value, Object.fromEntries(['playJSON', 'duoJSON', 'duoSidebarJSON', 'gzipJSONPrefixes', 'gzipJSONPrefixMetadata']
-    .filter(key => key in reused).map(key => [key, Object.getOwnPropertyDescriptor(reused, key)])));
+  return Object.defineProperties(value, Object.fromEntries(['playJSON', 'duoJSON', 'duoSidebarJSON', ...Object.values(PLAY_V2_FIELDS), PLAY_V2_DIGEST,
+    'gzipJSONPrefixes', 'gzipJSONPrefixMetadata', 'loadPlayJSON'].filter(key => key in reused).map(key => [key, Object.getOwnPropertyDescriptor(reused, key)])));
 }
 // Strip waiter metadata without spreading the lazy result getter. Compact cache
 // entries retain only play bytes, so evicting full entries releases their buffer.
@@ -87,8 +92,50 @@ function workerEvaluation(message, entry) {
   const playJSON = Buffer.from(message.playJSON);
   const duoJSON = message.duoJSON instanceof SharedArrayBuffer ? Buffer.from(message.duoJSON) : undefined;
   const duoSidebarJSON = message.duoSidebarJSON instanceof SharedArrayBuffer ? Buffer.from(message.duoSidebarJSON) : undefined;
-  return observed({ ...(resultJSON ? { resultJSON } : {}), ...(duoJSON ? { duoJSON } : {}), ...(duoSidebarJSON ? { duoSidebarJSON } : {}), playJSON, cancelled: !!message.cancelled, ...metadata,
+  return observed({ ...(resultJSON ? { resultJSON } : {}), ...(duoJSON ? { duoJSON } : {}), ...(duoSidebarJSON ? { duoSidebarJSON } : {}), playJSON,
+    ...playV2Buffers(message), cancelled: !!message.cancelled, ...metadata,
     get result() { return JSON.parse((resultJSON ?? playJSON).toString('utf8')); } });
+}
+/** Digest-tagged compact play-v2 twins from a worker message or reuse value.
+ * Views of one shared buffer stay one Buffer, so they are retained once. */
+export function playV2Buffers(source) {
+  if (!isCatalogueDigest(source?.[PLAY_V2_DIGEST])) return {};
+  const out = {}, views = new Map();
+  for (const key of Object.values(PLAY_V2_FIELDS)) {
+    const bytes = source[key];
+    if (bytes instanceof SharedArrayBuffer || bytes instanceof ArrayBuffer) {
+      if (!views.has(bytes)) views.set(bytes, Buffer.from(bytes));
+      out[key] = views.get(bytes);
+    } else if (Buffer.isBuffer(bytes)) out[key] = bytes;
+  }
+  return Object.keys(out).length ? { ...out, [PLAY_V2_DIGEST]: source[PLAY_V2_DIGEST] } : {};
+}
+/** Retained bytes of a play evaluation's buffers, each distinct buffer once. */
+export function playEvaluationBytes(value) {
+  const seen = new Set();
+  let bytes = 0;
+  for (const key of ['resultJSON', 'playJSON', 'duoJSON', 'duoSidebarJSON', ...Object.values(PLAY_V2_FIELDS)]) {
+    const buffer = value[key];
+    if (!buffer || seen.has(buffer)) continue;
+    seen.add(buffer); bytes += buffer.length;
+  }
+  return bytes + Object.values(value.gzipJSONPrefixes ?? {}).reduce((sum, buffer) => sum + buffer.length, 0);
+}
+const COMPACT_FIELDS = Object.values(PLAY_V2_FIELDS);
+const hasEvaluationPlayV2 = value => !!value && (COMPACT_FIELDS.some(key => Object.hasOwn(value, key)) || Object.hasOwn(value, PLAY_V2_DIGEST));
+/** Return a copy of a play evaluation without optional compact play-v2 twins,
+ * preserving lazy getters and non-enumerable metadata. */
+function stripEvaluationPlayV2(value) {
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  for (const key of [...COMPACT_FIELDS, PLAY_V2_DIGEST]) delete descriptors[key];
+  for (const field of ['gzipJSONPrefixes', 'gzipJSONPrefixMetadata']) {
+    const map = descriptors[field]?.value;
+    if (!map) continue;
+    const kept = Object.fromEntries(Object.entries(map).filter(([key]) => !COMPACT_FIELDS.includes(key)));
+    if (Object.keys(kept).length) descriptors[field] = { ...descriptors[field], value: kept };
+    else delete descriptors[field];
+  }
+  return Object.defineProperties({}, descriptors);
 }
 function serializedEvaluation(value) {
   if (value.playJSON || value.sandboxJSON) return { value };
@@ -157,6 +204,17 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
   }
   const resultByteCap = 2 * options.cacheByteLimit + duoCacheBytes + predictionCacheBytes;
   if (options.warmStoreDirectory) options.workerData = { ...options.workerData, warmStoreDirectory: options.warmStoreDirectory };
+  // Workers publish their static task catalogue bytes once, when they index it.
+  // The latest one is retained here (alongside the ready catalogue rows), so
+  // HTTP serves it without building it or waking a sleeping worker.
+  let taskCatalogue;
+  const taskCatalogueWaiters = new Set();
+  options.onTaskCatalogue = message => {
+    if (!(message.bytes instanceof SharedArrayBuffer) || !message.bytes.byteLength || !isCatalogueDigest(message.catalogueDigest)
+      || typeof message.datasetDigest !== 'string' || taskCatalogue?.catalogueDigest === message.catalogueDigest) return;
+    taskCatalogue = Object.freeze({ datasetDigest: message.datasetDigest, catalogueDigest: message.catalogueDigest, bytes: Buffer.from(new Uint8Array(message.bytes)) });
+    for (const done of [...taskCatalogueWaiters]) done();
+  };
   options.workerPreparation = createWorkerPreparation(options.workerData, { persistentDirectory: options.warmStoreDirectory });
   if (maxCalculators !== undefined) {
     positive(maxCalculators, 'maxCalculators');
@@ -166,10 +224,10 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
     const native = !options.workerFactory;
     options.calculatorPool = createCalculatorPool({ limit: maxCalculators, workerFactory: factory,
       workerData: (includeCatalogue, group) => native
-        ? nativeWorkerInput(group === 'foreground' || options.workerPreparation.persistent ? options.workerPreparation.input() : options.workerData, includeCatalogue) : options.workerData,
+        ? scheduledWorkerInput(group === 'foreground' || options.workerPreparation.persistent ? options.workerPreparation.input() : options.workerData, includeCatalogue) : options.workerData,
       sessions, clock: options.idleClock, memoryUsage: options.calculatorMemoryUsage,
       onWorker: options.onWorker, onCalculatorLifecycle: options.onCalculatorLifecycle,
-      onReady: native ? message => options.workerPreparation.accept(message) : undefined,
+      onReady: native ? message => options.workerPreparation.accept(message) : undefined, onTaskCatalogue: options.onTaskCatalogue,
       idleMs: options.idleMs ?? Number(process.env.RS3_WORKER_IDLE_MS ?? 600000), startupDeadlineMs: options.startupDeadlineMs });
   }
   let foreground;
@@ -186,12 +244,20 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
   function clearUnlockResults() { for (const picker of pickers.values()) picker.unlockResults.clear(); }
   // Preserve the shared reuse budget even when several picker caches are live.
   function boundUnlockResults(keep) {
+    const budget = Math.floor(predictionCacheBytes / 2);
     const total = () => [...pickers.values()].reduce((sum, picker) => {
       const d = picker.unlockResults.getDiagnostics(); return { entries: sum.entries + d.entries, bytes: sum.bytes + d.bytes };
     }, { entries: 0, bytes: 0 });
+    // Drop optional compact twins (other pickers first, then keep) before
+    // clearing any picker's ordinary play-v1 reuse entries.
+    for (const picker of [...[...pickers.values()].filter(row => row !== keep), ...(keep ? [keep] : [])]) {
+      const over = total().bytes - budget;
+      if (over <= 0) break;
+      picker.unlockResults.stripCompact(over);
+    }
     for (const picker of pickers.values()) {
       const d = total();
-      if (d.entries <= predictionCacheLimit && d.bytes <= Math.floor(predictionCacheBytes / 2)) break;
+      if (d.entries <= predictionCacheLimit && d.bytes <= budget) break;
       if (picker !== keep) picker.unlockResults.clear();
     }
   }
@@ -283,7 +349,10 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
           if (name === 'evaluate' || name === 'prepareRules') return Promise.reject(unavailable('The picker is closing.'));
           return name === 'prewarm' || name === 'prewarmTasks' ? { queued: 0 } : undefined;
         }
-        args.length = count; return scheduler[name](...args, pickerId);
+        // evaluate takes one trailing option after its picker id: an inline
+        // command reply's wall-clock deadline for compact play-v2 work.
+        const trailing = name === 'evaluate' && Number.isFinite(args[count]) ? [args[count]] : [];
+        args.length = count; return scheduler[name](...args, pickerId, ...trailing);
       };
       facade.subscribePrepared = listener => scheduler.subscribePrepared(event => { if (!abandoned && event.pickerId === pickerId) listener(event); });
       facade.subscribePredictions = listener => scheduler.subscribePredictions(event => { if (!abandoned && event.pickerId === pickerId) listener(event); });
@@ -317,6 +386,18 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
       };
     },
     catalogue: foreground.catalogue, dynamicCatalogue: foreground.dynamicCatalogue,
+    /** The latest published static task catalogue: { datasetDigest, catalogueDigest, bytes }. */
+    get taskCatalogue() { return taskCatalogue; },
+    /** Wait up to `timeoutMs` for the first publication while a worker is awake.
+     * Never wakes a sleeping worker; resolves the catalogue or undefined. */
+    waitForTaskCatalogue(timeoutMs = 2000) {
+      if (taskCatalogue || closed || scheduler.getHealth().status === 'sleeping') return Promise.resolve(taskCatalogue);
+      return new Promise(resolve => {
+        const done = () => { clearTimeout(timer); taskCatalogueWaiters.delete(done); resolve(taskCatalogue); };
+        const timer = setTimeout(done, timeoutMs); timer.unref?.();
+        taskCatalogueWaiters.add(done);
+      });
+    },
     supports: type => foreground.supports(type),
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     subscribeResidency(listener) { residencyListeners.add(listener); return () => residencyListeners.delete(listener); },
@@ -358,7 +439,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
       const key = JSON.stringify(['prepare-rules', revision, rules]);
       return foreground.evaluate({ revision, rules }, undefined, 'prepare-rules', undefined, key, undefined, undefined, [], 'full', undefined, false, pickerId);
     },
-    evaluate(state, memberId, type = 'evaluate', chunkId, key, input, signal, chunkIds = [], resultView = 'full', stateInput, evaluationLane = 'foreground', duoSidebarProjection = false, pickerId = 'legacy-shared') {
+    evaluate(state, memberId, type = 'evaluate', chunkId, key, input, signal, chunkIds = [], resultView = 'full', stateInput, evaluationLane = 'foreground', duoSidebarProjection = false, pickerId = 'legacy-shared', playV2Deadline) {
       pickerId = pickerJobId(pickerId);
       const picker = pickerState(pickerId);
       if (closed || picker.closed) return Promise.reject(unavailable('The task server is closing.'));
@@ -398,7 +479,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
           picker.unlockResults.admit(reuse, 3);
           boundUnlockResults(picker);
           const retained = picker.unlockResults.get(taskInputKey, memberId, state.revision);
-          const value = unlockEvaluation(retained ?? Object.fromEntries(['playJSON', 'duoJSON', 'duoSidebarJSON'].map(key => [key, Buffer.from(reuse[key])])));
+          const value = unlockEvaluation(retained ?? { ...Object.fromEntries(['playJSON', 'duoJSON', 'duoSidebarJSON'].map(key => [key, Buffer.from(reuse[key])])), ...playV2Buffers(reuse) });
           if (!value.gzipJSONPrefixes) foreground.admitPlayEvaluation(key, state.revision, value, pickerId);
           return evaluationWith(value, { hit: true });
         });
@@ -459,7 +540,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
           return value.result?.unavailable ? read(duo) : value;
         });
       }
-      if (type !== 'death-estimates') return raceSavedPrediction(foreground.evaluate(state, memberId, type, chunkId, key, input, requestSignal, chunkIds, resultView, stateInput, duoSidebarProjection, pickerId));
+      if (type !== 'death-estimates') return raceSavedPrediction(foreground.evaluate(state, memberId, type, chunkId, key, input, requestSignal, chunkIds, resultView, stateInput, duoSidebarProjection, pickerId, false, undefined, playV2Deadline));
       if (state.revision < picker.latestRevision) return Promise.reject(Object.assign(new Error('Calculation superseded by a newer save. Request the current tasks.'), { status: 409 }));
       if (!death) {
         // Expose the lane before it is ready: startup admissions use its bounded
@@ -596,7 +677,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
 }
 
 /** One worker, bounded snapshots, and a bounded lifetime restart budget. */
-async function createWorkerLane({ workerData, workerPreparation, workerFactory = nativeWorker, includeReadyCatalogue = true, onCreated, onEvaluation, onSleep, onEligibilitySeedRequest,
+async function createWorkerLane({ workerData, workerPreparation, workerFactory = nativeWorker, includeReadyCatalogue = true, onCreated, onEvaluation, onSleep, onEligibilitySeedRequest, onTaskCatalogue,
   maxQueue = 128, waitDeadlineMs = 240000, maxQueuedInputBytes = 64 * 1024 * 1024, coalesceQueued = true,
   deadlineMs = 30000, firstCalculationDeadlineMs = Math.max(120000, deadlineMs), startupDeadlineMs = 30000, maxRestarts = 3, backoffMs = 250, maxBackoffMs = 5000, cacheLimit = 8,
   cacheByteLimit = 128 * 1024 * 1024, maxPrewarmQueue = 256, strictRevision = false, shareSnapshots = false, duoResults = false,
@@ -770,16 +851,34 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
   function storeEvaluation(key, revision, type, value, pickerId) {
     if (type === 'how-task') return false; // Proofs have a separate small worker cache.
     if (type === 'why-task' && value.result?.unavailable) return false;
-    const retained = serializedEvaluation(value);
-    const bytes = value.sandboxJSON ? value.sandboxJSON.length
-      + Buffer.byteLength(JSON.stringify({ evaluationMs: value.evaluationMs, timingMs: value.timingMs, resultCache: value.resultCache }))
-      : value.playJSON ? (value.resultJSON?.length ?? 0) + (value.duoJSON?.length ?? 0) + (value.duoSidebarJSON?.length ?? 0) + value.playJSON.length
-      + Object.values(value.gzipJSONPrefixes ?? {}).reduce((sum, buffer) => sum + buffer.length, 0)
-      + Buffer.byteLength(JSON.stringify({ evaluationMs: value.evaluationMs, timingMs: value.timingMs, cancelled: value.cancelled }))
-      : retained.bytes;
-    if ((value.playJSON || value.sandboxJSON ? value.cancelled : value.result?.cancelled) || bytes > cacheByteLimit) return false;
-    cache.delete(key); cache.set(key, { value: retained.value, bytes, revision, type, pickerId });
-    while (cache.size > cacheLimit || [...cache.values()].reduce((sum, item) => sum + item.bytes, 0) > cacheByteLimit) cache.delete(cache.keys().next().value);
+    if (value.playJSON || value.sandboxJSON ? value.cancelled : value.result?.cancelled) return false;
+    let storedValue = value, metaBytes = 0, bytes;
+    if (value.sandboxJSON) {
+      bytes = value.sandboxJSON.length + Buffer.byteLength(JSON.stringify({ evaluationMs: value.evaluationMs, timingMs: value.timingMs, resultCache: value.resultCache }));
+    } else if (value.playJSON) {
+      metaBytes = Buffer.byteLength(JSON.stringify({ evaluationMs: value.evaluationMs, timingMs: value.timingMs, cancelled: value.cancelled }));
+      bytes = playEvaluationBytes(storedValue) + metaBytes;
+      if (bytes > cacheByteLimit && hasEvaluationPlayV2(storedValue)) {
+        storedValue = stripEvaluationPlayV2(storedValue);
+        bytes = playEvaluationBytes(storedValue) + metaBytes;
+      }
+    } else {
+      const retained = serializedEvaluation(value);
+      storedValue = retained.value; bytes = retained.bytes;
+    }
+    if (bytes > cacheByteLimit) return false;
+    cache.delete(key); cache.set(key, { value: storedValue, bytes, metaBytes, revision, type, pickerId });
+    const totalCacheBytes = () => [...cache.values()].reduce((sum, item) => sum + item.bytes, 0);
+    // Drop optional compact twins oldest-first before evicting any ordinary entry.
+    if (totalCacheBytes() > cacheByteLimit) {
+      for (const item of cache.values()) {
+        if (totalCacheBytes() <= cacheByteLimit) break;
+        if (!item.value?.playJSON || !hasEvaluationPlayV2(item.value)) continue;
+        item.value = stripEvaluationPlayV2(item.value);
+        item.bytes = playEvaluationBytes(item.value) + item.metaBytes;
+      }
+    }
+    while (cache.size > cacheLimit || totalCacheBytes() > cacheByteLimit) cache.delete(cache.keys().next().value);
     return cache.has(key);
   }
   function terminate(target) {
@@ -1086,7 +1185,8 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       ...(entry.type === 'roll-pool' && entry.chunkId !== undefined ? { draft: entry.chunkId } : {}), ...serialized,
       ...(entry.type === 'evaluate' ? { resultTransport: 'json-shared-v1', resultView: entry.resultView,
         ...(duoResults && entry.resultView === 'play-v1' ? { duoProjection: true } : {}),
-        ...(entry.duoSidebarProjection ? { duoSidebarProjection: true } : {}) }
+        ...(entry.duoSidebarProjection ? { duoSidebarProjection: true } : {}),
+        ...(entry.playV2Deadline !== undefined ? { playV2Deadline: entry.playV2Deadline } : {}) }
         : entry.type === 'sandbox' ? { resultTransport: 'json-shared-v1' } : {}) };
       if (PROFILE_ENABLED) { profile.sending(entry); if (entry._profile) workerMessage._profile = entry._profile; profile.span('worker.message.send', () => worker.postMessage(workerMessage), entry._profile); }
       else worker.postMessage(workerMessage);
@@ -1124,7 +1224,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     if (PROFILE_ENABLED) profile.workerStarting(profileLane);
     try { worker = calculatorPool ? calculatorPool.createEndpoint(includeReadyCatalogue)
       : workerFactory(workerFactory === nativeWorker
-        ? nativeWorkerInput(includeReadyCatalogue || workerPreparation?.persistent ? workerPreparation?.input() ?? workerData : workerData, includeReadyCatalogue && !receivedCatalogue) : workerData); }
+        ? scheduledWorkerInput(includeReadyCatalogue || workerPreparation?.persistent ? workerPreparation?.input() ?? workerData : workerData, includeReadyCatalogue && !receivedCatalogue) : workerData); }
     catch (error) { failure('worker-start', error); return; }
     if (calculatorPool && onCalculatorLifecycle) worker.lifecycleState = lifecycleState;
     if (!calculatorPool) onWorker?.(worker);
@@ -1137,6 +1237,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     worker.on('profile-retiring', () => { if (ownGeneration === generation && !closed) pump(); });
     worker.on('profile-retired', () => { if (ownGeneration === generation && !closed) failure('profile-retired'); });
     worker.on('message', message => {
+      if (message.type === 'task-catalogue') { if (ownGeneration === generation && !closed) onTaskCatalogue?.(message); return; }
       const final = !['ready', 'progress', 'prediction-prepared'].includes(message.type);
       if (ownGeneration !== generation || closed || !active || message.id !== active.id) {
         releaseEligibilityChunk(message);
@@ -1398,7 +1499,10 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     preemptResidentPlanning() {
       if (active?.residentOnly && !active.discarded) cancel(active, residentPlanningUnavailable());
     },
-    evaluate(state, memberId, type, chunkId, key, input, signal, chunkIds = [], resultView = 'full', stateInput, duoSidebarProjection = false, pickerId = 'legacy-shared', residentOnly = false, sourceDrain) {
+    evaluate(state, memberId, type, chunkId, key, input, signal, chunkIds = [], resultView = 'full', stateInput, duoSidebarProjection = false, pickerId = 'legacy-shared', residentOnly = false, sourceDrain, playV2Deadline) {
+      // The earliest deadline among waiters known before dispatch is sent with
+      // the job; the worker skips compact play-v2 work that would pass it.
+      const compactDeadline = type === 'evaluate' && resultView === 'play-v1' && Number.isFinite(playV2Deadline) ? playV2Deadline : undefined;
       if (!residentOnly) scheduler.preemptResidentPlanning();
       counts.requested++;
       if (stateInput && !validStateInput(state, input, stateInput, type)) return Promise.reject(new TypeError('Invalid serialized task state input.'));
@@ -1452,6 +1556,9 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         // Queued requests can add the projection before dispatch. Already active
         // normal requests keep their ordinary payload and callers fall back to it.
         entry.duoSidebarProjection ||= duoSidebarProjection;
+        // Likewise a queued job adopts an earlier compact deadline; an active
+        // one relies on the worker's own late-encode guard.
+        if (compactDeadline !== undefined && entry.id === undefined) entry.playV2Deadline = Math.min(entry.playV2Deadline ?? Infinity, compactDeadline);
         const position = warmQueue.indexOf(entry);
         if (position >= 0) {
           if (queue.length >= maxQueue) { releaseJoined?.(); rejected('job-count', type); return Promise.reject(fairness ? queueFull() : Object.assign(new Error('Task calculation queue is full. Retry shortly.'), { status: 429 })); }
@@ -1466,7 +1573,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         }
         const releaseFair = admitFair(pickerId, { interactive: !residentOnly });
         if (!releaseFair) { if (residentOnly) return Promise.reject(residentPlanningUnavailable()); rejected('per-picker-outstanding', type); return Promise.reject(queueFull()); }
-        entry = { releaseFair, key, originalKey, pickerId, input, state, stateInput, memberId, type, chunkId, chunkIds, resultView, duoSidebarProjection, residentOnly, sourceDrain, revision: state.revision, queuedAt: idleClock.now(), waiters: new Set() };
+        entry = { releaseFair, key, originalKey, pickerId, input, state, stateInput, memberId, type, chunkId, chunkIds, resultView, duoSidebarProjection, residentOnly, sourceDrain, playV2Deadline: compactDeadline, revision: state.revision, queuedAt: idleClock.now(), waiters: new Set() };
         entry.admissionSlot = JSON.stringify([memberId, type, resultView, chunkId, chunkIds]);
         entry.calculatorStarted = !calculatorPool && (!worker || ['starting', 'waking', 'sleeping'].includes(status));
         if (PROFILE_ENABLED) profile.queued(entry, profileLane);

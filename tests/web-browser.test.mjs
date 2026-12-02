@@ -1,4 +1,6 @@
 import { taskExplanation } from '../app/tasks/task-provenance.mjs';
+import { buildTaskCatalogue, encodePlayV2 } from '../app/play-v2.mjs';
+import { createTaskCatalogue } from '../app/web/task-catalogue.mjs';
 import { retryStartupRead, showStartupRetry, showStartupError } from '../app/startup-read.mjs';
 import { appendTaskClaim, createTaskClaimClock } from '../app/web/task-claims.mjs';
 import { observeScreenBars } from '../app/web/phone-layout.mjs';
@@ -1833,6 +1835,141 @@ test('a Group gameplay save adopts its inline sidebar list and loads only the pe
   assert.equal(h.calls.filter(call => call.path === '/api/state').length, 0);
 });
 
+// play-v2: a host-built static catalogue the screen loads once, and compact
+// replies encoded from the play-v1 values the server would otherwise send.
+function playV2Fixture(h, rows) {
+  const digest = 'f'.repeat(64), catalogue = buildTaskCatalogue(rows.map(({ id, label, category }) => ({ id, label, category, kind: 'task' })), { datasetDigest: digest });
+  h.run(`dataset = { ...dataset, digest: '${digest}' }`);
+  return { catalogue, wire: JSON.parse(catalogue.bytes.toString('utf8')), path: `/api/task-catalogue?digest=${digest}`,
+    encode: value => encodePlayV2(JSON.parse(JSON.stringify(value)), catalogue.index) };
+}
+const playRows = [{ id: 'rs3:task:compact-a', label: 'Mine copper ore', category: 'Mining', status: 'available', hidden: false, obligation: true },
+  { id: 'rs3:task:compact-b', label: 'Mine iron ore', category: 'Mining', status: 'blocked', hidden: false, obligation: true, blockers: [{ detail: 'Needs 15 Mining' }] }];
+const plainJSON = value => JSON.parse(JSON.stringify(value));
+
+test('a gameplay save adopts its inline play-v2 list after the one catalogue read and without any task request', async () => {
+  const h = harness(), fx = playV2Fixture(h, playRows); h.run('connectEvents()');
+  h.route(path => { assert.equal(path, fx.path); return fx.wire; });
+  assert.equal(h.run('taskCatalogue.view()'), 'play-v1', 'play-v1 until the catalogue is loaded');
+  await h.run('taskCatalogue.load()'); await h.run('taskCatalogue.load()');
+  assert.equal(h.run('taskCatalogue.view()'), 'play-v2');
+  const next = h.snapshot(); next.revision = 8; next.members[0].unlocked.push('12341');
+  const v1 = { ...taskResult(8), format: 'play-v1', tasks: [...playRows, task], presentation: { tasks: [{ id: playRows[0].id }, { id: task.id }], completedTasks: [] } };
+  const ack = deferred(); h.route(path => { assert.equal(path, '/api/command'); return ack.promise; });
+  const saving = h.run("command({type:'set-chunk',memberId:'actor1',chunkId:'12341',status:'unlocked'})"); await flush();
+  assert.equal(h.calls.at(-1).requestPath, `/api/command?view=play-v1&tasks=play-v2&tasksMemberId=actor1&tasksCatalogue=${fx.catalogue.catalogueDigest}`);
+  const notification = h.eventSources[0].emit('revision', { data: JSON.stringify({ revision: 8 }) }); await flush();
+  const compact = fx.encode(v1); assert.equal(compact.format, 'play-v2'); assert.deepEqual(compact.tasks.inline, plainJSON([task]));
+  ack.resolve({ state: next, pools: {}, tasks: compact }); await saving; await notification;
+  await h.run('clearTimeout(syncTimer); syncTimer = null; loadTasks()'); await flush();
+  assert.deepEqual(h.calls.map(call => call.path), [fx.path, '/api/command'], 'one catalogue read, then no task request');
+  assert.equal(h.run('result.stateRevision'), 8); assert.equal(h.run('result.format'), 'play-v1'); assert.equal(h.run('foregroundSettled()'), true);
+  assert.deepEqual(plainJSON(h.run('result.tasks')), plainJSON(v1.tasks)); assert.deepEqual(plainJSON(h.run('result.presentation')), plainJSON(v1.presentation));
+});
+
+test('a Group gameplay save adopts its inline play-v2 sidebar and hydrates the compact peer read', async () => {
+  const h = harness(), f = duoFixture(h), fx = playV2Fixture(h, [f.own, f.shared, f.partner]);
+  h.route(() => fx.wire); await h.run('taskCatalogue.load()');
+  const acknowledgement = deferred(), peer = deferred();
+  const selectedResult = { ...f.resultFor('actor1', [f.own], 8), projection: 'duo-sidebar-v1' }, peerResult = f.resultFor('reed', [f.partner, f.shared], 8);
+  const next = h.snapshot(); next.revision = 8; next.members[0].unlocked = ['12341'];
+  h.route(path => path === '/api/command' ? acknowledgement.promise : peer.promise);
+  h.run("document.getElementById('group-view').checked = true; connectEvents()");
+  const saving = h.run("command({type:'set-chunk',memberId:'actor1',chunkId:'12341',status:'unlocked'})"); await flush();
+  assert.equal(h.calls.at(-1).requestPath, `/api/command?view=play-v1&tasks=play-v2&tasksMemberId=actor1&tasksProjection=duo-sidebar-v1&tasksCatalogue=${fx.catalogue.catalogueDigest}`);
+  const notification = h.eventSources[0].emit('revision', { data: JSON.stringify({ revision: 8 }) }); await flush();
+  const reads = h.calls.filter(call => call.path.startsWith('/api/tasks?'));
+  assert.deepEqual(reads.map(call => call.requestPath), [`/api/tasks?memberId=reed&view=play-v2&lane=duo-v1&peerFor=actor1&revision=8&catalogue=${fx.catalogue.catalogueDigest}`]);
+  peer.resolve(fx.encode(peerResult));
+  acknowledgement.resolve({ state: next, pools: {}, tasks: fx.encode(selectedResult) }); await saving; await notification;
+  await h.run('clearTimeout(syncTimer); syncTimer = null; loadTasks()'); await h.run('duoLoading?.promise'); await flush();
+  assert.equal(h.run('foregroundSettled()'), true); assert.equal(h.run('result.stateRevision'), 8); assert.equal(h.run('result.projection'), 'duo-sidebar-v1');
+  assert.deepEqual(plainJSON(h.run('result.tasks')), plainJSON(selectedResult.tasks));
+  assert.deepEqual(plainJSON(h.run('duoResults().results().get("reed").tasks')), plainJSON(peerResult.tasks));
+  assert.equal(h.calls.filter(call => call.path.startsWith('/api/tasks?')).length, 1, 'only the Group peer needs a task request');
+});
+
+test('task reads hydrate play-v2 and re-read play-v1 when a compact reply cannot hydrate', async () => {
+  const h = harness(), fx = playV2Fixture(h, playRows);
+  h.route(() => fx.wire); await h.run('taskCatalogue.load()');
+  const v1 = { ...taskResult(7), format: 'play-v1', tasks: playRows };
+  h.route(() => h.calls.at(-1).requestPath.includes('view=play-v2') ? fx.encode(v1) : v1);
+  const value = await h.run("api('/api/tasks?memberId=actor1&view=play-v1')");
+  assert.equal(h.calls.at(-1).requestPath, `/api/tasks?memberId=actor1&view=play-v2&catalogue=${fx.catalogue.catalogueDigest}`, 'the compact read names its loaded catalogue');
+  assert.deepEqual(plainJSON(value), plainJSON(v1));
+  const full = await h.run("api('/api/tasks?memberId=actor1')");
+  assert.equal(h.calls.at(-1).requestPath, '/api/tasks?memberId=actor1', 'full reads keep their own view'); assert.equal(full.format, 'play-v1');
+  // A reply for another catalogue is read again as play-v1, and later reads stay play-v1.
+  h.route(() => h.calls.at(-1).requestPath.includes('view=play-v2') ? { ...fx.encode(v1), catalogueDigest: 'other' } : v1);
+  const fallback = await h.run("api('/api/tasks?memberId=actor1&view=play-v1')");
+  assert.deepEqual(h.calls.slice(-2).map(call => call.requestPath), [`/api/tasks?memberId=actor1&view=play-v2&catalogue=${fx.catalogue.catalogueDigest}`, '/api/tasks?memberId=actor1&view=play-v1']);
+  assert.deepEqual(plainJSON(fallback), plainJSON(v1)); assert.equal(h.run('taskCatalogue.view()'), 'play-v1');
+  await h.run("api('/api/tasks?memberId=actor1&view=play-v1')"); assert.equal(h.calls.at(-1).requestPath, '/api/tasks?memberId=actor1&view=play-v1');
+  assert.equal(h.run('inlineTaskRequest().view'), undefined, 'inline lists return to play-v1 too');
+});
+
+test('startup loads the task catalogue only after a task list paints, never after a failed or superseded first load', async () => {
+  for (const scenario of ['painted', 'failed', 'superseded']) {
+    const { h, route } = startupHarness(), fx = playV2Fixture(h, playRows), first = deferred();
+    let taskReads = 0;
+    h.route(async requested => {
+      if (requested.startsWith('/api/task-catalogue')) return fx.wire;
+      if (requested.startsWith('/api/tasks?')) {
+        taskReads++;
+        if (scenario === 'failed') return { ok: false, status: 500, value: { message: 'Synthetic task failure' } };
+        // A superseded first read; any later read stays pending.
+        if (scenario === 'superseded') return taskReads === 1 ? first.promise : new Promise(() => {});
+      }
+      return route(requested);
+    });
+    await h.run('start()'); await flush();
+    if (scenario === 'superseded') { h.run('taskRequest++'); first.resolve({ ...taskResult(7), format: 'play-v1' }); await flush(); }
+    const catalogueReads = () => h.calls.filter(call => call.path.startsWith('/api/task-catalogue')).length;
+    assert.equal(catalogueReads(), 0, `${scenario}: never before the first paint has finished`);
+    // Run every pending timer, including the frame and hidden-tab fallbacks.
+    for (let round = 0; round < 3; round++) {
+      for (const [id, timer] of [...h.timers]) { h.timers.delete(id); timer.action(); }
+      await flush();
+    }
+    assert.ok(taskReads >= 1, scenario);
+    assert.equal(catalogueReads(), scenario === 'painted' ? 1 : 0, scenario);
+    assert.equal(h.run('taskCatalogue.view()'), scenario === 'painted' ? 'play-v2' : 'play-v1', scenario);
+  }
+});
+
+test('a task catalogue that is not published yet (503) is asked for again on a later paint, not at once', async () => {
+  const digest = 'f'.repeat(64), built = buildTaskCatalogue([], { datasetDigest: digest }), wire = JSON.parse(built.bytes.toString('utf8'));
+  let time = 1_000_000, status = 503;
+  const reads = [], catalogue = createTaskCatalogue({ digest: () => digest, now: () => time,
+    read: async path => { reads.push(path); return { response: { ok: status === 200, status }, value: status === 200 ? wire : { message: 'Task data is unavailable for this save.' } }; } });
+  await catalogue.load(); assert.equal(catalogue.view(), 'play-v1');
+  await catalogue.load(); assert.equal(reads.length, 1, 'no immediate retry loop');
+  status = 200; time += 30_001;
+  await catalogue.load(); assert.equal(reads.length, 2); assert.equal(catalogue.view(), 'play-v2');
+  // Any other refusal stays final.
+  const refused = createTaskCatalogue({ digest: () => digest, now: () => time,
+    read: async path => { reads.push(path); return { response: { ok: false, status: 404 }, value: {} }; } });
+  await refused.load(); time += 60_000; await refused.load();
+  assert.equal(reads.length, 3); assert.equal(refused.view(), 'play-v1');
+});
+
+test('without a usable task catalogue every task read and inline list stays play-v1', async () => {
+  for (const scenario of ['refused', 'other dataset', 'guest', 'no digest']) {
+    const h = harness(), fx = playV2Fixture(h, playRows);
+    if (scenario === 'no digest') h.run('dataset = { ...dataset, digest: undefined }');
+    if (scenario === 'guest') h.run('panelContext.guest = true');
+    h.route(() => scenario === 'refused' ? { ok: false, value: { message: 'Not found.' } } : scenario === 'other dataset' ? { ...fx.wire, datasetDigest: 'e'.repeat(64) } : fx.wire);
+    await h.run('taskCatalogue.load()');
+    assert.equal(h.run('taskCatalogue.view()'), 'play-v1', scenario);
+    assert.equal(h.calls.length, ['guest', 'no digest'].includes(scenario) ? 0 : 1, scenario);
+    h.route(() => ({ ...taskResult(7), format: 'play-v1', tasks: playRows }));
+    await h.run("api('/api/tasks?memberId=actor1&view=play-v1')");
+    assert.equal(h.calls.at(-1).requestPath, '/api/tasks?memberId=actor1&view=play-v1', scenario);
+    assert.equal(h.run('inlineTaskRequest().view'), undefined, scenario);
+  }
+});
+
+
 test('omitted, mismatched or stale inline task lists fall back to the ordinary task request', async () => {
   for (const change of ['omitted', 'revision', 'member-field', 'format', 'switch-member', 'switch-view', 'newer']) {
     const f = await sseWriteFixture(true, { inline: true }), { h } = f;
@@ -2039,7 +2176,7 @@ function harness({ realPlanning = false, localStorage, documentEvents = false } 
     addEventListener() {},
     setTimeout: (action, delay) => { const id = Symbol(); timers.set(id, { action, delay }); return id; }, clearTimeout: id => timers.delete(id),
     requestAnimationFrame: action => { Promise.resolve().then(action); return 1; }, performance: { now: () => 0, mark() {} },
-    fetch: async (requestPath, options) => { const url = new URL(requestPath, 'http://fixture.invalid'); url.searchParams.delete('view'); for (const parameter of ['lane', 'peerFor', 'revision', 'projection', 'tasks', 'tasksMemberId', 'tasksProjection']) url.searchParams.delete(parameter); const path = url.pathname + url.search; let body; if (options?.headers?.['Content-Type'] === BACKUP_UPLOAD_TYPE) { const stream = Readable.fromWeb(options.body.stream()); stream.headers = Object.fromEntries(Object.entries(options.headers).map(([key, value]) => [key.toLowerCase(), value])); body = (await readBackupRequest(stream)).body; } else body = options?.body ? JSON.parse(options.body) : undefined; if (path === '/api/prediction-intent') { intentCalls.push({ body, options }); return { ok: true, json: async () => ({ ...body, stateRevision: body.revision, prepared: true }) }; } if (path.startsWith('/api/death-estimates?')) { deathCalls.push({ path, options }); const ownerId = new URL(path, 'http://fixture.invalid').searchParams.get('memberId'); return { ok: true, json: async () => ({ memberId: ownerId, stateRevision: run('state.revision'), candidateIds: [], estimates: [] }) }; } calls.push({ path, requestPath, body, options }); const value = await route(path, body); return value?.ok === false ? { ...value, json: async () => value.value } : { ok: true, json: async () => value }; },
+    fetch: async (requestPath, options) => { const url = new URL(requestPath, 'http://fixture.invalid'); url.searchParams.delete('view'); for (const parameter of ['lane', 'peerFor', 'revision', 'projection', 'tasks', 'tasksMemberId', 'tasksProjection', 'tasksCatalogue', 'catalogue']) url.searchParams.delete(parameter); const path = url.pathname + url.search; let body; if (options?.headers?.['Content-Type'] === BACKUP_UPLOAD_TYPE) { const stream = Readable.fromWeb(options.body.stream()); stream.headers = Object.fromEntries(Object.entries(options.headers).map(([key, value]) => [key.toLowerCase(), value])); body = (await readBackupRequest(stream)).body; } else body = options?.body ? JSON.parse(options.body) : undefined; if (path === '/api/prediction-intent') { intentCalls.push({ body, options }); return { ok: true, json: async () => ({ ...body, stateRevision: body.revision, prepared: true }) }; } if (path.startsWith('/api/death-estimates?')) { deathCalls.push({ path, options }); const ownerId = new URL(path, 'http://fixture.invalid').searchParams.get('memberId'); return { ok: true, json: async () => ({ memberId: ownerId, stateRevision: run('state.revision'), candidateIds: [], estimates: [] }) }; } calls.push({ path, requestPath, body, options }); const value = await route(path, body); return value?.ok === false ? { ...value, json: async () => value.value } : { ok: true, json: async () => value }; },
   });
   const run = code => runInContext(code, context);
   run(settingsSource); runScreenGraph(context, screenGraph);

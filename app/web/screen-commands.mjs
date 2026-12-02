@@ -5,10 +5,14 @@ import { groupGoalCommandTypes } from '../core/group-goal-types.mjs';
 import { createCalculationFeedback, calculationLabel } from './calculation-feedback.mjs';
 import { createSaveRecovery } from './screen-save-recovery.mjs';
 import { memberLabel } from './screen-ui.mjs';
+import { createTaskCatalogue, playV2RequestReader } from './task-catalogue.mjs';
 
 // Main-screen commands; shared values and callbacks live in the explicit screen context.
 export function createScreenCommands(c, { commandClient: providedClient } = {}) {
-  const readRequest = createRequestReader({ fetch: (...args) => c.panelContext?.pickerSession ? c.panelContext?.pickerSession.fetch(...args) : fetch(...args) });
+  const transportRead = createRequestReader({ fetch: (...args) => c.panelContext?.pickerSession ? c.panelContext?.pickerSession.fetch(...args) : fetch(...args) });
+  // Guest transports serve no catalogue; their task lists stay play-v1.
+  c.taskCatalogue = createTaskCatalogue({ read: transportRead, digest: () => c.dataset?.digest, enabled: () => !c.panelContext?.guest });
+  const readRequest = playV2RequestReader(transportRead, () => c.taskCatalogue);
   let durableCommands, recoveredForm, connectionNoticeShown = false;
   const showSaveRetry = createSaveRecovery(c, {
     retry: () => {
@@ -85,6 +89,12 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
         throw error;
       });
     if (c.panelContext?.pickerSession?.stopped) throw Object.assign(new Error('The picker changed.'), { name: 'AbortError' });
+    // An inline play-v2 list hydrates to play-v1 here; one that cannot is dropped,
+    // so the ordinary foreground read fetches it instead.
+    if (durable && value?.tasks?.format === 'play-v2') {
+      try { value.tasks = c.taskCatalogue.hydrate(value.tasks); }
+      catch { c.taskCatalogue.reject(); delete value.tasks; }
+    }
     const provisionalTaskState = /^\/api\/tasks(?:\?|$)/.test(path) && typeof c.hasProvisionalTasks === 'function' && c.hasProvisionalTasks();
     if (!provisionalTaskState && path !== '/api/prediction-intent' && value.state && (response.status === 409 || /^\/api\/(?:state|command|runemetrics\/apply|restore|import|member-restore)$/.test(path))) c.stateIsPlayView = value.format === 'play-v1';
     if (!response.ok) {

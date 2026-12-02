@@ -49,6 +49,8 @@ for (const mode of ['thread', 'process']) for (const site of ['owner', 'partner'
       import { resolveDataset } from ${JSON.stringify(url('app/datasets.mjs'))};
       import { writeScaledCompanion } from ${JSON.stringify(url('scripts/perf/scale-dataset.mjs'))};
       import { createUnlockResultCache } from ${JSON.stringify(url('app/tasks/unlock-reuse.mjs'))};
+      import { gzipJSONObjectPrefix } from ${JSON.stringify(url('app/tasks/gzip-prefix.mjs'))};
+      import { PLAY_V2_FIELDS } from ${JSON.stringify(url('app/play-v2-fields.mjs'))};
       import { gzipSync, crc32, constants } from 'node:zlib';
       import childProcess from 'node:child_process';
       import { syncBuiltinESMExports } from 'node:module';
@@ -110,8 +112,20 @@ for (const mode of ['thread', 'process']) for (const site of ['owner', 'partner'
                 // exact old unfinished gzip bytes and CRC for both projections.
                 const cache = createUnlockResultCache({ limit: 4, byteLimit: 1024 * 1024 });
                 assert.ok(cache.admitMany(values));
+                const compactKeys = Object.values(PLAY_V2_FIELDS);
                 for (const value of values) {
-                  if (message.type !== 'prediction-prepared') assert.equal(value.gzipJSONPrefixes, undefined);
+                  // play-v1 projections stay raw; compact twins carry the
+                  // worker's pure-JavaScript gzip prefixes.
+                  if (message.type !== 'prediction-prepared') {
+                    for (const field of ['gzipJSONPrefixes', 'gzipJSONPrefixMetadata']) {
+                      assert.ok(Object.keys(value[field] ?? {}).every(key => compactKeys.includes(key)), field);
+                    }
+                    for (const key of compactKeys.filter(key => value[key])) {
+                      const made = gzipJSONObjectPrefix(Buffer.from(value[key]));
+                      assert.deepEqual(Buffer.from(value.gzipJSONPrefixes[key]), Buffer.from(made.prefix));
+                      assert.deepEqual(value.gzipJSONPrefixMetadata[key], made.metadata);
+                    }
+                  }
                   const retained = cache.get(value.taskInputKey, value.memberId, 1);
                   for (const key of ['playJSON', 'duoJSON', 'duoSidebarJSON']) {
                     const prefix = Buffer.from(value[key]).subarray(0, -1);

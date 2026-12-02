@@ -969,3 +969,84 @@ test('roll-pool aliases an already-sent same-revision stateJSON buffer without r
   assert.equal(workers[0].messages.at(-1).stateSnapshotInput, undefined);
   workers[0].finish({ pool: { eligible: [] }, partnerConnections: {} }); await nextPool;
 });
+
+test('foreground cache and shared unlock quota strip optional compact twins before evicting ordinary play-v1 lists', async t => {
+  const { gzipJSONObjectPrefix } = await import('../app/tasks/gzip-prefix.mjs');
+  const { PLAY_V2_DIGEST } = await import('../app/play-v2-fields.mjs');
+  const payloadA = JSON.stringify({ format: 'play-v1', tasks: [{ id: 'a', pad: 'x'.repeat(800) }] });
+  const payloadB = JSON.stringify({ format: 'play-v1', tasks: [{ id: 'b', pad: 'y'.repeat(800) }] });
+  const compactA = JSON.stringify({ format: 'play-v2', tasks: { runs: [], pad: 'z'.repeat(600) } });
+  const plainEntryBytes = Buffer.byteLength(payloadA) + Buffer.byteLength(JSON.stringify({ evaluationMs: 1, timingMs: {}, cancelled: false }));
+  // Tight foreground quota: fits two ordinary play-v1 lists, NOT two lists + compact twin.
+  const { workers, scheduler } = await fixture(t, { cacheByteLimit: plainEntryBytes * 2 + 128 });
+  const evalA1 = scheduler.evaluate({ revision: 1 }, 'actor1', 'evaluate', undefined, 'k-a', 'in-a', undefined, [], 'play-v1');
+  const msgA = workers[0].messages.at(-1);
+  workers[0].emit('message', {
+    id: msgA.id, playJSON: sharedBytes(payloadA), playV2JSON: sharedBytes(compactA),
+    [PLAY_V2_DIGEST]: 'a'.repeat(64), evaluationMs: 1, timingMs: {},
+  });
+  const resA1 = await evalA1;
+  assert.ok(resA1.playV2JSON, 'first reply carries its compact twin');
+
+  const evalB = scheduler.evaluate({ revision: 1 }, 'actor2', 'evaluate', undefined, 'k-b', 'in-b', undefined, [], 'play-v1');
+  const msgB = workers[0].messages.at(-1);
+  workers[0].emit('message', { id: msgB.id, playJSON: sharedBytes(payloadB), evaluationMs: 1, timingMs: {} });
+  await evalB;
+
+  // Re-reading k-a must hit cache (2 worker evaluations total, NOT 3), with only its compact twin stripped.
+  const resA2 = await scheduler.evaluate({ revision: 1 }, 'actor1', 'evaluate', undefined, 'k-a', 'in-a', undefined, [], 'play-v1');
+  assert.equal(resA2.hit, true, 'ordinary play-v1 entry stays cached when stripping compact twin frees enough bytes');
+  assert.equal(resA2.playV2JSON, undefined, 'optional compact twin was stripped instead of evicting play-v1');
+  assert.equal(workers[0].messages.filter(m => m.id).length, 2, 'no third worker evaluation needed');
+
+  // Shared unlock quota across two pickers: adding a compact twin must strip twins before clearing the other picker.
+  const denseCompact = JSON.stringify({ format: 'play-v2', tasks: { runs: Array.from({ length: 120 }, (_, i) => i * 7 + (i % 5)) } });
+  const prefix = gzipJSONObjectPrefix(Buffer.from(denseCompact));
+  const prefixSab = new SharedArrayBuffer(prefix.prefix.length); Buffer.from(prefixSab).set(prefix.prefix);
+  const plainReuse = (memberId, inputKey, withCompact) => {
+    const plain = sharedBytes(payloadA);
+    return {
+      taskInputKey: inputKey, memberId, sourceRevision: 1,
+      playJSON: plain, duoJSON: plain, duoSidebarJSON: plain,
+      ...(withCompact ? {
+        playV2JSON: sharedBytes(denseCompact), [PLAY_V2_DIGEST]: 'a'.repeat(64),
+        gzipJSONPrefixes: { playV2JSON: prefixSab }, gzipJSONPrefixMetadata: { playV2JSON: prefix.metadata },
+      } : {}),
+    };
+  };
+  const { createUnlockResultCache } = await import('../app/tasks/unlock-reuse.mjs');
+  const probe = createUnlockResultCache({ limit: 8, byteLimit: 1024 * 1024 });
+  probe.admit(plainReuse('actor1', '1'.repeat(64), false), 3, 'pk1');
+  const onePlainBytes = probe.getDiagnostics().bytes;
+  probe.clear();
+  probe.admit(plainReuse('actor1', '1'.repeat(64), true), 3, 'pk1');
+  const oneWithTwinBytes = probe.getDiagnostics().bytes;
+  assert.ok(oneWithTwinBytes > onePlainBytes + 100);
+  // Shared unlock half-budget fits two plain entries (2 * onePlainBytes), NOT two plain + compact twin.
+  const halfBudget = onePlainBytes * 2 + Math.floor((oneWithTwinBytes - onePlainBytes) / 2);
+  const { workers: w2, scheduler: s2 } = await fixture(t, { predictionCacheBytes: halfBudget * 2, predictionCacheLimit: 8 });
+  const picker1 = `p_${'1'.repeat(32)}`, picker2 = `p_${'2'.repeat(32)}`;
+  const predState = { revision: 1, members: [{ id: 'actor1' }] };
+  s2.setRevision(1, 'in1', picker1); s2.setRevision(1, 'in2', picker2);
+  const p1 = s2.evaluate(predState, 'actor1', 'predict', 'chunk1', 'pk1', 'in1', undefined, [], 'full', undefined, 'foreground', false, picker1);
+  await until(() => w2.length >= 2 && w2[1].messages.some(m => m.id));
+  w2[1].emit('message', {
+    id: w2[1].messages.at(-1).id,
+    result: { delta: { tasksAdded: [] } },
+    unlockReuse: plainReuse('actor1', '1'.repeat(64), true),
+    evaluationMs: 1, timingMs: {},
+  });
+  await p1;
+  const p2 = s2.evaluate(predState, 'actor1', 'predict', 'chunk2', 'pk2', 'in2', undefined, [], 'full', undefined, 'foreground', false, picker2);
+  await until(() => w2[1].messages.filter(m => m.id).length >= 2);
+  w2[1].emit('message', {
+    id: w2[1].messages.at(-1).id,
+    result: { delta: { tasksAdded: [] } },
+    unlockReuse: plainReuse('actor1', '2'.repeat(64), true),
+    evaluationMs: 1, timingMs: {},
+  });
+  await p2;
+  s2.setRevision(2, 'in1-next', picker1); s2.setRevision(2, 'in2-next', picker2);
+  assert.ok(s2.preparedEvaluation('1'.repeat(64), 'actor1', 2, picker1), 'picker-1 plain reuse entry survives shared unlock budget');
+  assert.ok(s2.preparedEvaluation('2'.repeat(64), 'actor1', 2, picker2), 'picker-2 plain reuse entry survives shared unlock budget');
+});

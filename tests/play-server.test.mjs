@@ -13,6 +13,7 @@ import { buildWorld } from '../app/data/world.mjs';
 import { partnerConnections } from '../app/core/rules.mjs';
 import { mergeCommandState } from '../app/web/command-state.mjs';
 import { projectPlayState } from '../app/play-view.mjs';
+import { hydratePlayV2 } from '../app/play-v2-hydrate.mjs';
 
 const definitions = { chunks: { '12341': {}, '12342': {} }, walkableChunks: ['12341', '12342'], walkableChunksF2P: ['12341', '12342'],
   sections: { '12341': { '0': [] }, '12342': { '0': [] } }, challenges: { Quest: { Example: { Chunks: ['12341'] } } } };
@@ -354,12 +355,12 @@ function splitInline(text) {
 const beforeCache = text => text.slice(0, text.lastIndexOf(',"cache":'));
 const settle = () => new Promise(resolve => setTimeout(resolve, 5));
 function gatedWorker() {
-  const held = [], gate = { open: false, evaluations: 0, release() { gate.open = true; for (const answer of held.splice(0)) answer(); } };
+  const held = [], gate = { open: false, evaluations: 0, messages: [], release() { gate.open = true; for (const answer of held.splice(0)) answer(); } };
   const workerFactory = () => {
     const worker = new EventEmitter(); worker.terminate = async () => {};
     worker.postMessage = message => {
       if (message.type !== 'evaluate') return;
-      gate.evaluations++;
+      gate.evaluations++; gate.messages.push(message);
       const answer = () => worker.emit('message', { id: message.id, evaluationMs: 1, ...(gate.bytes ? gate.bytes(message) : { result: { tasks: [], metrics: {} } }) });
       if (gate.open) queueMicrotask(answer); else held.push(answer);
     };
@@ -423,6 +424,84 @@ test('a Group inline list carries the same sidebar projection bytes as GET /api/
   assert.equal(personal.tasks.view, 'play'); assert.equal(personal.tasks.projection, undefined);
 });
 
+test('play-v2 GET and inline command lists hydrate to the exact play-v1 bytes for Personal, Group sidebar, peer and inspection reads', async t => {
+  const { app, request } = await fixture(t), next = await actionSession(request, '50000000-0000-4000-8000-000000000003');
+  const digest = (await (await request('/api/dataset-runtime')).json()).dataset.digest;
+  const catalogue = await (await request(`/api/task-catalogue?digest=${digest}`)).json();
+  const plain = { headers: { 'Accept-Encoding': 'identity' } };
+  const same = async (compact, v1Route, label) => {
+    assert.equal(compact.format, 'play-v2', label); assert.equal(compact.catalogueDigest, catalogue.catalogueDigest, label);
+    const text = await (await request(v1Route, plain)).text();
+    assert.equal(beforeCache(JSON.stringify(hydratePlayV2(compact, catalogue))), beforeCache(text), label);
+  };
+  let revision = app.store.getInfo().revision;
+  for (const projection of [undefined, 'duo-sidebar-v1']) {
+    const route = `/api/command?view=play-v1&tasks=play-v2&tasksMemberId=one${projection ? `&tasksProjection=${projection}` : ''}`;
+    const response = await request(route, { body: { ...next(), expectedRevision: revision, command: note('one', `Compact ${projection ?? 'personal'}`) } });
+    assert.equal(response.status, 200); const reply = await response.json(); revision++;
+    assert.equal(reply.format, 'play-v1'); assert.equal(reply.state.revision, revision); assert.ok(reply.receipt);
+    assert.equal(reply.tasks.stateRevision, revision); assert.equal(reply.tasks.memberId, 'one');
+    const query = projection ? `&projection=${projection}&revision=${revision}` : '';
+    await same(reply.tasks, `/api/tasks?memberId=one&view=play-v1${query}`, `inline ${projection ?? 'Personal'}`);
+    await same(await (await request(`/api/tasks?memberId=one&view=play-v2${query}`)).json(), `/api/tasks?memberId=one&view=play-v1${query}`, `GET ${projection ?? 'Personal'}`);
+  }
+  await same(await (await request(`/api/tasks?memberId=two&view=play-v2&lane=duo-v1&peerFor=one&revision=${revision}`)).json(),
+    `/api/tasks?memberId=two&view=play-v1&lane=duo-v1&peerFor=one&revision=${revision}`, 'Group peer');
+  await same(await (await request(`/api/tasks?memberId=one&view=play-v2&projection=duo-inspection-v1&revision=${revision}`)).json(),
+    `/api/tasks?memberId=one&view=play-v1&projection=duo-inspection-v1&revision=${revision}`, 'Group inspection');
+  // The opt-in is exact: a task list needs a play command reply and a known compact view.
+  for (const route of ['/api/command?view=play-v1&tasks=play-v3&tasksMemberId=one', '/api/command?view=play-v2&tasks=play-v2&tasksMemberId=one',
+    '/api/command?view=play-v1&tasks=play-v2&tasks=play-v1&tasksMemberId=one']) {
+    const refused = await request(route, { body: { expectedRevision: revision, command: note('one', 'Refused') } });
+    assert.equal(refused.status, 400, route); await refused.arrayBuffer();
+    assert.equal(app.store.getInfo().revision, revision, route);
+  }
+});
+
+test('play-v2 requests fall back to the play-v1 bytes when the list cannot be encoded', async t => {
+  const { gate, workerFactory } = gatedWorker(), shared = value => { const bytes = Buffer.from(JSON.stringify(value)), buffer = new SharedArrayBuffer(bytes.length); bytes.copy(Buffer.from(buffer)); return buffer; };
+  gate.open = true;
+  // A presentation that already names an encoding is not one the codec can describe.
+  gate.bytes = () => ({ resultCache: { key: 'synthetic' }, playJSON: shared({ format: 'play-v1', tasks: [], presentation: { encoding: 'other', tasks: [] } }) });
+  const { app, request } = await fixture(t, { taskWorkerOptions: { workerFactory } }), revision = app.store.getInfo().revision;
+  const read = await (await request('/api/tasks?memberId=one&view=play-v2')).json();
+  assert.equal(read.format, 'play-v1'); assert.equal(read.catalogueDigest, undefined); assert.deepEqual(read.presentation, { encoding: 'other', tasks: [] });
+  const reply = await (await request('/api/command?view=play-v1&tasks=play-v2&tasksMemberId=one', { body: { expectedRevision: revision, command: note('one', 'Fallback') } })).json();
+  assert.equal(reply.tasks.format, 'play-v1'); assert.equal(reply.tasks.stateRevision, revision + 1);
+});
+
+test('an inline command reply sends its wall-clock deadline to the worker; a GET sends none', async t => {
+  const { gate, workerFactory } = gatedWorker(); gate.open = true;
+  const { app, request } = await fixture(t, { taskWorkerOptions: { workerFactory } }), revision = app.store.getInfo().revision;
+  const before = Date.now();
+  const reply = await (await request('/api/command?view=play-v1&tasks=play-v2&tasksMemberId=one', { body: { expectedRevision: revision, command: note('one', 'Deadline') } })).json();
+  assert.equal(reply.state.revision, revision + 1);
+  const inline = gate.messages.find(message => message.memberId === 'one' && message.resultView === 'play-v1');
+  assert.ok(inline, 'the inline list was evaluated');
+  assert.ok(Number.isFinite(inline.playV2Deadline) && inline.playV2Deadline > before && inline.playV2Deadline <= Date.now() + 8000, 'the reply budget reaches the worker');
+  await (await request('/api/tasks?memberId=two&view=play-v2')).arrayBuffer();
+  const read = gate.messages.find(message => message.memberId === 'two' && message.resultView === 'play-v1');
+  assert.ok(read, 'the GET list was evaluated'); assert.equal(Object.hasOwn(read, 'playV2Deadline'), false);
+});
+
+test('a task worker skips compact play-v2 work past its deadline and keeps the play-v1 list', async t => {
+  const world = buildWorld(definitions);
+  const worker = new Worker(new URL('../app/tasks/worker.mjs', import.meta.url), { workerData: genericWorkerData({ definitions, world: { chunks: world.chunks, surface: world.surface } }) });
+  t.after(() => worker.terminate());
+  await new Promise(resolve => worker.once('message', resolve));
+  let id = 0;
+  const send = message => new Promise(resolve => { const own = ++id; const listen = reply => { if (reply.id === own) { worker.off('message', listen); resolve(reply); } };
+    worker.on('message', listen); worker.postMessage({ id: own, type: 'evaluate', memberId: 'one', resultTransport: 'json-shared-v1', resultView: 'play-v1', ...message }); });
+  const state = createGroupState([{ id: 'one', name: 'One', unlocked: ['12341'] }, { id: 'two', name: 'Two', unlocked: ['12342'] }]);
+  const open = await send({ state, playV2Deadline: Date.now() + 60_000 }), unbounded = await send({ state: { ...state, revision: state.revision + 1 } });
+  for (const reply of [open, unbounded]) { assert.equal(reply.error, undefined); assert.ok(reply.playJSON); assert.ok(reply.playV2JSON, 'compact work runs within its budget'); assert.ok(reply.playV2Digest); }
+  for (const deadline of [Date.now() - 1, Date.now() + 500]) {
+    const late = await send({ state: { ...state, revision: state.revision + 2 + id }, playV2Deadline: deadline });
+    assert.equal(late.error, undefined); assert.ok(late.playJSON, 'the play-v1 list is still returned');
+    assert.equal(late.playV2JSON, undefined, 'no compact twin past the deadline'); assert.equal(late.playV2Digest, undefined);
+  }
+});
+
 test('a superseded inline task wait returns its receipt at once without tasks while the write queue stays free', async t => {
   const { gate, workerFactory } = gatedWorker();
   const { app, request } = await fixture(t, { taskWorkerOptions: { workerFactory } }), next = await actionSession(request, '50000000-0000-4000-8000-000000000002');
@@ -479,6 +558,37 @@ test('expired inline task waits credit the matching fallback GET so one remainin
   // A second GET has no remaining credit and hits the limiter normally.
   const second = await request('/api/tasks?memberId=one&view=play-v1');
   assert.equal(second.status, 429);
+});
+
+test('a stale catalogue digest gets play-v1 in the same reply on POST /api/command and GET /api/tasks, each charged once', async t => {
+  // Two expensive tokens: one inline list and one GET. A stale compact opt-in
+  // must not cost a fallback read or a play-v1 re-read on either route.
+  const { app, request } = await fixture(t, { rateLimits: { expensive: 2 } }), plain = { headers: { 'Accept-Encoding': 'identity' } };
+  const digest = (await (await request('/api/dataset-runtime')).json()).dataset.digest;
+  const current = (await (await request(`/api/task-catalogue?digest=${digest}`)).json()).catalogueDigest, stale = 'e'.repeat(64);
+  assert.notEqual(current, stale);
+  const revision = app.store.getInfo().revision;
+  const response = await request(`/api/command?view=play-v1&tasks=play-v2&tasksMemberId=one&tasksCatalogue=${stale}`, { body: { expectedRevision: revision, command: note('one', 'Stale') } });
+  assert.equal(response.status, 200);
+  const reply = splitInline(await response.text());
+  assert.equal(reply.rest.state.revision, revision + 1);
+  assert.equal(reply.tasks.format, 'play-v1', 'the inline list is usable play-v1, not a list the browser must drop');
+  assert.equal(reply.tasks.catalogueDigest, undefined); assert.equal(reply.tasks.stateRevision, revision + 1);
+  const read = await request(`/api/tasks?memberId=one&view=play-v2&catalogue=${stale}`, plain);
+  assert.equal(read.status, 200, 'the GET is charged once: the inline reply did not spend its token twice');
+  const text = await read.text(), value = JSON.parse(text);
+  assert.equal(value.format, 'play-v1', 'the GET answers play-v1 itself; no play-v1 re-read is needed');
+  assert.equal(beforeCache(text), beforeCache(reply.raw), 'the same play-v1 bytes as the inline list');
+  // Both tokens are spent: exactly one charge per request.
+  const third = await request(`/api/tasks?memberId=one&view=play-v2&catalogue=${current}`);
+  assert.equal(third.status, 429); await third.arrayBuffer();
+  // Malformed and missing digests also fall back or use the served catalogue.
+  for (const query of [`&catalogue=${current.toUpperCase()}`, '&catalogue=', '&catalogue=x']) {
+    const { app: other, request: otherRequest } = await fixture(t);
+    await (await otherRequest(`/api/task-catalogue?digest=${digest}`)).arrayBuffer();
+    const fallback = await (await otherRequest(`/api/tasks?memberId=one&view=play-v2${query}`)).json();
+    assert.equal(fallback.format, query === '&catalogue=' ? 'play-v2' : 'play-v1', query); assert.ok(other);
+  }
 });
 
 test('inline task budget counts from request admission so slow body delivery cannot blow the client deadline', async t => {

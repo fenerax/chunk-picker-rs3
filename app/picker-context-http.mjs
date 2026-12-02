@@ -9,7 +9,7 @@ import { importLegacyMaps } from './core/state.mjs';
 import { customTaskRequirementWarnings, forcedTaskWarnings, randomLootWarnings } from './tasks/migration.mjs';
 import { groupGoalCommandTypes } from './core/group-goals.mjs';
 import { TICK_ACTIVE_TASKS } from './core/tick-active-tasks.mjs';
-import { PLAY_VIEW } from './play-view.mjs';
+import { isPlayTaskView } from './play-v2.mjs';
 import { createRepresentation, sendRepresentation, negotiateEncoding, PRIVATE_NO_STORE } from './http-response.mjs';
 
 // Backup routes use their separate streaming 208 MiB limit.
@@ -34,7 +34,7 @@ export const routePermissions = Object.freeze({
     '/api/changelog': 'read', '/api/roadmap': 'read', '/api/diagnostics': 'admin', '/api/definitions': 'read',
     '/api/map-info': 'read', '/api/npcs-and-shops': 'read', '/api/archaeology-catalogue': 'read',
     '/api/chunk-sections': 'read', '/api/interior-maps': 'read', '/api/task-map': 'read',
-    '/api/training-catalogue': 'read', '/api/house-storage-catalogue': 'read',
+    '/api/training-catalogue': 'read', '/api/house-storage-catalogue': 'read', '/api/task-catalogue': 'read',
     '/api/helper-drops': 'read', '/api/helper-progress': 'read', '/api/xp-choices': 'read', '/api/backup-status': 'admin',
     '/api/teleports': 'write', '/api/skill-guide-catalogue': 'read', '/api/training-plan': 'write',
     '/api/task-why': 'read', '/api/task-how': 'write', '/api/tasks': 'saved-tasks', '/api/area-check': 'read', '/api/backlog-search': 'read', '/api/pool-ranking': 'read', '/api/predict': 'write', '/api/death-estimates': 'write', '/api/chunk-planning': 'write',
@@ -148,7 +148,7 @@ export async function jsonBytes(request, response, status, bytes, headers = {}, 
   try {
     // Error bodies also negotiate encoding. An unacceptable encoding inside
     // the outer request catch must not become an unhandled handler rejection.
-    const compactTasks = (request.url ?? '').split('?')[0] === '/api/tasks' && new URL(request.url, 'http://localhost').searchParams.get('view') === PLAY_VIEW;
+    const compactTasks = (request.url ?? '').split('?')[0] === '/api/tasks' && isPlayTaskView(new URL(request.url, 'http://localhost').searchParams.get('view'));
     const transport = compactTasks && acceptsFastGzip(request) ? { method: request.method,
       headers: { ...request.headers, 'accept-encoding': 'gzip, identity;q=0' } } : request;
     return await sendRepresentation(transport, response, createRepresentation(bytes, { cacheControl: PRIVATE_NO_STORE, identityETag }),

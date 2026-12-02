@@ -67,6 +67,8 @@ import { chunkSectionsPayload } from './core/chunk-sections.mjs';
 import { projectDisplayWorld } from './display-world.mjs';
 import { projectMapLayerData } from './map-layer-data.mjs';
 import { projectPlayState, projectPlayResult, PLAY_VIEW } from './play-view.mjs';
+import { PLAY_V2_VIEW, isPlayTaskView } from './play-v2.mjs';
+import { PLAY_V2_FIELDS, PLAY_V2_DIGEST, isCatalogueDigest } from './play-v2-fields.mjs';
 import { pinnedOwnedMigrationInputs } from './owned-preparation.mjs';
 import { projectBrowserState } from './web/browser-state.mjs';
 import { projectDuoPlayResult, projectDuoInspectionJSON, DUO_INSPECTION_VIEW } from './duo-play-view.mjs';
@@ -92,6 +94,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Inline command task lists wait at most this long, and never past the reply
 // deadline measured from admission: the browser save client times out at 15 s.
 const COMMAND_TASK_BUDGET_MS = 8000, COMMAND_REPLY_DEADLINE_MS = 10000, INLINE_TASK_CREDIT_TTL_MS = 30000;
+// Worker catalogue array -> dataset digest -> static task catalogue digest.
+// The catalogue bytes themselves live in the runtime's shared static cache.
+const staticCatalogueDigests = new WeakMap();
 /** Private resources for one saved picker. The caller owns the shared runtime. */
 export async function createPickerContext({ pickerId, dataDir, runtime,
   ownedFormat2 = false,
@@ -341,7 +346,82 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     if (rankingPoolInput === input) rankingPools.set(memberId, ids);
     return ids;
   }
-  const viewFor = request => new URL(request.url, 'http://localhost').searchParams.get('view') === PLAY_VIEW ? PLAY_VIEW : undefined;
+  // play-v2 is a compact wire form of the same play-v1 task list. Every task
+  // path computes, caches and retains play-v1 bytes; the worker also encodes
+  // compact twins, tagged with the catalogue digest they were encoded against.
+  // HTTP only selects bytes: a twin is sent when its tag matches the catalogue
+  // the browser loaded, and play-v1 otherwise, in the same response.
+  const viewFor = request => {
+    const url = new URL(request.url, 'http://localhost'), view = url.searchParams.get('view');
+    return view === PLAY_VIEW || (view === PLAY_V2_VIEW && url.pathname === '/api/tasks') ? PLAY_VIEW : undefined;
+  };
+  // The catalogue digest a play-v2 GET names: '' when it names none, undefined
+  // for any other request.
+  const playV2Request = request => {
+    const url = new URL(request.url, 'http://localhost');
+    if (url.pathname !== '/api/tasks' || url.searchParams.get('view') !== PLAY_V2_VIEW) return undefined;
+    return url.searchParams.get('catalogue') ?? '';
+  };
+  const catalogueDigests = () => {
+    if (!taskWorker?.catalogue) return undefined;
+    let byDataset = staticCatalogueDigests.get(taskWorker.catalogue);
+    if (!byDataset) { byDataset = new Map(); staticCatalogueDigests.set(taskWorker.catalogue, byDataset); }
+    return byDataset;
+  };
+  /** Own-field presence check that never triggers a lazy getter on reused unlock results. */
+  const hasPlayField = (source, key) => {
+    if (!source || typeof source !== 'object') return false;
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    return !!descriptor && (typeof descriptor.get === 'function' || descriptor.value !== undefined);
+  };
+  /** The field of `source` to send for a play-v1 projection (playJSON,
+   * duoJSON or duoSidebarJSON, falling back to playJSON). `clientDigest` is the
+   * browser's loaded catalogue for a play-v2 request ('' when unnamed: the
+   * catalogue this server already serves), or undefined for play-v1. Reads no
+   * bytes, so lazily inflated cache values stay compressed. */
+  function playKey(source, projectionKey, clientDigest) {
+    const key = !source || projectionKey === 'playJSON' || hasPlayField(source, projectionKey) ? projectionKey : 'playJSON';
+    if (clientDigest === undefined || !source) return key;
+    const tag = source[PLAY_V2_DIGEST], compactKey = PLAY_V2_FIELDS[key];
+    const expected = clientDigest || catalogueDigests()?.get(dataset.digest);
+    return isCatalogueDigest(tag) && expected === tag && hasPlayField(source, compactKey) ? compactKey : key;
+  }
+  // The static catalogue is shared by every picker over the same worker
+  // catalogue and dataset: its identity bytes, compressed variants and ETag
+  // live in the runtime's accounted static cache, keyed by catalogue digest.
+  // It covers the challenge and equipment rows; the ~125k collection,
+  // house-storage and generated identities appear in results only when
+  // relevant and travel inline. The HTTP thread never builds it: a task worker
+  // builds it off this thread when it indexes it for its own compact encodes,
+  // and the scheduler retains the published bytes, so a representation evicted
+  // from the static cache is recreated without waking a sleeping worker. Until
+  // a worker has published, there is none (503).
+  function staticTaskCatalogue() {
+    const byDataset = catalogueDigests();
+    if (!byDataset) return undefined;
+    const known = byDataset.get(dataset.digest), cached = known && runtime.staticCache.get(`task-catalogue:${known}`);
+    if (cached) return cached;
+    const published = taskWorker.taskCatalogue;
+    if (!published || !isCatalogueDigest(published.catalogueDigest) || !Buffer.isBuffer(published.bytes)) return undefined;
+    byDataset.set(dataset.digest, published.catalogueDigest);
+    // The digest hashes the catalogue body, so it identifies these exact bytes.
+    return runtime.staticCache.get(`task-catalogue:${published.catalogueDigest}`) ?? runtime.staticCache.set(`task-catalogue:${published.catalogueDigest}`,
+      createRepresentation(published.bytes, { identityETag: `"${published.catalogueDigest}"` }));
+  }
+  // A worker that is awake but has not yet published (the first ready, before
+  // its idle-turn index) is awaited briefly, one wait per dataset digest.
+  const catalogueWaits = new Map();
+  async function awaitTaskCatalogue() {
+    const ready = staticTaskCatalogue();
+    if (ready || typeof taskWorker?.waitForTaskCatalogue !== 'function') return ready;
+    let waiting = catalogueWaits.get(dataset.digest);
+    if (!waiting) {
+      waiting = taskWorker.waitForTaskCatalogue().catch(() => undefined).finally(() => catalogueWaits.delete(dataset.digest));
+      catalogueWaits.set(dataset.digest, waiting);
+    }
+    await waiting;
+    return staticTaskCatalogue();
+  }
   const transferReviews = createTransferReviews();
   function cachedValue(key, value) {
     key = `${dataset.digest}:${key}`;
@@ -487,14 +567,38 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     if (!entry.playJSON) return undefined;
     const bytes = projectDuoInspectionJSON(entry.playJSON, inspectionMetadata());
     // Optional inspection bytes never evict another player's ordinary list.
-    const retained = [...savedTaskResults.values()].reduce((sum, row) => sum + row.bytes, 0);
-    if (retained + bytes.length <= 32 * 1024 * 1024) {
+    const retained = retainedTotalBytes();
+    if (retained + bytes.length <= SAVED_TASK_BYTES) {
       entry.duoInspectionJSON = bytes; entry.bytes += bytes.length;
     }
     return bytes;
   }
+  // Compact twins of the retained projections, with their catalogue digest tag.
+  function retainedPlayV2(evaluation) {
+    if (!evaluation.playJSON || !isCatalogueDigest(evaluation[PLAY_V2_DIGEST])) return {};
+    const twins = Object.fromEntries(Object.entries(PLAY_V2_FIELDS).filter(([key, compactKey]) => evaluation[key] && compactKey in evaluation)
+      .map(([, compactKey]) => [compactKey, evaluation[compactKey]]).filter(([, bytes]) => Buffer.isBuffer(bytes)));
+    return Object.keys(twins).length ? { ...twins, [PLAY_V2_DIGEST]: evaluation[PLAY_V2_DIGEST] } : {};
+  }
+  const SAVED_TASK_BYTES = 32 * 1024 * 1024;
+  const retainedRowBytes = row => [...new Set(['playJSON', 'duoJSON', 'duoSidebarJSON', 'duoInspectionJSON', ...Object.values(PLAY_V2_FIELDS)]
+    .map(key => row[key]).filter(Boolean))].reduce((sum, bytes) => sum + bytes.length, 0);
+  const retainedTotalBytes = () => [...savedTaskResults.values()].reduce((sum, row) => sum + row.bytes, 0);
+  // Compact twins are optional: they go before inspection bytes, before a list
+  // is refused, and before another player's play-v1 list is evicted.
+  function dropRetainedPlayV2(row) {
+    if (!Object.values(PLAY_V2_FIELDS).some(key => row[key]) && row[PLAY_V2_DIGEST] === undefined) return;
+    for (const key of Object.values(PLAY_V2_FIELDS)) delete row[key];
+    delete row[PLAY_V2_DIGEST];
+    row.bytes = retainedRowBytes(row);
+  }
+  // Inflate any lazily compressed projections asynchronously, so a later sync
+  // read finds bytes instead of inflating on the HTTP thread.
+  const loadPlayBytes = (evaluation, keys) => typeof evaluation?.loadPlayJSON === 'function'
+    ? Promise.all(keys.map(key => evaluation.loadPlayJSON(key))) : Promise.resolve();
   async function rememberTaskResultWork(revision, memberId, evaluation, input, retainFull = false) {
-    if (input !== savedTaskFingerprint || evaluation.cancelled || (!evaluation.playJSON && evaluation.result?.cancelled)) return;
+    if (input !== savedTaskFingerprint || evaluation.cancelled || (!hasPlayField(evaluation, 'playJSON') && evaluation.result?.cancelled)) return;
+    await loadPlayBytes(evaluation, ['playJSON', 'duoJSON', 'duoSidebarJSON', ...Object.values(PLAY_V2_FIELDS)]);
     const resultJSON = retainFull ? evaluation.resultJSON ?? (!evaluation.playJSON ? Buffer.from(JSON.stringify(evaluation.result)) : undefined) : undefined;
     const playJSON = evaluation.playJSON ?? Buffer.from(JSON.stringify(projectPlayResult(evaluation.result)));
     const fullBodyRevision = revision;
@@ -509,22 +613,30 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         fullETag: `"${createHash('sha256').update(fullGzip).digest('hex')}"` } : {}),
       ...(playJSON ? { playJSON } : {}),
       ...(evaluation.duoJSON ? { duoJSON: evaluation.duoJSON } : {}),
-      ...(evaluation.duoSidebarJSON ? { duoSidebarJSON: evaluation.duoSidebarJSON } : {}) };
-    entry.bytes = ['playJSON', 'duoJSON', 'duoSidebarJSON', 'duoInspectionJSON'].reduce((sum, key) => sum + (entry[key]?.length ?? 0), 0);
+      ...(evaluation.duoSidebarJSON ? { duoSidebarJSON: evaluation.duoSidebarJSON } : {}),
+      ...retainedPlayV2(evaluation) };
+    // Each distinct buffer once: duo and sidebar projections may share one.
+    entry.bytes = retainedRowBytes(entry);
     rebindTaskRevision(entry, revision);
     if (previous) forgetSavedWhyChain(previous);
     savedTaskResults.delete(memberId);
-    if (entry.bytes > 32 * 1024 * 1024 && entry.duoInspectionJSON) {
+    if (entry.bytes > SAVED_TASK_BYTES) dropRetainedPlayV2(entry);
+    if (entry.bytes > SAVED_TASK_BYTES && entry.duoInspectionJSON) {
       entry.bytes -= entry.duoInspectionJSON.length; delete entry.duoInspectionJSON;
     }
-    if (entry.bytes > 32 * 1024 * 1024) return;
+    if (entry.bytes > SAVED_TASK_BYTES) return;
     savedTaskResults.set(memberId, entry);
     gamePlugin?.rememberTasks(memberId, entry.playJSON);
+    // Oldest first; the new entry is last.
     for (const row of savedTaskResults.values()) {
-      if ([...savedTaskResults.values()].reduce((sum, result) => sum + result.bytes, 0) <= 32 * 1024 * 1024) break;
+      if (retainedTotalBytes() <= SAVED_TASK_BYTES) break;
+      dropRetainedPlayV2(row);
+    }
+    for (const row of savedTaskResults.values()) {
+      if (retainedTotalBytes() <= SAVED_TASK_BYTES) break;
       if (row.duoInspectionJSON) { row.bytes -= row.duoInspectionJSON.length; delete row.duoInspectionJSON; }
     }
-    while (savedTaskResults.size > 8 || [...savedTaskResults.values()].reduce((sum, result) => sum + result.bytes, 0) > 32 * 1024 * 1024) {
+    while (savedTaskResults.size > 8 || retainedTotalBytes() > SAVED_TASK_BYTES) {
       const key = savedTaskResults.keys().next().value;
       forgetSavedWhyChain(savedTaskResults.get(key)); savedTaskResults.delete(key);
     }
@@ -568,8 +680,9 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else await pipeline(Readable.from([entry.fullGzip]), createGunzip(), response);
       return;
     }
+    const key = entry && playKey(entry, lane === 'duo-v1' ? 'duoJSON' : projection === 'duo-sidebar-v1' ? 'duoSidebarJSON' : 'playJSON', playV2Request(request));
     const bytes = entry?.revision === revision ? view === PLAY_VIEW
-      ? lane === 'duo-v1' ? entry.duoJSON ?? entry.playJSON : projection === DUO_INSPECTION_VIEW ? inspectionBytes(entry) : projection ? entry.duoSidebarJSON ?? entry.playJSON : entry.playJSON
+      ? projection === DUO_INSPECTION_VIEW ? key === 'playJSON' ? inspectionBytes(entry) : projectDuoInspectionJSON(entry[key], inspectionMetadata()) : entry[key]
       : undefined : undefined;
     if (!bytes) {
       const detailsOnly = entry?.revision === revision && !!entry.playJSON;
@@ -786,7 +899,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     poolRanking.remember(input, memberId, chunkId, result);
     if (poolRanking.interestedMembers().size) schedulePredictions();
   });
-  async function evaluatedTasksWork(state, memberId, type = 'evaluate', chunkId, signal, chunkIds = [], resultView = 'full', stateInput, evaluationLane = 'foreground', duoSidebarProjection = false, retainFull = false, afterRemembered) {
+  async function evaluatedTasksWork(state, memberId, type = 'evaluate', chunkId, signal, chunkIds = [], resultView = 'full', stateInput, evaluationLane = 'foreground', duoSidebarProjection = false, retainFull = false, afterRemembered, playV2Deadline) {
     const side = type === 'chunk-planning' || type === 'death-estimates' || type === 'evaluate' && resultView === 'full' && nativeForegroundState && requiredTaskMembers.size > 0;
     // Share the task-input boundary with unlock predictions. Pool selections,
     // pending offers and blacklists cannot change these calculation results.
@@ -818,7 +931,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       const reused = type === 'evaluate' && resultView === PLAY_VIEW && stateInput
         ? taskWorker.preparedEvaluation?.(() => stateInput.taskInputKey, memberId, state.revision) : undefined;
       const evaluation = reused ?? await taskWorker.evaluate(state, memberId, type, chunkId, key, input, signal, chunkIds, resultView, stateInput,
-        side && type !== 'death-estimates' ? 'side' : evaluationLane, duoSidebarProjection);
+        side && type !== 'death-estimates' ? 'side' : evaluationLane, duoSidebarProjection, ...(Number.isFinite(playV2Deadline) ? [playV2Deadline] : []));
       noteTiming({ source: evaluation.hit && !evaluation.coalesced ? 'cache' : 'computed', coalesced: evaluation.coalesced, calculatorStarted: evaluation.calculatorStarted, eligibilitySeeded: evaluation.eligibilitySeeded, timingMs: evaluation.timingMs });
       completed = !evaluation.cancelled;
       // Compress off the response path. Current lists survive retirement within
@@ -879,7 +992,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   function consumeInlineTaskCredit(identity, requestUrl) {
     if (!inlineTaskChargeCredits.size) return false;
     const query = new URL(requestUrl, 'http://localhost').searchParams;
-    if ((query.get('view') ?? 'full') !== PLAY_VIEW) return false;
+    if (!isPlayTaskView(query.get('view') ?? 'full')) return false;
     if ((query.get('lane') ?? 'foreground') !== 'foreground') return false;
     const memberId = query.get('memberId'), projection = query.get('projection') ?? '';
     if (!memberId) return false;
@@ -898,12 +1011,14 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     const query = new URL(request.url, 'http://localhost').searchParams;
     if (!query.has('tasks')) return undefined;
     const memberId = query.get('tasksMemberId'), projection = query.get('tasksProjection');
-    if (query.getAll('tasks').length !== 1 || query.get('tasks') !== PLAY_VIEW || viewFor(request) !== PLAY_VIEW
+    if (query.getAll('tasks').length !== 1 || !isPlayTaskView(query.get('tasks')) || viewFor(request) !== PLAY_VIEW
       || query.getAll('tasksMemberId').length !== 1 || !memberId || memberId.length > 256
-      || query.getAll('tasksProjection').length > 1 || (projection !== null && projection !== 'duo-sidebar-v1')) {
+      || query.getAll('tasksProjection').length > 1 || (projection !== null && projection !== 'duo-sidebar-v1')
+      || query.getAll('tasksCatalogue').length > 1) {
       throw httpError(400, 'This task view is not supported. Reload the picker and try again.');
     }
-    return { memberId, projection };
+    // A compact opt-in names the browser's loaded catalogue digest.
+    return { memberId, projection, catalogue: query.get('tasks') === PLAY_V2_VIEW ? query.get('tasksCatalogue') ?? '' : undefined };
   }
   async function commandTaskBytes(request, response, saved, inline, identity, received) {
     if (!taskWorker || closed || handover.frozen || liveSwap?.standby || response.destroyed) return { charged: false };
@@ -921,7 +1036,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     const retained = savedTaskResults.get(inline.memberId);
     if (taskWorker.getHealth().status === 'sleeping' && retained?.revision === saved.revision) {
       // As GET does, a retained list is served without waking the calculator.
-      const bytes = duoSidebarProjection ? retained.duoSidebarJSON ?? retained.playJSON : retained.playJSON;
+      const bytes = retained.playJSON && retained[playKey(retained, duoSidebarProjection ? 'duoSidebarJSON' : 'playJSON', inline.catalogue)];
       if (bytes) {
         const suffix = JSON.stringify({ stateRevision: saved.revision, memberId: inline.memberId, cache: { hit: true, savedResult: true, worker: false } });
         return { charged: true, bytes: Buffer.concat([bytes.subarray(0, bytes.length - 1), Buffer.from(`,${suffix.slice(1)}`)]) };
@@ -931,6 +1046,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     requiredTaskMembers = new Set(duoSidebarProjection ? metadata.members.map(member => member.id) : [inline.memberId]);
     const state = nativeForegroundState ? metadata : captured.state;
     const started = performance.now(), controller = new AbortController();
+    // Wall clock: a process worker shares no monotonic origin with this thread.
+    const playV2Deadline = Date.now() + budgetMs;
     const disconnected = () => { if (!response.writableEnded) controller.abort(); };
     request.once('aborted', disconnected); response.once('close', disconnected);
     let timer, giveUp;
@@ -939,7 +1056,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       timer = schedulingClock.setTimeout(giveUp, budgetMs); timer?.unref?.();
     });
     commandTaskWaits.set(giveUp, saved.revision);
-    let evaluation;
+    let evaluation, selectedKey;
     try {
       // Budget expiry stops waiting without aborting: the following GET coalesces
       // with this same foreground job instead of starting it again.
@@ -947,25 +1064,35 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         nativeForegroundState ? captured.stateInput : undefined, 'foreground', duoSidebarProjection, false, () => {
           if (response.writableFinished) scheduleClaimCleanup();
           else if (!response.destroyed) response.once('finish', scheduleClaimCleanup);
-        });
+        }, playV2Deadline);
       evaluating.catch(() => {});
       evaluation = await Promise.race([evaluating, expired]);
+      // A reused unlock result keeps its lists compressed: check presence
+      // without firing getters, choose the field once, then inflate off-thread.
+      if (hasPlayField(evaluation, 'playJSON') && !evaluation.cancelled) {
+        selectedKey = playKey(evaluation, duoSidebarProjection ? 'duoSidebarJSON' : 'playJSON', inline.catalogue);
+        const loading = loadPlayBytes(evaluation, [selectedKey]);
+        loading.catch(() => {});
+        if (await Promise.race([loading.then(() => true), expired]) !== true) { evaluation = undefined; selectedKey = undefined; }
+      }
     } catch { return { charged: true }; }
     finally {
       schedulingClock.clearTimeout(timer); commandTaskWaits.delete(giveUp);
       request.off('aborted', disconnected); response.off('close', disconnected);
     }
-    if (!evaluation || evaluation.cancelled || (!evaluation.playJSON && evaluation.result?.cancelled)) return { charged: true };
+    if (!evaluation || evaluation.cancelled || (!selectedKey && evaluation.result?.cancelled)) return { charged: true };
     if (closed || response.destroyed || store.getInfo().revision !== saved.revision || state.revision !== saved.revision) return { charged: true };
     // Same bytes and suffix as the uncompressed GET /api/tasks foreground reply.
-    const bytes = duoSidebarProjection ? evaluation.duoSidebarJSON ?? evaluation.playJSON : evaluation.playJSON;
+    const bytes = selectedKey && evaluation[selectedKey];
     const timing = { hit: evaluation.hit, evaluationMs: evaluation.evaluationMs, timingMs: evaluation.timingMs, requestMs: performance.now() - started, worker: true };
     if (bytes) {
       const suffix = JSON.stringify({ stateRevision: state.revision, memberId: inline.memberId, cache: { ...evaluation.resultCache, ...timing } });
       return { charged: true, bytes: Buffer.concat([bytes.subarray(0, bytes.length - 1), Buffer.from(`,${suffix.slice(1)}`)]) };
     }
-    return { charged: true, bytes: Buffer.from(JSON.stringify({ ...projectPlayResult(evaluation.result), stateRevision: state.revision, memberId: inline.memberId,
-      cache: { ...evaluation.result.cache, ...timing } })) };
+    // Only a direct worker client lacks bytes; it is served play-v1.
+    const play = Buffer.from(JSON.stringify(projectPlayResult(evaluation.result)));
+    const suffix = JSON.stringify({ stateRevision: state.revision, memberId: inline.memberId, cache: { ...evaluation.result.cache, ...timing } });
+    return { charged: true, bytes: Buffer.concat([play.subarray(0, play.length - 1), Buffer.from(`,${suffix.slice(1)}`)]) };
   }
   async function commandReplyWithTasks(request, response, { saved, inline, identity, received }) {
     let outcome = { charged: false };
@@ -1466,6 +1593,14 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             await json(request, response, 200, { memberId, stateRevision: state.revision, f2p: true, drops: helperDrops(evaluation.result) }); return;
           }
           if (route === '/api/house-storage-catalogue') { await json(request, response, 200, houseStorageCatalogue); return; }
+          if (route === '/api/task-catalogue') {
+            // Immutable static task text for play-v2 task lists, revalidated by ETag.
+            const requestedDigest = new URL(request.url, 'http://localhost').searchParams.get('digest');
+            if (requestedDigest !== null && requestedDigest !== dataset.digest) throw httpError(409, 'Game data changed. Reload the picker.');
+            const catalogue = await awaitTaskCatalogue();
+            if (!catalogue) throw httpError(503, 'Task data is unavailable for this save.');
+            await sendCached(request, response, catalogue); return;
+          }
           if (route === '/api/teleports') {
             const query = new URL(request.url, 'http://localhost').searchParams;
             const state = calculationState().state, memberId = query.get('member');
@@ -1660,7 +1795,9 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             if (response.destroyed) return;
             if (duoInspectionProjection) {
               if (query.get('revision') !== String(store.getInfo().revision)) throw httpError(409, 'Saved state changed during the duo calculation. Request the current tasks.');
-              const playBytes = evaluation.playJSON ?? Buffer.from(JSON.stringify(projectPlayResult(evaluation.result)));
+              const inspected = hasPlayField(evaluation, 'playJSON') ? playKey(evaluation, 'playJSON', playV2Request(request)) : undefined;
+              if (inspected) await loadPlayBytes(evaluation, [inspected]);
+              const playBytes = inspected ? evaluation[inspected] : Buffer.from(JSON.stringify(projectPlayResult(evaluation.result)));
               const bytes = projectDuoInspectionJSON(playBytes, inspectionMetadata());
               const suffix = JSON.stringify({ stateRevision: state.revision, memberId, cache: { hit: evaluation.hit,
                 evaluationMs: evaluation.evaluationMs, timingMs: evaluation.timingMs, requestMs: performance.now() - started, worker: true } });
@@ -1668,10 +1805,13 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             }
             const suffix = JSON.stringify({ stateRevision: state.revision, memberId, cache: { ...evaluation.resultCache,
               hit: evaluation.hit, evaluationMs: evaluation.evaluationMs, timingMs: evaluation.timingMs, requestMs: performance.now() - started, worker: true } });
-            if (type === 'evaluate') {
-              const projectionKey = evaluationLane === 'duo' ? 'duoJSON' : duoSidebarProjection ? 'duoSidebarJSON' : 'playJSON';
-              const prefix = viewFor(request) === PLAY_VIEW && evaluation.gzipJSONPrefixes?.[projectionKey];
-              const prefixMetadata = evaluation.gzipJSONPrefixMetadata?.[projectionKey];
+            const selectedKey = type === 'evaluate' && viewFor(request) === PLAY_VIEW && hasPlayField(evaluation, 'playJSON')
+              ? playKey(evaluation, evaluationLane === 'duo' ? 'duoJSON' : duoSidebarProjection ? 'duoSidebarJSON' : 'playJSON', playV2Request(request)) : undefined;
+            if (selectedKey) {
+              // Prepared gzip prefixes are keyed by the field they compress:
+              // a play-v1 projection or its compact twin.
+              const prefix = evaluation.gzipJSONPrefixes?.[selectedKey];
+              const prefixMetadata = evaluation.gzipJSONPrefixMetadata?.[selectedKey];
               // Complete one gzip member. Chrome's HTTP decoder can stop after
               // the first of concatenated members, so the worker leaves its
               // prefix at a flushed block boundary without a final trailer.
@@ -1687,12 +1827,12 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
                 response.end(request.method === 'HEAD' ? undefined : Buffer.concat([prefix, ending, trailer])); return;
               }
             }
-            const bytes = type === 'evaluate' ? viewFor(request) === PLAY_VIEW
-              ? evaluationLane === 'duo' ? evaluation.duoJSON ?? evaluation.playJSON : duoSidebarProjection ? evaluation.duoSidebarJSON ?? evaluation.playJSON : evaluation.playJSON
-              : evaluation.resultJSON : undefined;
+            if (selectedKey) await loadPlayBytes(evaluation, [selectedKey]);
+            const bytes = type === 'evaluate' ? viewFor(request) === PLAY_VIEW ? selectedKey && evaluation[selectedKey] : evaluation.resultJSON : undefined;
             if (bytes) {
               await jsonBytes(request, response, 200, Buffer.concat([bytes.subarray(0, bytes.length - 1), Buffer.from(`,${suffix.slice(1)}`)])); return;
             }
+            // Only a direct worker client lacks bytes; a play-v2 request gets play-v1.
             const result = type === 'evaluate' && viewFor(request) === PLAY_VIEW ? projectPlayResult(evaluation.result) : evaluation.result;
             await json(request, response, 200, { ...result, stateRevision: state.revision, memberId,
               ...(type === 'death-estimates' ? { candidateIds: chunkIds } : {}),
@@ -2262,7 +2402,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else if (['/top-bar-buttons.mjs', '/top-bar.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/banking-settings.mjs', '/banking-display.mjs', '/banking.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/training/mining-rates.mjs', '/training/mining-rules.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'training'), route.slice('/training/'.length));
-      else if (['/dataset-runtime.mjs', '/startup-read.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app'), route.slice(1));
+      else if (['/dataset-runtime.mjs', '/startup-read.mjs', '/play-v2-hydrate.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app'), route.slice(1));
       else if (route === '/data/dataset-runtime.json') {
         await sendCached(request, response, cachedValue(`dataset-runtime:${dataset.digest}`, () => browserDataset)); return;
       }
@@ -2302,7 +2442,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else if (['/phone-layout.css', '/phone-layout.mjs', '/screen-phone-layout.mjs', '/chunk-long-press.mjs', '/map-control-discovery.mjs', '/calculation-feedback.mjs', '/screen-task-guidance.mjs'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/screen-usage.mjs', '/usage-client.mjs', '/usage-model.mjs', '/usage-catalogue.mjs', '/usage.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/quest-map.mjs', '/quest-map-model.mjs', '/quest-map.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
-      else if (['/live-swap-client.mjs', '/screen-context.mjs', '/browser-state.mjs', '/save-address.mjs', '/http-session-lock.mjs', '/screen-ui.mjs', '/screen-save-status.mjs', '/screen-save-recovery.mjs', '/screen-settings.mjs', '/screen-commands.mjs', '/screen-roll.mjs', '/screen-map.mjs', '/screen-loading.mjs', '/screen-tasks.mjs', '/screen-task-dialogs.mjs', '/screen-chunks.mjs', '/screen-dialogs.mjs', '/screen-history.mjs', '/screen-live.mjs', '/screen-startup.mjs', '/screen-controls.mjs', '/screen-panels.mjs', '/dataset-panels.mjs', '/original-sync-loader.mjs'].includes(route)) file = await containedFile(webRoot, route.slice(1));
+      else if (['/live-swap-client.mjs', '/screen-context.mjs', '/browser-state.mjs', '/save-address.mjs', '/http-session-lock.mjs', '/screen-ui.mjs', '/screen-save-status.mjs', '/screen-save-recovery.mjs', '/screen-settings.mjs', '/screen-commands.mjs', '/task-catalogue.mjs', '/screen-roll.mjs', '/screen-map.mjs', '/screen-loading.mjs', '/screen-tasks.mjs', '/screen-task-dialogs.mjs', '/screen-chunks.mjs', '/screen-dialogs.mjs', '/screen-history.mjs', '/screen-live.mjs', '/screen-startup.mjs', '/screen-controls.mjs', '/screen-panels.mjs', '/dataset-panels.mjs', '/original-sync-loader.mjs'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/map-capture.mjs', '/screen-capture.mjs', '/map-capture.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/area-check.mjs', '/area-check-selection.mjs', '/area-check.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/partner-supply-model.mjs', '/partner-supply-view.mjs', '/partner-supply.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));

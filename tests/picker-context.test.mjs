@@ -873,3 +873,43 @@ test('only writable player activity retains calculators and an SSE lease ends wi
   player.response.destroy(); await nextTurn();
   assert.equal(released, 1);
 });
+
+test('reused lazy task lists never invoke sync getters on inline POST /api/command, GET /api/tasks, or background retention', async t => {
+  const { PLAY_V2_DIGEST } = await import('../app/play-v2-fields.mjs');
+  const { a, runtime } = await fixture(t);
+  const catalogueDigest = 'e'.repeat(64);
+  const playBuf = Buffer.from(JSON.stringify({ format: 'play-v1', tasks: [], presentation: { tasks: [], completedTasks: [] } }));
+  const sidebarBuf = Buffer.from(JSON.stringify({ format: 'play-v1', tasks: [], presentation: { tasks: [], completedTasks: [] }, sidebar: true }));
+  const compactBuf = Buffer.from(JSON.stringify({ format: 'play-v2', catalogueDigest, tasks: { runs: [] }, presentation: { tasks: [], completedTasks: [] } }));
+  let syncReadsBeforeLoad = 0;
+  const makeLazyReuse = () => {
+    const buffers = { playJSON: playBuf, duoJSON: playBuf, duoSidebarJSON: sidebarBuf, playV2JSON: compactBuf, duoV2JSON: compactBuf, duoSidebarV2JSON: compactBuf };
+    const loaded = new Set();
+    const obj = { hit: true, evaluationMs: 0, timingMs: {}, cancelled: false, resultCache: { unlockPredictionHit: true }, [PLAY_V2_DIGEST]: catalogueDigest };
+    for (const [key, buf] of Object.entries(buffers)) {
+      Object.defineProperty(obj, key, {
+        enumerable: true,
+        get() {
+          if (!loaded.has(key)) syncReadsBeforeLoad++;
+          return buf;
+        },
+      });
+    }
+    Object.defineProperty(obj, 'loadPlayJSON', {
+      value: async key => { await Promise.resolve(); loaded.add(key); return buffers[key]; },
+    });
+    return obj;
+  };
+  runtime.taskWorker.evaluate = async () => makeLazyReuse();
+  const rev = a.store.getInfo().revision;
+  const postRes = await send(a, `/api/command?view=play-v1&tasks=play-v2&tasksMemberId=one&tasksProjection=duo-sidebar-v1&tasksCatalogue=${catalogueDigest}`, {
+    body: { expectedRevision: rev, command: note('LazyInline') },
+  });
+  assert.equal(postRes.status, 200);
+  assert.equal(postRes.body.tasks.format, 'play-v2');
+  const getRes = await send(a, `/api/tasks?memberId=one&view=play-v2&catalogue=${catalogueDigest}`);
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.body.format, 'play-v2');
+  await nextTurn(); await nextTurn();
+  assert.equal(syncReadsBeforeLoad, 0, 'lazy getters must never fire before loadPlayJSON resolves');
+});

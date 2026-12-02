@@ -13,6 +13,8 @@ import { projectMapTaskLocations } from '../app/tasks/map-task-locations.mjs';
 import { createRuleRegistry } from '../app/core/rules.mjs';
 import { createTaskScheduler } from '../app/tasks/scheduler.mjs';
 import { createTaskReuseFingerprint, taskReuseInputKey, createUnlockResultCache } from '../app/tasks/unlock-reuse.mjs';
+import { PLAY_V2_FIELDS, PLAY_V2_DIGEST } from '../app/play-v2-fields.mjs';
+import { gzipJSONObjectPrefix } from '../app/tasks/gzip-prefix.mjs';
 
 const state = () => {
   const value = createGroupState([{ id: 'actor1', name: 'Player' }, { id: 'reed', name: 'Reed' }]);
@@ -121,6 +123,80 @@ test('unlock cache bounds bytes and entries, preserves likely choices and expire
   assert.equal(cache.getDiagnostics().entries, 1);
   cache.supersede(2); assert.equal(cache.getDiagnostics().entries, 0); assert.equal(cache.getDiagnostics().bytes, 0);
   cache.admit(first); cache.clear(); assert.equal(cache.getDiagnostics().bytes, 0);
+});
+
+// A worker-shaped compact twin: incompressible bytes, so its prepared prefix
+// is large, with the same pure-JavaScript prefix the worker sends.
+function withCompact(message, size = 4000) {
+  const bytes = Buffer.from(JSON.stringify({ format: 'play-v2', pad: randomBytes(size).toString('base64') })), twin = new SharedArrayBuffer(bytes.length);
+  Buffer.from(twin).set(bytes);
+  const made = gzipJSONObjectPrefix(bytes), prefix = new SharedArrayBuffer(made.prefix.length);
+  Buffer.from(prefix).set(made.prefix);
+  const compactKeys = Object.values(PLAY_V2_FIELDS);
+  return { ...message, ...Object.fromEntries(compactKeys.map(key => [key, twin])), [PLAY_V2_DIGEST]: 'c'.repeat(64),
+    gzipJSONPrefixes: Object.fromEntries(compactKeys.map(key => [key, prefix])),
+    gzipJSONPrefixMetadata: Object.fromEntries(compactKeys.map(key => [key, { ...made.metadata }])) };
+}
+
+test('compact twins are worker-prepared, dropped when unprepared or malformed, and never displace play-v1', async () => {
+  const original = state(), compactKey = PLAY_V2_FIELDS.playJSON;
+  const plainBytes = message => { const scratch = createUnlockResultCache({ limit: 4, byteLimit: 1e9 }); scratch.admit(message); return scratch.getDiagnostics().bytes; };
+  const first = withCompact(reuse(original, 'actor1')), second = reuse(original, 'reed');
+  const roomy = createUnlockResultCache({ limit: 4, byteLimit: 1e9 });
+  assert.ok(roomy.admit(first));
+  const retained = roomy.get(first.taskInputKey, 'actor1', 1);
+  assert.deepEqual(await retained.loadPlayJSON(compactKey), Buffer.from(first[compactKey]));
+  assert.deepEqual(retained[compactKey], Buffer.from(first[compactKey]));
+  assert.deepEqual(retained.gzipJSONPrefixes[compactKey], Buffer.from(first.gzipJSONPrefixes[compactKey]), 'the prepared prefix is kept unchanged');
+  assert.deepEqual(gunzipSync(retained.gzipJSONPrefixes[compactKey], { finishFlush: zlibConstants.Z_SYNC_FLUSH }), Buffer.from(first[compactKey]).subarray(0, -1));
+  const withTwin = roomy.getDiagnostics().bytes, withoutTwin = plainBytes(reuse(original, 'actor1'));
+  assert.ok(withTwin - withoutTwin > 4000, 'the twin is counted with its entry');
+
+  // Unprepared or malformed twins are dropped; their play-v1 entry is admitted.
+  for (const broken of [
+    message => { delete message.gzipJSONPrefixes; delete message.gzipJSONPrefixMetadata; },
+    message => { message.gzipJSONPrefixMetadata = { ...message.gzipJSONPrefixMetadata, [compactKey]: { crc32: 1, rawLength: 3 } }; },
+    message => { message.gzipJSONPrefixes = { ...message.gzipJSONPrefixes, [compactKey]: new SharedArrayBuffer(0) }; },
+    message => { const twin = new SharedArrayBuffer(3); Buffer.from(twin).set(Buffer.from('[1]')); message[compactKey] = twin; },
+  ]) {
+    const message = withCompact(reuse(original, 'actor1')); broken(message);
+    const cache = createUnlockResultCache({ limit: 2, byteLimit: 1e9 });
+    assert.equal(cache.admit(message), true);
+    const value = cache.get(message.taskInputKey, 'actor1', 1);
+    assert.equal(value[PLAY_V2_DIGEST], undefined); assert.equal(value[compactKey], undefined);
+    assert.equal(value.gzipJSONPrefixes[compactKey], undefined);
+    assert.equal(cache.getDiagnostics().bytes, withoutTwin);
+  }
+
+  // Room for both play-v1 entries but not the retained twin: the twin goes,
+  // not the equal-priority play-v1 entry, and admission is not skipped.
+  const byteLimit = withTwin + plainBytes(second) - 50;
+  assert.ok(byteLimit >= withTwin && byteLimit >= withoutTwin + plainBytes(second));
+  const tight = createUnlockResultCache({ limit: 2, byteLimit });
+  assert.ok(tight.admit(first));
+  assert.ok(tight.get(first.taskInputKey, 'actor1', 1)[compactKey], 'the twin fits alone');
+  assert.equal(tight.admit(second), true);
+  const kept = tight.get(first.taskInputKey, 'actor1', 1);
+  assert.equal(kept.memberId, 'actor1'); assert.equal(kept[compactKey], undefined); assert.equal(kept[PLAY_V2_DIGEST], undefined);
+  assert.equal(kept.gzipJSONPrefixes[compactKey], undefined); assert.deepEqual(kept.playJSON, Buffer.from(first.playJSON));
+  assert.equal(tight.get(second.taskInputKey, 'reed', 1).memberId, 'reed');
+  assert.equal(tight.getDiagnostics().bytes, withoutTwin + plainBytes(second));
+  assert.equal(tight.getDiagnostics().skipped, 0);
+
+  // An incoming twin that does not fit is stripped before any eviction.
+  const incoming = createUnlockResultCache({ limit: 2, byteLimit });
+  assert.ok(incoming.admit(second));
+  assert.equal(incoming.admit(withCompact(reuse(original, 'actor1'))), true);
+  assert.equal(incoming.get(second.taskInputKey, 'reed', 1).memberId, 'reed');
+  assert.equal(incoming.get(first.taskInputKey, 'actor1', 1)[compactKey], undefined);
+
+  // A refused admission leaves retained twins untouched.
+  const oversized = new SharedArrayBuffer(20000); Buffer.from(oversized).set(randomBytes(20000));
+  const capped = createUnlockResultCache({ limit: 2, byteLimit: withTwin + 100 });
+  assert.ok(capped.admit(first, 2));
+  assert.equal(capped.admit({ ...second, playJSON: oversized }, 0), false);
+  assert.ok(capped.get(first.taskInputKey, 'actor1', 1)[compactKey], 'a skipped admission strips nothing');
+  assert.equal(capped.getDiagnostics().bytes, withTwin); assert.equal(capped.getDiagnostics().skipped, 1);
 });
 
 test('compressed reuse releases source buffers and inflates exact independent projections on demand', () => {
@@ -925,8 +1001,18 @@ test('native prediction prepares both owners from the fresh saved fixed point an
   for (const [memberId, prepared] of [['actor1', prediction.unlockReuse], ['reed', prediction.partnerUnlockReuse]]) {
     assert.equal(prepared.memberId, memberId); assert.equal(prepared.sourceRevision, before.revision);
     assert.equal(prepared.taskInputKey, taskReuseInputKey(after));
-    assert.equal(prepared.gzipJSONPrefixes, undefined, 'terminable workers send only raw projections');
-    assert.equal(prepared.gzipJSONPrefixMetadata, undefined);
+    // Native zlib never runs in a terminable worker: play-v1 projections stay
+    // raw, and compact twins carry pure-JavaScript gzip prefixes.
+    const compactKeys = Object.values(PLAY_V2_FIELDS);
+    for (const field of ['gzipJSONPrefixes', 'gzipJSONPrefixMetadata']) {
+      assert.ok(Object.keys(prepared[field] ?? {}).every(key => compactKeys.includes(key)), `${field}: terminable workers send only raw play-v1 projections`);
+    }
+    assert.ok(prepared[PLAY_V2_DIGEST], 'the worker encodes compact twins');
+    for (const key of compactKeys) {
+      const made = gzipJSONObjectPrefix(Buffer.from(prepared[key]));
+      assert.deepEqual(Buffer.from(prepared.gzipJSONPrefixes[key]), Buffer.from(made.prefix), `${key}: prepared prefix`);
+      assert.deepEqual(prepared.gzipJSONPrefixMetadata[key], made.metadata);
+    }
     const cache = createUnlockResultCache({ limit: 2, byteLimit: 1024 * 1024 });
     assert.ok(cache.admit(prepared));
     const retained = cache.get(prepared.taskInputKey, memberId, before.revision + 1);
@@ -934,6 +1020,11 @@ test('native prediction prepares both owners from the fresh saved fixed point an
       const rawPrefix = Buffer.from(prepared[key]).subarray(0, -1);
       assert.deepEqual(retained.gzipJSONPrefixMetadata[key], { crc32: crc32(rawPrefix), rawLength: rawPrefix.length });
       assert.deepEqual(retained.gzipJSONPrefixes[key], gzipSync(rawPrefix, { level: 1, finishFlush: zlibConstants.Z_SYNC_FLUSH }));
+      assert.deepEqual(retained[key], Buffer.from(prepared[key]));
+    }
+    for (const key of compactKeys) {
+      assert.deepEqual(retained.gzipJSONPrefixes[key], Buffer.from(prepared.gzipJSONPrefixes[key]));
+      assert.deepEqual(await retained.loadPlayJSON(key), Buffer.from(prepared[key]));
       assert.deepEqual(retained[key], Buffer.from(prepared[key]));
     }
     const calculated = await send({ type: 'evaluate', state: after, memberId }); assert.equal(calculated.error, undefined);

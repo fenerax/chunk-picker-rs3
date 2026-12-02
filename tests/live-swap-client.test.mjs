@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 import { randomUUID } from 'node:crypto';
 import { openActionSession, acknowledgeActionSession, inspectActionReceipt, commitActionReceipt } from '../app/storage/action-receipts.mjs';
 import { createLiveSwapCommandClient, commandOutboxKey } from '../app/web/live-swap-client.mjs';
+import { createTaskCatalogue, playV2RequestReader } from '../app/web/task-catalogue.mjs';
 
 const saveAddressSource = (await readFile(new URL('../app/web/save-address.mjs', import.meta.url), 'utf8')).replace(/^export /gm, '');
 const ids = ['00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002'];
@@ -71,6 +72,17 @@ test('an inline task opt-in travels only in the query and omits inline tasks on 
     await client({ storage: storage(), fetch: async (path, options) => { requests.push({ path, body: options.body }); return answer(200, { state: { revision: 8 } }); } })
       .send(command(), { inlineTasks });
     assert.deepEqual(requests.map(request => request.path), ['/api/command?view=play-v1'], JSON.stringify(inlineTasks));
+  }
+  // A compact play-v2 opt-in names its view and its loaded catalogue digest;
+  // without a well-formed digest, or with any other view, it stays play-v1.
+  const digest = 'c'.repeat(64);
+  for (const [view, catalogue, expected] of [['play-v2', digest, `play-v2&tasksMemberId=a&tasksCatalogue=${digest}`], ['play-v2', undefined, 'play-v1&tasksMemberId=a'],
+    ['play-v2', 'C'.repeat(64), 'play-v1&tasksMemberId=a'], ['play-v2', 'x&tasks=full', 'play-v1&tasksMemberId=a'],
+    ['play-v3', digest, 'play-v1&tasksMemberId=a'], [undefined, digest, 'play-v1&tasksMemberId=a']]) {
+    requests.length = 0;
+    await client({ storage: storage(), fetch: async (path, options) => { requests.push({ path, body: options.body }); return answer(200, { state: { revision: 8 } }); } })
+      .send(command(), { inlineTasks: { memberId: 'a', view, catalogue } });
+    assert.deepEqual(requests.map(request => request.path), [`/api/command?view=play-v1&tasks=${expected}`], `${view} ${catalogue}`);
   }
   // Retired-session renewal uses the receipt-only route for both the renewed dispatch and its retries.
   const renewed = [], renewOutbox = storage();
@@ -621,7 +633,7 @@ async function screen(fetch, { outbox = storage(), clientOptions = {}, context =
   const source = await readFile(new URL('../app/web/screen-commands.mjs', import.meta.url), 'utf8');
   const recovery = await readFile(new URL('../app/web/screen-save-recovery.mjs', import.meta.url), 'utf8');
   const scope = { document: { activeElement: null }, fetch, confirm: context.confirm ?? (() => true), createLiveSwapCommandClient: options => clientFactory({ ...options, storage: outbox, fetch, ...clientOptions }),
-    createRequestReader, requestError, createCalculationFeedback: () => ({ begin: () => () => {} }), calculationLabel: () => '',
+    createRequestReader, requestError, createTaskCatalogue, playV2RequestReader, createCalculationFeedback: () => ({ begin: () => () => {} }), calculationLabel: () => '',
     groupGoalCommandTypes: [], reviewedNoteRevision: (state, _payload, revision) => revision ?? state.revision };
   runInNewContext(recovery.replace('export function createSaveRecovery', 'function createSaveRecovery') + '\n' + source.replace(/^import .*;\r?\n/gm, '').replace('export function createScreenCommands', 'function createScreenCommands')
     + '\nglobalThis.install = createScreenCommands;', scope);

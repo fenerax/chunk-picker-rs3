@@ -7,6 +7,7 @@ import { runInNewContext } from 'node:vm';
 import { performance } from 'node:perf_hooks';
 import { calculationLabel } from '../../app/web/calculation-feedback.mjs';
 import { createRequestReader, requestError } from '../../app/web/live-swap-client.mjs';
+import { createTaskCatalogue, playV2RequestReader } from '../../app/web/task-catalogue.mjs';
 
 const start = process.argv[2];
 if (!/^[0-9a-f]{40}$/.test(start ?? '')) throw new Error('Supply the full START commit SHA');
@@ -14,7 +15,7 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const source = (variant, file) => variant === 'before'
   ? execFileSync('git', ['show', `${start}:${file}`], { cwd: root, encoding: 'utf8' }) : readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
 function api(variant, fetch) {
-  const scope = { fetch, calculationLabel, createRequestReader, requestError, groupGoalCommandTypes: [],
+  const scope = { fetch, calculationLabel, createRequestReader, requestError, createTaskCatalogue, playV2RequestReader, groupGoalCommandTypes: [],
     createCalculationFeedback: () => ({ begin: () => () => {} }), createSaveRecovery: () => () => {} };
   runInNewContext(source(variant, 'app/web/screen-commands.mjs').replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '') + '\nglobalThis.install = createScreenCommands;', scope);
   const c = { canWrite: () => true, sandbox: { active: false }, state: { revision: 7, members: [{ id: 'a', name: 'Player' }] }, memberId: 'a' };

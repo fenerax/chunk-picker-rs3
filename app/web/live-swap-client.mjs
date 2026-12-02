@@ -126,12 +126,17 @@ export function createLiveSwapCommandClient({ storage = sessionStorage(), fetch 
     return body && integer(body.expectedRevision) && body.command && typeof body.command.type === 'string' && body.command.type !== 'sync-original'
       && (body.acknowledgeDuplicate === undefined || typeof body.acknowledgeDuplicate === 'boolean');
   }
-  // Optional inline play-v1 task list for the browser's active foreground view.
-  // It travels in the query, so outbox bytes and receipt identity are unchanged.
+  // Optional inline play-v1 (or compact play-v2) task list for the browser's
+  // active foreground view. It travels in the query, so outbox bytes and
+  // receipt identity are unchanged.
   const commandPath = inlineTasks => {
     const memberId = inlineTasks?.memberId, projection = inlineTasks?.projection;
     if (typeof memberId !== 'string' || !memberId || (projection !== undefined && projection !== 'duo-sidebar-v1')) return '/api/command?view=play-v1';
-    return `/api/command?view=play-v1&tasks=play-v1&tasksMemberId=${encodeURIComponent(memberId)}${projection ? `&tasksProjection=${projection}` : ''}`;
+    // A compact opt-in names the loaded catalogue; the server answers play-v1
+    // for any other catalogue, so the reply is always usable.
+    const catalogue = inlineTasks.view === 'play-v2' && typeof inlineTasks.catalogue === 'string' && /^[a-f0-9]{64}$/.test(inlineTasks.catalogue) ? inlineTasks.catalogue : undefined;
+    const view = catalogue ? 'play-v2' : 'play-v1';
+    return `/api/command?view=play-v1&tasks=${view}&tasksMemberId=${encodeURIComponent(memberId)}${projection ? `&tasksProjection=${projection}` : ''}${catalogue ? `&tasksCatalogue=${catalogue}` : ''}`;
   };
   const commandPayload = body => ({
     expectedRevision: body.expectedRevision,

@@ -5,23 +5,43 @@ import { createWarmStore, warmStoreAllowed, warmHash, WARM_RESULT_LIMITS } from 
 import { createHash } from 'node:crypto';
 import { hasResidentIdentities } from '../core/resident-copy.mjs';
 import { identityJSONParts } from './identity-dictionary.mjs';
+import { PLAY_V2_FIELDS } from '../play-v2-fields.mjs';
 
-const buffers = ['resultJSON', 'playJSON', 'duoJSON', 'duoSidebarJSON'];
-const reuseBuffers = ['playJSON', 'duoJSON', 'duoSidebarJSON'];
-function convert(value, names, restore) {
+// Compact play-v2 twins persist with their catalogue digest tag; HTTP serves
+// them only under a matching catalogue, so a stale stored twin is play-v1.
+const compactBuffers = Object.values(PLAY_V2_FIELDS);
+const buffers = ['resultJSON', 'playJSON', 'duoJSON', 'duoSidebarJSON', ...compactBuffers];
+const reuseBuffers = ['playJSON', 'duoJSON', 'duoSidebarJSON', ...compactBuffers];
+function convert(value, names, restore, converted = new Map()) {
   const output = { ...value };
-  for (const name of names) if (output[name] !== undefined) {
-    if (restore) {
-      if (!(output[name] instanceof Uint8Array)) throw new TypeError('Invalid warm bytes.');
-      const shared = new SharedArrayBuffer(output[name].byteLength);
-      Buffer.from(shared).set(output[name]); output[name] = shared;
-    } else output[name] = Buffer.from(output[name]);
+  const convertBuffer = source => {
+    if (!converted.has(source)) {
+      if (restore) {
+        if (!(source instanceof Uint8Array)) throw new TypeError('Invalid warm bytes.');
+        const shared = new SharedArrayBuffer(source.byteLength);
+        Buffer.from(shared).set(source); converted.set(source, shared);
+      } else converted.set(source, Buffer.from(source));
+    }
+    return converted.get(source);
+  };
+  // One shared buffer (duo and sidebar projections or prefixes) is stored and restored once.
+  for (const name of names) if (output[name] !== undefined) output[name] = convertBuffer(output[name]);
+  if (output.gzipJSONPrefixes !== undefined) {
+    if (!output.gzipJSONPrefixes || typeof output.gzipJSONPrefixes !== 'object' || Array.isArray(output.gzipJSONPrefixes)) {
+      throw new TypeError('Invalid warm gzip prefixes.');
+    }
+    const prefixes = {};
+    for (const [key, source] of Object.entries(output.gzipJSONPrefixes)) {
+      if (source !== undefined) prefixes[key] = convertBuffer(source);
+    }
+    output.gzipJSONPrefixes = prefixes;
   }
   return output;
 }
 function packet(value, restore) {
-  const output = convert(value, buffers, restore);
-  for (const name of ['unlockReuse', 'partnerUnlockReuse']) if (output[name]) output[name] = convert(output[name], reuseBuffers, restore);
+  const converted = new Map();
+  const output = convert(value, buffers, restore, converted);
+  for (const name of ['unlockReuse', 'partnerUnlockReuse']) if (output[name]) output[name] = convert(output[name], reuseBuffers, restore, converted);
   return output;
 }
 export function warmResultNamespace(data, environment) {
