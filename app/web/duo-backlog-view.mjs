@@ -111,14 +111,15 @@ export function createDuoBacklogView({ document, getState, getMemberId, getOwner
       if (details.open) jobs.push(...rowJobs());
       details.addEventListener('toggle', () => {
         if (scope() !== capturedScope) return;
-        if (details.open) { folds.add(group.reason); if (!shown) void paint([...rowJobs(), ...tail()], generation); } else folds.delete(group.reason);
+        if (details.open) { folds.add(group.reason); if (!shown) void paint([...rowJobs(), ...tail()], generation); else list.flush(); }
+        else { folds.delete(group.reason); list.flush(); }
       });
       if (canEdit()) {
         const controls = el('span', undefined, 'backlog-restore-actions'); controls.addEventListener('click', event => event.preventDefault?.());
         heading.replaceChildren(controls, title); restorePlayers(controls, group.tasks, false, capturedScope);
       }
     }
-    if (list.virtual) jobs.push(list.settle);
+    if (list.virtual) jobs.push(list.flush);
     return { rows, total: count(allRows) };
   }
   return { render };

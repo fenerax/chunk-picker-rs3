@@ -109,7 +109,7 @@ export function createTaskFilters({ document, getStorage = () => gameStorage(), 
       toggle.textContent = `Filter & sort${filters.skills.length || filters.doable || filters.pinned || filters.hidePartnerClaims || filters.onlyMyClaims ? ' · on' : ''}`;
       return shown;
     },
-    category(heading, category, body, paint) {
+    category(heading, category, body, paint, onToggle) {
       const control = el('button', undefined, 'task-category-toggle'); control.type = 'button'; control.dataset.category = category;
       body.id = `active-task-category-${++categoryId}`; control.setAttribute('aria-controls', body.id);
       categoryBodies.push(body.id); refreshFoldAll();
@@ -123,9 +123,16 @@ export function createTaskFilters({ document, getStorage = () => gameStorage(), 
       control.addEventListener('click', () => {
         const fold = !filters.folded.includes(category);
         filters = { ...filters, folded: fold ? [...filters.folded, category] : filters.folded.filter(value => value !== category) };
-        writeTaskFilters(storage, filters); refreshFoldAll(); if (show()) void paintOnce();
+        writeTaskFilters(storage, filters); refreshFoldAll();
+        if (show()) { const done = paintOnce(); if (!done) onToggle?.(true); } else onToggle?.(false);
       });
       return show();
+    },
+    unfoldCategory(category) {
+      if (!filters.folded.includes(category)) return false;
+      filters = { ...filters, folded: filters.folded.filter(value => value !== category) };
+      writeTaskFilters(storage, filters); refreshFoldAll();
+      return true;
     },
   };
 }

@@ -180,6 +180,7 @@ export function createScreenLoading(c) {
       c.duoSelectionKey = undefined;
       c.inlineTaskResult = undefined; c.inlineTaskPreviousShown = undefined; c.inlineTaskPreviousLastDuo = undefined;
       c.taskRenderGeneration++;
+      c.cancelPendingTaskWindows?.();
     }
     const attempt = c.pendingGameplayAttempt;
     if (!attempt) return;

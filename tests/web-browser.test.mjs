@@ -5316,3 +5316,76 @@ for (const group of [false, true]) test(`A4: a long ${group ? 'Group' : 'Persona
   details.open = false; await details.emit('toggle'); f.layout.resized(); await flush();
   assert.equal(f.rows().filter(row => row.getBoundingClientRect().height).length, 0);
 });
+
+test('A4: SSE superseding after Active flushes while Completed is still painting prevents stale Active scroll renders', async () => {
+  const mid = await sseWriteFixture(false, { inline: true }), layout = windowedLayout(mid.h);
+  const pad = index => String(index).padStart(4, '0');
+  const activeTasks = Array.from({ length: 400 }, (_, i) => ({ id: `Extra::review-${pad(i)}`, label: `Active ${pad(i)}`, category: `Area ${pad(Math.floor(i / 50))}`,
+    status: 'available', obligation: true, presentation: { included: true }, blockers: [], sources: [] }));
+  const completedTasks = Array.from({ length: 400 }, (_, i) => ({ id: `Extra::done-${pad(i)}`, label: `Done ${pad(i)}`, category: `Done ${pad(Math.floor(i / 50))}`,
+    status: 'available', obligation: true, presentation: { included: true }, blockers: [], sources: [] }));
+  const allTasks = [...activeTasks, ...completedTasks];
+  const next = structuredClone(mid.next);
+  next.members[0].taskStatus = Object.fromEntries(completedTasks.map(task => [task.id, { challengeCompleted: true }]));
+  const manyInline = { ...mid.selectedResult, tasks: allTasks, presentation: { tasks: allTasks.map(t => ({ id: t.id })), suppressed: {}, completedTasks },
+    metrics: { availableCount: allTasks.length, catalogueCount: allTasks.length } };
+  mid.h.nodes.get('completed-details').open = true;
+  const frames = [];
+  let clock = 0;
+  mid.h.context.performance = { now: () => clock += 5, mark() {} };
+  mid.h.context.requestAnimationFrame = action => { frames.push(action); return frames.length; };
+  mid.acknowledgement.resolve({ state: next, pools: {}, tasks: manyInline }); await mid.saving;
+  const loading = mid.load(); await flush();
+  // Step frames until Active has flushed its initial window, while Completed still has queued jobs.
+  while (frames.length && !activeRows(mid.h).length) { frames.shift()(); await flush(); }
+  // Run a couple more frames so Active's flush job has definitely executed while Completed is still painting.
+  for (let step = 0; step < 3 && frames.length; step++) { frames.shift()(); await flush(); }
+  const shown = activeRows(mid.h).map(row => row.dataset.taskId);
+  assert.ok(shown.length > 0, 'Active flushed before supersede');
+  assert.ok(frames.length > 0, 'Completed is still painting when revision 9 arrives');
+  mid.notify(9); await flush();
+  while (frames.length) { frames.shift()(); await flush(); }
+  await loading; await flush();
+  // Scrolling Active after revision 9 cleared `result` must neither throw nor render stale rows.
+  layout.scrollTo(12000); await flush();
+  while (frames.length) { frames.shift()(); await flush(); }
+  assert.deepEqual(activeRows(mid.h).map(row => row.dataset.taskId), shown);
+  assert.equal(layout.listeners('scroll'), 0, 'provisional Active window was cancelled on supersede');
+});
+
+test('A4: revealTaskRow unfolds a folded category and pages past Show more in Personal and Group views', async () => {
+  const h = harness({ documentEvents: true });
+  await windowedFixture(h, { count: 600, perCategory: 300 });
+  const toggle = category => nodesIn(h.nodes.get('active-tasks')).find(node => node.tagName === 'BUTTON' && node.dataset.category === category);
+  await toggle('Area 0000').emit('click'); await flush();
+  assert.equal(toggle('Area 0000').getAttribute('aria-expanded'), 'false');
+
+  h.context.revealKey = soloKey('rs3:task:actor1-0250');
+  const row = h.run('revealTaskRow(revealKey)');
+  assert.equal(row?.dataset.taskId, 'rs3:task:actor1-0250');
+  assert.equal(row.isConnected, true);
+  assert.equal(toggle('Area 0000').getAttribute('aria-expanded'), 'true');
+  assert.equal(focused(h), focusControl(h, 'rs3:task:actor1-0250', 'open'));
+  const rect = row.getBoundingClientRect();
+  assert.ok(rect.top >= 0 && rect.bottom <= 600, `revealed row at ${rect.top}`);
+  assert.ok(h.find('button', 'Show more Area 0000 tasks (49)'), 'paged cleanly through the target task');
+  // Folding and reopening afterwards must not duplicate rows.
+  await toggle('Area 0000').emit('click'); await flush();
+  await toggle('Area 0000').emit('click'); await flush();
+  const ids = rowIds(h);
+  assert.equal(ids.length, new Set(ids).size, 'no duplicate rows after refolding and reopening');
+
+  const g = harness({ documentEvents: true });
+  await windowedFixture(g, { count: 300, perCategory: 150, group: true });
+  const gToggle = category => nodesIn(g.nodes.get('active-tasks')).find(node => node.tagName === 'BUTTON' && node.dataset.category === category);
+  await gToggle('Area 0000').emit('click'); await flush();
+  assert.equal(gToggle('Area 0000').getAttribute('aria-expanded'), 'false');
+
+  g.context.revealKey = JSON.stringify(['group', 'reed', 'rs3:task:reed-0140', 'group']);
+  const gRow = g.run('revealTaskRow(revealKey)');
+  assert.equal(gRow?.dataset.focusTask, g.context.revealKey);
+  assert.equal(gRow.isConnected, true);
+  assert.equal(gToggle('Area 0000').getAttribute('aria-expanded'), 'true');
+  const gRect = gRow.getBoundingClientRect();
+  assert.ok(gRect.top >= 0 && gRect.bottom <= 600, `revealed group row at ${gRect.top}`);
+});

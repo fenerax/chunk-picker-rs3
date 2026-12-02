@@ -53,7 +53,7 @@ export function createScreenControls(c) {
     c.bindTaskSearch();
     for (const id of ['hide-completed', 'show-blocked', 'show-all']) c.$(id).addEventListener('change', c.renderTasks);
     for (const [detailId, listId] of [['completed-details', 'completed-tasks'], ['backlog-details', 'backlog-tasks']]) c.$(detailId).addEventListener('toggle', () => {
-      if (!c.$(detailId).open) return;
+      if (!c.$(detailId).open) { c.taskWindowLists?.get(c.$(listId))?.flush?.(); return; }
       const jobs = [];
       if (listId === 'backlog-tasks') c.renderBacklog(c.taskListRows.get(listId) ?? [], jobs);
       else c.renderCompleted(c.taskListRows.get(listId) ?? [], jobs);

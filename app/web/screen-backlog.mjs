@@ -121,7 +121,8 @@ export function createBacklogView({ document, getState, getMemberId, canEdit, co
       if (details.open) jobs.push(...rowJobs());
       details.addEventListener('toggle', () => {
         if (memberId !== getMemberId() || revision !== getState().revision) return;
-        if (details.open) { expanded.add(group.reason); if (!shown) void paint([...rowJobs(), ...tail()], generation); } else expanded.delete(group.reason);
+        if (details.open) { expanded.add(group.reason); if (!shown) void paint([...rowJobs(), ...tail()], generation); else list.flush(); }
+        else { expanded.delete(group.reason); list.flush(); }
       });
       if (canEdit()) {
         const restore = el('span', undefined, 'backlog-restore-actions');
@@ -130,7 +131,7 @@ export function createBacklogView({ document, getState, getMemberId, canEdit, co
         restoreControl(restore, 'Restore these', group.tasks.map(task => task.id), revision, memberId, false, `Restore these ${group.tasks.length} tasks: ${group.label}`);
       }
     }
-    if (list.virtual) jobs.push(list.settle);
+    if (list.virtual) jobs.push(list.flush);
     return { rows, total: allRows.length };
   }
   return { render };

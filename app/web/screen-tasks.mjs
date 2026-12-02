@@ -161,19 +161,37 @@ export function createScreenTasks(c) {
     return row;
   }
 
+  function settlePendingTaskWindows(generation) {
+    const pending = c.pendingWindowLists?.get(generation);
+    if (!pending) return;
+    c.pendingWindowLists.delete(generation);
+    for (const list of pending) list.settle?.();
+  }
+  function cancelPendingTaskWindows(generation) {
+    if (!c.pendingWindowLists) return;
+    const keys = generation === undefined ? [...c.pendingWindowLists.keys()] : [generation];
+    for (const key of keys) {
+      const pending = c.pendingWindowLists.get(key);
+      if (!pending) continue;
+      c.pendingWindowLists.delete(key);
+      for (const list of pending) if (!list.settled) list.cancel?.();
+    }
+  }
   function paintTaskJobs(jobs, generation) {
     // A complete catalogue still supplies counts and order; row construction
     // yields between small slices so map input can run during a large render.
     const nextSlice = index => {
       const start = globalThis.performance?.now?.() ?? 0;
       for (; index < jobs.length; index++) {
-        if (generation !== c.taskRenderGeneration) return Promise.resolve(false);
+        if (generation !== c.taskRenderGeneration) { cancelPendingTaskWindows(generation); return Promise.resolve(false); }
         jobs[index]();
         if (typeof requestAnimationFrame === 'function' && performance.now() - start >= 8 && index + 1 < jobs.length) {
           const next = index + 1;
           return new Promise(resolve => requestAnimationFrame(() => resolve(nextSlice(next))));
         }
       }
+      if (generation !== c.taskRenderGeneration) { cancelPendingTaskWindows(generation); return Promise.resolve(false); }
+      settlePendingTaskWindows(generation);
       return Promise.resolve(true);
     };
     return nextSlice(0);
@@ -196,14 +214,19 @@ export function createScreenTasks(c) {
   // Lists above this many rows mount only the rows near the visible part of
   // the sidebar (virtual-task-list.mjs). Smaller lists append every row.
   const windowedRows = 120;
-  const plainList = { virtual: false, flush() {}, settle() {}, dispose() {} };
+  const plainList = { virtual: false, settled: true, flush() {}, settle() {}, cancel() {}, dispose() {} };
   /**
    * Replace the windowing for `target`, which the caller has just emptied. A
-   * render superseded before it settles mounts no further rows.
+   * render superseded before the whole screen finishes painting cancels all
+   * provisional lists for that generation so stale scroll renders cannot fire.
    */
   function taskWindows(target, total = 0, generation) {
     c.taskWindowLists ??= new Map();
-    c.taskWindowLists.get(target)?.dispose();
+    const previous = c.taskWindowLists.get(target);
+    if (previous) {
+      previous.dispose();
+      if (c.pendingWindowLists) for (const set of c.pendingWindowLists.values()) set.delete(previous);
+    }
     if (typeof createVirtualTaskList !== 'function') { c.taskWindowLists.delete(target); return plainList; }
     c.taskRowHeights ??= new Map();
     if (!c.taskRowHeights.has(target)) c.taskRowHeights.set(target, createRowHeights());
@@ -211,6 +234,12 @@ export function createScreenTasks(c) {
       pinKey: () => c.taskFocus?.wanted?.(), onMount: node => c.taskFocus?.offer(node),
       live: () => generation === undefined || generation === c.taskRenderGeneration });
     c.taskWindowLists.set(target, list);
+    if (list.virtual && generation !== undefined) {
+      c.pendingWindowLists ??= new Map();
+      let set = c.pendingWindowLists.get(generation);
+      if (!set) { set = new Set(); c.pendingWindowLists.set(generation, set); }
+      set.add(list);
+    }
     return list;
   }
 
@@ -225,12 +254,20 @@ export function createScreenTasks(c) {
     };
   }
 
-  /** Scroll a row of the active list into view and focus one of its controls. */
+  /** Scroll any row of the active list into view (unfolding its category and
+   * paging past Show more when needed) and focus one of its controls. */
   function revealTaskRow(key, role = 'open') {
     const target = c.$('active-tasks'), list = c.taskWindowLists?.get(target);
     const children = node => [...(node?.children ?? [])].filter(child => typeof child === 'object');
     const search = (node, match) => { for (const child of children(node)) { if (match(child)) return child; const found = search(child, match); if (found) return found; } };
     let row = list?.virtual ? list.reveal(key) : undefined;
+    if (!row) {
+      const prepare = c.activeTaskRevealers?.get(key);
+      if (prepare) {
+        prepare();
+        row = list?.virtual ? list.reveal(key) : undefined;
+      }
+    }
     if (!row) { row = search(target, node => node.dataset?.focusTask === key); row?.scrollIntoView?.({ block: 'center' }); }
     search(row, node => node.dataset?.taskControl === role)?.focus?.({ preventScroll: true });
     return row;
@@ -238,6 +275,8 @@ export function createScreenTasks(c) {
 
   function grouped(target, tasks, jobs = [], generation = c.taskRenderGeneration, fold = false, row = c.taskRow, keyOf = soloTaskFocusKey) {
     target.replaceChildren(); const list = c.taskWindows(target, tasks.length, generation);
+    const trackReveal = target === c.$('active-tasks');
+    if (trackReveal) c.activeTaskRevealers = new Map();
     if (!tasks.length) { target.append(c.el('p', 'No tasks in this view.', 'empty-list')); return; }
     const groups = new Map(); for (const task of tasks) { if (!groups.has(task.category)) groups.set(task.category, []); groups.get(task.category).push(task); }
     for (const [category, rows] of groups) {
@@ -249,10 +288,34 @@ export function createScreenTasks(c) {
       const rowJobs = () => { const slice = rows.slice(shown, shown + limit); limit = 70; shown += slice.length; return [...page.jobs(slice), appendMore]; };
       const renderMore = async () => { more.disabled = true; more.remove(); try { const next = rowJobs(); rememberDepth(target, category, shown); await c.paintTaskJobs([...next, ...page.tail()], generation); } finally { more.disabled = false; } };
       const more = c.button('Show more', renderMore, 'wide-button');
-      if (!fold || c.activeTaskFilters().category(heading, category, body, () => c.paintTaskJobs([...rowJobs(), ...page.tail()], generation))) jobs.push(...rowJobs());
+      if (!fold || c.activeTaskFilters().category(heading, category, body, () => shown ? list.flush() : c.paintTaskJobs([...rowJobs(), ...page.tail()], generation), () => list.flush())) jobs.push(...rowJobs());
+      if (trackReveal) {
+        const ensureThrough = index => {
+          let unfolded = false;
+          if (fold && body.hidden) {
+            c.activeTaskFilters().unfoldCategory?.(category);
+            body.hidden = false;
+            (heading.firstElementChild ?? heading.children?.[0])?.setAttribute?.('aria-expanded', 'true');
+            unfolded = true;
+          }
+          if (shown <= index) {
+            more.remove();
+            const targetCount = Math.min(rows.length, Math.max(index + 1, shown + 70));
+            const slice = rows.slice(shown, targetCount);
+            shown = targetCount;
+            rememberDepth(target, category, shown);
+            for (const job of page.jobs(slice)) job();
+            appendMore();
+            list.flush();
+          } else if (unfolded) {
+            list.flush();
+          }
+        };
+        for (let index = 0; index < rows.length; index++) c.activeTaskRevealers.set(keyOf(rows[index]), () => ensureThrough(index));
+      }
       target.append(section);
     }
-    if (list.virtual) jobs.push(list.settle);
+    if (list.virtual) jobs.push(list.flush);
   }
 
   function activeTaskFilters() {
@@ -506,6 +569,7 @@ export function createScreenTasks(c) {
     const rows = c.activeTaskFilters().select(duo.rows, { state: c.state, memberId: c.memberId, ownerFilter }, { group: true, ownerHidden: duo.counts.union - duo.rows.length, search: filter, externalActive: personalFilter !== 'group' || ownerFilter !== 'all', doableFixed: personalFilter !== 'group' });
     c.copyActiveTasks = rows.map(entry => entry.task); c.activeDuoRows = rows;
     target.replaceChildren(); const list = c.taskWindows(target, rows.length, generation);
+    c.activeTaskRevealers = new Map();
     const loadError = inspect && baseReady ? c.duoInspectionError : c.duoLoadError;
     const waiting = loadError === 'waiting';
     // The status line above already carries the note when no list is saved yet.
@@ -517,13 +581,37 @@ export function createScreenTasks(c) {
     for (const entry of rows) { if (!groups.has(entry.task.category)) groups.set(entry.task.category, []); groups.get(entry.task.category).push(entry); }
     for (const [category, rows] of groups) {
       const section = c.el('section'), body = c.el('div', undefined, 'task-category-body'), heading = c.el('h3', `${category} (${rows.length})`, 'category-heading'); c.categoryIconPainter.append(heading, category); section.append(heading, body); target.append(section);
-      let shown = 0, limit = categoryDepth(target, category, rows, entry => c.duoView().focusKey(entry));
-      const page = categoryRows(list, body, entry => c.duoView().row(entry), entry => c.duoView().focusKey(entry));
-      const rowJobs = () => { const slice = rows.slice(shown, shown + limit); limit = 70; shown += slice.length; return [...page.jobs(slice), () => { if (shown < rows.length) { more.textContent = `Show more ${category} tasks (${rows.length - shown})`; body.append(more); } }]; };
+      const keyOf = entry => c.duoView().focusKey?.(entry) ?? entry.task?.id ?? entry.id;
+      let shown = 0, limit = categoryDepth(target, category, rows, keyOf);
+      const page = categoryRows(list, body, entry => c.duoView().row(entry), keyOf);
+      const appendMore = () => { if (shown < rows.length) { more.textContent = `Show more ${category} tasks (${rows.length - shown})`; body.append(more); } };
+      const rowJobs = () => { const slice = rows.slice(shown, shown + limit); limit = 70; shown += slice.length; return [...page.jobs(slice), appendMore]; };
       const more = c.button('Show more', async () => { more.remove(); const next = rowJobs(); rememberDepth(target, category, shown); await c.paintTaskJobs([...next, ...page.tail()], generation); }, 'wide-button');
-      if (c.activeTaskFilters().category(heading, category, body, () => c.paintTaskJobs([...rowJobs(), ...page.tail()], generation))) jobs.push(...rowJobs());
+      if (c.activeTaskFilters().category(heading, category, body, () => shown ? list.flush() : c.paintTaskJobs([...rowJobs(), ...page.tail()], generation), () => list.flush())) jobs.push(...rowJobs());
+      const ensureThrough = index => {
+        let unfolded = false;
+        if (body.hidden) {
+          c.activeTaskFilters().unfoldCategory?.(category);
+          body.hidden = false;
+          (heading.firstElementChild ?? heading.children?.[0])?.setAttribute?.('aria-expanded', 'true');
+          unfolded = true;
+        }
+        if (shown <= index) {
+          more.remove();
+          const targetCount = Math.min(rows.length, Math.max(index + 1, shown + 70));
+          const slice = rows.slice(shown, targetCount);
+          shown = targetCount;
+          rememberDepth(target, category, shown);
+          for (const job of page.jobs(slice)) job();
+          appendMore();
+          list.flush();
+        } else if (unfolded) {
+          list.flush();
+        }
+      };
+      for (let index = 0; index < rows.length; index++) c.activeTaskRevealers.set(keyOf(rows[index]), () => ensureThrough(index));
     }
-    if (list.virtual) jobs.push(list.settle);
+    if (list.virtual) jobs.push(list.flush);
     const count = { union: rows.length, byMember: Object.fromEntries(c.state.members.map(owner => [owner.id, rows.filter(row => (row.displayMemberIds ?? row.memberIds).includes(owner.id)).length])), shared: rows.filter(row => (row.displayMemberIds ?? row.memberIds).length > 1).length };
     c.$('task-count').textContent = sourceValues.length ? `${c.state.members.length === 1 ? 'Your' : c.state.members.length === 2 ? 'Duo' : 'Group'} tasks ${count.union} · ${c.state.members.map(owner => `${owner.name} ${count.byMember[owner.id] ?? 0}`).join(' · ')} · shared ${count.shared}${ready ? '' : ' · previous counts, updating'}` : waiting ? `${c.state.members.length === 2 ? 'Duo' : 'Group'} tasks` : `Loading ${c.state.members.length === 2 ? 'duo' : 'group'} tasks…`;
     if (!baseReady) c.startDuoTaskLoad(c.foregroundTaskLoad?.memberId === c.memberId && c.foregroundTaskLoad.revision === c.state.revision);
@@ -643,7 +731,7 @@ export function createScreenTasks(c) {
   // View-only links never start calculations; a player's next visit fills them in.
   const viewerTaskWait = () => `Tasks will appear here when ${c.state.members.map(owner => owner.name).join(' or ')} opens the picker. This page updates by itself.`;
 
-  Object.assign(c, { viewerTaskWait, buildTaskFactsCache, taskFacts, backlogForm, taskRow, paintTaskJobs, taskWindows, revealTaskRow, grouped, activeTaskFilters, bindTaskSearch, renderBacklog, renderCompleted, duoEnabled, duoResults, startDuoTaskLoad, duoInspectionResults, startDuoInspectionLoad, refreshDuoInspection, ensureDuoDetails, attachDuoHover, duoView, renderDuoTasks, renderTasks });
+  Object.assign(c, { viewerTaskWait, buildTaskFactsCache, taskFacts, backlogForm, taskRow, paintTaskJobs, cancelPendingTaskWindows, taskWindows, revealTaskRow, grouped, activeTaskFilters, bindTaskSearch, renderBacklog, renderCompleted, duoEnabled, duoResults, startDuoTaskLoad, duoInspectionResults, startDuoInspectionLoad, refreshDuoInspection, ensureDuoDetails, attachDuoHover, duoView, renderDuoTasks, renderTasks });
 
   if (typeof createTaskFocus === 'function') c.taskFocus = createTaskFocus({ document, host: () => c.$('active-tasks'),
     scope: () => JSON.stringify([c.duoEnabled(), c.memberId, c.sandbox.signature(), c.dialogGeneration, !!c.$('tool-dialog').open, c.duoTaskView?.filter(), c.duoTaskView?.personalFilter()]),
