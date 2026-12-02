@@ -334,3 +334,131 @@ test('compact play evaluation then full hydration preserves deferred views and u
   assert.equal(fullTasks.currentBiS.memberId, 'one');
   assert.equal(fullTasks.activityInfo.memberId, 'one');
 });
+
+// Inline command task lists: a writable browser may ask a gameplay save for its
+// active play-v1 list in the same reply instead of a second GET /api/tasks.
+async function actionSession(request, clientId) {
+  const session = await (await request('/api/action-session', { body: { clientId } })).json();
+  let sequence = 0;
+  return () => { sequence++; return { requestId: `v3.${session.scope}.${session.slot}.${session.generation}.${sequence}`, requestAck: sequence - 1 }; };
+}
+const note = (memberId, text) => ({ type: 'set-note', memberId, chunkId: '12341', note: text });
+const inlineRoute = (memberId, projection) => `/api/command?view=play-v1&tasks=play-v1&tasksMemberId=${memberId}${projection ? `&tasksProjection=${projection}` : ''}`;
+// The reply is the ordinary command JSON with one trailing `tasks` member.
+function splitInline(text) {
+  const { tasks, ...rest } = JSON.parse(text), head = JSON.stringify(rest);
+  assert.equal(text.slice(0, head.length - 1), head.slice(0, -1));
+  assert.equal(text.slice(head.length - 1, head.length - 1 + ',"tasks":'.length), ',"tasks":');
+  return { rest, raw: text.slice(head.length - 1 + ',"tasks":'.length, -1), tasks };
+}
+const beforeCache = text => text.slice(0, text.lastIndexOf(',"cache":'));
+const settle = () => new Promise(resolve => setTimeout(resolve, 5));
+function gatedWorker() {
+  const held = [], gate = { open: false, evaluations: 0, release() { gate.open = true; for (const answer of held.splice(0)) answer(); } };
+  const workerFactory = () => {
+    const worker = new EventEmitter(); worker.terminate = async () => {};
+    worker.postMessage = message => {
+      if (message.type !== 'evaluate') return;
+      gate.evaluations++;
+      const answer = () => worker.emit('message', { id: message.id, evaluationMs: 1, ...(gate.bytes ? gate.bytes(message) : { result: { tasks: [], metrics: {} } }) });
+      if (gate.open) queueMicrotask(answer); else held.push(answer);
+    };
+    queueMicrotask(() => worker.emit('message', { type: 'ready', catalogue: [] })); return worker;
+  };
+  return { gate, workerFactory };
+}
+
+test('inline command task lists equal GET /api/tasks bytes for Personal and Group views and replay safely', async t => {
+  const { app, request } = await fixture(t), next = await actionSession(request, '50000000-0000-4000-8000-000000000001');
+  let revision = (await (await request('/api/state?view=play-v1')).json()).state.revision;
+  for (const projection of [undefined, 'duo-sidebar-v1']) {
+    const ids = next(), body = { ...ids, expectedRevision: revision, command: note('one', `Inline ${projection ?? 'personal'}`) };
+    const response = await request(inlineRoute('one', projection), { body }); assert.equal(response.status, 200);
+    const { rest, raw, tasks } = splitInline(await response.text());
+    revision++; assert.equal(rest.state.revision, revision); assert.equal(rest.receipt.requestId, ids.requestId); assert.equal(rest.format, 'play-v1');
+    const read = await request(`/api/tasks?memberId=one&view=play-v1${projection ? `&projection=${projection}&revision=${revision}` : ''}`, { headers: { 'Accept-Encoding': 'identity' } });
+    assert.equal(read.status, 200); const text = await read.text();
+    assert.equal(beforeCache(raw), beforeCache(text), `${projection ?? 'Personal'} list bytes match the GET reply`);
+    assert.equal(tasks.stateRevision, revision); assert.equal(tasks.memberId, 'one'); assert.equal(tasks.format, 'play-v1');
+    assert.equal(tasks.projection, JSON.parse(text).projection); assert.equal(typeof tasks.cache, 'object');
+    // An idempotent replay keeps its receipt and lists the current revision; without opt-in it has no list.
+    const replay = await request(inlineRoute('one', projection), { body }); assert.equal(replay.status, 200);
+    const replayed = splitInline(await replay.text());
+    assert.equal(replayed.rest.receipt.requestId, ids.requestId); assert.equal(replayed.rest.state.revision, revision);
+    assert.equal(beforeCache(replayed.raw), beforeCache(text));
+    const plainReplay = await (await request('/api/command?view=play-v1', { body })).json();
+    assert.equal(plainReplay.receipt.requestId, ids.requestId); assert.equal(Object.hasOwn(plainReplay, 'tasks'), false);
+  }
+  // Without the opt-in a save reply is unchanged.
+  const plain = await (await request('/api/command?view=play-v1', { body: { ...next(), expectedRevision: revision, command: note('one', 'Plain') } })).json();
+  revision++; assert.equal(plain.state.revision, revision); assert.equal(Object.hasOwn(plain, 'tasks'), false); assert.ok(plain.receipt);
+  // An unknown player is not an error: the save commits and the list is omitted.
+  const unknown = await request(inlineRoute('nobody'), { body: { ...next(), expectedRevision: revision, command: note('one', 'Unknown list') } });
+  revision++; assert.equal(unknown.status, 200); const unknownValue = await unknown.json();
+  assert.equal(unknownValue.state.revision, revision); assert.equal(Object.hasOwn(unknownValue, 'tasks'), false);
+  // A malformed opt-in is refused before anything is saved.
+  for (const route of ['/api/command?view=play-v1&tasks=full&tasksMemberId=one', '/api/command?view=play-v1&tasks=play-v1',
+    '/api/command?tasks=play-v1&tasksMemberId=one', `${inlineRoute('one')}&tasksProjection=duo-inspection-v1`, `${inlineRoute('one')}&tasksMemberId=two`]) {
+    const refused = await request(route, { body: { expectedRevision: revision, command: note('one', 'Refused') } });
+    assert.equal(refused.status, 400, route); await refused.arrayBuffer();
+    assert.equal(app.store.getInfo().revision, revision, route);
+  }
+  // A conflict keeps its ordinary 409 reply.
+  const conflict = await request(inlineRoute('one'), { body: { expectedRevision: revision - 1, command: note('one', 'Stale') } });
+  assert.equal(conflict.status, 409); assert.equal(Object.hasOwn(await conflict.json(), 'tasks'), false);
+});
+
+test('a Group inline list carries the same sidebar projection bytes as GET /api/tasks', async t => {
+  const { gate, workerFactory } = gatedWorker(), shared = value => { const bytes = Buffer.from(JSON.stringify(value)), buffer = new SharedArrayBuffer(bytes.length); bytes.copy(Buffer.from(buffer)); return buffer; };
+  gate.open = true;
+  gate.bytes = message => ({ resultCache: { key: 'synthetic' }, playJSON: shared({ format: 'play-v1', tasks: [], view: 'play' }),
+    ...(message.duoSidebarProjection ? { duoSidebarJSON: shared({ format: 'play-v1', projection: 'duo-sidebar-v1', tasks: [], view: 'sidebar' }) } : {}) });
+  const { app, request } = await fixture(t, { taskWorkerOptions: { workerFactory } }), revision = app.store.getInfo().revision;
+  const response = await request(inlineRoute('one', 'duo-sidebar-v1'), { body: { expectedRevision: revision, command: note('one', 'Sidebar') } });
+  const { raw, tasks } = splitInline(await response.text());
+  assert.equal(tasks.view, 'sidebar'); assert.equal(tasks.projection, 'duo-sidebar-v1'); assert.equal(tasks.stateRevision, revision + 1);
+  const text = await (await request(`/api/tasks?memberId=one&view=play-v1&projection=duo-sidebar-v1&revision=${revision + 1}`, { headers: { 'Accept-Encoding': 'identity' } })).text();
+  assert.equal(beforeCache(raw), beforeCache(text));
+  const personal = splitInline(await (await request(inlineRoute('one'), { body: { expectedRevision: revision + 1, command: note('one', 'Personal') } })).text());
+  assert.equal(personal.tasks.view, 'play'); assert.equal(personal.tasks.projection, undefined);
+});
+
+test('a superseded inline task wait returns its receipt at once without tasks while the write queue stays free', async t => {
+  const { gate, workerFactory } = gatedWorker();
+  const { app, request } = await fixture(t, { taskWorkerOptions: { workerFactory } }), next = await actionSession(request, '50000000-0000-4000-8000-000000000002');
+  const revision = app.store.getInfo().revision, ids = next();
+  const waiting = request(inlineRoute('one'), { body: { ...ids, expectedRevision: revision, command: note('one', 'Waiting') } });
+  while (app.store.getInfo().revision === revision || gate.evaluations === 0) await settle();
+  const started = performance.now();
+  const newer = await (await request('/api/command?view=play-v1', { body: { expectedRevision: revision + 1, command: note('two', 'Newer') } })).json();
+  assert.equal(newer.state.revision, revision + 2);
+  const superseded = await (await waiting).json();
+  assert.ok(performance.now() - started < 4000, 'a newer revision releases the wait before its 8 s budget');
+  assert.equal(superseded.state.revision, revision + 1); assert.equal(superseded.receipt.requestId, ids.requestId); assert.equal(Object.hasOwn(superseded, 'tasks'), false);
+  gate.release();
+  const read = await (await request('/api/tasks?memberId=one&view=play-v1')).json(); assert.equal(read.stateRevision, revision + 2);
+});
+
+test('an expired inline task wait returns its receipt and the following GET shares the unfinished calculation', async t => {
+  const { gate, workerFactory } = gatedWorker();
+  const { app, request } = await fixture(t, { taskWorkerOptions: { workerFactory }, commandTaskBudgetMs: 50 });
+  const revision = app.store.getInfo().revision;
+  const expired = await (await request(inlineRoute('one'), { body: { expectedRevision: revision, command: note('one', 'Expired') } })).json();
+  assert.equal(expired.state.revision, revision + 1); assert.equal(Object.hasOwn(expired, 'tasks'), false);
+  const evaluations = gate.evaluations; assert.ok(evaluations > 0);
+  const reading = request('/api/tasks?memberId=one&view=play-v1'); await settle(); gate.release();
+  const read = await (await reading).json(); assert.equal(read.stateRevision, revision + 1);
+  assert.equal(gate.evaluations, evaluations, 'the GET coalesces with the inline calculation');
+});
+
+test('a handover freeze releases a waiting inline task reply before its drain deadline', async t => {
+  const { gate, workerFactory } = gatedWorker();
+  const { app, request } = await fixture(t, { taskWorkerOptions: { workerFactory } });
+  const revision = app.store.getInfo().revision;
+  const waiting = request(inlineRoute('one', 'duo-sidebar-v1'), { body: { expectedRevision: revision, command: note('one', 'Frozen') } });
+  while (app.store.getInfo().revision === revision || gate.evaluations === 0) await settle();
+  const started = performance.now(); await app.freeze();
+  assert.ok(performance.now() - started < 2000, 'the freeze does not wait out the list budget');
+  const frozen = await (await waiting).json(); assert.equal(frozen.state.revision, revision + 1); assert.equal(Object.hasOwn(frozen, 'tasks'), false);
+  gate.release();
+});

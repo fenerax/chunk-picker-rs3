@@ -89,6 +89,9 @@ const createRepresentation = PROFILE_ENABLED ? (...args) => profile.wrapMethods(
 import { MAX_BODY, NOTE_PREWARM_QUIET_MS, MIME, httpError, commandPermissions, apiPermission, redactInviteTokens, savedTaskSuffix, gzipSavedTaskResult, redactInviteFields, coordinationView, routeIsRuneMetrics, json, acceptsFastGzip, jsonBytes, importedStateJSON, commandJSON, bodyJSON, routedBody, sendCached, containedFile, migrationSummary, convertLegacyCapture } from './picker-context-http.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// Inline command task lists wait at most this long, and never past the reply
+// deadline measured from admission: the browser save client times out at 15 s.
+const COMMAND_TASK_BUDGET_MS = 8000, COMMAND_REPLY_DEADLINE_MS = 12000;
 /** Private resources for one saved picker. The caller owns the shared runtime. */
 export async function createPickerContext({ pickerId, dataDir, runtime,
   ownedFormat2 = false,
@@ -96,6 +99,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   runeMetrics = {}, progressSources = {}, originalSync = {},
   idleMemoryOptions, predictionPrewarm = true, prepareStateResponse = true,
   schedulingClock = { now: () => performance.now(), setTimeout, clearTimeout },
+  commandTaskBudgetMs = COMMAND_TASK_BUDGET_MS,
   publicOrigin, signIn = 'off', signInProvider, adminAccountIds, pickerRouting, liveSwap, pluginItemsBetaAsLive = false, sharedFeedback,
   startupSignal, startupTimingMs = {}, openDiagnostics, testEventTransform,
   backupStatusDir = pickerId === 'legacy' ? path.dirname(path.resolve(dataDir)) : path.resolve(dataDir),
@@ -851,7 +855,98 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     }
   }
   let lastUnchangedTaskRevision, refreshMemberId;
+  // Optional single-round-trip command replies. A writable browser may name its
+  // active play-v1 list; the reply then carries exactly the bytes GET /api/tasks
+  // would serve for the committed revision. Any refusal, failure, supersede or
+  // budget expiry omits them: the durable receipt is never delayed past the
+  // budget or replaced by an error, and the browser falls back to GET /api/tasks.
+  const commandTaskWaits = new Map();
+  // Without a revision, release every waiting reply; with one, only superseded ones.
+  function releaseCommandTaskWaits(revision) {
+    for (const [giveUp, waiting] of [...commandTaskWaits]) if (revision === undefined || waiting !== revision) giveUp();
+  }
+  function commandTaskRequest(request) {
+    const query = new URL(request.url, 'http://localhost').searchParams;
+    if (!query.has('tasks')) return undefined;
+    const memberId = query.get('tasksMemberId'), projection = query.get('tasksProjection');
+    if (query.getAll('tasks').length !== 1 || query.get('tasks') !== PLAY_VIEW || viewFor(request) !== PLAY_VIEW
+      || query.getAll('tasksMemberId').length !== 1 || !memberId || memberId.length > 256
+      || query.getAll('tasksProjection').length > 1 || (projection !== null && projection !== 'duo-sidebar-v1')) {
+      throw httpError(400, 'This task view is not supported. Reload the picker and try again.');
+    }
+    return { memberId, projection };
+  }
+  async function commandTaskBytes(request, response, saved, inline, identity, received) {
+    if (!taskWorker || closed || handover.frozen || liveSwap?.standby || response.destroyed) return;
+    const budgetMs = Math.min(commandTaskBudgetMs, COMMAND_REPLY_DEADLINE_MS - (schedulingClock.now() - received));
+    if (!(budgetMs > 0)) return;
+    const captured = calculationState(), metadata = captured.metadata;
+    // A newer save (another tab, a plugin or claim tidying) supersedes this reply's list.
+    if (!Number.isSafeInteger(saved.revision) || saved.revision !== metadata.revision || store.getInfo().revision !== saved.revision) return;
+    if (!metadata.members.some(member => member.id === inline.memberId)) return;
+    // Charge the same expensive-read budget as the GET this replaces. A refusal
+    // leaves that GET to report it; it never refuses the committed command.
+    try { pickerLimits ? pickerLimits.expensive(identity, pickerId) : limits.expensive(identity.pickerId ? `account:${identity.accountId}` : identity.inviteId ?? identity.kind); }
+    catch { return; }
+    const duoSidebarProjection = inline.projection === 'duo-sidebar-v1';
+    const retained = savedTaskResults.get(inline.memberId);
+    if (taskWorker.getHealth().status === 'sleeping' && retained?.revision === saved.revision) {
+      // As GET does, a retained list is served without waking the calculator.
+      const bytes = duoSidebarProjection ? retained.duoSidebarJSON ?? retained.playJSON : retained.playJSON;
+      if (bytes) {
+        const suffix = JSON.stringify({ stateRevision: saved.revision, memberId: inline.memberId, cache: { hit: true, savedResult: true, worker: false } });
+        return Buffer.concat([bytes.subarray(0, bytes.length - 1), Buffer.from(`,${suffix.slice(1)}`)]);
+      }
+    }
+    refreshMemberId = inline.memberId;
+    requiredTaskMembers = new Set(duoSidebarProjection ? metadata.members.map(member => member.id) : [inline.memberId]);
+    const state = nativeForegroundState ? metadata : captured.state;
+    const started = performance.now(), controller = new AbortController();
+    const disconnected = () => { if (!response.writableEnded) controller.abort(); };
+    request.once('aborted', disconnected); response.once('close', disconnected);
+    let timer, giveUp;
+    const expired = new Promise(resolve => {
+      giveUp = () => resolve(undefined);
+      timer = schedulingClock.setTimeout(giveUp, budgetMs); timer?.unref?.();
+    });
+    commandTaskWaits.set(giveUp, saved.revision);
+    let evaluation;
+    try {
+      // Budget expiry stops waiting without aborting: the following GET coalesces
+      // with this same foreground job instead of starting it again.
+      const evaluating = evaluatedTasks(state, inline.memberId, 'evaluate', undefined, controller.signal, [], PLAY_VIEW,
+        nativeForegroundState ? captured.stateInput : undefined, 'foreground', duoSidebarProjection, false, () => {
+          if (response.writableFinished) scheduleClaimCleanup();
+          else if (!response.destroyed) response.once('finish', scheduleClaimCleanup);
+        });
+      evaluating.catch(() => {});
+      evaluation = await Promise.race([evaluating, expired]);
+    } catch { return; }
+    finally {
+      schedulingClock.clearTimeout(timer); commandTaskWaits.delete(giveUp);
+      request.off('aborted', disconnected); response.off('close', disconnected);
+    }
+    if (!evaluation || evaluation.cancelled || (!evaluation.playJSON && evaluation.result?.cancelled)) return;
+    if (closed || response.destroyed || store.getInfo().revision !== saved.revision || state.revision !== saved.revision) return;
+    // Same bytes and suffix as the uncompressed GET /api/tasks foreground reply.
+    const bytes = duoSidebarProjection ? evaluation.duoSidebarJSON ?? evaluation.playJSON : evaluation.playJSON;
+    const timing = { hit: evaluation.hit, evaluationMs: evaluation.evaluationMs, timingMs: evaluation.timingMs, requestMs: performance.now() - started, worker: true };
+    if (bytes) {
+      const suffix = JSON.stringify({ stateRevision: state.revision, memberId: inline.memberId, cache: { ...evaluation.resultCache, ...timing } });
+      return Buffer.concat([bytes.subarray(0, bytes.length - 1), Buffer.from(`,${suffix.slice(1)}`)]);
+    }
+    return Buffer.from(JSON.stringify({ ...projectPlayResult(evaluation.result), stateRevision: state.revision, memberId: inline.memberId,
+      cache: { ...evaluation.result.cache, ...timing } }));
+  }
+  async function commandReplyWithTasks(request, response, { saved, inline, identity, received }) {
+    let tasks;
+    try { tasks = await commandTaskBytes(request, response, saved, inline, identity, received); }
+    catch { tasks = undefined; }
+    if (response.destroyed || response.headersSent) return;
+    await commandJSON(request, response, saved, tasks);
+  }
   const unsubscribe = store.subscribe(({ revision, ownershipChanged, noteEdit, choicesChanged }) => {
+    releaseCommandTaskWaits(revision);
     const gameplay = taskFingerprint(), taskResultsUnchanged = gameplay === savedTaskFingerprint;
     lastUnchangedTaskRevision = taskResultsUnchanged ? revision : undefined;
     if (choicesChanged || !taskResultsUnchanged) preparedOffers.clear();
@@ -1649,6 +1744,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             await store.prepareSnapshot(); await gamePlugin.prepareSnapshot();
             await json(request, response, 200, await snapshotStore(dataDir, body.id)); return;
           }
+          const received = schedulingClock.now();
+          let deferredCommand;
           const execute = async () => {
             if (closed) throw httpError(503, 'The picker is stopping. Retry after it restarts.');
             // A session may have been revoked while a slow body was arriving.
@@ -1886,11 +1983,17 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
               if (body.command?.type === 'replace-member') throw httpError(400, 'To replace a player’s map, review the backup in Backup & Import first.');
               if (body.command?.type === 'apply-game-progress') throw httpError(400, 'Review game plugin progress before applying it.');
               if (body.command?.type === 'apply-runemetrics') throw httpError(400, 'Review the progress sync preview before saving progress.');
+              // Inline task lists are written after the mutation queue is released.
+              const inline = commandTaskRequest(request);
+              const reply = saved => {
+                if (inline && body.command.type !== 'sync-original') { deferredCommand = { saved, inline, identity, received }; return; }
+                return commandJSON(request, response, saved);
+              };
               let command = body.command;
               if (command.type !== 'sync-original') {
                 // Resolve committed Undo before checking its now-changed target.
                 const replay = await store.replayCommandSerialized(command, body.requestId, { actor: identity.actor, view: viewFor(request), requestAck: body.requestAck });
-                if (replay) { await commandJSON(request, response, replay); return; }
+                if (replay) { await reply(replay); return; }
               } else if (body.requestId !== undefined || body.requestAck !== undefined) throw httpError(400, 'Sync requires its reviewed preview.');
               if (unavailableDatasetFeature(dataset, route, command?.type)) throw httpError(422, 'This feature is unavailable in this game.');
               if (command?.type === 'set-transport-facts' && !identity.admin && (!identity.memberId || command.memberId !== identity.memberId)) {
@@ -1938,7 +2041,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
                   throw Object.assign(httpError(409, 'This login already has another character with that RuneScape name. Confirm that you want both characters to use it.'), { code: 'DUPLICATE_CHARACTER_NAME' });
                 }
               }
-              await commandJSON(request, response, await store.commandSerialized(command, body.expectedRevision, { omitUnchanged: true, actor: identity.actor, admin: identity.admin, view: viewFor(request), requestId: body.requestId, requestAck: body.requestAck })); return;
+              await reply(await store.commandSerialized(command, body.expectedRevision, { omitUnchanged: true, actor: identity.actor, admin: identity.admin, view: viewFor(request), requestId: body.requestId, requestAck: body.requestAck })); return;
             }
             if (isImportRoute(route)) {
               if (body.originalPaste && !originalPasteEnabled) throw httpError(404, 'Original picker paste import is unavailable.');
@@ -1995,6 +2098,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             || route === '/api/invites' || /^\/api\/invites\/[^/]+\/(?:revoke|player)$/.test(route)
             || /^\/api\/accounts\/[^/]+\/(?:unlink|revoke-sessions|delete)$/.test(route);
           await (durable ? serializeMutation(execute) : execute());
+          if (deferredCommand) await commandReplyWithTasks(request, response, deferredCommand);
           return;
         }
         throw httpError(404, 'API route not found.');
@@ -2298,6 +2402,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     },
     fenceDeletion() {
       closed = true;
+      releaseCommandTaskWaits();
       evidenceShutdown.abort();
       void savedWhyEvidence.close();
       stateResponseBuilds.close();
@@ -2374,6 +2479,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       if (maxSaveBytes !== undefined && (!Number.isSafeInteger(maxSaveBytes) || maxSaveBytes <= 0)) throw new TypeError('maxSaveBytes must be a positive safe integer.');
       if (closed) throw new Error('A closed writer cannot freeze.');
       if (requireIdle && handover.ordinary) throw Object.assign(new Error('A save is still running. Please try again in a moment.'), { status: 503, code: 'LIVE_SWAP_BUSY' });
+      // Committed saves waiting for an optional inline task list reply at once.
+      releaseCommandTaskWaits();
       await handover.freeze(liveSwap?.freezeDeadlineMs ?? 2000);
       clearImmediate(claimCleanupImmediate); claimCleanupImmediate = undefined;
       for (const client of clients) client.end();
@@ -2447,6 +2554,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       let beforeUnlockMs = 0;
       const closeTiming = (name, started) => { if (openDiagnostics) openDiagnostics.timingMs[name] = performance.now() - started; };
       closed = true;
+      releaseCommandTaskWaits();
       evidenceShutdown.abort();
       const evidenceClosed = savedWhyEvidence.close();
       stateResponseBuilds.close();

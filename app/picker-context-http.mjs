@@ -182,12 +182,14 @@ export async function importedStateJSON(request, response, { stateBytes, metadat
 
 // Storage returns immutable JSON from the committed snapshot. Reusing it avoids
 // cloning and serializing the large identity/migration archives for each save.
-export async function commandJSON(request, response, saved) {
+// Optional `tasks` are complete play-v1 task-response bytes for the same revision.
+export async function commandJSON(request, response, saved, tasks) {
   const metadata = saved.unchangedFields?.length
     ? `,"baseRevision":${saved.baseRevision},"unchangedFields":${JSON.stringify(saved.unchangedFields)}` : '';
   const view = saved.format ? `,"format":${JSON.stringify(saved.format)},"schemaVersion":1` : '';
   const receipt = saved.receipt ? `,"receipt":${JSON.stringify(saved.receipt)}` : '';
-  return jsonBytes(request, response, 200, Buffer.from(`{"state":${saved.stateJSON},"pools":${JSON.stringify(saved.pools)}${metadata}${view}${receipt}}`));
+  const head = `{"state":${saved.stateJSON},"pools":${JSON.stringify(saved.pools)}${metadata}${view}${receipt}`;
+  return jsonBytes(request, response, 200, tasks ? Buffer.concat([Buffer.from(`${head},"tasks":`), tasks, Buffer.from('}')]) : Buffer.from(`${head}}`));
 }
 // The routing boundary parses an admitted owner backup before handle(). Retain
 // the byte count so the handler's smaller route-specific limit still applies.
