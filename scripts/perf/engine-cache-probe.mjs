@@ -118,7 +118,10 @@ if (!isMainThread) {
     if (match === '/tasks/worker.mjs') {
       const anchor = 'const engineOptions = ';
       if (source.split(anchor).length !== 2) throw new Error('Cache budget probe anchor changed.');
-      source = source.replace(anchor, 'globalThis[Symbol.for("rs3.cacheBudgetProbe")] = snapshotBudget;\n' + anchor);
+      // Trees with post-reply admissions settle them before each observation;
+      // older comparison trees have no queue and admit inline.
+      source = source.replace(anchor, 'globalThis[Symbol.for("rs3.cacheBudgetProbe")] = snapshotBudget;\n'
+        + 'globalThis[Symbol.for("rs3.cacheSettleProbe")] = typeof bookkeeping === "undefined" ? undefined : bookkeeping;\n' + anchor);
       for (const [name, cache] of [['snapshots', 'completeCache'], ['sandboxSnapshots', 'sandboxCache']]) {
         const anchor = `const ${name} = ${cache}.entries;`;
         if (source.split(anchor).length !== 2) throw new Error('Serialized cache probe anchor changed.');
@@ -155,6 +158,7 @@ if (!isMainThread) {
   if (sizes) parentPort.on('message', message => {
     if (!message.__engineCacheSizes) return;
     void (async () => {
+      globalThis[Symbol.for('rs3.cacheSettleProbe')]?.drain();
       const { Session } = await import('node:inspector');
       const session = new Session(); session.connect();
       try { await new Promise((resolve, reject) => session.post('HeapProfiler.collectGarbage', {}, error => error ? reject(error) : resolve())); }
@@ -176,6 +180,7 @@ if (!isMainThread) {
   });
   parentPort.postMessage = (message, ...rest) => {
     if (message.id !== undefined && !['progress', 'prediction-prepared'].includes(message.type)) {
+      globalThis[Symbol.for('rs3.cacheSettleProbe')]?.drain();
       const counters = Object.fromEntries([...stats].map(([key, row]) => [key, { ...row, entryBytes: sizes ? [...row.entryBytes] : undefined }]));
       const budget = globalThis[Symbol.for('rs3.cacheBudgetProbe')];
       message = { ...message, __cacheProbe: counters, ...(budget ? { __cacheBudget: { bytes: budget.bytes, entries: budget.size, byteLimit: budget.byteLimit } } : {}) };

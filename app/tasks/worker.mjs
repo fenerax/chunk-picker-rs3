@@ -5,6 +5,7 @@ const profile = PROFILE_ENABLED ? await import('../profile-spans.mjs') : undefin
 import { createWorkerCacheBudget, trackPlanningIndex, trackSnapshotCore } from './snapshot-cache.mjs';
 import { createSerializedSnapshotCache } from './serialized-snapshot-cache.mjs';
 import { createSnapshotHotSet } from './snapshot-hot-set.mjs';
+import { createDeferredBookkeeping } from './deferred-bookkeeping.mjs';
 import { createHowCache } from './how-cache.mjs';
 import { taskWhyDisplay, createTaskWhyIndex } from './task-why-display.mjs';
 import { startupPhase } from '../startup-timing.mjs';
@@ -75,9 +76,11 @@ function mapLocationsFor(result) {
   }
   return locations;
 }
-function mapPlayResult(result) {
+function mapPlayResult(result, refreshComplete = true) {
   const locations = mapLocationsFor(result);
-  completeCache.refreshResult(result); sandboxCache.refreshResult(result);
+  // A queued admission measures the final graph, including these locations.
+  if (refreshComplete) completeCache.refreshResult(result);
+  sandboxCache.refreshResult(result);
   return { ...projectPlayResult(result), taskLocations: locations };
 }
 const compileStarted = performance.now();
@@ -85,9 +88,13 @@ const memoryBudget = workerData.memoryBudget ?? serviceMemoryBudget();
 const snapshotBudget = createWorkerCacheBudget(boundedMemoryOption(process.env.RS3_CALCULATOR_CACHE_BYTES,
   memoryBudget.enforced ? memoryBudget.workerBytes : null) ?? memoryBudget.workerBytes);
 const inputByteCeiling = memoryBudget.stateBytes === null ? null : Math.floor(memoryBudget.stateBytes / 2);
+// Cache admissions a finished request queues behind its reply. See
+// deferred-bookkeeping.mjs; cache readers and ledger probes drain it first.
+const bookkeeping = createDeferredBookkeeping({ limit: 8 });
 const engineOptions = { eligibilityBudget: snapshotBudget, dataset: selectedDataset, ...workerData.datasetOptions,
   variantByteLimit: boundedMemoryOption(process.env.RS3_ENGINE_VARIANT_BYTES ?? workerData.datasetOptions?.variantByteLimit, memoryBudget.engineBytes),
-  skillGuideCatalogue: workerData.skillGuideCatalogue, ownedCatalogueSemantics: workerData.ownedCatalogueSemantics === true };
+  skillGuideCatalogue: workerData.skillGuideCatalogue, ownedCatalogueSemantics: workerData.ownedCatalogueSemantics === true,
+  deferBookkeeping: job => bookkeeping.defer(job) };
 const engine = createTaskEngine(definitions, engineOptions);
 const howCache = createHowCache();
 // Structured cloning removes the world's non-enumerable definitions/provider.
@@ -280,6 +287,9 @@ const stateSnapshots = createStateSnapshotCache({ maxEntries: STATE_SNAPSHOT_LIM
   onEvict: key => evictedStateInputs.add(key) });
 // Optional in-process observer, never sent through the calculator wire.
 if (globalThis[Symbol.for('rs3.acceptance.probe')]) globalThis[Symbol.for('rs3.acceptance.probe')].ownerLedgers = () => {
+  // Report settled residency: queued admissions are charged before reading.
+  bookkeeping.drain();
+  if (bookkeeping.failures) throw new Error('Deferred cache admission failed.', { cause: bookkeeping.lastError });
   if (stateSnapshots.size > STATE_SNAPSHOT_LIMIT) throw new Error('State snapshot entry cap exceeded.');
   return [
     { ...snapshotOptions.hotSet.retentionLedger(), id: 'hot-graph', scope: 'shared', includedInOtherCap: true, chargedBy: 'worker-cache', workload: { newEntriesPerCycle: 1 } },
@@ -298,7 +308,7 @@ const pickerSnapshotKey = (pickerId, input) => JSON.stringify([pickerId, input])
 // one key the revision, and rules still separate states at an unchanged revision.
 const calculationKey = (state, memberId, input) => [typeof input === 'string' ? null : state.revision, memberId, input ?? null, state.rules, state.taskRules,
   state.members.map(owner => [owner.id, owner.taskRules, state.legacy?.maps?.[owner.sourceMapId]?.rules])];
-function snapshotFor(state, memberId, timingMs, input, includeViews = true, pickerId = 'legacy-shared', includeLocations = false) {
+function snapshotFor(state, memberId, timingMs, input, includeViews = true, pickerId = 'legacy-shared', httpEvaluation = false) {
   const key = JSON.stringify(calculationKey(state, memberId, input));
   let snapshot = snapshots.get(key), hit = !!snapshot;
   if (!snapshot) {
@@ -315,8 +325,14 @@ function snapshotFor(state, memberId, timingMs, input, includeViews = true, pick
   snapshot.revision = state.revision;
   // An HTTP evaluation always needs these locations. Build them before the
   // first admission so a cold graph is not walked and encoded twice.
-  if (includeLocations) mapLocationsFor(snapshot.baseline);
-  completeCache.set(key, snapshot, state, pickerId);
+  if (httpEvaluation) mapLocationsFor(snapshot.baseline);
+  // An HTTP evaluation ends with this snapshot, so its admission (heap walk or
+  // serialize+encode) follows the reply. Until then the graph is the request's
+  // uncharged working set, exactly as before set(); the next cache reader
+  // drains it first, so it is never recomputed. Other kinds keep extending
+  // and refreshing an admitted record, so they admit inline.
+  if (httpEvaluation) bookkeeping.defer(() => completeCache.set(key, snapshot, state, pickerId));
+  else completeCache.set(key, snapshot, state, pickerId);
   return { snapshot, hit };
 }
 const taskReuseFingerprint = createTaskReuseFingerprint({ ownedCatalogueSemantics: workerData.ownedCatalogueSemantics === true });
@@ -580,6 +596,10 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     const message = { id, result };
     parentPort.postMessage(message, eligibilityTransferList(message)); return;
   }
+  // A cache reader first settles admissions queued behind earlier replies, so
+  // it sees the residency and eviction order a synchronous set() would leave.
+  // Roll pools and rule preparation read none of those caches and never wait.
+  if (type !== 'roll-pool' && type !== 'prepare-rules') bookkeeping.drain();
   const started = performance.now();
   // Fixed stage names and durations never expose personal state.
   const timingMs = { engineMs: 0, collectionMs: 0, equipmentMs: 0, presentationMs: 0, currentBiSMs: 0, activityMs: 0, predictionMs: 0, deathMs: 0, totalMs: 0 };
@@ -781,7 +801,8 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     }
     // The HTTP thread can cache and send these immutable bytes without cloning
     // or serializing the full task graph. Direct worker clients keep objects.
-    const playResult = type === 'evaluate' && resultTransport === 'json-shared-v1' ? mapPlayResult(result) : undefined;
+    // snapshotFor queued this evaluation's admission; it measures the final graph.
+    const playResult = type === 'evaluate' && resultTransport === 'json-shared-v1' ? mapPlayResult(result, false) : undefined;
     // Both group lanes need the owner's ordinary Completed and Backlog rows,
     // including completion families absent from the active presentation.
     const duoSidebarJSON = playResult && resultView === 'play-v1' && (duoProjection || duoSidebarProjection)

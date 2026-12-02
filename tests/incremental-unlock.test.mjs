@@ -79,3 +79,43 @@ test('omitted ownership uses the full path accepted by direct engine callers', (
     }
   }
 });
+
+test('deferred dependency bases stay uncharged until settled, then reuse and evict exactly as synchronous ones', () => {
+  const jobs = [], budget = createEligibilityBudget(), syncBudget = createEligibilityBudget();
+  const engine = createTaskEngine(definitions, { eligibilityBudget: budget, incrementalUnlocks: true, deferBookkeeping: job => jobs.push(job) });
+  const reference = createTaskEngine(definitions, { eligibilityBudget: syncBudget, incrementalUnlocks: true });
+  const state = input(), id = state.members[0].id;
+  equivalent(engine, state, id); reference.evaluate(state, id);
+  // Serialization waits: only the eligibility proof is charged so far.
+  assert.equal(jobs.length, 1);
+  assert(budget.bytes < syncBudget.bytes);
+  const pending = budget.bytes;
+  // The caller mutating its input after the reply cannot alter the queued base.
+  state.members[0].unlocked.push('101');
+  // The next evaluation settles the queue before it looks for a base.
+  const grown = equivalent(engine, state, id);
+  assert.equal(grown.metrics.unlockCalculation.path, 'incremental');
+  assert.equal(grown.metrics.unlockCalculation.reason, 'ownership-addition');
+  assert(budget.bytes > pending);
+  reference.evaluate(state, id);
+  // Running every queued callback (including already-settled ones) converges
+  // on the synchronous ledger: nothing is double-charged or left behind.
+  for (const job of jobs.splice(0)) job();
+  assert.equal(budget.size, syncBudget.size);
+  // Proof wire sizes carry varint-encoded timing metrics; allow that jitter only.
+  assert(Math.abs(budget.bytes - syncBudget.bytes) < 64, `${budget.bytes} vs ${syncBudget.bytes}`);
+  assert(budget.retentionLedger().dimensions.every(row => row.used <= row.cap));
+});
+
+test('releasing a variant discards its queued dependency base without charging it', () => {
+  const jobs = [], budget = createEligibilityBudget();
+  // A zero variant cap evicts (releases) the compiled variant right after use.
+  const engine = createTaskEngine(definitions, { eligibilityBudget: budget, incrementalUnlocks: true, deferBookkeeping: job => jobs.push(job), variantByteLimit: 0 });
+  const state = input();
+  engine.evaluate(state, state.members[0].id);
+  assert.equal(jobs.length, 1);
+  const before = { bytes: budget.bytes, size: budget.size };
+  for (const job of jobs.splice(0)) job();
+  assert.deepEqual({ bytes: budget.bytes, size: budget.size }, before);
+  assert.equal(engine.retentionLedger().evictions > 0, true);
+});

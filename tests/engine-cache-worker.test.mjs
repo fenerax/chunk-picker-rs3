@@ -45,6 +45,10 @@ registerHooks({ load(url, context, next) {
         ownsState: !!deferred?.state, owner: 'picker:' + record.owner,
         cost: record.cost, mapLocations };
     }));\` + anchor;
+  } else if (url.endsWith('/tasks/worker.mjs')) {
+    // Observe settled residency: admissions queued behind the reply run first.
+    anchor = 'const engineOptions = ';
+    replacement = 'globalThis.__cacheAccounting.settle = () => bookkeeping.drain();\\n' + anchor;
   } else if (url.endsWith('/tasks/eligibility-cache.mjs')) {
     anchor = 'const retained = new Map();';
     replacement = anchor + \`
@@ -55,6 +59,7 @@ registerHooks({ load(url, context, next) {
 } });
 const post = parentPort.postMessage.bind(parentPort);
 parentPort.postMessage = (message, ...rest) => {
+  if (message.id !== undefined) globalThis.__cacheAccounting.settle();
   if (message.id !== undefined) message = { ...message,
     accounting: { measured: measures.flatMap(measure => measure()), charged: ledger(), encodes: globalThis.__cacheAccounting.encodes } };
   return post(message, ...rest);

@@ -314,7 +314,7 @@ export function createTaskEngine(definitions, options = {}) {
 function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, cacheResources = false, resourceCatalogue, resourceSelectors,
   cacheArchaeology = false, archaeologyCatalogue, metadataCorrections = false, equipmentCorrections = false, cacheShops = false, shopCatalogue,
   lodestones, transportRoutes, transportFactsByMember, eligibilityBudget, earlyTravelUnlocks = false,
-  projectionFast = true, ownedCatalogueSemantics = false, incrementalUnlocks = process.env.RS3_INCREMENTAL_UNLOCKS === '1' } = {}, accessIndexes = [], configureProviders = () => {}) {
+  projectionFast = true, ownedCatalogueSemantics = false, incrementalUnlocks = process.env.RS3_INCREMENTAL_UNLOCKS === '1', deferBookkeeping } = {}, accessIndexes = [], configureProviders = () => {}) {
   // On by default (IE1 phase 4: cold Preview + first repeat -1.7 s); RS3_FINAL_PROJECTION=0 always forces reference.
   projectionFast = projectionFast === true && process.env.RS3_FINAL_PROJECTION !== '0';
   if (!definitions || typeof definitions.challenges !== 'object') throw new TypeError('Task definitions need challenges.');
@@ -2425,6 +2425,27 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     dependencyBases.delete(key);
     if (bytes) eligibilityBudget.forget(bytes);
   }
+  function storeDependencyBase(baseKey, unlocked, entries) {
+    const bytes = serialize({ unlocked, entries });
+    forgetDependencyBase(baseKey);
+    if (dependencyBases.size >= 2) forgetDependencyBase(dependencyBases.keys().next().value);
+    if (eligibilityBudget.admit(bytes, () => forgetDependencyBase(baseKey), { cost: bytes.buffer.byteLength + 128 + 2 * baseKey.length })) dependencyBases.set(baseKey, bytes);
+  }
+  // A calculator may serialize the finished memo after its reply. Pending bases
+  // are uncharged request scratch: every read of dependencyBases settles them
+  // first, in completion order, so reuse sees the synchronous sequence. Release
+  // discards them uncharged. A base that cannot be stored only forfeits reuse;
+  // the deferred caller still reports the failure to its bookkeeping queue.
+  const pendingDependencyBases = [];
+  function settleDependencyBases() {
+    let failure;
+    while (pendingDependencyBases.length) {
+      const { baseKey, unlocked, entries } = pendingDependencyBases.shift();
+      try { storeDependencyBase(baseKey, unlocked, entries); } catch (error) { failure ??= error; }
+    }
+    return failure;
+  }
+  const settleDeferredDependencyBases = () => { const failure = settleDependencyBases(); if (failure) throw failure; };
   const closureSeeds = new Map();
   function forgetClosureSeed(key, token) {
     const list = closureSeeds.get(key);
@@ -2500,6 +2521,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const reuse = incrementalUnlocks && ownershipShape && options?.reuseEligibility !== false && !options?.howRequest && eligibilityBudget?.byteLimit > 0;
     const baseKey = reuse ? eligibilityInputKey({ ...state, members: state.members.map(owner => ({ ...owner, unlocked: [] })) }, memberId, options, ownedCatalogueSemantics) : undefined;
     let seed, reason = incrementalUnlocks && !ownershipShape ? 'unsupported-ownership' : reuse ? 'missing-base' : 'disabled-or-proof';
+    settleDependencyBases();
     const retainedBase = dependencyBases.get(baseKey);
     if (retainedBase) {
       const base = deserialize(retainedBase);
@@ -2514,10 +2536,12 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         path: seed ? 'incremental' : 'full', reason, reusedChecks: dependencyMemo?.hits ?? 0, calculatedChecks: dependencyMemo?.misses ?? 0,
       } });
       if (dependencyMemo) {
-        const bytes = serialize({ unlocked: state.members.map(owner => [...owner.unlocked]), entries: dependencyMemo.export() });
-        forgetDependencyBase(baseKey);
-        if (dependencyBases.size >= 2) forgetDependencyBase(dependencyBases.keys().next().value);
-        if (eligibilityBudget.admit(bytes, () => forgetDependencyBase(baseKey), { cost: bytes.buffer.byteLength + 128 + 2 * baseKey.length })) dependencyBases.set(baseKey, bytes);
+        // Capture the finished inputs now; only serialization and admission wait.
+        const unlocked = state.members.map(owner => [...owner.unlocked]), entries = dependencyMemo.export();
+        if (deferBookkeeping) {
+          pendingDependencyBases.push({ baseKey, unlocked, entries });
+          deferBookkeeping(settleDeferredDependencyBases);
+        } else storeDependencyBase(baseKey, unlocked, entries);
       }
       return result;
     };
@@ -2720,7 +2744,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       usefulGates, nexusDestinations, slayerGates, slayerEntranceTasks, catalogue, processingSetFields, emptyProcessingAccess,
       outputGates, producers, declaredOutputRoots, processingTasks, recipeIds, processingBoostFields,
       processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, accessRetentionRoots(definitions)],
-    release() { eligibilityCache.clear(); clearClosureSeeds(); for (const key of dependencyBases.keys()) forgetDependencyBase(key); releaseAccessRetention(definitions); },
+    release() { pendingDependencyBases.length = 0; eligibilityCache.clear(); clearClosureSeeds(); for (const key of dependencyBases.keys()) forgetDependencyBase(key); releaseAccessRetention(definitions); },
     eligibilityProofKey: (state, memberId, options) => eligibilityInputKey(projectedState(state), memberId, options, ownedCatalogueSemantics),
     exportEligibilityProof: (key, maxBytes) => eligibilityCache.exportProof(key, maxBytes),
     exportEligibilityProofChunk: (key, maxBytes, offset, proofId) => eligibilityCache.exportProofChunk(key, maxBytes, offset, proofId),

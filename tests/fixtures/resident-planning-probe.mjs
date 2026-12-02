@@ -63,6 +63,9 @@ registerHooks({ load(url, context, next) {
   const source = String(result.source);
   if (!source.includes(anchor)) throw new Error('Resident planning probe anchor changed.');
   let patched = source.replace(anchor, replacement);
+  // Observe settled residency: admissions queued behind a reply run first.
+  if (url.endsWith('/tasks/worker.mjs')) patched = patched.replace('const engineOptions = ',
+    'globalThis.__residentPlanningProbe.settle = () => bookkeeping.drain();\nconst engineOptions = ');
   if (url.endsWith('/tasks/worker.mjs')) patched = patched.replace('if (cacheSizing) trackSnapshotCore(result);',
     'if (workerData.fixedEngineTiming) result.metrics.elapsedMs = 1.25;\n  if (cacheSizing) trackSnapshotCore(result);');
   if (url.endsWith('/tasks/chunk-planning-index.mjs')) patched = patched.replace('if (Array.isArray(record.SourceLocations)', "globalThis.__residentPlanningProbe.stage('scan');\n        if (Array.isArray(record.SourceLocations)");
@@ -81,7 +84,9 @@ probe.hotBytes = (value, context, locations) => {
   return meter.bytes;
 };
 const post = parentPort.postMessage.bind(parentPort);
-parentPort.postMessage = (message, ...rest) => post(message.id === undefined || message.type === 'progress' ? message : {
-  ...message, probe: { evaluateFull: probe.evaluateFull, locations,
-    snapshots: snapshots.flatMap(read => read()), ledger: ledger() },
-}, ...rest);
+parentPort.postMessage = (message, ...rest) => {
+  if (message.id === undefined || message.type === 'progress') return post(message, ...rest);
+  probe.settle();
+  return post({ ...message, probe: { evaluateFull: probe.evaluateFull, locations,
+    snapshots: snapshots.flatMap(read => read()), ledger: ledger() } }, ...rest);
+};
