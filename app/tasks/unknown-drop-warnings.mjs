@@ -95,13 +95,24 @@ export function unknownDropContext(result, definitions = {}, allowedSource, rule
   for (const item of result.items ?? []) items.set(item.name, { ...item, node: node() });
   const aliases = definitions.codeItems?.itemsPlus ?? {};
   const taskAliases = definitions.codeItems?.tasksPlus ?? {};
+  const itemChoicesCache = new Map();
+  const taskChoicesCache = new Map();
   function choices(token, registry = aliases) {
+    const cache = registry === aliases ? itemChoicesCache : taskChoicesCache;
     const raw = String(token);
+    const cached = cache.get(raw);
+    if (cached !== undefined) return cached;
     const clean = raw.includes('*') ? raw.replaceAll('*', '') : raw;
-    if (!clean.includes('[+]')) return { names: [clean], count: 1, alias: false };
-    const match = /^(.*\[\+\])(?:x(\d+))?$/.exec(clean);
-    if (!match) return { names: [clean], count: 1, alias: false };
-    return { names: list(lookupAlias(registry, match[1]) ?? clean), count: Number(match[2] ?? 1), alias: true };
+    let resolved;
+    if (!clean.includes('[+]')) resolved = { names: [clean], count: 1, alias: false };
+    else {
+      const match = /^(.*\[\+\])(?:x(\d+))?$/.exec(clean);
+      resolved = match
+        ? { names: list(lookupAlias(registry, match[1]) ?? clean), count: Number(match[2] ?? 1), alias: true }
+        : { names: [clean], count: 1, alias: false };
+    }
+    cache.set(raw, resolved);
+    return resolved;
   }
   function sourceNode(source) {
     // Task outputs and task rewards both depend on their producing task. A
@@ -151,6 +162,10 @@ export function unknownDropContext(result, definitions = {}, allowedSource, rule
     wieldNodes.set(item.name, wield);
   }
   function itemChoice(name, row) {
+    const record = row.record;
+    if (wieldNodes.get(name) === ZERO && !record?.NonShop && !record?.AllowedSources && (!record?.Source || list(record.Output).length > 0)) {
+      return ZERO;
+    }
     const allSources = items.get(name)?.sources;
     if (!allSources?.length) return INF;
     let deps;
@@ -319,7 +334,8 @@ export function addUnknownDropWarnings(rows, context, rules = {}) {
   const multiplier = moveOnMultiplier(rules);
   for (const row of rows) {
     if (row.unknownDropWarning && row.explanation?.endsWith(row.unknownDropWarning)) row.explanation = row.explanation.slice(0, -row.unknownDropWarning.length).trimEnd();
-    delete row.unknownDropWarning; delete row.unknownDropKills;
+    if (row.unknownDropWarning !== undefined) delete row.unknownDropWarning;
+    if (row.unknownDropKills !== undefined) delete row.unknownDropKills;
     const estimate = row.item ? context.item(row.item)
       : row.equipmentName ? (wieldCraftedAllowed(rules) ? context.item(row.equipmentName) : context.wield(row.equipmentName))
         : context.task(row.id);

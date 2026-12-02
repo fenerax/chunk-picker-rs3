@@ -19,6 +19,7 @@ import { areaUnlockHasRequirements } from './how-proof.mjs';
 const BASE = /^\d+$/;
 const SECTION = /^(\d+)-(\d+)$/;
 const KINDS = { Object: 'objects', NPC: 'npcs', Monster: 'monsters', Shop: 'shops', Spawn: 'spawns' };
+const KIND_NAMES = Object.keys(KINDS);
 const PLURALS = { Object: 'Objects', NPC: 'NPCs', Monster: 'Monsters', Shop: 'Shops', Spawn: 'Spawns' };
 // Reference travel hubs expose their own resources but do not join geographic
 // sections through their exits. An entry to an essence mine, for example, is
@@ -68,13 +69,25 @@ function normalizedBacklogs(profile) {
   return result;
 }
 
+function diagnosticKey(code, details) {
+  let key = String(code);
+  for (const field in details) {
+    if (field === 'code') continue;
+    const value = details[field];
+    if (value === undefined) continue;
+    const type = typeof value;
+    if (value !== null && type === 'object') return JSON.stringify({ code, ...details });
+    key += '\u0000' + field + '\u0001' + type[0] + ':' + String(value);
+  }
+  return key;
+}
+
 function diagnostic(list, code, details) {
-  const record = { code, ...details };
   // A fixed point can revisit a failed edge many times.
-  const key = JSON.stringify(record);
+  const key = diagnosticKey(code, details);
   let keys = diagnosticKeys.get(list);
-  if (!keys) { keys = new Set(list.map(value => JSON.stringify(value))); diagnosticKeys.set(list, keys); }
-  if (!keys.has(key)) { keys.add(key); list.push(record); }
+  if (!keys) { keys = new Set(list.map(value => diagnosticKey(value.code, value))); diagnosticKeys.set(list, keys); }
+  if (!keys.has(key)) { keys.add(key); list.push({ code, ...details }); }
 }
 
 /** Compile stable location aliases and reverse dependencies once per dataset. */
@@ -207,6 +220,9 @@ export function buildAccessIndex(definitions, { dataset, cacheWalking, cacheReso
     else mixedBases.add(component.base);
   }
   for (const base of mixedBases) membersOnlyBases.delete(base);
+  const mappingByLegacy = world.cacheWalking?.mapping
+    ? new Map(world.cacheWalking.mapping.map(record => [record.legacy, record])) : null;
+  const resourceCompatibilityTargets = new Set(resourceCompatibility.map(entry => entry.to));
   // Resource uncertainty cannot recover a positively absent region boundary
   // for partner travel. Unknown/missing coverage retains its previous policy.
   const resourceBoundaryAllowed = (from, to) => {
@@ -219,7 +235,7 @@ export function buildAccessIndex(definitions, { dataset, cacheWalking, cacheReso
       // primary landing cannot stand in for all possible boundary witnesses.
       if (departure && !id.includes('-')) return componentLocations(world, id);
       const selector = id.includes('-') ? id : `${id}-${world.sectionTopology.get(id)?.has('0') ? '0' : '1'}`;
-      const mapping = world.cacheWalking.mapping.find(record => record.legacy === selector);
+      const mapping = mappingByLegacy?.get(selector);
       // A point anchor certifies that landing, not the extent of a retained
       // approach with unlocated contents/entrances. Conflicting placements
       // likewise cannot prove every retained approach uses one component.
@@ -234,7 +250,7 @@ export function buildAccessIndex(definitions, { dataset, cacheWalking, cacheReso
   };
   const retainedResourceWorld = retained && { ...retained.world, sectionTopology: new Map([...retained.world.sectionTopology].map(([base, parts]) => [base,
     new Map([...parts].map(([part, sources]) => [part, sources.filter(source => resourceBoundaryAllowed(source, `${base}-${part}`))]))])) };
-  return { definitions, nodes, aliases, reverse, topology, baseSections, connectors, resourceCompatibility, invalidSourceGates, diagnostics, resolve, world: travelWorld, retained, retainedResourceWorld, resourceBoundaryAllowed, membersOnlyBases,
+  return { definitions, nodes, aliases, reverse, topology, baseSections, connectors, resourceCompatibility, resourceCompatibilityTargets, mappingByLegacy, invalidSourceGates, diagnostics, resolve, world: travelWorld, retained, retainedResourceWorld, resourceBoundaryAllowed, membersOnlyBases,
     retentionRoots: { world, sectionEntrances, mixedBases, diagnosticKeys: diagnosticKeys.get(diagnostics) } };
 }
 
@@ -353,6 +369,7 @@ export function calculateAccess(index, state, memberId, { validTasks = new Set()
       for (const id of componentLocations(index.world, base)) if (!territory.sections.has(id)) walkingOverrides[id] = false;
     }
   }
+  const componentBases = new Set();
   const surfaceEligibility = cacheSurface ? (getSurfaceEligibility ?? createSurfaceEligibility)(index.world,
     result.bases, walkingOverrides, { f2p }) : undefined;
   const eligible = (id, compatibility = false) => {
@@ -365,8 +382,7 @@ export function calculateAccess(index, state, memberId, { validTasks = new Set()
     const node = nodes.get(id);
     if (node?.kind === 'section') return result.bases.has(node.base) && overrides.sections[id] !== false && (!territory || admittedTerritorySections.has(id) || compatibility);
     if (node?.kind === 'base') return result.bases.has(id) && (!cacheSurface || !surfaceLocation(id)
-      || overrides.sections[`${id}-0`] !== false && (transportResourceBases.has(id)
-        || [...result.components].some(component => component.split('-')[0] === id)));
+      || overrides.sections[`${id}-0`] !== false && (transportResourceBases.has(id) || componentBases.has(id)));
     if (node?.kind === 'area') return overrides.areas[id] !== false;
     if (cacheSurface && surfaceLocation(id) && index.baseSections.has(id)) return false;
     return result.bases.has(id);
@@ -424,7 +440,7 @@ export function calculateAccess(index, state, memberId, { validTasks = new Set()
   if (territory) for (const id of territory.sections) {
     // Recompute uncertain resource selectors with provenance below. Carrying
     // them through capability collection must not promote them into seeds.
-    if (cacheSurface && index.resourceCompatibility.some(entry => entry.to === id)) continue;
+    if (cacheSurface && index.resourceCompatibilityTargets.has(id)) continue;
     add(id);
   }
   for (const [id, enabled] of entries(overrides.areas)) if (enabled === true && nodes.has(id)) add(id, { manual: true });
@@ -490,7 +506,7 @@ export function calculateAccess(index, state, memberId, { validTasks = new Set()
       const walked = surfaceReachability(index.world, result.bases, walkingOverrides, {
         seeds: [...accessible].filter(id => nodes.get(id)?.kind === 'section' && !resourceOnlyLocations.has(id) && !typedSeedLocations.has(id))
           .concat([...transportResourceBases].map(base => `${base}-0`),
-            [...territory?.sections ?? []].filter(id => !unresolvedLocations.has(id) && !index.resourceCompatibility.some(entry => entry.to === id))),
+            [...territory?.sections ?? []].filter(id => !unresolvedLocations.has(id) && !index.resourceCompatibilityTargets.has(id))),
         seedBases: new Set(member.unlocked ?? []), f2p, eligibility: surfaceEligibility, proof,
       });
       const reached = expandTransportReachability(index.world, travelState, memberId, walked,
@@ -500,40 +516,63 @@ export function calculateAccess(index, state, memberId, { validTasks = new Set()
         typedSeedLocations.add(id);
         for (const alias of projectLegacySections(index.world, new Set([id]))) typedSeedLocations.add(alias);
       }
-      for (const id of reached) result.components.add(id);
+      for (const id of reached) {
+        result.components.add(id);
+        const dash = id.indexOf('-');
+        componentBases.add(dash === -1 ? id : id.slice(0, dash));
+      }
       for (const base of result.bases) if (nodes.get(base)?.kind === 'base') changed = add(base) || changed;
       for (const id of projectLegacySections(index.world, reached)) if (nodes.has(id) && !unresolvedLocations.has(id)) {
-        const mapping = index.world.cacheWalking.mapping.find(record => record.legacy === id);
+        const mapping = index.mappingByLegacy?.get(id);
         if (index.retained && mapping?.resourceUnresolved && !retainedLocations.has(id)) continue;
-        changed = add(id, { from: componentLocations(index.world, id).find(component => walked.has(component)), transport: !componentLocations(index.world, id).some(component => walked.has(component)) }) || changed;
+        const comps = componentLocations(index.world, id);
+        const walkedFrom = comps.find(component => walked.has(component));
+        changed = add(id, { from: walkedFrom, transport: walkedFrom === undefined }) || changed;
       }
-      for (const entry of index.resourceCompatibility) {
-        if (accessible.has(entry.to) || !eligible(entry.to, true)) continue;
-        const [base, part] = entry.to.split('-'), sourceBase = entry.from.split('-')[0];
-        if (!result.bases.has(sourceBase)) continue;
-        const sourceEntered = accessible.has(entry.from) || (!entry.from.includes('-')
-          && (index.baseSections.get(sourceBase) ?? []).some(id => accessible.has(id)));
-        if (!sourceEntered) continue;
-        const membership = index.world.sectionMembership.get(base);
-        if (f2p && (membership ? membership.get(part) !== true : !index.world.f2p.has(base))) continue;
-        const labels = entry.mapping.components.length ? entry.mapping.components : entry.mapping.candidates;
-        const destinations = [...reached].filter(id => index.world.cacheWalking.components.has(id)
-          && id.split('-')[0] === base && (!labels.length || labels.includes(index.world.cacheWalking.components.get(id).label)));
-        const mappedSources = componentLocations(index.world, entry.from);
-        const sourceCandidates = index.world.cacheWalking.mapping.find(record => record.legacy === entry.from)?.candidates ?? [];
-        const sources = new Set([...reached].filter(id => index.world.cacheWalking.components.has(id)
-          && id.split('-')[0] === sourceBase && (!entry.from.includes('-')
+      if (index.resourceCompatibility.length) {
+        let reachedByBase;
+        const getReachedForBase = baseKey => {
+          if (!reachedByBase) {
+            reachedByBase = new Map();
+            const comps = index.world.cacheWalking.components;
+            for (const id of reached) {
+              if (!comps.has(id)) continue;
+              const dash = id.indexOf('-');
+              const b = dash === -1 ? id : id.slice(0, dash);
+              let bucket = reachedByBase.get(b);
+              if (!bucket) { bucket = []; reachedByBase.set(b, bucket); }
+              bucket.push(id);
+            }
+          }
+          return reachedByBase.get(baseKey) ?? [];
+        };
+        for (const entry of index.resourceCompatibility) {
+          if (accessible.has(entry.to) || !eligible(entry.to, true)) continue;
+          const [base, part] = entry.to.split('-'), sourceBase = entry.from.split('-')[0];
+          if (!result.bases.has(sourceBase)) continue;
+          const sourceEntered = accessible.has(entry.from) || (!entry.from.includes('-')
+            && (index.baseSections.get(sourceBase) ?? []).some(id => accessible.has(id)));
+          if (!sourceEntered) continue;
+          const membership = index.world.sectionMembership.get(base);
+          if (f2p && (membership ? membership.get(part) !== true : !index.world.f2p.has(base))) continue;
+          const labels = entry.mapping.components.length ? entry.mapping.components : entry.mapping.candidates;
+          const comps = index.world.cacheWalking.components;
+          const destinations = getReachedForBase(base).filter(id => !labels.length || labels.includes(comps.get(id).label));
+          const mappedSources = componentLocations(index.world, entry.from);
+          const sourceCandidates = index.mappingByLegacy?.get(entry.from)?.candidates ?? [];
+          const sources = new Set(getReachedForBase(sourceBase).filter(id => !entry.from.includes('-')
             || (mappedSources.length ? mappedSources.includes(id)
-              : !sourceCandidates.length || sourceCandidates.includes(index.world.cacheWalking.components.get(id).label)))));
-        const witnessed = destinations.find(id => index.world.cacheWalking.topology.get(base)?.get(id.split('-')[1])?.some(source => sources.has(source)));
-        if (!witnessed) continue;
-        const gates = (index.reverse.get(entry.from) ?? []).filter(edge => edge.to === entry.to && edge.via === 'connect');
-        if (!gates.every(edge => connectionGate(edge.gate, validTasks, result.diagnostics, { from: entry.from, location: entry.to }))) continue;
-        if (add(entry.to, { compatibility: true })) {
-          changed = true;
-          diagnostic(result.diagnostics, 'resource-section-compatibility', { location: entry.to, from: entry.from,
-            component: witnessed, detail: 'A walking connection into the original resource area is verified; the exact resource coordinates are still being checked.',
-            evidence: 'retained-section-topology', reason: entry.mapping.components.length ? 'shared-resource-alias' : 'unresolved-resource-coordinates' });
+              : !sourceCandidates.length || sourceCandidates.includes(comps.get(id).label))));
+          const witnessed = destinations.find(id => index.world.cacheWalking.topology.get(base)?.get(id.split('-')[1])?.some(source => sources.has(source)));
+          if (!witnessed) continue;
+          const gates = (index.reverse.get(entry.from) ?? []).filter(edge => edge.to === entry.to && edge.via === 'connect');
+          if (!gates.every(edge => connectionGate(edge.gate, validTasks, result.diagnostics, { from: entry.from, location: entry.to }))) continue;
+          if (add(entry.to, { compatibility: true })) {
+            changed = true;
+            diagnostic(result.diagnostics, 'resource-section-compatibility', { location: entry.to, from: entry.from,
+              component: witnessed, detail: 'A walking connection into the original resource area is verified; the exact resource coordinates are still being checked.',
+              evidence: 'retained-section-topology', reason: entry.mapping.components.length ? 'shared-resource-alias' : 'unresolved-resource-coordinates' });
+          }
         }
       }
     } else {
@@ -589,32 +628,49 @@ function collectAccessResources(index, result, { validTasks, membershipChecks })
       diagnostic(result.diagnostics, 'source-backlogged', { kind, source: name, location });
       return;
     }
-    const gate = definitions.taskUnlocks?.[PLURALS[kind]]?.[name]?.[location];
-    const fallback = SECTION.test(location) ? definitions.taskUnlocks?.[PLURALS[kind]]?.[name]?.[location.match(SECTION)[1]] : undefined;
-    if (!taskRequirements(gate ?? fallback, validTasks, result.diagnostics, { kind, source: name, location })) return;
-    for (const originalLocation of gateLocations) {
-      const originalGate = definitions.taskUnlocks?.[PLURALS[kind]]?.[name]?.[originalLocation]
-        ?? definitions.taskUnlocks?.[PLURALS[kind]]?.[name]?.[originalLocation.split('-')[0]];
-      if (!taskRequirements(originalGate, validTasks, result.diagnostics, { kind, source: name, location, retainedLocation: originalLocation })) return;
+    const sourceGates = definitions.taskUnlocks?.[PLURALS[kind]]?.[name];
+    if (sourceGates) {
+      const gate = sourceGates[location];
+      const fallback = gate === undefined && SECTION.test(location) ? sourceGates[location.match(SECTION)[1]] : undefined;
+      if (!taskRequirements(gate ?? fallback, validTasks, result.diagnostics, { kind, source: name, location })) return;
+      for (let i = 0; i < gateLocations.length; i++) {
+        const originalLocation = gateLocations[i];
+        const originalGate = sourceGates[originalLocation] ?? sourceGates[originalLocation.split('-')[0]];
+        if (!taskRequirements(originalGate, validTasks, result.diagnostics, { kind, source: name, location, retainedLocation: originalLocation })) return;
+      }
+      if (proof) proof.entity(kind, name, location, [gate ?? fallback, ...gateLocations.map(place => sourceGates[place] ?? sourceGates[place.split('-')[0]])]);
+    } else if (proof) {
+      proof.entity(kind, name, location, [undefined, ...gateLocations.map(() => undefined)]);
     }
-    proof?.entity(kind, name, location, [gate ?? fallback, ...gateLocations.map(place => definitions.taskUnlocks?.[PLURALS[kind]]?.[name]?.[place] ?? definitions.taskUnlocks?.[PLURALS[kind]]?.[name]?.[place.split('-')[0]])]);
     const field = result[KINDS[kind]];
     if (field instanceof Map) field.set(name, (field.get(name) ?? 0) + (Number(quantity) || 1));
     else field.add(name);
     if (kind === 'Spawn') spawnQuantities.set(`${name}\u0000${location}`, Number(quantity) || 1);
-    if (!result.locations.has(key)) result.locations.set(key, []);
-    if (!result.locations.get(key).includes(location)) result.locations.get(key).push(location);
+    let locs = result.locations.get(key);
+    if (!locs) { locs = []; result.locations.set(key, locs); }
+    if (!locs.includes(location)) locs.push(location);
   }
   for (const id of accessible) {
     const data = nodes.get(id)?.data;
     if (!data) continue;
-    for (const kind of Object.keys(KINDS)) for (const [name, quantity] of entries(data[kind])) if (quantity !== false) collect(kind, name, id, quantity);
-    for (const [quest] of entries(data.Quest)) {
-      if (!result.questSteps.has(quest)) result.questSteps.set(quest, []);
-      result.questSteps.get(quest).push(id);
+    for (let k = 0; k < KIND_NAMES.length; k++) {
+      const kind = KIND_NAMES[k], bucket = data[kind];
+      if (!bucket || typeof bucket !== 'object') continue;
+      for (const name in bucket) {
+        if (!Object.hasOwn(bucket, name)) continue;
+        const quantity = bucket[name];
+        if (quantity !== false) collect(kind, name, id, quantity);
+      }
     }
-    for (const [tier, count] of entries(data.Clue)) {
-      const amount = Number(count) || 0;
+    if (data.Quest && typeof data.Quest === 'object') for (const quest in data.Quest) {
+      if (!Object.hasOwn(data.Quest, quest)) continue;
+      let qLocs = result.questSteps.get(quest);
+      if (!qLocs) { qLocs = []; result.questSteps.set(quest, qLocs); }
+      qLocs.push(id);
+    }
+    if (data.Clue && typeof data.Clue === 'object') for (const tier in data.Clue) {
+      if (!Object.hasOwn(data.Clue, tier)) continue;
+      const amount = Number(data.Clue[tier]) || 0;
       result.clues.set(tier, (result.clues.get(tier) ?? 0) + amount);
       if (amount > 0) proof?.clue?.(tier, id);
     }
@@ -633,11 +689,20 @@ function collectAccessResources(index, result, { validTasks, membershipChecks })
       diagnostic(result.diagnostics, 'source-backlogged', { kind: 'Object', source: backloggedName, location });
       return;
     }
-    const gated = resource.names.some(name => index.invalidSourceGates.has(`Object:${name}`)
-      || [location, location.split('-')[0], ...gateLocations].some(gateLocation => {
-        const gate = definitions.taskUnlocks?.Objects?.[name]?.[gateLocation];
-        return !taskRequirements(gate, validTasks, result.diagnostics, { kind: 'Object', source: name, location, retainedLocation: gateLocation });
-      }));
+    const objectUnlocks = definitions.taskUnlocks?.Objects;
+    const gated = resource.names.some(name => {
+      if (index.invalidSourceGates.has(`Object:${name}`)) return true;
+      const objectGates = objectUnlocks?.[name];
+      if (!objectGates) return false;
+      const dash = location.indexOf('-'), baseLocation = dash === -1 ? location : location.slice(0, dash);
+      if (!taskRequirements(objectGates[location], validTasks, result.diagnostics, { kind: 'Object', source: name, location, retainedLocation: location })) return true;
+      if (!taskRequirements(objectGates[baseLocation], validTasks, result.diagnostics, { kind: 'Object', source: name, location, retainedLocation: baseLocation })) return true;
+      for (let i = 0; i < gateLocations.length; i++) {
+        const gateLocation = gateLocations[i];
+        if (!taskRequirements(objectGates[gateLocation], validTasks, result.diagnostics, { kind: 'Object', source: name, location, retainedLocation: gateLocation })) return true;
+      }
+      return false;
+    });
     if (gated) return;
     for (const name of resource.names) collect('Object', name, location, resource.count, gateLocations);
   }
@@ -736,7 +801,12 @@ function compileItems(definitions) {
     }
     return value;
   };
-  const index = { gates, tables: definitions.codeItems?.dropTables ?? {}, parseRate, parsedRates, get parsedRatesBytes() { return parsedRatesBytes; } };
+  const shopTaskUnlocks = [];
+  for (const [selector, locations] of entries(definitions.taskUnlocks?.Shops)) {
+    const [shop, item] = selector.split('^');
+    if (item) shopTaskUnlocks.push({ shop, item, locations: entries(locations) });
+  }
+  const index = { gates, shopTaskUnlocks, tables: definitions.codeItems?.dropTables ?? {}, parseRate, parsedRates, get parsedRatesBytes() { return parsedRatesBytes; } };
   itemCache.set(definitions, index);
   return index;
 }
@@ -780,7 +850,7 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
     membershipSourceBlocker(kind, name, location, freeOnly) ?? sourceMembershipBlocker(kind, name, freeOnly));
   const itemMembershipBlocker = membershipChecks?.item ?? evaluateItemMembership;
   const result = { items: new Set(), sources: new Map(), diagnostics: [] };
-  const { gates, tables, parseRate } = compileItems(definitions);
+  const { gates, shopTaskUnlocks, tables, parseRate } = compileItems(definitions);
   const rareCutoff = compileRateCutoff(rules, 'rare');
   const backloggedSources = access.backloggedSources ?? normalizedBacklogs(rules.backloggedSources);
   const hasBacklogs = Boolean(
@@ -886,23 +956,85 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
     if (entityRecorder) entityRecorder.sources.push([item, reason]);
     recordSource(item, reason);
   };
-  for (const [item, quantity] of access.spawns) for (const location of access.locations.get(`Spawn:${item}`) ?? []) add(item, { kind: 'spawn', source: location, location, quantity: accessDetails.get(access)?.spawnQuantities.get(`${item}\u0000${location}`) ?? quantity });
+  const runCachedEntity = (cacheKey, emitFn) => {
+    if (!entityCache || proof) { emitFn(); return; }
+    let list = entityCache.get(cacheKey);
+    if (list) {
+      for (let i = 0; i < list.length; i++) {
+        const entry = list[i];
+        let ok = true;
+        for (const [k, present] of entry.reads) if (validTasks.has(k) !== present) { ok = false; break; }
+        if (ok) {
+          for (let j = 0; j < entry.sources.length; j++) {
+            const [item, reason] = entry.sources[j];
+            recordSource(item, reason);
+          }
+          for (let j = 0; j < entry.diagnostics.length; j++) {
+            const d = entry.diagnostics[j];
+            diagnostic(result.diagnostics, d.code, d.detail);
+          }
+          return;
+        }
+      }
+    }
+    const reads = new Map();
+    entityRecorder = { sources: [], diagnostics: [], gateDiagnostics: [] };
+    entityValidTasks = { has(key) { const present = validTasks.has(key); reads.set(key, present); return present; } };
+    try {
+      emitFn();
+      const recorded = { reads, sources: entityRecorder.sources, diagnostics: entityRecorder.diagnostics };
+      if (!list) { list = []; entityCache.set(cacheKey, list); }
+      list.push(recorded);
+    } finally {
+      entityRecorder = null; entityValidTasks = validTasks;
+    }
+  };
+  for (const [item, quantity] of access.spawns) for (const location of access.locations.get(`Spawn:${item}`) ?? []) {
+    const qty = accessDetails.get(access)?.spawnQuantities.get(`${item}\u0000${location}`) ?? quantity;
+    runCachedEntity(`P\0${item}\0${location}\0${typeof qty}:${qty}`, () => {
+      add(item, { kind: 'spawn', source: location, location, quantity: qty });
+    });
+  }
   for (const shop of access.shops) {
     if (rules.Minigame === false && has(definitions.codeItems?.minigameShops, shop)) continue;
     if (!definitions.shopItems?.[shop]) { diagnostic(result.diagnostics, 'missing-shop-stock', { source: shop }); continue; }
-    for (const [item, stock] of entries(definitions.shopItems[shop])) if (stock !== false) {
-      for (const location of access.locations.get(`Shop:${shop}`) ?? []) {
+    const shopLocs = access.locations.get(`Shop:${shop}`) ?? [];
+    if (!shopLocs.length) continue;
+    const stockEntries = entries(definitions.shopItems[shop]);
+    runCachedEntity(`S\0${shop}\0${shopLocs.join('\x01')}`, () => {
+      for (let i = 0; i < stockEntries.length; i++) {
+        const [item, stock] = stockEntries[i];
+        if (stock === false) continue;
         const selectors = definitions.taskUnlocks?.Shops?.[`${shop}^${item}`];
-        const gate = selectors?.[location] ?? (SECTION.test(location) ? selectors?.[location.match(SECTION)[1]] : undefined);
-        if (taskRequirements(gate, validTasks, result.diagnostics, { item, source: shop, location })) add(item, { kind: 'shop', source: shop, location, ...(stock === true ? {} : { quantity: stock }) });
+        for (let j = 0; j < shopLocs.length; j++) {
+          const location = shopLocs[j];
+          const gate = selectors?.[location] ?? (SECTION.test(location) ? selectors?.[location.match(SECTION)[1]] : undefined);
+          if (taskRequirements(gate, entityValidTasks, entityRecorder ? entityRecorder.gateDiagnostics : result.diagnostics, { item, source: shop, location })) {
+            if (entityRecorder && entityRecorder.gateDiagnostics.length) {
+              for (const entry of entityRecorder.gateDiagnostics) {
+                const { code, ...detail } = entry;
+                emitDiagnostic(code, detail);
+              }
+              entityRecorder.gateDiagnostics.length = 0;
+            }
+            add(item, { kind: 'shop', source: shop, location, ...(stock === true ? {} : { quantity: stock }) });
+          } else if (entityRecorder && entityRecorder.gateDiagnostics.length) {
+            for (const entry of entityRecorder.gateDiagnostics) {
+              const { code, ...detail } = entry;
+              emitDiagnostic(code, detail);
+            }
+            entityRecorder.gateDiagnostics.length = 0;
+          }
+        }
       }
-    }
+    });
   }
   // Stock unlocked by a task may be absent from the ordinary stock table.
-  for (const [selector, locations] of entries(definitions.taskUnlocks?.Shops)) {
-    const [shop, item] = selector.split('^');
-    if (!item || (rules.Minigame === false && has(definitions.codeItems?.minigameShops, shop))) continue;
-    for (const [location, gate] of entries(locations)) {
+  for (let i = 0; i < shopTaskUnlocks.length; i++) {
+    const { shop, item, locations } = shopTaskUnlocks[i];
+    if (rules.Minigame === false && has(definitions.codeItems?.minigameShops, shop)) continue;
+    for (let j = 0; j < locations.length; j++) {
+      const [location, gate] = locations[j];
       const admitted = access.bases.has(location) || access.sections.has(location) || access.areas.has(location);
       if (!admitted || !taskRequirements(gate, validTasks, result.diagnostics, { item, source: shop, location })) continue;
       if (!result.sources.get(item)?.some(reason => reason.kind === 'shop' && reason.source === shop && reason.location === location)) add(item, { kind: 'shop', source: shop, location });
@@ -961,39 +1093,6 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
       } else if (value && typeof value === 'object') {
         for (const childQuantity of Object.keys(value)) flatten(child, multipliedQuantity(quantity, childQuantity), `${rate} × ${value[childQuantity]}`, reason, [...path, item], composeDropRates(combined, parseRate(value[childQuantity])));
       } else expansionDiagnostic('unsupported-drop-record', { source: reason.source, table: item, item: child });
-    }
-  };
-  const runCachedEntity = (cacheKey, emitFn) => {
-    if (!entityCache || proof) { emitFn(); return; }
-    let list = entityCache.get(cacheKey);
-    if (list) {
-      for (let i = 0; i < list.length; i++) {
-        const entry = list[i];
-        let ok = true;
-        for (const [k, present] of entry.reads) if (validTasks.has(k) !== present) { ok = false; break; }
-        if (ok) {
-          for (let j = 0; j < entry.sources.length; j++) {
-            const [item, reason] = entry.sources[j];
-            recordSource(item, reason);
-          }
-          for (let j = 0; j < entry.diagnostics.length; j++) {
-            const d = entry.diagnostics[j];
-            diagnostic(result.diagnostics, d.code, d.detail);
-          }
-          return;
-        }
-      }
-    }
-    const reads = new Map();
-    entityRecorder = { sources: [], diagnostics: [], gateDiagnostics: [] };
-    entityValidTasks = { has(key) { const present = validTasks.has(key); reads.set(key, present); return present; } };
-    try {
-      emitFn();
-      const recorded = { reads, sources: entityRecorder.sources, diagnostics: entityRecorder.diagnostics };
-      if (!list) { list = []; entityCache.set(cacheKey, list); }
-      list.push(recorded);
-    } finally {
-      entityRecorder = null; entityValidTasks = validTasks;
     }
   };
   if (rules.Skiller !== true) for (const monster of access.monsters) {

@@ -975,3 +975,86 @@ test('reuseEligibility false skips warm-start closure seeds for cold reference e
   const warm = engine.evaluate(saved({ 'Multi Step Processing': true }, { unlocked: ['1', '2'] }), 'a');
   assert.equal(warm.metrics.processingPasses, 1);
 });
+
+test('warm-start closure continues monotonically when an unlock adds new recipes without restarting from empty', () => {
+  const data = fixture({
+    Crafting: {
+      Step1: recipe(1, ['RawA'], 'MidA1'),
+      Step2: recipe(1, ['MidA1'], 'MidA2'),
+      Step3: recipe(1, ['MidA2'], 'FinalA'),
+      Step4: recipe(1, ['RawB'], 'MidB1'),
+      Step5: recipe(1, ['MidB1'], 'FinalB'),
+    },
+  }, {}, {
+    chunks: {
+      '1': { Spawn: { RawA: 1 } },
+      '2': { Connect: { '1': true }, Spawn: { RawB: 1 } },
+    },
+    walkableChunksF2P: ['1', '2'],
+  });
+  const engine = createTaskEngine(data, { metadataCorrections: false, equipmentCorrections: false, cacheWalking: false, incrementalUnlocks: false });
+  const base = engine.evaluate(saved({ 'Multi Step Processing': true }, { unlocked: ['1'] }), 'a');
+  assert.equal(base.metrics.processingPasses, 4);
+  const grown = engine.evaluate(saved({ 'Multi Step Processing': true }, { unlocked: ['1', '2'] }), 'a');
+  const cold = engine.evaluate(saved({ 'Multi Step Processing': true }, { unlocked: ['1', '2'] }), 'a', { reuseEligibility: false });
+  // Monotone continuation resumes from Step1..Step3 and discovers Step4..Step5 in fewer passes than cold discovery.
+  assert.ok(grown.metrics.processingPasses < cold.metrics.processingPasses, `expected ${grown.metrics.processingPasses} < ${cold.metrics.processingPasses}`);
+  assert.equal(grown.metrics.processingFallbacks, 0);
+  const strip = r => JSON.parse(JSON.stringify({ ...r, processing: r.processing }, (k, v) => k === 'elapsedMs' ? undefined : v));
+  assert.deepEqual(strip(grown), strip(cold));
+});
+
+test('warm-start closure falls back to cold discovery when a newly unlocked lower-level winner drops a group frontier', () => {
+  // Base chunk 1: Ore's only recipe is HighOre (level 60), raising Smithing frontier to 60.
+  // That admits MidRecipe (level 50, using Gem) -> MidOut -> HighChain (level 65, using MidOut).
+  // Chunk 2 unlocks LowOre (level 10, using Ore + Anvil), lowering Ore's group winner to 10!
+  // Without checking groupWinners, HighChain (65) seeded from chunk 1 would artificially hold frontier at 65.
+  const data = fixture({
+    Smithing: {
+      HighOre: recipe(60, ['Ore'], 'HighOreOut', { Primary: true }),
+      MidRecipe: recipe(50, ['Gem'], 'MidOut'),
+      LowGem: recipe(5, ['Gem'], 'LowGemOut'),
+      HighChain: recipe(65, ['MidOut'], 'ChainOut'),
+      LowOre: recipe(10, ['Ore'], 'LowOreOut', { Objects: ['Anvil'] }),
+    },
+  }, {}, {
+    chunks: {
+      '1': { Spawn: { Ore: 1, Gem: 1 } },
+      '2': { Connect: { '1': true }, Object: { Anvil: 1 } },
+    },
+    walkableChunksF2P: ['1', '2'],
+  });
+  const engine = createTaskEngine(data, { metadataCorrections: false, equipmentCorrections: false, cacheWalking: false, incrementalUnlocks: false });
+  const base = engine.evaluate(saved({ 'Multi Step Processing': true }, { unlocked: ['1'] }), 'a');
+  assert.ok(base.processing.eligibleTaskIds.includes(row(base, 'Smithing', 'MidRecipe').id));
+  assert.ok(base.processing.eligibleTaskIds.includes(row(base, 'Smithing', 'HighChain').id));
+  const after = engine.evaluate(saved({ 'Multi Step Processing': true }, { unlocked: ['1', '2'] }), 'a');
+  const cold = engine.evaluate(saved({ 'Multi Step Processing': true }, { unlocked: ['1', '2'] }), 'a', { reuseEligibility: false });
+  assert.ok(!cold.processing.eligibleTaskIds.includes(row(cold, 'Smithing', 'MidRecipe').id));
+  assert.ok(!cold.processing.eligibleTaskIds.includes(row(cold, 'Smithing', 'HighChain').id));
+  const strip = r => JSON.parse(JSON.stringify({ ...r, processing: r.processing }, (k, v) => k === 'elapsedMs' ? undefined : v));
+  assert.deepEqual(strip(after), strip(cold));
+});
+
+test('warm-start closure falls back cleanly on NoXp duplicate-output exclusion after unlock', () => {
+  const data = fixture({
+    Smithing: {
+      SmeltBar: recipe(1, ['Ore'], 'Bar', { NoXp: true }),
+      ForgePin: recipe(1, ['Bar'], 'Pin'),
+    },
+  }, {}, {
+    chunks: {
+      '1': { Spawn: { Ore: 1 } },
+      '2': { Connect: { '1': true }, Spawn: { Bar: 1 } },
+    },
+    walkableChunksF2P: ['1', '2'],
+  });
+  const engine = createTaskEngine(data, { metadataCorrections: false, equipmentCorrections: false, cacheWalking: false, incrementalUnlocks: false });
+  const base = engine.evaluate(saved({}, { unlocked: ['1'] }), 'a');
+  assert.ok(base.processing.eligibleTaskIds.includes(row(base, 'Smithing', 'SmeltBar').id));
+  const after = engine.evaluate(saved({}, { unlocked: ['1', '2'] }), 'a');
+  const cold = engine.evaluate(saved({}, { unlocked: ['1', '2'] }), 'a', { reuseEligibility: false });
+  assert.equal(after.processing.sourceExclusions[row(after, 'Smithing', 'SmeltBar').id]?.kind, 'no-xp-duplicate-output');
+  const strip = r => JSON.parse(JSON.stringify({ ...r, processing: r.processing }, (k, v) => k === 'elapsedMs' ? undefined : v));
+  assert.deepEqual(strip(after), strip(cold));
+});

@@ -137,8 +137,10 @@ export function selectProcessingSources(rows, itemRows, training, rules, definit
   // availability earlier, but does not grant this later frontier promotion.
   const promotionDependencies = row => Object.entries(row.record?.Tasks ?? {}).every(([label, category]) =>
     eligible.has(byKey.get(`${category}\u0000${label}`)?.id));
-  for (const group of groups.values()) {
-    if (enabled(rules, 'Highest Level')) { for (const row of group) eligible.add(row.id); continue; }
+  const highestLevel = enabled(rules, 'Highest Level');
+  const groupWinners = highestLevel ? null : [];
+  for (const [groupKey, group] of groups.entries()) {
+    if (highestLevel) { for (const row of group) eligible.add(row.id); continue; }
     let winner;
     for (const row of group) {
       // Hiding intermediate goals is a presentation preference. Their sources
@@ -146,7 +148,7 @@ export function selectProcessingSources(rows, itemRows, training, rules, definit
       if (row.record?.NeverShow) continue;
       if (!winner || level(row) < level(winner) || level(row) === level(winner) && !primary(winner) && priority(row) < priority(winner)) winner = row;
     }
-    if (winner) eligible.add(winner.id);
+    if (winner) { eligible.add(winner.id); groupWinners.push([groupKey, winner.id, level(winner)]); }
   }
   const frontier = new Map();
   for (const row of rows) if (eligible.has(row.id) && processingSkills.has(row.category) && !milestone(row)) frontier.set(row.category, Math.max(frontier.get(row.category) ?? 0, level(row)));
@@ -171,6 +173,7 @@ export function selectProcessingSources(rows, itemRows, training, rules, definit
   Object.defineProperties(result, {
     conditionalTaskIds: { value: [...conditional].sort() },
     groupMembers: { value: [...groups.entries()].map(([key, list]) => `${key}=${list.map(row => row.id).join(',')}`).sort() },
+    groupWinners: { value: groupWinners ? groupWinners.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) : null },
   });
   return result;
 }

@@ -487,6 +487,38 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     };
     for (const task of compiled) {
       task.hasOutputs = Boolean(task.record.Output || task.record['Output Object'] || task.record.Reward);
+      task.starredItemRequirements = task.itemRequirements.filter(requirement => requirement.token.includes('*'));
+      task.maybePrimaryTags = task.tags.filter(tag => MAYBE_PRIMARY.has(tag));
+      task.hasSecondaryPrimaryTag = task.tags.includes('Secondary Primary');
+      task.accessSensitiveMaterialize = Boolean(task.dialogueSupply || task.sourceLocations.length || task.record['Output Object']);
+      task.pointChecks = pointRequirements.filter(name => task.record[name] !== undefined);
+      for (const dependency of task.dependencies) {
+        if (dependency.alias && !dependency.alternatives) continue;
+        const names = dependency.alternatives ?? [dependency.clean];
+        const cat = dependency.category;
+        const resolved = [];
+        let allSelf = true, allUnknown = true;
+        for (let i = 0; i < names.length; i++) {
+          const raw = names[i].split('--')[0];
+          const targetKey = keyOf(cat, raw);
+          const target = byKey.get(targetKey);
+          if (target) allUnknown = false;
+          if (raw === task.rawLabel && cat === task.category) continue;
+          allSelf = false;
+          resolved.push({ raw, targetKey, target });
+        }
+        dependency.resolved = resolved;
+        dependency.allSelf = allSelf;
+        dependency.allUnknown = allUnknown;
+      }
+      if (task.category === 'Quest' && task.record.BaseQuest) {
+        const depIds = [...new Set(task.dependencies.filter(dependency => dependency.category === 'Quest' && !dependency.alias)
+          .map(dependency => byKey.get(keyOf('Quest', dependency.clean.split('--')[0])))
+          .filter(target => target && target.record.BaseQuest === task.record.BaseQuest).map(target => target.id))];
+        task.questDependencyTaskIds = depIds.length ? depIds : null;
+      } else {
+        task.questDependencyTaskIds = null;
+      }
       const itemBlockers = taskItemMembershipBlockers(task.record, task.category, definitions, task.rawLabel, itemBlockerFor, membershipOutputRoots);
       const source = evaluateSourceMembership('Task', task.rawLabel, true, task.category);
       const area = task.record.UnlocksArea ? evaluateSourceMembership('Area', task.rawLabel, true) : null;
@@ -627,6 +659,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const unlockedSlayerCap = caps.Slayer;
     const isSlayerAssignmentTask = task => task.category === 'Slayer' && /Receive a slayer assignment from |Reaper assignment/i.test(task.rawLabel);
     const publications = new Map();
+    const settledNormal = new Uint8Array(compiled.length);
     let effectiveSlayerLock = playerControls.slayerLock, slayerLockRelease = null;
     memo?.root('slayerLock', () => effectiveSlayerLock ? effectiveSlayerLock.level : null);
     if (effectiveSlayerLock) caps.Slayer = Math.min(caps.Slayer, effectiveSlayerLock.level);
@@ -634,6 +667,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (!effectiveSlayerLock) return false;
       effectiveSlayerLock = null; slayerLockRelease = reason; caps.Slayer = unlockedSlayerCap;
       publications.clear();
+      settledNormal.fill(0);
       wakeList(skillWatchers, 'Slayer');
       return true;
     };
@@ -660,6 +694,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     // Keep the saved checkmark visible, but a checkmark cannot supply a recipe,
     // level, reward or prerequisite whose hard requirements are still unknown.
     const valid = watched('valid', new Set()), validRows = [], completed = recordedCompleted;
+    let validRowsDirty = false;
     const completedTask = task => completed.has(task.id) && !unsupportedTasks.has(task);
     const supportedPersonalCompletions = new Set([...recordedCompleted].filter(id => byId.has(id) && completedTask(byId.get(id))));
     const personallyCompletedQuests = compiled.filter(task => task.category === 'Quest' && completedTask(task)
@@ -784,13 +819,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         clearActive(task.order);
         wakeList(taskWatchers, task.key);
       }
-      let first = 0, last = validRows.length;
-      while (first < last) {
-        const middle = (first + last) >>> 1;
-        if (validRows[middle].order < task.order) first = middle + 1;
-        else last = middle;
-      }
-      validRows.splice(first, 0, task);
+      if (validRows.length && validRows[validRows.length - 1].order > task.order) validRowsDirty = true;
+      validRows.push(task);
     }
     const discoveryTasks = projectOnly || replay.fullDiscovery ? null : new Set(capabilitySeeds);
     let discoveryExpanded = false;
@@ -991,25 +1021,28 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         return ownership.flags;
       }
       const flags = new Map(), ownItemNames = [];
-      const ownLocSets = new Map();
+      const ownLocCache = { drop: new Map(), shop: new Map(), object: new Map(), spawn: new Map() };
+      const ownLocations = ownAccess.locations;
+      const hasOwnLoc = (kind, entity, location) => {
+        const cache = ownLocCache[kind];
+        let entry = cache.get(entity);
+        if (entry === undefined) {
+          const raw = ownLocations.get(`${baseSourceKinds[kind]}:${entity}`);
+          if (!raw) entry = null;
+          else if (raw instanceof Set) entry = raw;
+          else if (Array.isArray(raw)) entry = raw.length <= 4 ? raw : new Set(raw);
+          else entry = new Set(raw);
+          cache.set(entity, entry);
+        }
+        if (entry === null) return false;
+        return Array.isArray(entry) ? entry.includes(location) : entry.has(location);
+      };
       for (const [name, list] of base.sources) {
         const values = new Array(list.length);
         let anyOwn = false;
         for (let index = 0; index < list.length; index++) {
           const source = list[index];
-          const locKey = `${baseSourceKinds[source.kind]}:${source.kind === 'spawn' ? name : source.source}`;
-          const locations = ownAccess.locations.get(locKey);
-          let own;
-          if (!locations) own = false;
-          else if (locations instanceof Set) own = locations.has(source.location);
-          else if (Array.isArray(locations)) {
-            if (locations.length <= 4) own = locations.includes(source.location);
-            else {
-              let set = ownLocSets.get(locKey);
-              if (!set) { set = new Set(locations); ownLocSets.set(locKey, set); }
-              own = set.has(source.location);
-            }
-          } else own = [...locations].includes(source.location);
+          let own = hasOwnLoc(source.kind, source.kind === 'spawn' ? name : source.source, source.location);
           if (!own && source.kind === 'shop') own = ownLocation(source.location);
           anyOwn ||= own;
           values[index] = own;
@@ -1025,14 +1058,19 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const initialSources = new Map();
     const lastMergedBaseLen = new Map();
     const lastMergedAllOwn = new Map();
+    const mergedBaseTrue = new WeakSet();
+    const mergedBaseFalse = new WeakSet();
     for (const [name, list] of base.sources) {
       const saved = initialFlags?.get(name);
       const copy = new Array(list.length);
       let allOwn = true;
       for (let i = 0; i < list.length; i++) {
+        const src = list[i];
         const own = saved ? saved[i] : true;
         if (!own) allOwn = false;
-        copy[i] = { ...list[i], own };
+        if (own) mergedBaseTrue.add(src);
+        else mergedBaseFalse.add(src);
+        copy[i] = { ...src, own };
       }
       initialSources.set(name, copy);
       lastMergedBaseLen.set(name, list.length);
@@ -1093,7 +1131,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (Object.hasOwn(source, 'probability')) return source.primary === true && passesRateCutoff(source.probability, rules, 'primary');
       return source.primary === true;
     };
-    const matchesItemSources = (list, record, category, itemName, evidence) => {
+    const matchesItemSources = (list, record, category, itemName, evidence, ownOnly = false, excludeMulti = false) => {
       // Virtual outputs from an unselected processing candidate are conditional
       // multistep supplies, not ordinary output or equipment proof (worker:4457).
       let allowMulti, rejectedMulti = false, rejectedCrafted = false;
@@ -1106,7 +1144,9 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       let nonShop = !record?.NonShop, allowed = !record?.AllowedSources,
         channel = !record?.Source || array(record.Output).length > 0;
       for (const source of list) {
+        if (ownOnly && source.own !== true) continue;
         if (source.processingMode === 'multi') {
+          if (excludeMulti) continue;
           allowMulti ??= on(rules, 'Multi Step Processing', false)
             && !(['Extra', 'Nonskill'].includes(category) || (MONSTER_TRAINING.has(category) || ['Ranged', 'Prayer', 'Summoning', 'Necromancy'].includes(category)) && !record?.['Not Equip']);
           if (!(allowMulti && Number(record?.Level ?? 1) >= source.producerLevel)) { rejectedMulti = true; continue; }
@@ -1130,7 +1170,25 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       }
       return false;
     };
-    const hasItemFresh = (name, record, category, own = false) => items.has(name) && matchesItemSources(own ? sourceList(name).filter(ownSource) : sourceList(name), record, category, name);
+    const matchesSingleItemSource = (source, record, category, itemName) => {
+      if (source.processingMode === 'multi') {
+        const allowMulti = on(rules, 'Multi Step Processing', false)
+          && !(['Extra', 'Nonskill'].includes(category) || (MONSTER_TRAINING.has(category) || ['Ranged', 'Prayer', 'Summoning', 'Necromancy'].includes(category)) && !record?.['Not Equip']);
+        if (!(allowMulti && Number(record?.Level ?? 1) >= source.producerLevel)) return false;
+      }
+      const prayerRecipe = category === 'Prayer' && array(record?.Output).length > 0 && !definitions.equipment?.[itemName];
+      const excludeCrafted = (MONSTER_TRAINING.has(category) || ['Ranged', 'Summoning', 'Necromancy'].includes(category) || category === 'Prayer' && !prayerRecipe || record?.Category?.includes('BIS Skilling')) && !record?.['Not Equip'] && !on(rules, 'Wield Crafted Items', false);
+      const needNonShop = Boolean(record?.NonShop);
+      const needAllowed = Boolean(record?.AllowedSources);
+      const needChannel = Boolean(record?.Source && array(record.Output).length === 0);
+      const type = excludeCrafted || needNonShop || needChannel ? sourceType(source) : null;
+      if (excludeCrafted && type === 'task' && PROCESSING.has(source.category)) return false;
+      if (needNonShop && type.includes('shop')) return false;
+      if (needAllowed && !record.AllowedSources.includes(sourceName(source))) return false;
+      if (needChannel && !type.includes(record.Source)) return false;
+      return true;
+    };
+    const hasItemFresh = (name, record, category, own = false) => items.has(name) && matchesItemSources(sourceList(name), record, category, name, undefined, own, false);
     const taskRecords = memo ? new Map(compiled.map(task => [task.record, task])) : undefined;
     memo?.root('itemAdmission', (order, name, own) => {
       const task = compiled[order];
@@ -1143,7 +1201,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         : hasItemFresh(name, record, category, own);
     };
     const ordinaryProcessingInput = (row, name) => items.has(name)
-      && matchesItemSources(sourceList(name).filter(source => source.processingMode !== 'multi'), row.record, row.category, name);
+      && matchesItemSources(sourceList(name), row.record, row.category, name, undefined, false, true);
     function ownItemOrigin(name, task, visiting) {
       if (itemMembershipBlocker(name, f2p, definitions)) return false;
       if (hasItem(name, task?.record, task?.category, true)) return true;
@@ -1173,7 +1231,14 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         : requirement.field === 'Mix' ? ownAccess.npcs.has(name) || ownAccess.monsters.has(name)
           : ['Monsters', 'Monster'].includes(requirement.field) ? name === 'Monster[+]' ? ownAccess.monsters.size > 0 : ownAccess.monsters.has(name)
             : ownAccess[requirement.field.toLowerCase()]?.has(name) ?? false;
-      return requirement.alternatives ? requirement.alternatives.filter(has).length >= requirement.count : has(requirement.clean);
+      const alts = requirement.alternatives;
+      if (!alts) return has(requirement.clean);
+      const needed = requirement.count;
+      let matched = 0;
+      for (let i = 0; i < alts.length; i++) {
+        if (has(alts[i]) && ++matched >= needed) return true;
+      }
+      return matched >= needed;
     }
     // Spatial requirements define a task. Supplies may be sourced from the
     // capability map. Location-free item/dependency goals inherit own provenance.
@@ -1430,26 +1495,43 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         }
       }
       if (!explain && failedNeed) { failedTrainingNeeds.set(task, failedNeed); lastFailedNeed = failedNeed; }
-      for (const dependency of task.dependencies) {
+      for (let di = 0; di < task.dependencies.length; di++) {
+        const dependency = task.dependencies[di];
         counters.dependencyChecks++;
-        const names = dependency.alternatives ?? [dependency.clean];
         if (dependency.alias && !dependency.alternatives) { add('unsupported', `Unknown task alias ${dependency.token}.`); continue; }
+        if (dependency.allSelf) continue;
         const relaxed = anyAchievements ? dependency.relaxedAny : dependency.relaxedAlways;
-        const hits = new Set();
-        for (const name of names) {
-          const raw = name.split('--')[0], cat = dependency.category;
-          if (raw === task.rawLabel && cat === category) continue; // reference self-links annotate alternative production routes
-          const targetKey = keyOf(cat, raw);
-          const target = byKey.get(targetKey);
-          if (relaxed.has(raw) || (category === 'Slayer' && cat === 'Quest' ? target && completedTask(target) : valid.has(targetKey))) hits.add(targetKey);
+        const resolved = dependency.resolved;
+        const isSlayerQuest = category === 'Slayer' && dependency.category === 'Quest';
+        const needed = dependency.count;
+        let hitCount = 0;
+        if (needed <= 1) {
+          for (let i = 0; i < resolved.length; i++) {
+            const entry = resolved[i];
+            if ((relaxed.size > 0 && relaxed.has(entry.raw)) || (isSlayerQuest ? entry.target && completedTask(entry.target) : valid.has(entry.targetKey))) {
+              hitCount = 1; break;
+            }
+          }
+        } else {
+          const hits = new Set();
+          for (let i = 0; i < resolved.length; i++) {
+            const entry = resolved[i];
+            if ((relaxed.size > 0 && relaxed.has(entry.raw)) || (isSlayerQuest ? entry.target && completedTask(entry.target) : valid.has(entry.targetKey))) {
+              hits.add(entry.targetKey);
+              if (hits.size >= needed) break;
+            }
+          }
+          hitCount = hits.size;
         }
-        if (names.every(name => name.split('--')[0] === task.rawLabel && dependency.category === category)) continue;
-        if (hits.size < dependency.count) {
+        if (hitCount < needed) {
           if (!explain && !lastFailedDep) lastFailedDep = dependency;
-          add(explain ? names.every(name => !byKey.has(keyOf(dependency.category, name.split('--')[0]))) ? 'unsupported' : category === 'Slayer' && dependency.category === 'Quest' ? 'personal-completion' : 'tasks' : undefined, explain ? `Requires ${dependency.displayLabel} (${dependency.category})${category === 'Slayer' && dependency.category === 'Quest' ? ' with personal completion evidence' : ''}.` : undefined);
+          add(explain ? dependency.allUnknown ? 'unsupported' : isSlayerQuest ? 'personal-completion' : 'tasks' : undefined, explain ? `Requires ${dependency.displayLabel} (${dependency.category})${isSlayerQuest ? ' with personal completion evidence' : ''}.` : undefined);
         }
       }
-      for (const name of ['QuestPointsNeeded', 'KudosNeeded', 'CombatScoreNeeded', 'TotalLevelNeeded', 'TotalVirtualLevelNeeded']) if (record[name] !== undefined && points[name] < record[name]) add('points', explain ? `${name}: needs ${record[name]}, reachable ${points[name]}.` : undefined);
+      for (let pi = 0; pi < task.pointChecks.length; pi++) {
+        const name = task.pointChecks[pi];
+        if (points[name] < record[name]) add('points', explain ? `${name}: needs ${record[name]}, reachable ${points[name]}.` : undefined);
+      }
       if (task.requirementAlternatives.length && !task.requirementAlternatives.some(clause =>
         clause.needs.every(([skill, required]) => required <= caps[skill] && required <= (levels[skill] ?? 1))
         && clause.points.every(([name, required]) => points[name] >= required))) {
@@ -1521,9 +1603,22 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (unsupportedTasks.has(task)) return false;
       if (!forSelection && processingTasks.has(task) && !admitted.has(task.id) && !completedTask(task)) return false;
       if (!task.record.Primary) return task.record.Primary;
-      const secondaryInputs = task.itemRequirements.filter(requirement => requirement.token.includes('*')).some(requirement => !(requirement.alternatives ?? [requirement.clean]).some(item => sourceList(item).some(sourcePrimary)));
-      const disabledMethod = task.tags.some(tag => MAYBE_PRIMARY.has(tag) && !on(rules, tag));
-      return task.record.Primary && (!task.tags.includes('Secondary Primary') || on(rules, 'Secondary Primary', false)) && !secondaryInputs && !disabledMethod;
+      if (task.hasSecondaryPrimaryTag && !on(rules, 'Secondary Primary', false)) return false;
+      const maybeTags = task.maybePrimaryTags;
+      for (let i = 0; i < maybeTags.length; i++) if (!on(rules, maybeTags[i])) return false;
+      const starred = task.starredItemRequirements;
+      for (let i = 0; i < starred.length; i++) {
+        const requirement = starred[i];
+        const names = requirement.alternatives ?? [requirement.clean];
+        let anyPrimary = false;
+        for (let j = 0; j < names.length; j++) {
+          const list = sourceList(names[j]);
+          for (let k = 0; k < list.length; k++) if (sourcePrimary(list[k])) { anyPrimary = true; break; }
+          if (anyPrimary) break;
+        }
+        if (!anyPrimary) return false;
+      }
+      return task.record.Primary;
     }
     function outputItems(task, output, path = [], probability = 1, ratesPath = [], quantity = '1') {
       if (path.includes(output)) return [];
@@ -1578,17 +1673,19 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (processingTasks.has(task) && !admitted.has(task.id) && !completedTask(task) && !(multi && multiAdmitted.has(task.id))) return false;
       let modes = publications.get(task);
       const previousPublication = modes?.get(multi);
-      if (previousPublication && previousPublication.access === cachedAccess && previousPublication.settled) return false;
+      const accessSensitive = task.accessSensitiveMaterialize;
+      if (previousPublication && (!accessSensitive || previousPublication.access === cachedAccess) && previousPublication.settled) return false;
       let changed = false;
       const own = obligation(task);
       const primary = !multi && !!primaryEligible(task);
-      if (previousPublication && previousPublication.access === cachedAccess && previousPublication.own === own
+      if (previousPublication && (!accessSensitive || previousPublication.access === cachedAccess) && previousPublication.own === own
         && previousPublication.primary === primary && sameTaskReads(previousPublication)) return false;
       const reads = publicationReads = new Map();
       const remember = () => {
         if (!modes) { modes = new Map(); publications.set(task, modes); }
-        const settled = !task.dialogueSupply && !(effectiveSlayerLock && isSlayerAssignmentTask(task)) && own && (multi || primary || !task.record.Primary) && reads.size === 0 && !task.record['Output Object'];
+        const settled = !accessSensitive && !(effectiveSlayerLock && isSlayerAssignmentTask(task)) && own && (multi || primary || !task.record.Primary) && reads.size === 0;
         modes.set(multi, { access: cachedAccess, own, primary, reads, settled });
+        if (settled && !multi) settledNormal[task.order] = 1;
         publicationReads = undefined;
       };
       if (own && !ownTaskKeys.has(task.key)) { ownTaskKeys.add(task.key); obligationCache.clear(); changed = true; }
@@ -1755,23 +1852,24 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
           }
           const sameProduced = yieldingProducedSig === lastMergedProducedSig;
           const canSkipUnchanged = !proof && sameProduced;
-          let baseKeys = previousBaseEntry.sourceKeys;
+          const baseSourceKeys = replay.baseSourceKeys ??= new WeakMap();
           for (const name of base.items) if (!items.has(name)) { items.add(name); wakeList(itemWatchers, name); changed = true; }
           for (const [name, list] of base.sources) {
             if (canSkipUnchanged && list.length === lastMergedBaseLen.get(name) && (sameOwn || lastMergedAllOwn.get(name) === true)) continue;
             const saved = baseFlags?.get(name);
-            let keys = baseKeys?.get(name);
-            if (!keys) {
-              if (!baseKeys) previousBaseEntry.sourceKeys = baseKeys = new Map();
-              keys = new Array(list.length);
-              for (let i = 0; i < list.length; i++) keys[i] = sourceKey(list[i]);
-              baseKeys.set(name, keys);
-            }
             let allOwn = true;
             for (let i = 0; i < list.length; i++) {
+              const src = list[i];
               const own = saved ? saved[i] : true;
               if (!own) allOwn = false;
-              addSource(name, list[i], own, keys[i], true);
+              if (!proof && (mergedBaseTrue.has(src) || (!own && mergedBaseFalse.has(src)))) continue;
+              let key = baseSourceKeys.get(src);
+              if (key === undefined) { key = sourceKey(src); baseSourceKeys.set(src, key); }
+              addSource(name, src, own, key, true);
+              if (!proof) {
+                if (own) mergedBaseTrue.add(src);
+                else mergedBaseFalse.add(src);
+              }
             }
             lastMergedBaseLen.set(name, list.length);
             if (allOwn) lastMergedAllOwn.set(name, true);
@@ -1783,7 +1881,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         }
         changed = updateSkills() || changed;
         changed = updatePoints() || changed;
-        for (const task of uniqueTaskKeys ? validRows : compiled) if ((uniqueTaskKeys || valid.has(task.key)) && (task.hasOutputs || !ownTaskKeys.has(task.key))) changed = materialize(task) || changed;
+        if (uniqueTaskKeys && validRowsDirty) { validRows.sort((a, b) => a.order - b.order); validRowsDirty = false; }
+        for (const task of uniqueTaskKeys ? validRows : compiled) if (!settledNormal[task.order] && (uniqueTaskKeys || valid.has(task.key)) && (task.hasOutputs || !ownTaskKeys.has(task.key))) changed = materialize(task) || changed;
         counters.checks += blockedCheckCount;
         if (useWatchers) {
           counters.checks += parkedChecks;
@@ -1894,8 +1993,45 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
             && [...expectedClosure.admitted].every(id => specAdmitted.has(id))
             && [...expectedClosure.multiAdmitted].every(id => specMulti.has(id));
           if (!exactMatch) {
-            if (projectionFast) { obligationCache.release(); ownRootProofs.clear(); }
-            return { speculativeMiss: true };
+            const groupWinnersPreserved = expectedClosure.groupWinners === null
+              ? specProcessing.groupWinners === null
+              : Array.isArray(expectedClosure.groupWinners) && Array.isArray(specProcessing.groupWinners) && (() => {
+                  const nextWinners = new Map();
+                  for (let i = 0; i < specProcessing.groupWinners.length; i++) {
+                    const entry = specProcessing.groupWinners[i];
+                    nextWinners.set(entry[0], entry);
+                  }
+                  return expectedClosure.groupWinners.every(([groupKey, winnerId, oldLevel]) => {
+                    const next = nextWinners.get(groupKey);
+                    return next && next[1] === winnerId && next[2] >= oldLevel;
+                  });
+                })();
+            const monotoneOk = groupWinnersPreserved
+              && Object.keys(specProcessing.sourceExclusions).length === 0
+              && specMulti.size === expectedClosure.multiAdmitted.size
+              && [...expectedClosure.multiAdmitted].every(id => specMulti.has(id))
+              && specAdmitted.size >= expectedClosure.admitted.size
+              && [...expectedClosure.admitted].every(id => specAdmitted.has(id));
+            if (monotoneOk && specAdmitted.size === expectedClosure.admitted.size) {
+              // Seeded admitted recipes are a proven subset of lfp(F_new) and
+              // form a fixed point of F_new, so they equal lfp(F_new).
+              expectedClosure.monotoneExact = true;
+            } else if (monotoneOk && specAdmitted.size > expectedClosure.admitted.size) {
+              // Pure monotone growth from a verified least fixed point: resume
+              // this generator in discovery mode instead of restarting from empty.
+              const continuation = yield { monotoneGrowth: true, processing: specProcessing };
+              if (!continuation) break;
+              projectOnly = false;
+              expectedClosure = null;
+              admitted = continuation.admitted;
+              if (useWatchers) for (const task of processingTasks) {
+                if (admitted.has(task.id) && !parkedState[task.order] && isTaskEligible(task)) setActive(task.order);
+              }
+              continue;
+            } else {
+              if (projectionFast) { obligationCache.release(); ownRootProofs.clear(); }
+              return { speculativeMiss: true };
+            }
           }
         }
         break;
@@ -2026,66 +2162,90 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       return baselineResult;
     }
     const proofSubject = howRequest?.closure && compiled.find(task => task.id === howRequest.taskId);
+    const rosterSize = state.members.length;
+    const sharedAccessEnabled = rosterSize > 1 && state.rules?.['access.shared'] !== false;
+    const sharedOwner = rosterSize === 2 ? "your partner's" : "another group member's";
+    const outsideSharedReason = rosterSize === 2
+      ? "Outside your own chunks — only reachable through your partner's map, so it isn't required."
+      : "Outside your own chunks — only reachable through another group member's map, so it isn't required.";
+    const hasPartnerTraining = trained.size > ownTraining.size;
     const rows = (proofSubject ? [proofSubject] : compiled).map(task => {
-      const blockers = valid.has(task.key) ? membershipByTask.get(task).slice() : check(task, true);
-      if (valid.has(task.key) && f2p && task.record['Not F2P']) blockers.push(canonicalBlocker('membership', 'This activity requires membership.'));
+      const isValid = valid.has(task.key);
+      const blockers = isValid ? membershipByTask.get(task).slice() : check(task, true);
       const record = task.record;
-      const winner = setWinners.get(record.Set);
-      if (task.category === 'Extra' && winner && winner.key !== task.key && valid.has(task.key)) blockers.push(canonicalBlocker('outclassed', `${winner.label} is the preferred reachable task in ${record.Set}.`));
+      if (isValid && f2p && record['Not F2P']) blockers.push(canonicalBlocker('membership', 'This activity requires membership.'));
+      const winner = record.Set ? setWinners.get(record.Set) : undefined;
+      if (isValid && task.category === 'Extra' && winner && winner.key !== task.key) blockers.push(canonicalBlocker('outclassed', `${winner.label} is the preferred reachable task in ${record.Set}.`));
       // Processing rules may exclude a recipe's outputs from closure while the
       // recipe itself is doable. Capture the requested activity without admitting
       // it as a supplier, training seed or prerequisite for another task.
       if (proof && task.id === howRequest.taskId && blockers.length === 0) proof.task(task, proofEnvironment());
       const taskSources = projectTaskSources(task);
-      const sourcePolicyRejections = [];
-      for (const requirement of blockers.some(blocker => blocker.kind === 'items') ? task.itemRequirements : []) {
-        if (requirementAvailable(requirement, task)) continue;
-        for (const name of requirement.alternatives ?? [requirement.clean]) {
-          const supplies = sourceList(name), conditions = [];
-          if (!items.has(name) || !supplies.length || matchesItemSources(supplies, record, task.category, name, conditions) || !conditions.length) continue;
-          const local = supplies.some(ownSource);
-          sourcePolicyRejections.push({ item: name, local, conditions,
-            detail: `${plainLabel(name)} is available${local ? ' locally' : ''}, but its sources do not meet this task’s conditions: ${conditions.map(condition => condition.detail).join('; ')}.` });
+      let sourcePolicyRejections;
+      if (blockers.length && task.itemRequirements.length && blockers.some(blocker => blocker.kind === 'items')) {
+        for (const requirement of task.itemRequirements) {
+          if (requirementAvailable(requirement, task)) continue;
+          for (const name of requirement.alternatives ?? [requirement.clean]) {
+            const supplies = sourceList(name), conditions = [];
+            if (!items.has(name) || !supplies.length || matchesItemSources(supplies, record, task.category, name, conditions) || !conditions.length) continue;
+            const local = supplies.some(ownSource);
+            (sourcePolicyRejections ??= []).push({ item: name, local, conditions,
+              detail: `${plainLabel(name)} is available${local ? ' locally' : ''}, but its sources do not meet this task’s conditions: ${conditions.map(condition => condition.detail).join('; ')}.` });
+          }
         }
       }
       const filters = [];
       const own = obligation(task);
-      const rosterSize = state.members.length;
-      const sharedReachable = !own && blockers.length === 0 && rosterSize > 1 && state.rules?.['access.shared'] !== false;
-      if (!own) filters.push(sourcePolicyRejections.some(reason => reason.local)
-        ? 'Local supplies do not meet this task’s source conditions.'
-        : !sharedReachable ? 'Outside your unlocked chunks.'
-          : rosterSize === 2 ? "Outside your own chunks — only reachable through your partner's map, so it isn't required."
-            : "Outside your own chunks — only reachable through another group member's map, so it isn't required.");
-      if (caps[task.category] && hideSkills) filters.push('Skills are hidden by the task rule.');
-      if (task.category === 'Quest' && hideQuests) filters.push('Quests are hidden by the task rule.');
-      if (task.category === 'Quest' && wholeQuests && record.QuestPoints === undefined && !record.ManualShow) filters.push('Quest tasks are configured to show whole completion tasks.');
-      if (task.category === 'Diary' && hideDiaries) filters.push('Achievement tasks are hidden by the task rule.');
-      const partnerTraining = [], partnerSupplies = [], partnerItemNeeds = [];
-      const sharedOwner = rosterSize === 2 ? "your partner's" : "another group member's";
-      for (const [skill, level] of task.presentationNeeds) if (level > passive[skill] && trained.has(skill) && !ownTraining.has(skill)) {
-        partnerTraining.push(`${skill} training available via ${[...(trainingVia.get(skill) ?? [])].join(' and ')}'s connected chunks.`);
+      if (!own) {
+        const sharedReachable = blockers.length === 0 && sharedAccessEnabled;
+        filters.push(sourcePolicyRejections?.some(reason => reason.local)
+          ? 'Local supplies do not meet this task’s source conditions.'
+          : !sharedReachable ? 'Outside your unlocked chunks.' : outsideSharedReason);
       }
-      if (nonOwnItems.size) for (const requirement of task.itemRequirements) {
+      if (caps[task.category] && hideSkills) filters.push('Skills are hidden by the task rule.');
+      if (task.category === 'Quest') {
+        if (hideQuests) filters.push('Quests are hidden by the task rule.');
+        if (wholeQuests && record.QuestPoints === undefined && !record.ManualShow) filters.push('Quest tasks are configured to show whole completion tasks.');
+      } else if (task.category === 'Diary' && hideDiaries) {
+        filters.push('Achievement tasks are hidden by the task rule.');
+      }
+      let partnerTraining, partnerSupplies, partnerItemNeeds;
+      if (hasPartnerTraining) for (const [skill, level] of task.presentationNeeds) if (level > passive[skill] && trained.has(skill) && !ownTraining.has(skill)) {
+        (partnerTraining ??= []).push(`${skill} training available via ${[...(trainingVia.get(skill) ?? [])].join(' and ')}'s connected chunks.`);
+      }
+      if (nonOwnItems.size && task.itemRequirements.length) for (const requirement of task.itemRequirements) {
         const names = requirement.alternatives ?? [requirement.clean];
         let maybeNonOwn = false;
         for (let i = 0; i < names.length; i++) if (nonOwnItems.has(names[i])) { maybeNonOwn = true; break; }
         if (!maybeNonOwn) continue;
         if (!ownRequirement(requirement, task, undefined, false) && requirementAvailable(requirement, task)) {
-          partnerSupplies.push(`${requirement.displayLabel} comes from ${sharedOwner} connected chunks.`);
+          (partnerSupplies ??= []).push(`${requirement.displayLabel} comes from ${sharedOwner} connected chunks.`);
           // Share the proof already used above. An alias counts distinct choices,
           // never units; consumers need not recalculate task source policies.
           const needed = names.filter(name => hasItem(name, record, task.category) && !hasItem(name, record, task.category, true));
-          partnerItemNeeds.push({ requirement: requirement.displayLabel, count: requirement.count,
+          (partnerItemNeeds ??= []).push({ requirement: requirement.displayLabel, count: requirement.count,
             ownCount: names.filter(name => hasItem(name, record, task.category, true)).length,
             items: needed, sources: Object.fromEntries(needed.map(name => [name, sourceList(name)
               .filter(source => source.own === false && source.processingMode !== 'multi' && matchesItemSources([source], record, task.category, name))])) });
         }
       }
-      const explanation = blockers.length ? blockers.map(value => value.detail).join(' ') : taskSources.length ? 'You can reach the required locations, item sources, prerequisite tasks and training methods.' : completed.has(task.id) ? 'You recorded completing this task in-game.' : 'All listed requirements are met.';
+      let explanation = blockers.length
+        ? (blockers.length === 1 ? blockers[0].detail : blockers.map(value => value.detail).join(' '))
+        : taskSources.length ? 'You can reach the required locations, item sources, prerequisite tasks and training methods.'
+          : completed.has(task.id) ? 'You recorded completing this task in-game.' : 'All listed requirements are met.';
       const sourceEligible = !processingTasks.has(task) || admitted.has(task.id) || completedTask(task);
-      const row = { id: task.id, label: task.label, rawLabel: task.rawLabel, category: task.category, obligation: own, level: task.level, primary: !!record.Primary, ...(!sourceEligible && !blockers.length ? { sourceEligible: false } : {}), primaryMethod: !!primaryEligible(task, blockers.length > 0) && (task.category !== 'Smithing' || smithingPrimary), status: blockers.some(value => value.kind === 'unsupported') ? 'unsupported' : blockers.length ? 'blocked' : 'available', blockers, sources: taskSources, explanation: [explanation, ...partnerTraining, ...partnerSupplies, ...(!sourceEligible && !blockers.length ? ['You can make this recipe, but your processing rules exclude its products from available supplies and training.'] : [])].join(' '), personalCompleted: recordedCompleted.has(task.id), challengeSatisfied: challengeSatisfied(task.id), hidden: filters.length > 0, hiddenReasons: filters, wiki: task.wiki, baseQuest: record.BaseQuest, record };
-      if (sourcePolicyRejections.length) {
+      const excludedRecipe = !sourceEligible && !blockers.length;
+      if (partnerTraining) explanation += ` ${partnerTraining.join(' ')}`;
+      if (partnerSupplies) explanation += ` ${partnerSupplies.join(' ')}`;
+      if (excludedRecipe) explanation += ' You can make this recipe, but your processing rules exclude its products from available supplies and training.';
+      const procPrimary = !!primaryEligible(task, true);
+      let status = 'available';
+      if (blockers.length) {
+        status = 'blocked';
+        for (let i = 0; i < blockers.length; i++) if (blockers[i].kind === 'unsupported') { status = 'unsupported'; break; }
+      }
+      const row = { id: task.id, label: task.label, rawLabel: task.rawLabel, category: task.category, obligation: own, level: task.level, primary: !!record.Primary, ...(excludedRecipe ? { sourceEligible: false } : {}), primaryMethod: (blockers.length > 0 || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary), status, blockers, sources: taskSources, explanation, personalCompleted: recordedCompleted.has(task.id), challengeSatisfied: challengeSatisfied(task.id), hidden: filters.length > 0, hiddenReasons: filters, wiki: task.wiki, baseQuest: record.BaseQuest, record };
+      if (sourcePolicyRejections) {
         row.sourcePolicyRejections = sourcePolicyRejections;
         row.explanation += ` ${sourcePolicyRejections.map(reason => reason.detail).join(' ')}`;
       }
@@ -2102,16 +2262,11 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         row.finiteRewards = rewards;
         row.explanation += ` One-time completion reward: ${rewards.map(reward => `${reward.quantity} ${reward.item}`).join(', ')}. Held quantities are not tracked.`;
       }
-      if (partnerItemNeeds.length) row.partnerItemNeeds = partnerItemNeeds;
+      if (partnerItemNeeds) row.partnerItemNeeds = partnerItemNeeds;
       // Direct same-quest prerequisites retain supply evidence when the whole
       // completion row hides its steps. Alternative branches stay unexpanded.
-      if (task.category === 'Quest' && record.BaseQuest) {
-        const dependencyTaskIds = task.dependencies.filter(dependency => dependency.category === 'Quest' && !dependency.alias)
-          .map(dependency => byKey.get(keyOf('Quest', dependency.clean.split('--')[0])))
-          .filter(target => target && target.record.BaseQuest === record.BaseQuest).map(target => target.id);
-        if (dependencyTaskIds.length) row.dependencyTaskIds = [...new Set(dependencyTaskIds)];
-      }
-      Object.defineProperty(row, 'processingPrimary', { value: !!primaryEligible(task, true) });
+      if (task.questDependencyTaskIds) row.dependencyTaskIds = task.questDependencyTaskIds.slice();
+      Object.defineProperty(row, 'processingPrimary', { value: procPrimary });
       return row;
     });
     if (proofSubject && projectionFast) { obligationCache.release(); ownRootProofs.clear(); }
@@ -2137,7 +2292,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       row.explanation = row.explanation.replace('You can make this recipe, but your processing rules exclude its products from available supplies and training.', row.sourceExclusion.detail);
     }
     const result = { tasks: rows, houseStorage: { ...houseStorage, tasks: undefined }, playerControls, effectiveSlayerLock, slayerLockRelease, bossGates, access: serializedAccess, obligationAccess: serializeAccess(ownAccess), ownItems: [...ownItems].sort(), ownItemOrigins, partnerConnections: connections ?? { regions: [], byChunk: {} }, items: [...items].sort().map(name => ({ name, sources: sourceList(name) })), equipment, training: Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, { level: levels[skill], cap: caps[skill], primary: trained.has(skill), passiveLevel: passive[skill], viaPartners: ownTraining.has(skill) ? [] : [...(trainingVia.get(skill) ?? [])], primaryOverride: playerControls.primaryOverrides[skill] ?? null, manualPrimary: playerControls.primaryOverrides[skill] === true, passiveOverride: playerControls.passiveLevels[skill] ?? null, maxOverride: playerControls.maxLevels[skill] ?? null, observedLevel: observedProgress[skill]?.level ?? null, observedXp: observedProgress[skill]?.xp ?? null, observedSource: observedProgress[skill]?.source ?? null, observedFetchedAt: observedProgress[skill]?.fetchedAt ?? null, observedRunescapeName: observedProgress[skill]?.runescapeName ?? null, observedCapabilityLevel: observedProgress[skill] ? Math.min(observedProgress[skill].level, caps[skill]) : null }])), points, metrics: { ...counters, elapsedMs: performance.now() - started, catalogueCount: compiled.length, availableCount: rows.filter(row => row.status === 'available' && row.obligation).length, unsupportedCount: unsupported }, diagnostics, coverage: { declaredTasks: compiled.length, supportedTasks: compiled.length - unsupported, unsupportedTasks: unsupported, supportedFields: [...KNOWN].filter(field => !['Categories', 'OutputVar'].includes(field)), unsupportedFields: ['Categories', 'OutputVar'], unsupportedRules: UNSUPPORTED_RULES, limitations: ['Some original highest-level task links and Best in Slot comparisons are still incomplete.', 'Some optional XP choices and special item sources are still incomplete. Tasks with unsupported requirements or unidentified sources are excluded.'] } };
-    addUnknownDropWarnings(rows, unknownDropContext(result, definitions, (source, row, name) => matchesItemSources([source], row.record, row.category, name), rules), rules);
+    addUnknownDropWarnings(rows, unknownDropContext(result, definitions, (source, row, name) => matchesSingleItemSource(source, row.record, row.category, name), rules), rules);
     if (proof) Object.defineProperty(result, 'howProof', { value: proof.finish(howRequest.taskId, result, howRequest.context) });
     Object.defineProperty(result, 'processing', { value: processing });
     result.finiteRewards = rows.flatMap(row => row.finiteRewards ?? []);
@@ -2173,7 +2328,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       return [winners.join('|'), skillSig.join('|'), (processing.conditionalTaskIds ?? []).join(','),
         (processing.groupMembers ?? []).join('|'), avail.join(',')].join('\n');
     })();
-    resultClosureMeta.set(result, { setWinners, invariant: closureInvariant });
+    resultClosureMeta.set(result, { setWinners, invariant: closureInvariant, groupWinners: processing.groupWinners });
     return result;
   }
   const resultClosureMeta = new WeakMap();
@@ -2234,6 +2389,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       multiAdmitted: [...multiAdmitted],
       setWinners: meta.setWinners ? [...meta.setWinners].map(([setName, task]) => [setName, task.key]) : [],
       invariant: meta.invariant,
+      groupWinners: meta.groupWinners ?? null,
     };
     const bytes = serialize(payload);
     const cost = bytes.buffer.byteLength + 128 + 2 * (key.length + signature.length);
@@ -2324,19 +2480,28 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     let admitted = new Set(), multiAdmitted = new Set(), result;
     const canSeedClosure = !options?.howRequest && !options?.[TRANSPORT_BASELINE] && options?.reuseEligibility !== false && !dependencyMemo && ownershipShape && recipeIds.size > 0 && eligibilityBudget?.byteLimit > 0;
     const seedKey = canSeedClosure ? eligibilityInputKey({ ...state, members: state.members.map(owner => ({ ...owner, unlocked: [] })) }, memberId, undefined, ownedCatalogueSemantics) : undefined;
+    const seen = new Map();
+    let evaluation, processing, retainedClosure = false;
     if (canSeedClosure) {
       const closureSeed = findClosureSeed(seedKey, state);
       if (closureSeed) {
         const seededAdmitted = new Set(closureSeed.admitted.filter(id => recipeIds.has(id)));
         const seededMulti = new Set(closureSeed.multiAdmitted.filter(id => recipeIds.has(id)));
-        const speculative = evaluatePass(state, memberId, options, seededAdmitted, seededMulti, replay, true,
-          { admitted: seededAdmitted, multiAdmitted: seededMulti, setWinners: closureSeed.setWinners, invariant: closureSeed.invariant });
+        const expectedClosure = { admitted: seededAdmitted, multiAdmitted: seededMulti, setWinners: closureSeed.setWinners,
+          invariant: closureSeed.invariant, groupWinners: closureSeed.groupWinners ?? null, monotoneExact: false };
+        const speculative = evaluatePass(state, memberId, options, seededAdmitted, seededMulti, replay, true, expectedClosure);
         const specResult = speculative.next().value;
-        if (!specResult.speculativeMiss) {
+        if (specResult.monotoneGrowth) {
+          admitted = seededAdmitted;
+          multiAdmitted = seededMulti;
+          evaluation = speculative;
+          processing = specResult.processing;
+          retainedClosure = true;
+        } else if (!specResult.speculativeMiss) {
           const specAdmitted = new Set(specResult.processing.eligibleTaskIds.filter(id => recipeIds.has(id)));
           const specMulti = new Set(specResult.processing.multiTaskIds.filter(id => recipeIds.has(id)));
           const specMeta = resultClosureMeta.get(specResult);
-          const exactMatch = specMeta?.invariant && specMeta.invariant === closureSeed.invariant
+          const exactMatch = (expectedClosure.monotoneExact || (specMeta?.invariant && specMeta.invariant === closureSeed.invariant))
             && specAdmitted.size === seededAdmitted.size
             && specMulti.size === seededMulti.size
             && [...seededAdmitted].every(id => specAdmitted.has(id))
@@ -2351,10 +2516,10 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         }
       }
     }
-    const seen = new Map();
-    let evaluation = evaluatePass(state, memberId, options, admitted, multiAdmitted, replay);
-    let processing = evaluation.next().value;
-    let retainedClosure = false;
+    if (!evaluation) {
+      evaluation = evaluatePass(state, memberId, options, admitted, multiAdmitted, replay);
+      processing = evaluation.next().value;
+    }
     function restartFullDiscovery() {
       replay.fullDiscovery = true;
       admitted = new Set(); multiAdmitted = new Set(); seen.clear();
