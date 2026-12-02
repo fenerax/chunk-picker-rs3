@@ -461,14 +461,21 @@ export function createScreenLoading(c) {
     c.inlineTaskPreviousLastDuo = inline ? c.lastDuoResults : undefined;
     c.inlineTaskResult = inline ? value : undefined;
     c.result = value; c.renderTasks(); c.refreshBossGates?.();
-    let rendering, painted;
-    do { rendering = c.taskRenderDone; painted = await rendering; } while (rendering !== c.taskRenderDone && c.result === value);
+    let rendering, painted, generation = c.taskRenderGeneration;
+    const ownedGenerations = new Set([generation]);
+    do {
+      rendering = c.taskRenderDone; generation = c.taskRenderGeneration; ownedGenerations.add(generation);
+      painted = await rendering;
+    } while (rendering !== c.taskRenderDone && c.result === value);
     const accepted = painted && c.result === value && value.stateRevision === c.state.revision && value.memberId === c.memberId && !(inline && c.latestEventRevision > value.stateRevision);
     if (c.inlineTaskResult === value) {
       c.inlineTaskResult = undefined; c.inlineTaskPreviousShown = undefined; c.inlineTaskPreviousLastDuo = undefined;
     }
-    if (!accepted) { c.cancelPendingTaskWindows?.(); return; }
-    c.settlePendingTaskWindows?.(c.taskRenderGeneration);
+    if (!accepted) {
+      for (const owned of ownedGenerations) c.cancelPendingTaskWindows?.(owned);
+      return;
+    }
+    c.settlePendingTaskWindows?.(generation);
     if (inline) c.viewCache?.remember('play', value.projection ?? 'personal', c.state.revision, value);
     const timingMs = Object.fromEntries(['engineMs', 'collectionMs', 'equipmentMs', 'presentationMs', 'currentBiSMs', 'activityMs', 'predictionMs', 'deathMs', 'totalMs']
       .filter(key => Number.isFinite(value.cache?.timingMs?.[key])).map(key => [key, value.cache.timingMs[key]]));

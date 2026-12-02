@@ -723,8 +723,8 @@ export function createScreenTasks(c) {
     c.taskRenderDone = c.paintTaskJobs(jobs, generation).then(async painted => {
       if (painted && generation === c.taskRenderGeneration) c.taskFocus?.finish();
       if (painted && typeof requestAnimationFrame === 'function') await new Promise(resolve => requestAnimationFrame(resolve));
-      if (!painted || generation !== c.taskRenderGeneration) { cancelPendingTaskWindows(generation); return false; }
-      if (!c.inlineTaskResult) settlePendingTaskWindows(generation);
+      if (!painted || generation !== c.taskRenderGeneration) { c.cancelPendingTaskWindows?.(generation); return false; }
+      if (typeof c.inlineTaskResult === 'undefined' || !c.inlineTaskResult) c.settlePendingTaskWindows?.(generation);
       if (duoReady && c.duoEnabled()) c.perfMark('duo-tasks-shown', { revision: c.state.revision, memberId: c.memberId, filter, generation });
       if (c.foregroundSettled?.()) { c.deathChunks?.refresh(); c.syncPredictionIntents?.(); }
       return painted;

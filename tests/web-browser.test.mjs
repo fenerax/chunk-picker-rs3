@@ -5407,6 +5407,48 @@ test('A4: Show more mid-render and post-paint rAF SSE supersede both cancel prov
   }
 });
 
+test('A4: rejecting an older inline render never cancels a newer revision that already started painting', async () => {
+  const mid = await sseWriteFixture(false, { inline: true }), layout = windowedLayout(mid.h);
+  const pad = index => String(index).padStart(4, '0');
+  const rev8Tasks = Array.from({ length: 400 }, (_, i) => ({ id: `Extra::rev8-${pad(i)}`, label: `Rev8 ${pad(i)}`, category: `Area ${pad(Math.floor(i / 50))}`,
+    status: 'available', obligation: true, presentation: { included: true }, blockers: [], sources: [] }));
+  const rev9Tasks = Array.from({ length: 500 }, (_, i) => ({ id: `Extra::rev9-${pad(i)}`, label: `Rev9 ${pad(i)}`, category: `Area ${pad(Math.floor(i / 50))}`,
+    status: 'available', obligation: true, presentation: { included: true }, blockers: [], sources: [] }));
+  const rev8Inline = { ...mid.selectedResult, tasks: rev8Tasks, presentation: { tasks: rev8Tasks.map(t => ({ id: t.id })), suppressed: {}, completedTasks: [] },
+    metrics: { availableCount: 400, catalogueCount: 400 } };
+  const rev9State = structuredClone(mid.next);
+  rev9State.revision = 9;
+  const rev9Result = { ...mid.selectedResult, stateRevision: 9, tasks: rev9Tasks, presentation: { tasks: rev9Tasks.map(t => ({ id: t.id })), suppressed: {}, completedTasks: [] },
+    metrics: { availableCount: 500, catalogueCount: 500 } };
+  const frames = [];
+  let clock = 0;
+  mid.h.context.performance = { now: () => clock += 5, mark() {} };
+  mid.h.context.requestAnimationFrame = action => { frames.push(action); return frames.length; };
+  mid.acknowledgement.resolve({ state: mid.next, pools: {}, tasks: rev8Inline }); await mid.saving;
+  const rev8Load = mid.load(); await flush();
+  while (frames.length && !activeRows(mid.h).length) { frames.shift()(); await flush(); }
+  assert.ok(frames.length > 0, 'revision 8 is still painting');
+
+  // Revision 9 arrives via SSE and starts painting BEFORE revision 8's queued frames / acceptTaskResult resume.
+  mid.notify(9);
+  mid.h.context.rev9State = rev9State;
+  mid.h.context.rev9Result = rev9Result;
+  const rev9Accept = mid.h.run('(() => { state = rev9State; return acceptTaskResult(rev9Result); })()');
+  await flush();
+  while (frames.length) { frames.shift()(); await flush(); }
+  await Promise.all([rev8Load, rev9Accept]); await flush();
+
+  // Revision 9's windowed list must still be alive, listening to scroll, and able to mount deeper rows.
+  assert.equal(layout.listeners('scroll'), 1, 'revision 9 kept its scroll listener');
+  const topIds = activeRows(mid.h).map(row => row.dataset.taskId);
+  assert.ok(topIds[0]?.startsWith('Extra::rev9-'), `expected rev9 rows, got ${topIds[0]}`);
+  layout.scrollTo(12000); await flush();
+  while (frames.length) { frames.shift()(); await flush(); }
+  const scrolledIds = activeRows(mid.h).map(row => row.dataset.taskId);
+  assert.notDeepEqual(scrolledIds, topIds, 'scrolling revision 9 mounts deeper rows');
+  assert.ok(scrolledIds.every(id => id.startsWith('Extra::rev9-')), 'only revision 9 rows are mounted');
+});
+
 test('A4: revealTaskRow unfolds a folded category and pages past Show more in Personal and Group views', async () => {
   const h = harness({ documentEvents: true });
   await windowedFixture(h, { count: 600, perCategory: 300 });
