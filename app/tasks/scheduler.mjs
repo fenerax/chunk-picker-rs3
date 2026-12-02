@@ -45,10 +45,14 @@ const nativeWorker = data => process.env.RS3_TASK_WORKER_MODE === 'thread'
 // Built-in advisory lanes never read the ready catalogue, so their workers skip
 // sending it. The flag is always overwritten: callers cannot strip foreground's.
 export const nativeWorkerInput = (workerData, includeReadyCatalogue) => ({ ...workerData, omitReadyCatalogue: !includeReadyCatalogue });
-// Scheduler-owned native workers publish their static task catalogue bytes
-// once, when they index it. Direct worker clients and custom factories, which
-// keep their exact workerData, receive no such unsolicited message.
-const scheduledWorkerInput = (workerData, includeReadyCatalogue) => ({ ...nativeWorkerInput(workerData, includeReadyCatalogue), publishTaskCatalogue: true });
+// Scheduler-owned native workers opt into compact play-v2 twins and publish
+// their static task catalogue bytes once, when they index it. Direct worker
+// clients and custom factories keep their exact workerData and wire shape.
+const scheduledWorkerInput = (workerData, includeReadyCatalogue) => ({
+  ...nativeWorkerInput(workerData, includeReadyCatalogue),
+  publishTaskCatalogue: true,
+  ...(workerData?.playV2 === false ? {} : { playV2: true }),
+});
 // Rules are included even for direct callers that omit the gameplay fingerprint.
 const predictionInput = (state, input) => createHash('sha256').update(JSON.stringify([input,
   state.rules, state.taskRules, state.members?.map(member => [member.id, member.taskRules, state.legacy?.maps?.[member.sourceMapId]?.rules,

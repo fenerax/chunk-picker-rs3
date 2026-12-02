@@ -486,7 +486,7 @@ test('an inline command reply sends its wall-clock deadline to the worker; a GET
 
 test('a task worker skips compact play-v2 work past its deadline and keeps the play-v1 list', async t => {
   const world = buildWorld(definitions);
-  const worker = new Worker(new URL('../app/tasks/worker.mjs', import.meta.url), { workerData: genericWorkerData({ definitions, world: { chunks: world.chunks, surface: world.surface } }) });
+  const worker = new Worker(new URL('../app/tasks/worker.mjs', import.meta.url), { workerData: genericWorkerData({ definitions, world: { chunks: world.chunks, surface: world.surface }, playV2: true }) });
   t.after(() => worker.terminate());
   await new Promise(resolve => worker.once('message', resolve));
   let id = 0;

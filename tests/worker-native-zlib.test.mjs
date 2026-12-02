@@ -81,7 +81,7 @@ for (const mode of ['thread', 'process']) for (const site of ['owner', 'partner'
           walkableChunks: ['100', '116', '132'], walkableChunksF2P: ['100', '116', '132'],
           challenges: { Quest: { 'Present quest': { Chunks: ['100'] }, 'Future quest': { Chunks: ['116'] } } } };
         const world = buildWorld(definitions, { cacheWalking: false });
-        const data = { definitions, world: { chunks: world.chunks, surface: world.surface },
+        const data = { definitions, world: { chunks: world.chunks, surface: world.surface }, playV2: true,
           datasetSelection: { ...dataset.workerSelection(), datasetId: dataset.datasetId }, datasetDigest: dataset.digest,
           datasetOptions: { cacheWalking: false, reviewedOverlays: false } };
         const probeImport = 'data:text/javascript,' + encodeURIComponent(${JSON.stringify(preload)});

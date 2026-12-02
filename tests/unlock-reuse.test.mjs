@@ -988,7 +988,7 @@ test('native prediction prepares both owners from the fresh saved fixed point an
   for (const member of before.members) member.teleports = ['12341', '12342', '12343'].map(destination => ({
     id: `route:${destination}`, label: `Synthetic route ${destination}`, destination, available: true, consumable: false,
   }));
-  const worker = new Worker(new URL('../app/tasks/worker.mjs', import.meta.url), { workerData: genericWorkerData({ definitions, world: { chunks: world.chunks, surface: world.surface } }) });
+  const worker = new Worker(new URL('../app/tasks/worker.mjs', import.meta.url), { workerData: genericWorkerData({ definitions, world: { chunks: world.chunks, surface: world.surface }, playV2: true }) });
   t.after(() => worker.terminate()); await once(worker, 'message');
   const send = async request => { const response = once(worker, 'message'); worker.postMessage({ id: 1, memberId: 'actor1', ...request }); return (await response)[0]; };
   const prediction = await send({ type: 'predict', state: before, chunkId: '12342' }); assert.equal(prediction.error, undefined);

@@ -154,7 +154,7 @@ const playV2Open = budget => performance.now() - budget.started <= PLAY_V2_LATE_
 // ready or a play reply, or synchronously by the first encode that finds it
 // missing, so no reply is retained play-v1-only because it won that race.
 function playV2CatalogueIndex(timingMs) {
-  if (playV2Catalogue === undefined && workerData.playV2 !== false) {
+  if (playV2Catalogue === undefined && workerData.playV2 === true) {
     timed(timingMs, 'playV2CatalogueMs', () => {
       try {
         const datasetDigest = workerData.datasetDigest ?? selectedDataset.digest;
@@ -173,7 +173,7 @@ function playV2CatalogueIndex(timingMs) {
   return playV2Catalogue;
 }
 function queuePlayV2Catalogue() {
-  if (playV2Catalogue !== undefined || playV2CatalogueQueued || workerData.playV2 === false) return;
+  if (playV2Catalogue !== undefined || playV2CatalogueQueued || workerData.playV2 !== true) return;
   playV2CatalogueQueued = true;
   setImmediate(() => playV2CatalogueIndex());
 }
