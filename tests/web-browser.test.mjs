@@ -1851,6 +1851,33 @@ test('omitted, mismatched or stale inline task lists fall back to the ordinary t
   }
 });
 
+test('inline task lists are rejected when SSE already announced a newer revision and cannot be stolen by non-foreground reads', async () => {
+  // 1. SSE announces revision 9 before acknowledgement for revision 8 arrives.
+  const before = await sseWriteFixture(false, { inline: true });
+  before.notify(9); await flush();
+  before.acknowledgement.resolve({ state: before.next, pools: {}, tasks: before.selectedResult }); await before.saving;
+  assert.equal(before.h.run('inlineTaskLoad'), undefined, 'SSE-superseded inline list is never offered');
+
+  // 2. SSE announces revision 9 after acknowledgement for revision 8 arrives.
+  const after = await sseWriteFixture(false, { inline: true });
+  after.acknowledgement.resolve({ state: after.next, pools: {}, tasks: after.selectedResult }); await after.saving;
+  assert.equal(after.h.run('inlineTaskLoad.revision'), 8);
+  after.notify(9); await flush();
+  assert.equal(after.h.run('inlineTaskLoad'), undefined, 'SSE revision 9 discards offered revision 8 inline list');
+
+  // 3. A non-foreground fetchSavedTasks caller (such as rollBaseline) cannot steal the foreground inline list.
+  const steal = await sseWriteFixture(false, { inline: true });
+  steal.acknowledgement.resolve({ state: steal.next, pools: {}, tasks: steal.selectedResult }); await steal.saving;
+  assert.equal(steal.h.run('inlineTaskLoad.revision'), 8);
+  steal.h.route(() => ({ ...steal.f.resultFor('actor1', [], 8), format: 'play-v1' }));
+  await steal.h.run("fetchSavedTasks('actor1', 8)");
+  assert.equal(steal.h.run('inlineTaskLoad.revision'), 8, 'non-foreground fetch leaves inline list for foreground adoption');
+  const getsBefore = steal.h.calls.filter(call => call.path.startsWith('/api/tasks')).length;
+  await steal.load(); await flush();
+  assert.equal(steal.h.calls.filter(call => call.path.startsWith('/api/tasks')).length, getsBefore, 'foreground adoption still consumes inline list with no extra GET');
+  assert.equal(steal.h.run('inlineTaskLoad'), undefined);
+});
+
 function harness({ realPlanning = false, localStorage, documentEvents = false } = {}) {
   class Node {
     constructor(tag = 'div', text = '') { Object.assign(this, { tagName: tag.toUpperCase(), textContent: text, children: [], events: {}, attributes: {}, dataset: {}, value: '', style: { setProperty() {} } }); }

@@ -182,7 +182,7 @@ export function createLiveSwapCommandClient({ storage = sessionStorage(), fetch 
     onRetry({ status: 'paused', attempt: budget.attempts, maxAttempts });
     throw pausedError(record);
   }
-  async function retryRequest(path, bytes, signal, record, budget, registration = false) {
+  async function retryRequest(path, bytes, signal, record, budget, registration = false, retryPath = path) {
     for (let attempt = 0; ; attempt++) {
       active();
       if (signal?.aborted) throw pendingError('Save confirmation was paused. Its pending request is retained.');
@@ -199,7 +199,7 @@ export function createLiveSwapCommandClient({ storage = sessionStorage(), fetch 
         if (now() >= budget.deadline) pause(record, budget);
       }
       budget.attempts++;
-      try { result = await request(path, bytes, signal, Math.min(timeoutMs, budget.deadline - now())); } catch {}
+      try { result = await request(attempt === 0 ? path : retryPath, bytes, signal, Math.min(timeoutMs, budget.deadline - now())); } catch {}
       if (signal?.aborted) throw pendingError('Save confirmation was paused. Its pending request is retained.');
       active();
       if (result) {
@@ -306,8 +306,9 @@ export function createLiveSwapCommandClient({ storage = sessionStorage(), fetch 
         record = { ...record, body: JSON.stringify(frozen), unsent: null };
         persist(record);
       }
+      const plainPath = '/api/command?view=play-v1';
       let result;
-      try { result = await retryRequest(path, record.body, signal, record, budget); }
+      try { result = await retryRequest(fresh ? path : plainPath, record.body, signal, record, budget, false, plainPath); }
       catch (error) {
         // A new, never-ambiguous dispatch, or the server's retained retirement
         // certificate, proves these bytes never committed. Keep the reviewed

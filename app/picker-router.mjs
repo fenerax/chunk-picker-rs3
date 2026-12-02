@@ -545,7 +545,7 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
       if (closed) throw new Error('A closed picker router cannot freeze.');
       const requireIdle = options?.requireIdle === true;
       if (checkpoint.counts().checkpoint || activeRegistryRequests > 0 || receiving.size > 0 || waiters.size > 0
-        || (requireIdle && [...entries.values()].some(entry => entry.active > 0))) {
+        || (requireIdle && [...entries.values()].some(entry => entry.active > (entry.context?.optionalCommandReplies?.() ?? 0)))) {
         throw Object.assign(new Error('A picker operation is still running. Please try again in a moment.'), { status: 503, code: 'LIVE_SWAP_BUSY' });
       }
       frozen = true;

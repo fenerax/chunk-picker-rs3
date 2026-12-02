@@ -126,6 +126,7 @@ export function createScreenLoading(c) {
     c.inlineTaskLoad = undefined;
     const value = response?.tasks, revision = response?.state?.revision;
     if (!requested || !value || typeof value !== 'object' || Array.isArray(value) || !Number.isSafeInteger(revision)) return;
+    if (c.latestEventRevision > revision) return;
     if (value.memberId !== requested.memberId || value.stateRevision !== revision || value.format !== 'play-v1' || !Array.isArray(value.tasks)) return;
     if (c.sandbox.active || c.memberId !== requested.memberId || c.foregroundProjection() !== requested.projection) return;
     c.inlineTaskLoad = { memberId: requested.memberId, projection: requested.projection, revision, value };
@@ -134,8 +135,8 @@ export function createScreenLoading(c) {
   function takeInlineTasks(memberId, revision, projection, peerFor, signal) {
     const inline = c.inlineTaskLoad;
     if (!inline) return undefined;
-    // A switched player/view, Sandbox or any other adopted revision makes it stale.
-    if (c.sandbox.active || inline.revision !== c.state?.revision || inline.memberId !== c.memberId || inline.projection !== c.foregroundProjection()) {
+    // A switched player/view, Sandbox, SSE revision or any other adopted revision makes it stale.
+    if (c.sandbox.active || c.latestEventRevision > inline.revision || inline.revision !== c.state?.revision || inline.memberId !== c.memberId || inline.projection !== c.foregroundProjection()) {
       c.inlineTaskLoad = undefined; return undefined;
     }
     if (peerFor || memberId !== inline.memberId || revision !== inline.revision || projection !== inline.projection || signal?.aborted) return undefined;
@@ -165,6 +166,7 @@ export function createScreenLoading(c) {
   function primeSavedTasks(revision) {
     c.latestEventRevision = Math.max(c.latestEventRevision, revision);
     if (c.earlyTaskLoad && revision > c.earlyTaskLoad.revision) c.discardEarlyTasks();
+    if (c.inlineTaskLoad && revision > c.inlineTaskLoad.revision) c.inlineTaskLoad = undefined;
     const attempt = c.pendingGameplayAttempt;
     if (!attempt) return;
     attempt.observedRevision = Math.max(attempt.observedRevision, revision);
@@ -195,8 +197,8 @@ export function createScreenLoading(c) {
     }
   }
 
-  function fetchSavedTasks(memberId, revision, projection, signal, peerFor) {
-    const inline = c.takeInlineTasks(memberId, revision, projection, peerFor, signal);
+  function fetchSavedTasks(memberId, revision, projection, signal, peerFor, { foreground = false } = {}) {
+    const inline = foreground ? c.takeInlineTasks(memberId, revision, projection, peerFor, signal) : undefined;
     if (inline) return Promise.resolve(inline);
     if (c.earlyTaskLoad && !c.earlyTaskScopeCurrent(c.earlyTaskLoad)) c.discardEarlyTasks();
     const path = c.savedTaskPath(memberId, revision, projection, peerFor), record = c.earlyTaskLoad;
@@ -308,7 +310,7 @@ export function createScreenLoading(c) {
     if (!c.result && cached?.value.memberId === c.memberId) { c.shownResult = cached.value; c.renderTasks(); }
     c.$('task-engine-status').textContent = !c.canWrite() ? 'Loading saved tasks…' : ['sleeping', 'waking', 'starting'].includes(c.taskHealth?.status)
       ? 'Waking up the task calculator…' : c.result || c.shownResult?.memberId === c.memberId ? 'Updating… · Last known tasks' : 'Calculating tasks…';
-    try { const foregroundResponse = c.fetchSavedTasks(requestedMember, c.state.revision, projection, controller.signal); c.startDuoTaskLoad(true); const value = await foregroundResponse; if (!await c.alignTaskResult(value, requestedMember, () => request === c.taskRequest && (!projection || c.duoEnabled()), controller.signal)) { if (request === c.taskRequest && requestedMember === c.memberId) c.scheduleTasks(); return; } await c.acceptTaskResult(value); if (request !== c.taskRequest || requestedMember !== c.memberId || value.stateRevision !== c.state.revision) return; c.$('task-engine-status').replaceChildren(c.el('span', c.taskEngineCount(value)), ...(c.advanced() ? [c.button('Details', c.engineDetails)] : [])); if (c.taskHealth && !c.taskHealth.ready) c.workerStatus(c.taskHealth); } catch (error) { if (request === c.taskRequest && error.code === 'TASK_RESULTS_UNAVAILABLE') { c.$('task-engine-status').replaceChildren(c.el('span', c.viewerTaskWait())); return; } if (request === c.taskRequest && error.name !== 'AbortError') c.showTaskLoadError(error); }
+    try { const inlineValue = c.takeInlineTasks(requestedMember, c.state.revision, projection, undefined, controller.signal); const foregroundResponse = inlineValue ? Promise.resolve(inlineValue) : c.fetchSavedTasks(requestedMember, c.state.revision, projection, controller.signal); c.startDuoTaskLoad(true); const value = await foregroundResponse; if (inlineValue && c.latestEventRevision > value.stateRevision) { if (request === c.taskRequest && requestedMember === c.memberId) c.scheduleTasks(); return; } if (!await c.alignTaskResult(value, requestedMember, () => request === c.taskRequest && (!projection || c.duoEnabled()) && (!inlineValue || c.latestEventRevision <= value.stateRevision), controller.signal)) { if (request === c.taskRequest && requestedMember === c.memberId) c.scheduleTasks(); return; } await c.acceptTaskResult(value); if (request !== c.taskRequest || requestedMember !== c.memberId || value.stateRevision !== c.state.revision || (inlineValue && c.latestEventRevision > value.stateRevision)) return; c.$('task-engine-status').replaceChildren(c.el('span', c.taskEngineCount(value)), ...(c.advanced() ? [c.button('Details', c.engineDetails)] : [])); if (c.taskHealth && !c.taskHealth.ready) c.workerStatus(c.taskHealth); } catch (error) { if (request === c.taskRequest && error.code === 'TASK_RESULTS_UNAVAILABLE') { c.$('task-engine-status').replaceChildren(c.el('span', c.viewerTaskWait())); return; } if (request === c.taskRequest && error.name !== 'AbortError') c.showTaskLoadError(error); }
     finally { if (c.taskController === controller) c.taskInFlight = false; }
   }
 
@@ -333,12 +335,14 @@ export function createScreenLoading(c) {
     const requestId = ++c.taskRequest;
     c.taskInFlight = true; c.taskLoadError = undefined;
     request.promise = (async () => {
-      const foregroundResponse = c.fetchSavedTasks(requestedMember, revision, request.projection, controller.signal);
+      const inlineValue = c.takeInlineTasks(requestedMember, revision, request.projection, undefined, controller.signal);
+      const foregroundResponse = inlineValue ? Promise.resolve(inlineValue) : c.fetchSavedTasks(requestedMember, revision, request.projection, controller.signal);
       c.startDuoTaskLoad(true);
       const value = await foregroundResponse;
-      if (!await c.alignTaskResult(value, requestedMember, () => requestId === c.taskRequest && requestedMember === c.memberId && c.foregroundCompatible(request), controller.signal)) throw new Error('The selected map changed while loading. Open the panel again.');
+      if (inlineValue && c.latestEventRevision > value.stateRevision) throw new Error('The selected map changed while loading. Open the panel again.');
+      if (!await c.alignTaskResult(value, requestedMember, () => requestId === c.taskRequest && requestedMember === c.memberId && c.foregroundCompatible(request) && (!inlineValue || c.latestEventRevision <= value.stateRevision), controller.signal)) throw new Error('The selected map changed while loading. Open the panel again.');
       await c.acceptTaskResult(value);
-      if (requestedMember !== c.memberId || c.result?.memberId !== requestedMember || c.result.stateRevision !== c.state.revision) throw new Error('The selected map changed while loading. Open the panel again.');
+      if (requestedMember !== c.memberId || c.result?.memberId !== requestedMember || c.result.stateRevision !== c.state.revision || (inlineValue && c.latestEventRevision > value.stateRevision)) throw new Error('The selected map changed while loading. Open the panel again.');
       c.$('task-engine-status').replaceChildren(c.el('span', c.taskEngineCount(value)), ...(c.advanced() ? [c.button('Details', c.engineDetails)] : []));
       if (c.taskHealth && !c.taskHealth.ready) c.workerStatus(c.taskHealth);
       return c.result;

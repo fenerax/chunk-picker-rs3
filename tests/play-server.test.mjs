@@ -457,8 +457,59 @@ test('a handover freeze releases a waiting inline task reply before its drain de
   const revision = app.store.getInfo().revision;
   const waiting = request(inlineRoute('one', 'duo-sidebar-v1'), { body: { expectedRevision: revision, command: note('one', 'Frozen') } });
   while (app.store.getInfo().revision === revision || gate.evaluations === 0) await settle();
-  const started = performance.now(); await app.freeze();
-  assert.ok(performance.now() - started < 2000, 'the freeze does not wait out the list budget');
+  const started = performance.now(); await app.freeze({ requireIdle: true });
+  assert.ok(performance.now() - started < 2000, 'an idle handover does not fail or wait out the optional list budget');
   const frozen = await (await waiting).json(); assert.equal(frozen.state.revision, revision + 1); assert.equal(Object.hasOwn(frozen, 'tasks'), false);
   gate.release();
+});
+
+test('expired inline task waits credit the matching fallback GET so one remaining expensive token succeeds', async t => {
+  const { gate, workerFactory } = gatedWorker();
+  const { app, request } = await fixture(t, { taskWorkerOptions: { workerFactory }, commandTaskBudgetMs: 50, rateLimits: { expensive: 1 } });
+  const revision = app.store.getInfo().revision;
+  const expired = await request(inlineRoute('one'), { body: { expectedRevision: revision, command: note('one', 'OneToken') } });
+  assert.equal(expired.status, 200);
+  const body = await expired.json();
+  assert.equal(body.state.revision, revision + 1); assert.equal(Object.hasOwn(body, 'tasks'), false);
+  const reading = request('/api/tasks?memberId=one&view=play-v1');
+  await settle(); gate.release();
+  const fallback = await reading;
+  assert.equal(fallback.status, 200, 'matching fallback GET reuses the inline expensive-read charge');
+  assert.equal((await fallback.json()).stateRevision, revision + 1);
+  // A second GET has no remaining credit and hits the limiter normally.
+  const second = await request('/api/tasks?memberId=one&view=play-v1');
+  assert.equal(second.status, 429);
+});
+
+test('inline task budget counts from request admission so slow body delivery cannot blow the client deadline', async t => {
+  let clock = 0;
+  const schedulingClock = { now: () => clock, setTimeout, clearTimeout };
+  const { gate, workerFactory } = gatedWorker();
+  const { app, origin } = await fixture(t, { taskWorkerOptions: { workerFactory }, schedulingClock });
+  const revision = app.store.getInfo().revision;
+  const invite = new URL(app.inviteUrl);
+  const payload = JSON.stringify({ expectedRevision: revision, command: note('one', 'SlowBody') });
+  const http = await import('node:http');
+  const reply = await new Promise((resolve, reject) => {
+    const req = http.request(origin + inlineRoute('one'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${invite.pathname.slice('/join/'.length)}`,
+        Origin: origin,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload),
+      },
+    }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+    });
+    req.on('error', reject);
+    req.write(payload.slice(0, 10));
+    setTimeout(() => { clock += 10500; req.end(payload.slice(10)); }, 25);
+  });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.body.state.revision, revision + 1);
+  assert.equal(Object.hasOwn(reply.body, 'tasks'), false, 'exhausted admission deadline omits inline tasks immediately');
+  assert.equal(gate.evaluations, 0);
 });

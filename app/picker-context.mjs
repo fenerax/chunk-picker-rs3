@@ -91,7 +91,7 @@ import { MAX_BODY, NOTE_PREWARM_QUIET_MS, MIME, httpError, commandPermissions, a
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Inline command task lists wait at most this long, and never past the reply
 // deadline measured from admission: the browser save client times out at 15 s.
-const COMMAND_TASK_BUDGET_MS = 8000, COMMAND_REPLY_DEADLINE_MS = 12000;
+const COMMAND_TASK_BUDGET_MS = 8000, COMMAND_REPLY_DEADLINE_MS = 10000, INLINE_TASK_CREDIT_TTL_MS = 30000;
 /** Private resources for one saved picker. The caller owns the shared runtime. */
 export async function createPickerContext({ pickerId, dataDir, runtime,
   ownedFormat2 = false,
@@ -861,6 +861,35 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   // budget expiry omits them: the durable receipt is never delayed past the
   // budget or replaced by an error, and the browser falls back to GET /api/tasks.
   const commandTaskWaits = new Map();
+  let optionalCommandReplies = 0;
+  // Single-use expensive-read credits granted when an inline task wait charges
+  // the limiter but omits its list (expiry, supersede, or combined-encode fallback),
+  // so the client's matching fallback GET /api/tasks is not double-charged.
+  const inlineTaskChargeCredits = new Map();
+  const expensiveChargeKey = identity => pickerLimits
+    ? `${pickerId}\0${identity.accountId ?? identity.inviteId ?? identity.kind}`
+    : (identity.pickerId ? `account:${identity.accountId}` : identity.inviteId ?? identity.kind);
+  const inlineCreditKey = (identity, revision, memberId, projection) => `${expensiveChargeKey(identity)}\0${revision}\0${memberId}\0${projection ?? ''}`;
+  function grantInlineTaskCredit(identity, revision, memberId, projection) {
+    const now = schedulingClock.now();
+    for (const [key, expiresAt] of inlineTaskChargeCredits) if (expiresAt <= now) inlineTaskChargeCredits.delete(key);
+    while (inlineTaskChargeCredits.size >= 32) inlineTaskChargeCredits.delete(inlineTaskChargeCredits.keys().next().value);
+    inlineTaskChargeCredits.set(inlineCreditKey(identity, revision, memberId, projection), now + INLINE_TASK_CREDIT_TTL_MS);
+  }
+  function consumeInlineTaskCredit(identity, requestUrl) {
+    if (!inlineTaskChargeCredits.size) return false;
+    const query = new URL(requestUrl, 'http://localhost').searchParams;
+    if ((query.get('view') ?? 'full') !== PLAY_VIEW) return false;
+    if ((query.get('lane') ?? 'foreground') !== 'foreground') return false;
+    const memberId = query.get('memberId'), projection = query.get('projection') ?? '';
+    if (!memberId) return false;
+    const revision = query.get('revision') ?? String(store.getInfo().revision);
+    const key = inlineCreditKey(identity, revision, memberId, projection);
+    const expiresAt = inlineTaskChargeCredits.get(key);
+    if (expiresAt === undefined) return false;
+    inlineTaskChargeCredits.delete(key);
+    return expiresAt > schedulingClock.now();
+  }
   // Without a revision, release every waiting reply; with one, only superseded ones.
   function releaseCommandTaskWaits(revision) {
     for (const [giveUp, waiting] of [...commandTaskWaits]) if (revision === undefined || waiting !== revision) giveUp();
@@ -877,17 +906,17 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     return { memberId, projection };
   }
   async function commandTaskBytes(request, response, saved, inline, identity, received) {
-    if (!taskWorker || closed || handover.frozen || liveSwap?.standby || response.destroyed) return;
+    if (!taskWorker || closed || handover.frozen || liveSwap?.standby || response.destroyed) return { charged: false };
     const budgetMs = Math.min(commandTaskBudgetMs, COMMAND_REPLY_DEADLINE_MS - (schedulingClock.now() - received));
-    if (!(budgetMs > 0)) return;
+    if (!(budgetMs > 0)) return { charged: false };
     const captured = calculationState(), metadata = captured.metadata;
     // A newer save (another tab, a plugin or claim tidying) supersedes this reply's list.
-    if (!Number.isSafeInteger(saved.revision) || saved.revision !== metadata.revision || store.getInfo().revision !== saved.revision) return;
-    if (!metadata.members.some(member => member.id === inline.memberId)) return;
+    if (!Number.isSafeInteger(saved.revision) || saved.revision !== metadata.revision || store.getInfo().revision !== saved.revision) return { charged: false };
+    if (!metadata.members.some(member => member.id === inline.memberId)) return { charged: false };
     // Charge the same expensive-read budget as the GET this replaces. A refusal
     // leaves that GET to report it; it never refuses the committed command.
     try { pickerLimits ? pickerLimits.expensive(identity, pickerId) : limits.expensive(identity.pickerId ? `account:${identity.accountId}` : identity.inviteId ?? identity.kind); }
-    catch { return; }
+    catch { return { charged: false }; }
     const duoSidebarProjection = inline.projection === 'duo-sidebar-v1';
     const retained = savedTaskResults.get(inline.memberId);
     if (taskWorker.getHealth().status === 'sleeping' && retained?.revision === saved.revision) {
@@ -895,7 +924,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       const bytes = duoSidebarProjection ? retained.duoSidebarJSON ?? retained.playJSON : retained.playJSON;
       if (bytes) {
         const suffix = JSON.stringify({ stateRevision: saved.revision, memberId: inline.memberId, cache: { hit: true, savedResult: true, worker: false } });
-        return Buffer.concat([bytes.subarray(0, bytes.length - 1), Buffer.from(`,${suffix.slice(1)}`)]);
+        return { charged: true, bytes: Buffer.concat([bytes.subarray(0, bytes.length - 1), Buffer.from(`,${suffix.slice(1)}`)]) };
       }
     }
     refreshMemberId = inline.memberId;
@@ -921,29 +950,36 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         });
       evaluating.catch(() => {});
       evaluation = await Promise.race([evaluating, expired]);
-    } catch { return; }
+    } catch { return { charged: true }; }
     finally {
       schedulingClock.clearTimeout(timer); commandTaskWaits.delete(giveUp);
       request.off('aborted', disconnected); response.off('close', disconnected);
     }
-    if (!evaluation || evaluation.cancelled || (!evaluation.playJSON && evaluation.result?.cancelled)) return;
-    if (closed || response.destroyed || store.getInfo().revision !== saved.revision || state.revision !== saved.revision) return;
+    if (!evaluation || evaluation.cancelled || (!evaluation.playJSON && evaluation.result?.cancelled)) return { charged: true };
+    if (closed || response.destroyed || store.getInfo().revision !== saved.revision || state.revision !== saved.revision) return { charged: true };
     // Same bytes and suffix as the uncompressed GET /api/tasks foreground reply.
     const bytes = duoSidebarProjection ? evaluation.duoSidebarJSON ?? evaluation.playJSON : evaluation.playJSON;
     const timing = { hit: evaluation.hit, evaluationMs: evaluation.evaluationMs, timingMs: evaluation.timingMs, requestMs: performance.now() - started, worker: true };
     if (bytes) {
       const suffix = JSON.stringify({ stateRevision: state.revision, memberId: inline.memberId, cache: { ...evaluation.resultCache, ...timing } });
-      return Buffer.concat([bytes.subarray(0, bytes.length - 1), Buffer.from(`,${suffix.slice(1)}`)]);
+      return { charged: true, bytes: Buffer.concat([bytes.subarray(0, bytes.length - 1), Buffer.from(`,${suffix.slice(1)}`)]) };
     }
-    return Buffer.from(JSON.stringify({ ...projectPlayResult(evaluation.result), stateRevision: state.revision, memberId: inline.memberId,
-      cache: { ...evaluation.result.cache, ...timing } }));
+    return { charged: true, bytes: Buffer.from(JSON.stringify({ ...projectPlayResult(evaluation.result), stateRevision: state.revision, memberId: inline.memberId,
+      cache: { ...evaluation.result.cache, ...timing } })) };
   }
   async function commandReplyWithTasks(request, response, { saved, inline, identity, received }) {
-    let tasks;
-    try { tasks = await commandTaskBytes(request, response, saved, inline, identity, received); }
-    catch { tasks = undefined; }
+    let outcome = { charged: false };
+    try { outcome = await commandTaskBytes(request, response, saved, inline, identity, received); }
+    catch { outcome = { charged: false }; }
     if (response.destroyed || response.headersSent) return;
-    await commandJSON(request, response, saved, tasks);
+    if (outcome.bytes) {
+      try { await commandJSON(request, response, saved, outcome.bytes); return; }
+      catch (error) {
+        if (response.destroyed || response.headersSent) throw error;
+      }
+    }
+    if (outcome.charged && Number.isSafeInteger(saved.revision)) grantInlineTaskCredit(identity, saved.revision, inline.memberId, inline.projection);
+    await commandJSON(request, response, saved);
   }
   const unsubscribe = store.subscribe(({ revision, ownershipChanged, noteEdit, choicesChanged }) => {
     releaseCommandTaskWaits(revision);
@@ -1034,7 +1070,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   let importingBackup = false;
   const admittedImports = new WeakSet();
   const importBodyChecks = new WeakMap();
-  const applicationRequestHandler = async (request, response, lease, listener) => {
+  const applicationRequestHandler = async (request, response, lease, listener, admittedAt = schedulingClock.now()) => {
     // Listener policy is supplied by the socket dispatcher, never HTTP input.
     const listenerOptions = { ...listener, publicOrigin };
     const security = listener.ingressRole === 'public' ? requestContext(request, listenerOptions) : requestContextFor(request, listenerOptions);
@@ -1178,7 +1214,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         // Stable invitation identity: opening new sessions or changing IP cannot reset it.
         const expensiveRead = ['GET', 'HEAD'].includes(request.method)
           && ['/api/task-why', '/api/tasks', '/api/helper-drops', '/api/teleports', '/api/training-plan', '/api/area-check', '/api/task-how', '/api/predict', '/api/death-estimates', '/api/chunk-planning'].includes(route)
-          && !(identity.readOnly && route === '/api/tasks');
+          && !(identity.readOnly && route === '/api/tasks')
+          && !(route === '/api/tasks' && request.method === 'GET' && consumeInlineTaskCredit(identity, request.url));
         const expensiveWrite = request.method === 'POST'
           && ['/api/sandbox/evaluate', '/api/prediction-intent', '/api/pool-ranking-intent', '/api/profile/preview', '/api/runemetrics/preview', '/api/original-sync/preview'].includes(route);
         if (expensiveRead || expensiveWrite) pickerLimits ? pickerLimits.expensive(identity, pickerId) : limits.expensive(identity.pickerId ? `account:${identity.accountId}` : identity.inviteId ?? identity.kind);
@@ -1744,7 +1781,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             await store.prepareSnapshot(); await gamePlugin.prepareSnapshot();
             await json(request, response, 200, await snapshotStore(dataDir, body.id)); return;
           }
-          const received = schedulingClock.now();
+          const received = admittedAt;
           let deferredCommand;
           const execute = async () => {
             if (closed) throw httpError(503, 'The picker is stopping. Retry after it restarts.');
@@ -2098,7 +2135,11 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             || route === '/api/invites' || /^\/api\/invites\/[^/]+\/(?:revoke|player)$/.test(route)
             || /^\/api\/accounts\/[^/]+\/(?:unlink|revoke-sessions|delete)$/.test(route);
           await (durable ? serializeMutation(execute) : execute());
-          if (deferredCommand) await commandReplyWithTasks(request, response, deferredCommand);
+          if (deferredCommand) {
+            optionalCommandReplies++;
+            try { await commandReplyWithTasks(request, response, deferredCommand); }
+            finally { optionalCommandReplies--; }
+          }
           return;
         }
         throw httpError(404, 'API route not found.');
@@ -2132,6 +2173,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     } finally { if (ownsImport) importingBackup = false; releaseImportUser?.(); }
   };
   const requestHandler = async (request, response, listener) => {
+    const admittedAt = schedulingClock.now();
     let route, lease;
     try {
       if (closed) throw httpError(503, 'The picker is stopping. Retry after it restarts.');
@@ -2146,7 +2188,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       // All handlers, including overlays, join, usage retention and invitation
       // touches, enter this exclusion before their first asynchronous operation.
       if (!health) lease = handover.begin();
-      await applicationRequestHandler(request, response, lease, listener);
+      await applicationRequestHandler(request, response, lease, listener, admittedAt);
     } catch (error) {
       request.resume();
       if (response.destroyed || response.headersSent) return;
@@ -2475,11 +2517,13 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       return activation.catch(async error => { await transport.requestClose(); throw error; })
         .finally(() => { if (activationPending === activation) activationPending = undefined; });
     },
+    optionalCommandReplies: () => optionalCommandReplies,
     async freeze({ requireIdle = false, maxSaveBytes } = {}) {
       if (maxSaveBytes !== undefined && (!Number.isSafeInteger(maxSaveBytes) || maxSaveBytes <= 0)) throw new TypeError('maxSaveBytes must be a positive safe integer.');
       if (closed) throw new Error('A closed writer cannot freeze.');
-      if (requireIdle && handover.ordinary) throw Object.assign(new Error('A save is still running. Please try again in a moment.'), { status: 503, code: 'LIVE_SWAP_BUSY' });
-      // Committed saves waiting for an optional inline task list reply at once.
+      // Committed saves waiting only on optional inline tasks do not block an
+      // idle handover; releasing their waits sends their durable receipts now.
+      if (requireIdle && handover.ordinary > optionalCommandReplies) throw Object.assign(new Error('A save is still running. Please try again in a moment.'), { status: 503, code: 'LIVE_SWAP_BUSY' });
       releaseCommandTaskWaits();
       await handover.freeze(liveSwap?.freezeDeadlineMs ?? 2000);
       clearImmediate(claimCleanupImmediate); claimCleanupImmediate = undefined;
