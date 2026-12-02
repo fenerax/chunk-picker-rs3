@@ -18,7 +18,10 @@ The code is in `app/storage/store-journal.mjs`. Each frame is
 - `<header digest>` is the first 16 hex digits of the sha256 of
   `RJ1 <length> <sha256>`. A damaged length cannot pass for a torn final append.
 - The terminator is `\n`. A commit frame is first written ending in a NUL byte
-  and synced. Only then is the NUL replaced by `\n`, without a second sync.
+  and synced. Only then is the NUL replaced by `\n` and synced again so snapshot
+  and read-only readers observe every acknowledged revision even after a power
+  loss (if that second sync fails, the already-synced commit may already be
+  visible to readers and writes latch `STORE_JOURNAL_UNCERTAIN` until reopen).
 
 The first frame is the header:
 `{"kind":"base","version":1,"id":<32 hex>,"base":<sha256 of the state.json bytes>,"revision":R}`.
@@ -127,19 +130,19 @@ its newline in a crash; it counts as committed.
 
 | Case | Result |
 | --- | --- |
-| Torn final record (partial header, short payload, zero fill, bad final checksum) with no intact frame header after it | Ignored. A writer truncates it. |
+| Torn final record (partial header, short payload, zero fill, bad checksum on an unsynced NUL-terminated frame) with no intact frame header after it | Ignored. A writer truncates it. |
 | Final commit frame still ending in NUL | Ignored by readers. A recovering writer adopts and terminates it. |
 | A complete frame header whose digest fails, or a torn region followed by an intact frame header | Open fails with `STORE_JOURNAL_CORRUPT`. Nothing is truncated. |
-| Bad checksum or broken sequence before the final record | Open fails with `STORE_JOURNAL_CORRUPT`. |
+| Bad checksum on a published (newline-terminated) frame, or bad checksum/sequence before the final record | Open fails with `STORE_JOURNAL_CORRUPT`. Nothing is truncated. |
 | Header does not match `state.json`, and a checkpoint marker after the last commit names the exact `state.json` bytes | Stale journal from an interrupted checkpoint. Discarded. |
 | Header does not match, and the journal has no commit records | Nothing was acknowledged against it. Discarded. |
 | Any other header mismatch (another save's journal, a restored or edited `state.json`), even at the same or a later revision | Open fails with `STORE_JOURNAL_CORRUPT`. |
-| Append or its sync fails | The file is truncated back to the previous record. If that also fails, writes stop with `STORE_JOURNAL_UNCERTAIN` until reopen. |
+| Append or its payload sync fails | The file is truncated back to the previous record. If truncation fails, or if syncing the trailing newline fails after the newline write, writes stop with `STORE_JOURNAL_UNCERTAIN` until reopen. |
 | `state.journal` exists but `state.json` does not | Open fails with `SAVED_STATE_MISSING`. No fresh save is created. |
 
 Store snapshots, service checkpoints and owned captures copy `state.journal`
-in the same generation-checked capture as `state.json`. Owned rebase refuses
-while a journal exists.
+in the same generation-checked capture as `state.json`. Owned rebase and
+format-1 inflation both refuse while a journal exists.
 
 ## Evidence
 

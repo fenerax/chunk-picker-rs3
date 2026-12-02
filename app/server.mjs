@@ -662,7 +662,7 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
           await timings.pause(); await deepProfiles.stop();
           return result;
         } catch (error) {
-          if (['LIVE_SWAP_BUSY', 'LIVE_SWAP_DRAIN_TIMEOUT'].includes(error?.code)) pickerRouter.unfreeze();
+          if (['LIVE_SWAP_BUSY', 'LIVE_SWAP_DRAIN_TIMEOUT', 'STORE_JOURNAL_NOT_COMPACTED'].includes(error?.code)) pickerRouter.unfreeze();
           throw error;
         }
       }

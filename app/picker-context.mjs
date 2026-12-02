@@ -2673,7 +2673,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       clients.clear();
       try { await mutationQueue; return await store.freeze({ maxSaveBytes }); }
       catch (error) {
-        if (error.code === 'LIVE_SWAP_BUSY') handover.cancelFreeze();
+        if (['LIVE_SWAP_BUSY', 'STORE_JOURNAL_NOT_COMPACTED'].includes(error?.code)) handover.cancelFreeze();
         throw error;
       }
     },

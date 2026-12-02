@@ -426,15 +426,28 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
   async function appendFrame(target, frame, { pending = false } = {}) {
     if (journalFailure) throw journalFailure;
     const offset = target.size;
+    let publishedByte = false;
     try {
       await writeAll(target.handle, frame, offset);
       await target.handle.datasync();
-      if (pending) await writeAll(target.handle, NEWLINE, offset + frame.length - 1);
+      if (pending) {
+        publishedByte = true;
+        await writeAll(target.handle, NEWLINE, offset + frame.length - 1);
+        await target.handle.datasync();
+      }
     } catch (error) {
-      try { await target.handle.truncate(offset); await target.handle.datasync(); }
-      catch (cause) {
-        journalFailure = Object.assign(new Error('The save journal could not be rolled back after a failed write. Reopen the store before saving again.', { cause }),
+      if (publishedByte) {
+        // The payload was already synced and the newline byte may have reached
+        // page cache for concurrent readers, so do not truncate; stop further
+        // writes until reopen reconciles the journal.
+        journalFailure = Object.assign(new Error('The save journal commit marker could not be synced. Reopen the store before saving again.', { cause: error }),
           { status: 503, code: 'STORE_JOURNAL_UNCERTAIN' });
+      } else {
+        try { await target.handle.truncate(offset); await target.handle.datasync(); }
+        catch (cause) {
+          journalFailure = Object.assign(new Error('The save journal could not be rolled back after a failed write. Reopen the store before saving again.', { cause }),
+            { status: 503, code: 'STORE_JOURNAL_UNCERTAIN' });
+        }
       }
       throw error;
     }
@@ -2543,7 +2556,12 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       frozen = true;
       try {
         await queue; await maintenanceQueue;
-        await compactForHandover();
+        try { await compactForHandover(); }
+        catch (error) {
+          if (journalFailure) throw journalFailure;
+          throw Object.assign(new Error('The save journal could not be folded into state.json. Please try again in a moment.', { cause: error }),
+            { status: 503, code: 'STORE_JOURNAL_NOT_COMPACTED' });
+        }
         // A journal left beside the checkpoint would outlive the handover.
         if (!readOnly && journalOnDisk) throw Object.assign(new Error('The save journal could not be folded into state.json. Please try again in a moment.'), { status: 503, code: 'STORE_JOURNAL_NOT_COMPACTED' });
         if (maxSaveBytes !== undefined && Buffer.byteLength(currentDiskSerialized) > maxSaveBytes) throw Object.assign(new Error('The saved state exceeds the live update size limit. Please retry with a compatible release budget.'), { status: 503, code: 'LIVE_SWAP_BUSY' });
@@ -2674,7 +2692,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
         await (typeof beforeUnlock === 'function' ? beforeUnlock() : beforeUnlock); listeners.clear(); await releaseLock();
         if (compaction) {
           throw Object.assign(new Error('The store closed, but its save journal was not folded into state.json; state.journal still holds committed changes. Reopen and close the store with this release (or freeze it) before any rollback.', { cause: compaction }),
-            { status: 503, code: 'STORE_JOURNAL_NOT_COMPACTED' });
+            { status: 503, code: 'STORE_JOURNAL_NOT_COMPACTED', released: true });
         }
       })();
       return closePromise;

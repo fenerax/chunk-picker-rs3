@@ -111,7 +111,7 @@ export class SwapController {
       await this.managed.assertHeld();
       return await action();
     } catch (error) {
-      if (this.state?.phase === 'freeze-intent' && ['LIVE_SWAP_BUSY', 'LIVE_SWAP_DRAIN_TIMEOUT'].includes(error.code)) {
+      if (this.state?.phase === 'freeze-intent' && ['LIVE_SWAP_BUSY', 'LIVE_SWAP_DRAIN_TIMEOUT', 'STORE_JOURNAL_NOT_COMPACTED'].includes(error.code)) {
         try { return await this.deferBusy(error.code); } catch { /* Uncertain defer stays frozen below. */ }
       }
       // Freeze is independent of journal writes. A failed/corrupt disk must

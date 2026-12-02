@@ -7,6 +7,7 @@ import { readHistoryEvents } from '../../app/storage/history-reader.mjs';
 import { createOwnedStorage } from '../../app/storage/owned-storage.mjs';
 import { acquireProcessGuard } from '../../app/storage/process-guard.mjs';
 import { lockRegistry } from '../../app/storage/registry-lock.mjs';
+import { JOURNAL_FILE } from '../../app/storage/store-journal.mjs';
 import { ownedRecoveryStates } from './owned-recovery.mjs';
 import { assertReleased, atomic, copyTree, directory, encode, exists, inventory, json, noLinks, outside, sha } from './files.mjs';
 import { syncRecoveryTree, syncRecoveryDirectory, pickerId, validateServicePaths } from './service-checkpoint.mjs';
@@ -243,7 +244,11 @@ export async function inflateOwnedFormat1({ settings, controller, ownedFormat2, 
       // Fence registry/deletion activity for the full inventory and installation.
       for (const root of [settings.multiPicker.registryDir, settings.multiPicker.tombstoneDir]) releases.push(await lockRegistry(root));
       const stores = await currentStores(settings);
-      for (const row of stores) { await assertReleased(row.dataDir); releases.push(await acquireProcessGuard(row.dataDir)); }
+      for (const row of stores) {
+        await assertReleased(row.dataDir);
+        releases.push(await acquireProcessGuard(row.dataDir));
+        if (await exists(path.join(row.dataDir, JOURNAL_FILE))) refuse('compact and remove state.journal before inflating owned format 1');
+      }
       await noLinks(ownedFormat2.catalogueRoot);
       releases.push(await acquireProcessGuard(ownedFormat2.catalogueRoot));
       await stopped();
@@ -292,6 +297,7 @@ export async function inflateOwnedFormat1({ settings, controller, ownedFormat2, 
         }
         if (!new RegExp('^' + store.id + '-[a-f0-9-]{36}$').test(row.attempt)) refuse('invalid journal staging path');
         const stage = path.join(work, row.attempt), source = path.join(stage, 'source'), output = path.join(stage, 'output');
+        if (await exists(path.join(source, JOURNAL_FILE))) refuse('staged source contains state.journal');
         const originals = await inventory(source), results = await inventory(output);
         if (digest(originals) !== row.sourceDigest || digest(results) !== row.outputDigest) refuse('retained source/output digest differs');
         await checkMixed(store.dataDir, originals, results);

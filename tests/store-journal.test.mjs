@@ -219,6 +219,21 @@ test('torn tails, mid-journal corruption, mismatched bases, stale journals and i
   await cutWriter.command(script[4], 3);
   assert.equal(cutWriter.getState().revision, 4);
 
+  // A published (newline-terminated) final frame with a flipped payload byte
+  // already passed sync: never silently drop it as a torn tail.
+  const publishedCorrupt = await image('published-corrupt');
+  const flipped = Buffer.from(journalBytes); flipped[flipped.length - 3] ^= 1;
+  await writeFile(path.join(publishedCorrupt, JOURNAL_FILE), flipped);
+  assert.throws(() => parseJournal(flipped), { code: 'STORE_JOURNAL_CORRUPT' });
+  await assert.rejects(open(publishedCorrupt, { readOnly: true }), { code: 'STORE_JOURNAL_CORRUPT' });
+  await assert.rejects(open(publishedCorrupt, { journaledSave: true }), { code: 'STORE_JOURNAL_CORRUPT' });
+  assert.deepEqual(await readFile(path.join(publishedCorrupt, JOURNAL_FILE)), flipped, 'published corruption keeps the journal');
+  // By contrast, an unsynced pending (NUL-terminated) final frame with a bad
+  // checksum is a torn append and recovers cleanly to the prior revision.
+  const pendingDamaged = Buffer.from(flipped); pendingDamaged[pendingDamaged.length - 1] = 0;
+  assert.equal(parseJournal(pendingDamaged).torn, 'checksum');
+  assert.equal(parseJournal(pendingDamaged).records.length, 4);
+
   // Corruption before the final record is never silently skipped.
   const corrupt = await image('corrupt'), middle = parsed.records[2];
   const damaged = Buffer.from(journalBytes); damaged[middle.end - 3] ^= 1;
@@ -650,6 +665,280 @@ test('the managed Linux runtime passes RS3_JOURNALED_SAVE through to serving and
   process.env.RS3_JOURNALED_SAVE = '1';
   assert.equal(runtimeEnvironment({ datasetId: 'open-f2p' }).RS3_JOURNALED_SAVE, '1');
   assert.equal(runtimeEnvironment({ datasetId: 'open-f2p' }, { probe: true }).RS3_JOURNALED_SAVE, '1');
+});
+
+test('commit syncs the newline boundary before acknowledgement; freeze compaction errors normalize and recover', async t => {
+  const root = await directory(t), open = opener(t), dataDir = path.join(root, 'sync-order'), journalPath = path.join(dataDir, JOURNAL_FILE);
+  const syncTails = [];
+  let failNextSync = false;
+  patchFs(t, 'open', original => async function (file, ...rest) {
+    const handle = await original.call(this, file, ...rest);
+    if (same(file, journalPath)) {
+      const datasync = handle.datasync.bind(handle);
+      handle.datasync = async () => {
+        if (failNextSync) { failNextSync = false; throw failure('EIO'); }
+        const bytes = await readFile(journalPath);
+        syncTails.push(bytes.at(-1));
+        return datasync();
+      };
+    }
+    return handle;
+  });
+  const writer = await open(dataDir, { journaledSave: { idleMs: 3_600_000 } });
+  await writer.command(script[0], 0);
+  // Header sync (0x0a), pending payload sync (0x00), then durable newline sync (0x0a).
+  assert.deepEqual(syncTails.slice(-3), [0x0a, 0x00, 0x0a], 'payload and newline commit marker are both synced before acknowledgement');
+
+  // Inject EIO on the superseding marker sync inside freeze(): freeze must
+  // normalize to STORE_JOURNAL_NOT_COMPACTED (503) and leave the writer usable.
+  failNextSync = true;
+  await assert.rejects(writer.freeze(), { code: 'STORE_JOURNAL_NOT_COMPACTED', status: 503 });
+  assert.equal(writer.getState().revision, 1);
+  await writer.command(script[1], 1);
+  assert.equal(writer.getState().revision, 2, 'writer stays writable after a recoverable freeze refusal');
+  const checkpoint = await writer.freeze();
+  assert.equal(checkpoint.revision, 2);
+  assert.equal(await exists(journalPath), false);
+});
+
+test('owned format-1 inflater refuses a store with an uncompacted state.journal', async t => {
+  const { inflateOwnedFormat1 } = await import('../scripts/linux/inflate-owned-format-1.mjs');
+  const root = await directory(t), pickerId = 'p_0123456789abcdef0123456789abcdef';
+  const pickerDir = path.join(root, 'pickers', pickerId), controlDir = path.join(root, 'control');
+  const dataDir = path.join(root, 'legacy'), catalogueRoot = path.join(root, 'catalogue');
+  await mkdir(pickerDir, { recursive: true });
+  await mkdir(controlDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(catalogueRoot, { recursive: true });
+  const store = await openStore({ dataDir: pickerDir, initialState: seed(), world, now, random: () => 0, journaledSave: { idleMs: 3_600_000 } });
+  await store.command(script[0], 0);
+  // Snapshot state.json + state.journal before clean close removes it.
+  const copyDir = path.join(root, 'pickers-copy', pickerId);
+  await crashImage(pickerDir, copyDir);
+  await store.close();
+  await rm(pickerDir, { recursive: true, force: true });
+  await cp(copyDir, pickerDir, { recursive: true });
+  assert(await exists(path.join(pickerDir, JOURNAL_FILE)));
+
+  const settings = {
+    dataDir, controlDir,
+    multiPicker: {
+      pickerRoot: path.join(root, 'pickers'),
+      registryDir: path.join(root, 'registry'),
+      tombstoneDir: path.join(root, 'tombstones'),
+    },
+  };
+  await mkdir(settings.multiPicker.registryDir, { recursive: true });
+  await mkdir(settings.multiPicker.tombstoneDir, { recursive: true });
+  await assert.rejects(
+    inflateOwnedFormat1({
+      settings,
+      controller: { async state() { return { stopped: true }; } },
+      ownedFormat2: { catalogueRoot, pickerId: 'owned' },
+      frozen: { core: {} },
+    }),
+    /compact and remove state\.journal/
+  );
+  assert.equal(await exists(path.join(controlDir, 'maintenance.json')), false, 'refusal occurs before creating maintenance pause');
+});
+
+test('idle eviction in picker-router does not fence a picker after a failed close compaction', async t => {
+  const { createPickerRouter } = await import('../app/picker-router.mjs');
+  const { Readable, Writable } = await import('node:stream');
+  const root = await directory(t), pickerId = 'p_fedcba9876543210fedcba9876543210';
+  const pickerDir = path.join(root, pickerId);
+  let opens = 0, failFirstClose = true;
+  const router = createPickerRouter({
+    registry: {
+      getPicker: id => id === pickerId ? { id, lifecycle: 'active', provisioning: 'ready' } : null,
+      listPickers: () => [{ id: pickerId, lifecycle: 'active' }],
+      pickerDirectory: () => pickerDir,
+      groupInvitePoint: () => null,
+    },
+    legacy: { authenticate: () => ({ kind: 'account', accountId: pickerId, pickerId }) },
+    maxOpenContexts: 4,
+    idleCloseMs: 25,
+    async openContext() {
+      opens++;
+      const store = await openStore({ dataDir: pickerDir, initialState: seed(), world, now, random: () => 0, retention: false, journaledSave: { idleMs: 3_600_000 } });
+      if (opens === 1) await store.command(script[0], 0);
+      return {
+        store,
+        async handle(_req, res) { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ revision: store.getState().revision, opens })); },
+        async close() {
+          if (failFirstClose) {
+            failFirstClose = false;
+            const restore = patchFs(t, 'open', original => async function (file, ...rest) {
+              if (String(file).includes('state.json.') && String(file).endsWith('.tmp')) throw failure('EIO');
+              return original.call(this, file, ...rest);
+            });
+            try { await store.close(); } finally { restore(); }
+            return;
+          }
+          await store.close();
+        },
+        async freeze() { return store.freeze(); },
+        revokeDeletion: async () => {},
+        fenceDeletion() {},
+      };
+    },
+  });
+  t.after(() => router.close().catch(() => {}));
+  async function call() {
+    const request = Readable.from([]);
+    Object.assign(request, { headers: { host: 'localhost' }, method: 'GET', url: '/api/state', complete: true, socket: { remoteAddress: '127.0.0.1' } });
+    const headers = new Map();
+    let body = '';
+    const response = new Writable({ write(chunk, _encoding, callback) { body += chunk.toString('utf8'); callback(); } });
+    response.setHeader = (name, value) => headers.set(name.toLowerCase(), value);
+    response.getHeader = name => headers.get(name.toLowerCase());
+    response.writeHead = status => { response.statusCode = status; response.headersSent = true; };
+    await router.handle(request, response, { host: '127.0.0.1' });
+    return { status: response.statusCode, json: body ? JSON.parse(body) : null };
+  }
+  const first = await call();
+  assert.equal(first.status, 200);
+  assert.equal(first.json.revision, 1);
+  // Wait for idle eviction (whose compaction fails with EIO, releasing the lock).
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(await exists(path.join(pickerDir, JOURNAL_FILE)), true, 'journal stayed on disk after failed idle compaction');
+  // Before the picker is reopened and compacted, freeze() must refuse rather
+  // than report a clean handover — and must restore router admission on refusal.
+  await assert.rejects(router.freeze(), { code: 'STORE_JOURNAL_NOT_COMPACTED', status: 503 });
+  // Next request must cleanly reopen at revision 1 (NOT stay fenced or frozen at 503).
+  const second = await call();
+  assert.equal(second.status, 200);
+  assert.equal(second.json.revision, 1);
+  assert.equal(second.json.opens, 2);
+  // Startup recovery compacted the journal, so freeze and close now succeed cleanly.
+  assert.equal(await exists(path.join(pickerDir, JOURNAL_FILE)), false);
+  await router.freeze();
+  await router.close();
+});
+
+test('router close refuses unresolved idle compaction and freeze restores admission when an in-flight idle close fails', async t => {
+  const { createPickerRouter } = await import('../app/picker-router.mjs');
+  const { Readable, Writable } = await import('node:stream');
+  const root = await directory(t);
+  const pickerA = 'p_' + 'a'.repeat(32), pickerB = 'p_' + 'b'.repeat(32);
+  const dirOf = id => path.join(root, id);
+
+  // Part 1: failed idle eviction followed by a failed reopen (EIO before
+  // entry.context is assigned) must NOT clear journal tracking; both freeze()
+  // and close() still reject with STORE_JOURNAL_NOT_COMPACTED.
+  {
+    const dirA = dirOf(pickerA);
+    let failClose = true, failReopen = false;
+    const router = createPickerRouter({
+      registry: {
+        getPicker: id => id === pickerA ? { id, lifecycle: 'active', provisioning: 'ready' } : null,
+        listPickers: () => [{ id: pickerA, lifecycle: 'active' }],
+        pickerDirectory: () => dirA,
+        groupInvitePoint: () => null,
+      },
+      legacy: { authenticate: () => ({ kind: 'account', accountId: pickerA, pickerId: pickerA }) },
+      maxOpenContexts: 4,
+      idleCloseMs: 25,
+      async openContext() {
+        if (failReopen) { failReopen = false; throw failure('EIO'); }
+        const store = await openStore({ dataDir: dirA, initialState: seed(), world, now, random: () => 0, journaledSave: { idleMs: 3_600_000 } });
+        await store.command(script[0], 0);
+        return {
+          store,
+          async handle(_req, res) { res.writeHead(200); res.end('{}'); },
+          async close() {
+            if (!failClose) return store.close();
+            failClose = false;
+            const restore = patchFs(t, 'open', original => async function (file, ...rest) {
+              if (String(file).includes('state.json.') && String(file).endsWith('.tmp')) throw failure('EIO');
+              return original.call(this, file, ...rest);
+            });
+            try { await store.close(); } finally { restore(); }
+          },
+          async freeze() { return store.freeze(); },
+          revokeDeletion: async () => {},
+          fenceDeletion() {},
+        };
+      },
+    });
+    const send = async id => {
+      const request = Readable.from([]);
+      Object.assign(request, { headers: { host: 'localhost', picker: id }, method: 'GET', url: '/api/state', complete: true, socket: { remoteAddress: '127.0.0.1' } });
+      const headers = new Map(), response = new Writable({ write(_c, _e, cb) { cb(); } });
+      response.setHeader = (n, v) => headers.set(n.toLowerCase(), v); response.getHeader = n => headers.get(n.toLowerCase());
+      response.writeHead = status => { response.statusCode = status; response.headersSent = true; };
+      await router.handle(request, response, { host: '127.0.0.1' }); return response.statusCode;
+    };
+    assert.equal(await send(pickerA), 200);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(await exists(path.join(dirA, JOURNAL_FILE)), true);
+    failReopen = true;
+    assert.equal(await send(pickerA), 503, 'failed reopen returns 503');
+    assert.equal(await exists(path.join(dirA, JOURNAL_FILE)), true);
+    await assert.rejects(router.freeze(), { code: 'STORE_JOURNAL_NOT_COMPACTED', status: 503 });
+    await assert.rejects(router.close(), { code: 'STORE_JOURNAL_NOT_COMPACTED', status: 503 });
+  }
+
+  // Part 2: paused idle close rejects during router.freeze()'s final drain ->
+  // freeze refuses with STORE_JOURNAL_NOT_COMPACTED and restores admission so
+  // unrelated picker B keeps serving 200.
+  {
+    const dirA = path.join(root, 'p2-a'), dirB = path.join(root, 'p2-b');
+    const closeStarted = Promise.withResolvers(), releaseClose = Promise.withResolvers();
+    const router = createPickerRouter({
+      registry: {
+        getPicker: id => [pickerA, pickerB].includes(id) ? { id, lifecycle: 'active', provisioning: 'ready' } : null,
+        listPickers: () => [{ id: pickerA, lifecycle: 'active' }, { id: pickerB, lifecycle: 'active' }],
+        pickerDirectory: id => id === pickerA ? dirA : dirB,
+        groupInvitePoint: () => null,
+      },
+      legacy: { authenticate: req => ({ kind: 'account', accountId: req.headers.picker, pickerId: req.headers.picker }) },
+      maxOpenContexts: 4,
+      idleCloseMs: 25,
+      async openContext(id) {
+        const dir = id === pickerA ? dirA : dirB;
+        const store = await openStore({ dataDir: dir, initialState: seed(), world, now, random: () => 0, journaledSave: { idleMs: 3_600_000 } });
+        if (id === pickerA) await store.command(script[0], 0);
+        return {
+          store,
+          async handle(_req, res) { res.writeHead(200); res.end('{}'); },
+          async close() {
+            if (id === pickerA) {
+              closeStarted.resolve();
+              await releaseClose.promise;
+              const restore = patchFs(t, 'open', original => async function (file, ...rest) {
+                if (String(file).includes('state.json.') && String(file).endsWith('.tmp')) throw failure('EIO');
+                return original.call(this, file, ...rest);
+              });
+              try { await store.close(); } finally { restore(); }
+              return;
+            }
+            await store.close();
+          },
+          async freeze() { return store.freeze(); },
+          revokeDeletion: async () => {},
+          fenceDeletion() {},
+        };
+      },
+    });
+    t.after(() => router.close().catch(() => {}));
+    const send = async id => {
+      const request = Readable.from([]);
+      Object.assign(request, { headers: { host: 'localhost', picker: id }, method: 'GET', url: '/api/state', complete: true, socket: { remoteAddress: '127.0.0.1' } });
+      const headers = new Map(), response = new Writable({ write(_c, _e, cb) { cb(); } });
+      response.setHeader = (n, v) => headers.set(n.toLowerCase(), v); response.getHeader = n => headers.get(n.toLowerCase());
+      response.writeHead = status => { response.statusCode = status; response.headersSent = true; };
+      await router.handle(request, response, { host: '127.0.0.1' }); return response.statusCode;
+    };
+    assert.equal(await send(pickerA), 200);
+    await closeStarted.promise;
+    const freezing = router.freeze();
+    // Give freeze a tick to reach its eviction drain awaiting pickerA's paused close.
+    await new Promise(resolve => setTimeout(resolve, 20));
+    releaseClose.resolve();
+    await assert.rejects(freezing, { code: 'STORE_JOURNAL_NOT_COMPACTED', status: 503 });
+    assert.equal(await send(pickerB), 200, 'unrelated picker B keeps serving after recoverable freeze refusal');
+  }
 });
 
 // Before/after latency on a multi-megabyte save. Deterministic pseudo-random

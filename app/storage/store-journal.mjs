@@ -74,9 +74,14 @@ export function parseJournal(bytes, { pending: adoptPending = false } = {}) {
     const { length, digest, start } = header, finish = start + length + 1;
     if (finish > rest.length) return torn('incomplete-record', rest.subarray(start));
     const body = rest.subarray(start, start + length), terminator = rest[finish - 1];
-    if (sha256(body) !== digest || terminator !== NEWLINE && terminator !== PENDING) {
-      // Only the final append can be torn. A damaged earlier record is not.
-      if (finish === rest.length) return torn('checksum', rest.subarray(start));
+    if (terminator !== NEWLINE && terminator !== PENDING) {
+      throw journalError(`invalid record terminator at byte ${offset}.`);
+    }
+    if (sha256(body) !== digest) {
+      // A published (newline-terminated) frame already passed sync; a checksum
+      // mismatch there is corruption, not a torn append. Only an unsynced
+      // pending (NUL-terminated) final frame can have a torn payload.
+      if (finish === rest.length && terminator === PENDING) return torn('checksum', rest.subarray(start));
       throw journalError(`record checksum mismatch at byte ${offset}.`);
     }
     // A pending frame followed by more bytes was terminated before the next

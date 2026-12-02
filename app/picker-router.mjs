@@ -4,7 +4,9 @@ import { createPickerAdmission, COLD_OPEN_ADMISSION } from './picker-admission.m
 import { setTimeout as admissionDelay } from 'node:timers/promises';
 import { createPickerCheckpoint } from './picker-router-checkpoint.mjs';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { JOURNAL_FILE } from './storage/store-journal.mjs';
 import { isImportRoute, readBackupRequest, receiveBackupRequest } from './backup-transfer.mjs';
 import { reserveImportUser } from './import-jobs.mjs';
 import { routedBody, rememberRoutedBody, httpError, json, bodyJSON } from './picker-context-http.mjs';
@@ -32,7 +34,7 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
   if (!Number.isSafeInteger(maxConcurrentImports) || maxConcurrentImports < 1) throw new TypeError('Invalid picker import limit.');
   const admissionBounds = Object.freeze({ ...COLD_OPEN_ADMISSION, ...coldOpenAdmission });
   for (const key of Object.keys(COLD_OPEN_ADMISSION)) if (!Number.isSafeInteger(admissionBounds[key]) || admissionBounds[key] < 1) throw new TypeError(`Invalid cold admission ${key}.`);
-  const entries = new Map(), waiters = new Map();
+  const entries = new Map(), waiters = new Map(), uncompactedJournals = new Set();
   const admission = pickerLimits && createPickerAdmission({ limits: pickerLimits, onEvent: onAdmission, bounds: admissionBounds, clock: admissionClock });
   // Process-wide budget for owned backup parsers, on top of each context's own
   // single-import guard, so many owners cannot each materialize a large backup
@@ -99,6 +101,17 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
       await closeContext(entry);
     })();
   }
+  async function verifyCompactedJournals() {
+    for (const id of [...uncompactedJournals]) {
+      const picker = registry.getPicker?.(id);
+      if (!picker || picker.lifecycle === 'deleted') { uncompactedJournals.delete(id); continue; }
+      const journalPath = path.join(registry.pickerDirectory(id), JOURNAL_FILE);
+      try { await stat(journalPath); }
+      catch (error) { if (error.code === 'ENOENT') { uncompactedJournals.delete(id); continue; } throw error; }
+      throw Object.assign(new Error(`Picker ${id} still has an uncompacted save journal on disk. Reopen and close or freeze it before handover or rollback.`),
+        { status: 503, code: 'STORE_JOURNAL_NOT_COMPACTED' });
+    }
+  }
   async function closeContext(entry) {
     entry.closing = true;
     // Wait for any in-flight sidecar revocation to settle without letting a
@@ -106,7 +119,15 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
     await entry.revoking?.catch(() => {});
     // Keep even a failed close fenced. Only a fully drained context may give up
     // residency/storage ownership. All callers share this one close operation.
-    if (entry.context) await (entry.contextClose ??= entry.context.close());
+    try {
+      if (entry.context) await (entry.contextClose ??= entry.context.close());
+    } catch (error) {
+      if (error?.code === 'STORE_JOURNAL_NOT_COMPACTED' && error?.released === true) {
+        uncompactedJournals.add(entry.id);
+        if (entries.get(entry.id) === entry) entries.delete(entry.id);
+      }
+      throw error;
+    }
     if (entries.get(entry.id) === entry) entries.delete(entry.id);
   }
   const checkpointBlocked = entry => storeWriteBlocked(registry.pickerDirectory(entry.id));
@@ -222,7 +243,11 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
           }
           return { entry };
         });
-        if (selected.victim) { await evict(selected.victim); workSignal?.throwIfAborted(); continue; }
+        if (selected.victim) {
+          try { await evict(selected.victim); }
+          catch (error) { if (!(error?.code === 'STORE_JOURNAL_NOT_COMPACTED' && error?.released === true)) throw error; }
+          workSignal?.throwIfAborted(); continue;
+        }
         if (selected.entry) {
           const entry = await selected.entry.opening;
           if (entry.closing) await evict(entry);
@@ -571,13 +596,23 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
         }
         throw error;
       }
-      for (const entry of entries.values()) {
-        clearTimeout(entry.timer);
-        for (const stream of entry.streams) stream.end();
-        entry.streams.clear();
+      try {
+        for (const entry of entries.values()) {
+          clearTimeout(entry.timer);
+          for (const stream of entry.streams) stream.end();
+          entry.streams.clear();
+        }
+        const reserved = await serialize(() => [...entries.values()].map(entry => { entry.closing = true; return entry; }));
+        const settled = await Promise.allSettled(reserved.map(evict));
+        const rejected = settled.find(row => row.status === 'rejected');
+        if (rejected) throw rejected.reason;
+        await verifyCompactedJournals();
+      } catch (error) {
+        if (['LIVE_SWAP_BUSY', 'LIVE_SWAP_DRAIN_TIMEOUT', 'STORE_JOURNAL_NOT_COMPACTED'].includes(error?.code)) {
+          frozen = false;
+        }
+        throw error;
       }
-      const reserved = await serialize(() => [...entries.values()].map(entry => { entry.closing = true; return entry; }));
-      await Promise.all(reserved.map(evict));
     },
     unfreeze() {
       if (!closed) frozen = false;
@@ -588,8 +623,12 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
       for (const entry of entries.values()) clearTimeout(entry.timer);
       closing = Promise.all([admission?.close(), deletion.drain(), groupInvites.close(), departures.close()])
         .then(() => serialize(() => [...entries.values()].map(entry => { entry.closing = true; return entry; })))
-        .then(reserved => Promise.all(reserved.map(evict)))
-        .then(() => {});
+        .then(async reserved => {
+          const settled = await Promise.allSettled(reserved.map(evict));
+          const rejected = settled.find(row => row.status === 'rejected');
+          if (rejected) throw rejected.reason;
+          await verifyCompactedJournals();
+        });
       return closing;
     },
   };
