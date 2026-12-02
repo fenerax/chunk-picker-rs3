@@ -1814,6 +1814,10 @@ test('a gameplay save adopts its inline Personal task list without any task requ
   assert.deepEqual(h.calls.map(call => call.path), ['/api/command', '/api/command']);
   assert.equal(h.run('result.stateRevision'), 9); assert.equal(h.run('foregroundSettled()'), true);
   assert.equal(h.run('inlineTaskLoad'), undefined, 'an inline list is used once');
+  // Once an inline render finishes, a later SSE revision (e.g. a note edit) must keep the accepted result.
+  h.run('primeSavedTasks(10)');
+  assert.equal(h.run('result.stateRevision'), 9, 'completed inline result stays accepted across a later SSE revision');
+  assert.equal(h.run('shownResult.stateRevision'), 9, 'completed inline shownResult is preserved for later reuse');
 });
 
 test('a Group gameplay save adopts its inline sidebar list and loads only the peer', async () => {
