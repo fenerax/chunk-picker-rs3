@@ -197,3 +197,54 @@ test('unsafe prototype roster IDs are rejected before restore', () => {
   const state = fixture(); state.members[1].id = '__proto__';
   assert.throws(() => mapTransferRoster(importBackup(exportBackup(state)), state.members), error => error.status === 422 && /different destination/.test(error.message));
 });
+
+test('concurrent state reads share one in-flight roll-pool job per member and keep the full-roster contract', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'roll-pool-shared-'));
+  const calls = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const store = await openStore({ dataDir, initialState: fixture(), world, registry,
+    async computeRollPool(state, memberId) {
+      calls.push([state.revision, memberId]);
+      await gate;
+      return { pool: evaluateRollPool(world, state, memberId, registry), partnerConnections: partnerConnections(world, state, memberId, registry) };
+    } });
+  t.after(async () => { release(); await store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  // A command reply, a partner refresh and plugin warming at the same revision.
+  const reads = [store.getStateSnapshot({ view: 'play-v1' }), store.getStateSnapshot()];
+  store.rollPool('one');
+  await new Promise(resolve => setImmediate(resolve));
+  release();
+  const [play, full] = await Promise.all(reads);
+  assert.deepEqual(calls.map(([, memberId]) => memberId).sort(), ['one', 'two'], 'each member is computed once for the revision');
+  const state = store.getState();
+  for (const memberId of ['one', 'two']) {
+    const expected = evaluateRollPool(world, state, memberId, registry);
+    assert.deepEqual(full.pools[memberId], expected);
+    assert.deepEqual(play.pools[memberId], { ...expected, partnerConnections: partnerConnections(world, state, memberId, registry) });
+  }
+});
+
+test('a save during a shared roll-pool preparation recomputes for the new revision', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'roll-pool-shared-save-'));
+  const calls = [];
+  let release;
+  let gate = new Promise(resolve => { release = resolve; });
+  const store = await openStore({ dataDir, initialState: fixture(), world, registry,
+    async computeRollPool(state, memberId) {
+      calls.push(state.revision);
+      await gate;
+      return { pool: evaluateRollPool(world, state, memberId, registry), partnerConnections: partnerConnections(world, state, memberId, registry) };
+    } });
+  t.after(async () => { release(); await store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const first = store.getStateSnapshot();
+  await new Promise(resolve => setImmediate(resolve));
+  const opened = release; gate = Promise.resolve(); release = () => {};
+  // The save publishes and prepares its own pools while revision 0's jobs wait.
+  const command = await store.commandSerialized({ type: 'set-note', memberId: 'one', chunkId: ids[0], note: 'Synthetic note' }, 0);
+  opened();
+  const snapshot = await first;
+  assert.equal(snapshot.revision, 1); assert.equal(command.revision, 1);
+  assert(calls.includes(0) && calls.includes(1), 'the stale preparation is not reused for the new revision');
+  assert.deepEqual(command.pools.one, evaluateRollPool(world, store.getState(), 'one', registry));
+});

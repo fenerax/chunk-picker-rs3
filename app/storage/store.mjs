@@ -610,7 +610,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     const digests = { identityRegistry: residentDigests.get(state.identityRegistry) };
     fingerprint.seedStatic(state, digests); taskReuseFingerprint.seedStatic(state, digests);
   }
-  let poolState, fullPools, playPools, calculationSnapshot;
+  let poolState, fullPools, playPools, calculationSnapshot, rollPoolPreparation;
   const readSnapshot = createReadSnapshot(value => structuredClone(value)), claimReadSnapshots = new WeakMap();
   const taskReuseFingerprint = createTaskReuseFingerprint({ ownedCatalogueSemantics });
   rollPoolCache ??= createRollPoolCache(world, registry, { inputKey: taskReuseFingerprint });
@@ -754,25 +754,37 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
         ?? partnerConnections(world, input, member.id, registry) }]));
     return playPools;
   }
-  async function prepareRollPools() {
-    refreshSnapshots();
-    if (!computeRollPool || fullPools && playPools) return;
-    const captured = current;
-    const input = captured;
+  function computeRollPools(captured) {
     // Cap concurrent roll-pool jobs below maxOutstandingJobsPerPicker (4) so
     // larger groups never trigger 429 main-thread fallbacks while duo groups
     // still evaluate both members in parallel.
     const concurrency = Math.min(2, captured.members.length);
     const values = new Array(captured.members.length);
     let nextIndex = 0;
-    await Promise.all(Array.from({ length: concurrency }, async () => {
+    return Promise.all(Array.from({ length: concurrency }, async () => {
       while (nextIndex < captured.members.length) {
         const index = nextIndex++;
         const member = captured.members[index];
-        values[index] = [member.id, await computeRollPool(input, member.id)];
+        values[index] = [member.id, await computeRollPool(captured, member.id)];
       }
-    }));
+    })).then(() => values);
+  }
+  async function prepareRollPools() {
+    refreshSnapshots();
+    if (!computeRollPool || fullPools && playPools) return;
+    const captured = current;
+    // A command reply, a partner's state read after the revision event and
+    // plugin warming often ask for the same revision at once. Share one
+    // in-flight set of member jobs instead of re-queuing every member per caller.
+    if (rollPoolPreparation?.state !== captured) {
+      const promise = computeRollPools(captured), preparation = { state: captured, promise };
+      rollPoolPreparation = preparation;
+      const settle = () => { if (rollPoolPreparation === preparation) rollPoolPreparation = undefined; };
+      promise.then(settle, settle);
+    }
+    const values = await rollPoolPreparation.promise;
     if (current !== captured) return prepareRollPools();
+    if (fullPools && playPools) return;
     fullPools = Object.fromEntries(values.map(([id, value]) => [id, value.pool]));
     playPools = Object.fromEntries(values.map(([id, value]) => [id, { ...value.pool, partnerConnections: value.partnerConnections }]));
   }
