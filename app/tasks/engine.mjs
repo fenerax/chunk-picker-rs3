@@ -2425,21 +2425,19 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     dependencyBases.delete(key);
     if (bytes) eligibilityBudget.forget(bytes);
   }
-  function storeDependencyBase(baseKey, unlocked, entries, preserve = []) {
+  function storeDependencyBase(baseKey, unlocked, entries, preserve = [], seq) {
     const bytes = serialize({ unlocked, entries });
     forgetDependencyBase(baseKey);
     if (dependencyBases.size >= 2) forgetDependencyBase(dependencyBases.keys().next().value);
-    if (eligibilityBudget.admit(bytes, () => forgetDependencyBase(baseKey), { cost: bytes.buffer.byteLength + 128 + 2 * baseKey.length, preserve })) {
+    if (eligibilityBudget.admit(bytes, () => forgetDependencyBase(baseKey), { cost: bytes.buffer.byteLength + 128 + 2 * baseKey.length, preserve, seq })) {
       dependencyBases.set(baseKey, bytes);
-      // Restore synchronous LRU order: entries admitted after finish() stay newer than this base.
-      for (const token of preserve) eligibilityBudget.touch(token);
     }
   }
   // A calculator may serialize the finished memo after its reply. Pending bases
   // are uncharged request scratch: every dependency-base read settles them
-  // first, in completion order, so reuse sees the synchronous sequence. Recording
-  // only the ledger's admission sequence preserves every proof or snapshot
-  // admitted after finish() without retaining strong references to evicted buffers.
+  // first, in completion order, so reuse sees the synchronous sequence. Reserving
+  // a numeric admission sequence at finish() preserves logical LRU order across
+  // proofs, snapshots and multiple variants without retaining strong references.
   // Release discards pending bases uncharged. A base that cannot be stored only
   // forfeits reuse; failures still report through the bookkeeping queue.
   const pendingDependencyBases = [];
@@ -2449,7 +2447,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       const { baseKey, unlocked, entries, queuedAt } = pendingDependencyBases.shift();
       const preserve = queuedAt !== undefined && typeof eligibilityBudget.tokensAdmittedAfter === 'function'
         ? eligibilityBudget.tokensAdmittedAfter(queuedAt) : [];
-      try { storeDependencyBase(baseKey, unlocked, entries, preserve); } catch (error) { failure ??= error; }
+      try { storeDependencyBase(baseKey, unlocked, entries, preserve, queuedAt); } catch (error) { failure ??= error; }
     }
     return failure;
   }
@@ -2550,7 +2548,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         // Capture the finished inputs now; only serialization and admission wait.
         const unlocked = state.members.map(owner => [...owner.unlocked]), entries = dependencyMemo.export();
         if (deferBookkeeping) {
-          pendingDependencyBases.push({ baseKey, unlocked, entries, queuedAt: eligibilityBudget.admissionSequence });
+          pendingDependencyBases.push({ baseKey, unlocked, entries, queuedAt: eligibilityBudget.reserveSequence?.() });
           deferBookkeeping(settleDeferredDependencyBases);
         } else storeDependencyBase(baseKey, unlocked, entries);
       }

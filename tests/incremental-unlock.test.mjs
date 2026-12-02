@@ -179,6 +179,8 @@ test('reuseEligibility: false does not settle pending dependency bases, and read
   };
   const sizeProbe = createTaskEngine(definitions, { eligibilityBudget: createEligibilityBudget(), incrementalUnlocks: true });
   sizeProbe.evaluate(state, id);
+  const grownProbe = input(); grownProbe.members[0].unlocked.push('101');
+  sizeProbe.evaluate(grownProbe, id);
   const oneVariantBytes = sizeProbe.retentionLedger().parsedBytes;
   const failEngine = createTaskEngine(definitions, { eligibilityBudget: failingBudget, incrementalUnlocks: true, deferBookkeeping: job => failingJobs.push(job), variantByteLimit: oneVariantBytes });
   failEngine.evaluate(state, id);
@@ -186,8 +188,9 @@ test('reuseEligibility: false does not settle pending dependency bases, and read
   const grown = input(); grown.members[0].unlocked.push('101');
   const next = failEngine.evaluate(grown, id);
   assert.equal(next.metrics.unlockCalculation.path, 'full');
+  assert.equal(failEngine.retentionLedger().evictions, 0, 'first variant stayed resident through the read-side failure');
   // Evict the first variant by evaluating another variant under a 1-variant byte cap.
-  const otherVariant = input(); otherVariant.rules['tasks.cache-skill-guide'] = true;
+  const otherVariant = input(); otherVariant.rules['tasks.skillGuides'] = true;
   failEngine.evaluate(otherVariant, id);
   assert(failEngine.retentionLedger().evictions > 0, 'first variant was evicted before draining');
   let reported;
@@ -197,7 +200,7 @@ test('reuseEligibility: false does not settle pending dependency bases, and read
   assert.equal(reported?.message, 'synthetic base admission error');
 });
 
-test('deferred dependency-base admission preserves inline snapshots at the entry limit', () => {
+test('deferred dependency-base admission preserves inline snapshots and multi-variant order at the entry limit', () => {
   const state = input(), id = state.members[0].id;
   // Cap entries to 2: room for the proof and one inline snapshot, matching a
   // full 512-entry ledger where synchronous admission retains the newer snapshot.
@@ -218,4 +221,28 @@ test('deferred dependency-base admission preserves inline snapshots at the entry
   for (const job of jobs.splice(0)) job();
   assert.equal(deferredSnapshotEvicted, false, 'deferred dependency base must not evict an inline snapshot admitted after finish()');
   assert.equal(budget.size, syncBudget.size);
+
+  // Two distinct variants queue bases, then inline snapshots fill the 512-entry
+  // ledger: draining must evict the older variant's base and retain the newer one,
+  // matching synchronous admission exactly.
+  const v1 = input(), v2 = input(); v2.rules['tasks.skillGuides'] = true;
+  const syncMultiBudget = createEligibilityBudget({ entryLimit: 512 });
+  const syncMulti = createTaskEngine(definitions, { eligibilityBudget: syncMultiBudget, incrementalUnlocks: true });
+  syncMulti.evaluate(v1, id);
+  syncMulti.evaluate(v2, id);
+  for (let i = 0; i < 509; i++) syncMultiBudget.admit(Buffer.alloc(32), () => {}, { owner: 'picker:one', cost: 32 });
+  const v2GrownSync = input(); v2GrownSync.rules['tasks.skillGuides'] = true; v2GrownSync.members[0].unlocked.push('101');
+  const syncNext = syncMulti.evaluate(v2GrownSync, id);
+  assert.equal(syncNext.metrics.unlockCalculation.path, 'incremental');
+
+  const multiJobs = [], defMultiBudget = createEligibilityBudget({ entryLimit: 512 });
+  const defMulti = createTaskEngine(definitions, { eligibilityBudget: defMultiBudget, incrementalUnlocks: true, deferBookkeeping: job => multiJobs.push(job) });
+  defMulti.evaluate(v1, id);
+  defMulti.evaluate(v2, id);
+  for (let i = 0; i < 509; i++) defMultiBudget.admit(Buffer.alloc(32), () => {}, { owner: 'picker:one', cost: 32 });
+  for (const job of multiJobs.splice(0)) job();
+  const v2GrownDef = input(); v2GrownDef.rules['tasks.skillGuides'] = true; v2GrownDef.members[0].unlocked.push('101');
+  const defNext = defMulti.evaluate(v2GrownDef, id);
+  assert.equal(defNext.metrics.unlockCalculation.path, 'incremental');
+  assert.equal(defNext.metrics.unlockCalculation.reason, 'ownership-addition');
 });

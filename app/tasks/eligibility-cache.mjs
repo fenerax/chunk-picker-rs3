@@ -160,7 +160,7 @@ export function createEligibilityBudget({ byteLimit = 384 * 1024 * 1024, entryLi
     get eligibilityByteLimit() { return eligibilityByteLimit; },
     get bytes() { return retainedBytes; },
     get size() { return retained.size; },
-    get admissionSequence() { return admissionSequence; },
+    reserveSequence() { return ++admissionSequence; },
     tokensAdmittedAfter(sequence) {
       const newer = [];
       for (const [token, entry] of retained) if (entry.seq > sequence) newer.push(token);
@@ -206,7 +206,7 @@ export function createEligibilityBudget({ byteLimit = 384 * 1024 * 1024, entryLi
       retained.delete(bytes); retained.set(bytes, entry);
       return true;
     },
-    admit(bytes, onEvict, { cost = backingBytes(bytes), owner = 'eligibility', preserve = [] } = {}) {
+    admit(bytes, onEvict, { cost = backingBytes(bytes), owner = 'eligibility', preserve = [], seq } = {}) {
       if (handoff) preserve = [...new Set([...preserve, handoff])];
       const ownerLimit = owner === 'eligibility' ? eligibilityByteLimit : ownerByteLimit;
       if (!Number.isSafeInteger(cost) || cost < 0) throw new TypeError('Invalid cache byte cost.');
@@ -228,7 +228,15 @@ export function createEligibilityBudget({ byteLimit = 384 * 1024 * 1024, entryLi
         const [oldest, entry] = [...retained].find(([token]) => !protectedEntries.has(token));
         release(oldest, entry); entry.onEvict();
       }
-      retained.set(bytes, { cost, owner, onEvict, seq: ++admissionSequence }); retainedBytes += cost;
+      const entrySeq = seq ?? ++admissionSequence;
+      retained.set(bytes, { cost, owner, onEvict, seq: entrySeq }); retainedBytes += cost;
+      if (seq !== undefined) {
+        // Restore logical LRU order without mutating newer entries' sequence numbers.
+        for (const [token, entry] of [...retained]) {
+          if (token === bytes || entry.seq <= entrySeq) continue;
+          retained.delete(token); retained.set(token, entry);
+        }
+      }
       if (owner !== 'eligibility') snapshotRetainedBytes += cost;
       owners.set(owner, (owners.get(owner) ?? 0) + cost);
       return true;
