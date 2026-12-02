@@ -4,13 +4,15 @@ import { withPluginEvidence } from './plugin-evidence-lock.mjs';
 
 export const pluginItemFiles = Object.freeze(['plugin-items.json', 'plugin-item-journal-beta.json',
   'plugin-item-journal-unknown.json', 'plugin-item-journal-commits.json']);
-const captureFiles = ['state.json', ...pluginItemFiles];
+// The save journal (store-journal.mjs) belongs to state.json's generation:
+// its records replay onto exactly those bytes, so both are captured together.
+const captureFiles = ['state.json', 'state.journal', ...pluginItemFiles];
 
 // Publications and sidecar replacements share this gate in the live process.
 // Worker isolates only prepare/read evidence; they never publish these files.
 export const withPluginItemEvidenceWrite = withPluginEvidence;
 const unavailableAllowed = (name, { retainCommittedReplay, allowUnavailableJournals }) => name === 'plugin-items.json'
-  ? retainCommittedReplay : name !== 'state.json' && allowUnavailableJournals;
+  ? retainCommittedReplay : name !== 'state.json' && name !== 'state.journal' && allowUnavailableJournals;
 
 export async function pluginItemGeneration(dataDir, { includeState = false, retainCommittedReplay = false, allowUnavailableJournals = false } = {}) {
   const availability = { retainCommittedReplay, allowUnavailableJournals };

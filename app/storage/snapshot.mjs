@@ -88,7 +88,7 @@ async function snapshotFormat1(dataDir, id, { maxHoldMs = 1000, maxFiles = CAPTU
     async function walk(relative = '') {
       for (const name of (await readdir(path.join(dataDir, relative))).sort()) {
         budget();
-        if (!relative && (SNAPSHOT_EXCLUSIONS.includes(name) || name === 'state.json' || pluginItemFiles.includes(name))) continue;
+        if (!relative && (SNAPSHOT_EXCLUSIONS.includes(name) || name === 'state.json' || name === 'state.journal' || pluginItemFiles.includes(name))) continue;
         const rel = relative ? relative + '/' + name : name;
         const file = path.join(dataDir, rel), info = await lstat(file);
         if (info.isDirectory()) { directories.push('store/' + rel); await walk(rel); }
@@ -102,7 +102,10 @@ async function snapshotFormat1(dataDir, id, { maxHoldMs = 1000, maxFiles = CAPTU
         read: async file => {
           budget();
           const handle = await open(file, 'r');
-          handles.push({ handle, relative: 'store/' + path.basename(file) });
+          // The journal grows in place after the barrier; copy only the
+          // records that existed in the captured generation.
+          handles.push({ handle, relative: 'store/' + path.basename(file),
+            ...(path.basename(file) === 'state.journal' ? { limit: (await handle.stat()).size } : {}) });
           return handle;
         },
         discard: async () => { for (const row of handles.splice(0)) await row.handle.close(); },
@@ -122,13 +125,15 @@ async function snapshotFormat1(dataDir, id, { maxHoldMs = 1000, maxFiles = CAPTU
     const buffer = Buffer.allocUnsafe(1024 * 1024);
     for (const row of handles) {
       const { handle, relative } = row;
+      let remaining = row.limit ?? Infinity;
       if (process.platform === 'win32') budget();
       const output = await open(path.join(target, relative), 'wx', 0o600);
       try {
         for (;;) {
           if (process.platform === 'win32') budget();
-          const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+          const { bytesRead } = remaining > 0 ? await handle.read(buffer, 0, Math.min(buffer.length, remaining), null) : { bytesRead: 0 };
           if (!bytesRead) break;
+          remaining -= bytesRead;
           let offset = 0;
           while (offset < bytesRead) offset += (await output.write(buffer, offset, bytesRead - offset)).bytesWritten;
         }

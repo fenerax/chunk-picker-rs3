@@ -247,7 +247,7 @@ export async function captureOwnedStore(dataDir, target, id, source, step = asyn
   await mkdir(target, { mode: 0o700 });
   try {
   const evidence = await capturePluginItemFiles(dataDir);
-  await copyTree(dataDir, path.join(target, 'store'), { ignoreRoot: [...SNAPSHOT_EXCLUSIONS, 'state.json', ...pluginItemFiles] });
+  await copyTree(dataDir, path.join(target, 'store'), { ignoreRoot: [...SNAPSHOT_EXCLUSIONS, 'state.json', 'state.journal', ...pluginItemFiles] });
   for (const [name, bytes] of Object.entries(evidence)) await atomic(path.join(target, 'store', name), bytes);
   await copyFile(dataDir + '.dataset.json', path.join(target, 'store.dataset.json'), 1);
   await captureOwnedClosure(target, ['store'], [source], { step });

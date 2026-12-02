@@ -211,7 +211,9 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       const { level, ...task } = row; return [task.id, task];
     })) : undefined,
     readOnly: liveSwap?.standby === true, liveSwapStrict: liveSwap?.strict === true, expectedCheckpoint: liveSwap?.checkpoint, onActivationTiming: liveSwap?.onActivationTiming,
-    startupDiagnostics: openDiagnostics?.timingMs, ownedFormat2, ownedCatalogueSemantics });
+    startupDiagnostics: openDiagnostics?.timingMs, ownedFormat2, ownedCatalogueSemantics,
+    // Opt-in append-only save journal (docs/storage-journal.md).
+    journaledSave: process.env.RS3_JOURNALED_SAVE === '1' });
   if (PROFILE_ENABLED) profile.wrapMethods(store, ['command', 'commandSerialized', 'getStateSnapshot'], 'store');
   try {
     startupSignal?.throwIfAborted();

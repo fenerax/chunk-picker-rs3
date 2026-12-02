@@ -51,13 +51,19 @@ const context = new AsyncLocalStorage(), queues = new Map(), reservations = new 
 // A refused group reuses its last walk briefly, so repeated refused writes
 // cannot rescan a full store each time. Admission and maintenance clear it.
 const refusedUsage = new Map(), REFUSAL_RESCAN_NS = 10_000_000_000n;
+// The latest walk plus every admitted output since. A `cachedUsage` caller (a
+// journal append) may admit against it instead of walking the whole store per
+// command. It is conservative for this process's writes (deletions are not
+// subtracted) and is rescanned after the same short interval, or whenever it
+// would refuse.
+const admittedUsage = new Map(), ADMITTED_RESCAN_NS = 10_000_000_000n;
 const refused = reason => Object.assign(new Error(reason + ' Ask the group owner to contact the server operator. Your saved progress, History and backup downloads remain available.'),
   { status: 507, code: 'STORAGE_BUDGET_EXCEEDED' });
 
 // Serialize accounting with publication/packing for this group. Other groups
 // reserve their entire peak output on the same filesystem before writing.
 // Reservations are process-local: the service already owns all gameplay writers.
-export async function withStorageBudget(dataDir, publications, limits, work, { maintenance = false } = {}) {
+export async function withStorageBudget(dataDir, publications, limits, work, { maintenance = false, cachedUsage = false } = {}) {
   const directory = path.resolve(dataDir), parent = context.getStore();
   if (parent?.directory === directory && parent.active) return work();
   const previous = queues.get(directory) ?? Promise.resolve();
@@ -70,14 +76,16 @@ export async function withStorageBudget(dataDir, publications, limits, work, { m
   try {
     let growth = 0, addedFiles = 0;
     const outputSizes = [];
-    const outputs = new Map(publications.map(row => [path.resolve(row.file), row.bytes]));
-    for (const [file, bytes] of outputs) {
+    // A row is either a replacement (`bytes`, or an estimated `size`) or an
+    // append (`append: true`), whose bytes grow the existing file in place.
+    const outputs = new Map(publications.map(row => [path.resolve(row.file), row]));
+    for (const [file, row] of outputs) {
       if (!file.startsWith(directory + path.sep)) throw new TypeError('Publication escapes its group store.');
-      const size = Buffer.byteLength(bytes);
+      const size = row.size ?? Buffer.byteLength(row.bytes);
       let info;
       try { info = await lstat(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }
       if (info && !info.isFile()) throw new TypeError('Publication requires a regular file.');
-      growth += size - (info?.size ?? 0); addedFiles += info ? 0 : 1;
+      growth += size - (row.append ? 0 : info?.size ?? 0); addedFiles += info ? 0 : 1;
       // All outgoing bytes coexist with old files. Include allocation, temp
       // names, directory metadata and optional plugin review lowering slack.
       outputSizes.push(size);
@@ -85,10 +93,14 @@ export async function withStorageBudget(dataDir, publications, limits, work, { m
     // Maintenance (packing) only reduces the group, so it skips the walk.
     if (!maintenance) {
       const over = usage => usage.bytes + growth > limits.maxBytes || usage.files + addedFiles + 8 > limits.maxFiles;
-      const recent = refusedUsage.get(directory);
+      const recent = refusedUsage.get(directory), admitted = admittedUsage.get(directory);
       let usage = recent && process.hrtime.bigint() - recent.at < REFUSAL_RESCAN_NS ? recent.usage : undefined;
       // A cached refusal can only refuse; anything that might fit is rescanned.
-      if (!usage || !over(usage)) usage = await storageUsage(directory);
+      if (!usage && cachedUsage && admitted && process.hrtime.bigint() - admitted.at < ADMITTED_RESCAN_NS && !over(admitted.usage)) usage = admitted.usage;
+      else if (!usage || !over(usage)) {
+        usage = await storageUsage(directory);
+        admittedUsage.set(directory, { usage: { ...usage }, at: process.hrtime.bigint() });
+      }
       if (over(usage)) {
         if (usage !== recent?.usage) refusedUsage.set(directory, { usage, at: process.hrtime.bigint() });
         throw refused('This group has reached its retained save storage limit.');
@@ -108,6 +120,9 @@ export async function withStorageBudget(dataDir, publications, limits, work, { m
       throw refused('The server needs more free disk space before it can save this change.');
     }
     reservations.set(device, active + reserved);
+    // Count the admitted outputs whether or not the work completes.
+    const counted = admittedUsage.get(directory)?.usage;
+    if (counted) { counted.bytes += Math.max(0, growth); counted.files += addedFiles; }
     return await context.run(owner, work);
   } finally {
     owner.active = false;

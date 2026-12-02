@@ -136,6 +136,10 @@ async function binding(directory, dataset) {
 export async function stageOwnedRebase({ dataDir, ownedFormat2, target, upgrade = false, registry, crash } = {}) {
   return exclusive({ dataDir, ownedFormat2 }, async (directory, source) => {
     await noIntent(directory);
+    // A save journal means the last writer could not fold it into state.json.
+    if (await readFile(path.join(directory, 'state.journal')).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; })) {
+      refuse('Open and close the store once so its save journal is folded into state.json, then rebase.');
+    }
     const oldBytes = await readFile(path.join(directory, 'state.json')), document = JSON.parse(oldBytes);
     if (document.storage?.schemaVersion !== 2) refuse('Rebase requires an existing storage-2 save.');
     await source.select(document.storage.base); // Verify the actual old pin/file first.

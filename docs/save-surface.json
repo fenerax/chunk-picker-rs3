@@ -1317,6 +1317,14 @@
       "frozen": "preserved"
     },
     {
+      "path": "state.journal",
+      "pattern": "^state\\.journal$",
+      "root": "state.journal",
+      "checkpoint": true,
+      "frozen": "private-droppable",
+      "rollForward": "The frozen release ignores the journaled-save log and would open the last state.json checkpoint. Before rollback, open and close the store once with the current release (close compacts every record into state.json), or freeze the store; a crash-left journal is replayed by the current release on its next open."
+    },
+    {
       "path": "static/static-<sha256>.json.gz",
       "pattern": "^static/static-[a-f0-9]{64}\\.json\\.gz$",
       "root": "static",

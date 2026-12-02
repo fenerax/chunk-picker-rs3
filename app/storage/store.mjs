@@ -18,7 +18,8 @@ import { dismissPluginItemEvidence, exportPluginItemEvidence, hasPluginItemDecis
 import { reconcilePluginItemEvidence, pluginItemEvidenceFromEnvelope, retainPluginItemEvidence, mergePluginItemEvidence } from '../core/plugin-item-evidence.mjs';
 import { COMPLETION_BACKUP_VERSION, createCompletionEncoder, decodeCompletionDocument } from './completion-codec.mjs';
 import { mkdir, open, readFile, readdir, realpath, stat, unlink, utimes } from 'node:fs/promises';
-import { warnDurability } from './publication.mjs';
+import { syncDirectory, warnDurability } from './publication.mjs';
+import { JOURNAL_FILE, JOURNAL_VERSION, applyOps, assembleParts, diffParts, documentParts, frameRecord, journalError, parseJournal, partsLength, partsRevision, sha256 } from './store-journal.mjs';
 import path from 'node:path';
 import { acquireProcessGuard } from './process-guard.mjs';
 import { acquireStoreFileLock as acquireLock } from './store-lock.mjs';
@@ -36,6 +37,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { generateToken } from '../security/tokens.mjs';
 import { gzip, gunzip, constants } from 'node:zlib';
 import { promisify, isDeepStrictEqual } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { applyValidatedCommand, BACKUP_FORMAT, SCHEMA_VERSION, createGroupState, createOwnedStateValidationCache, importBackup, validateState, validateOwnedState, validateHistoryActor, getUndoEligibility, hasRetainedSparseUndo, cancelTaskClaimUndo, hasRandomStartChoices } from '../core/state.mjs';
 import { retainedDataBytes } from '../tasks/retained-data.mjs';
 import { resolveSavedTaskId } from '../tasks/migration.mjs';
@@ -108,6 +110,19 @@ function taskCompletionEvent({ revision, type, at, command, undoneRevision }) {
       ...(Object.hasOwn(command, 'challengeCompleted') ? { challengeCompleted: command.challengeCompleted } : {}),
       quests: command.quests?.map(row => ({ taskId: row.taskId })) } });
 }
+// Opt-in fast saves: ordinary commands append one synced journal record and
+// background compaction folds the journal back into state.json.
+export const DEFAULT_JOURNAL_POLICY = Object.freeze({ idleMs: 30_000, maxRecords: 256, maxBytes: 16 * 1024 * 1024 });
+function journaledSavePolicy(value) {
+  if (value === false || value === undefined) return undefined;
+  if (value !== true && (!value || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).some(key => !Object.hasOwn(DEFAULT_JOURNAL_POLICY, key)))) throw new TypeError('journaledSave must be a boolean or { idleMs, maxRecords, maxBytes }.');
+  const policy = { ...DEFAULT_JOURNAL_POLICY, ...(value === true ? {} : value) };
+  for (const [key, setting] of Object.entries(policy)) {
+    if (!Number.isSafeInteger(setting) || setting < (key === 'idleMs' ? 0 : 1)) throw new TypeError(`journaledSave.${key} must be a ${key === 'idleMs' ? 'nonnegative' : 'positive'} safe integer.`);
+  }
+  return Object.freeze(policy);
+}
 export class RevisionConflict extends Error {
   constructor(state) {
     super(`Revision conflict: the current revision is ${state.revision}. Refresh before saving.`);
@@ -117,13 +132,14 @@ export class RevisionConflict extends Error {
 }
 
 /** One durable, exclusively locked store. All writes share one revision queue. */
-export async function openStore({ dataDir, world, registry, initialState, migrateState, prepareState, prepareImportState, beforeCommit, beforeMemberNameChange, afterRosterCommit, beforeLockRecovery, now, random, tokenRandomBytes, taskCatalogue, retention, progressQuestPoints, membersStartBanks, xpChoiceCatalogue, readOnly = false, importReader = false, liveSwapStrict = false, expectedCheckpoint, onActivationTiming, rollPoolCache, computeRollPool, completionCodec = process.env.RS3_COMPLETION_CODEC === '1', startupDiagnostics, ownedFormat2 = false, ownedCatalogueSemantics = false, releaseCommandResponses = false, deltaValidation = false } = {}) {
+export async function openStore({ dataDir, world, registry, initialState, migrateState, prepareState, prepareImportState, beforeCommit, beforeMemberNameChange, afterRosterCommit, beforeLockRecovery, now, random, tokenRandomBytes, taskCatalogue, retention, progressQuestPoints, membersStartBanks, xpChoiceCatalogue, readOnly = false, importReader = false, liveSwapStrict = false, expectedCheckpoint, onActivationTiming, rollPoolCache, computeRollPool, completionCodec = process.env.RS3_COMPLETION_CODEC === '1', startupDiagnostics, ownedFormat2 = false, ownedCatalogueSemantics = false, releaseCommandResponses = false, deltaValidation = false, journaledSave = false } = {}) {
   if (!dataDir) throw new TypeError('dataDir is required.');
   if (importReader && (isMainThread || !readOnly)) throw new TypeError('An import reader must be an isolated read-only worker.');
   if (typeof completionCodec !== 'boolean') throw new TypeError('completionCodec must be boolean.');
   if (typeof releaseCommandResponses !== 'boolean') throw new TypeError('releaseCommandResponses must be boolean.');
   if (typeof deltaValidation !== 'boolean') throw new TypeError('deltaValidation must be boolean.');
   const deltaCommands = deltaValidation ? createDeltaCommandValidator(registry) : undefined;
+  const journalPolicy = journaledSavePolicy(journaledSave);
   const encodeCompletions = completionCodec ? createCompletionEncoder() : document => document;
   const policy = retention === false ? false : { ...DEFAULT_RETENTION, ...retention };
   if (policy) {
@@ -148,11 +164,13 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
   const withCatalogue = ownedStorage ? (work, mode = 'shared') => ownedStorage.withLease(work, { mode }) : work => work();
   const writeUncheckedState = ownedStorage ? (bytes, options) => ownedStorage.writeState(stateFile, bytes, options)
     : (bytes, options) => atomicWrite(stateFile, bytes, options);
-  const writeState = (bytes, options) => budgeted([{ file: stateFile, bytes },
+  // Every full checkpoint makes deferred journal backups durable first and
+  // retires the journal once state.json durably contains all of its records.
+  const writeState = (bytes, options) => checkpointWrite(() => budgeted([{ file: stateFile, bytes },
     ...(pendingPublication?.dependencies ?? []), ...(pendingPublication?.preimages ?? [])], async () => {
     await publishPreimages();
     return writeUncheckedState(bytes, options);
-  });
+  }));
   const applyStoredCommand = deltaCommands?.apply ?? applyValidatedCommand;
   const residentCommandProofs = new WeakSet(), residentTaskIds = new WeakMap();
   function everydayResidentCommand(state, command) {
@@ -243,6 +261,262 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     durabilityWarnings++;
     lastDurabilityWarningAt = new Date().toISOString();
     warnDurability(publication, 'gameplay store');
+  }
+  // Opt-in save journal (journaledSave). state.json remains the last full
+  // checkpoint. Ordinary commands append one synced record bound to that
+  // checkpoint's exact bytes; replay rebuilds the exact next document without
+  // hooks or randomness. Every reader replays it, whether or not it writes.
+  const journalFile = path.join(directory, JOURNAL_FILE);
+  // `journal` is the open append target; its header is already durable.
+  let journal, journalOnDisk = false, journalDisabled = false, journalFailure, journalTimer, compactionQueued = false;
+  // Exact parts of currentDiskSerialized, and of the latest serialization.
+  let durableParts, lastParts;
+  // Journaled commits publish their retained backup after the record.
+  const deferredBackups = [];
+  let backupRatio = 0.5, backupJob;
+  function journalWarning(what, error) {
+    const code = /^[A-Z0-9_]{1,32}$/.test(error?.code ?? '') ? error.code : 'UNKNOWN';
+    console.warn(`[storage] gameplay store: ${what} failed (${code}); the save journal still holds every committed change.`);
+  }
+  function rememberParts(parts) {
+    const bytes = assembleParts(parts);
+    lastParts = { bytes, parts };
+    return bytes;
+  }
+  function partsOfDurable() {
+    const bytes = currentDiskSerialized;
+    if (durableParts?.bytes === bytes) return durableParts.parts;
+    if (lastParts?.bytes === bytes) { durableParts = lastParts; return lastParts.parts; }
+    const text = typeof bytes === 'string' ? bytes : bytes.toString('utf8');
+    let parts;
+    // Bytes written by another serializer (an older release, pretty printing)
+    // cannot anchor a patch; the next write is then a full checkpoint.
+    try { parts = documentParts(JSON.parse(text)); if (assembleParts(parts) !== text) parts = undefined; }
+    catch { parts = undefined; }
+    durableParts = { bytes, parts };
+    return parts;
+  }
+  const backupID = /^(\d{16})-[a-f0-9]{16}\.json\.gz$/;
+  async function readJournal(stateBytes, { backups = false } = {}) {
+    let bytes;
+    try { bytes = await readFile(journalFile); }
+    catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
+    const parsed = parseJournal(bytes), [header, ...commits] = parsed.records.map(record => record.payload);
+    const result = { size: bytes.length, end: parsed.end, torn: parsed.torn, records: commits.length };
+    // A torn header means no record was ever acknowledged against it.
+    if (!header) return { ...result, stale: true };
+    if (header.kind !== 'base' || header.version !== JOURNAL_VERSION || !/^[a-f0-9]{64}$/.test(header.base ?? '')
+      || !Number.isSafeInteger(header.revision)) throw journalError('unsupported journal header.');
+    if (header.base !== sha256(stateBytes)) {
+      // A crash after a checkpoint replaced state.json but before the journal
+      // was removed leaves only records that checkpoint already contains.
+      const revision = parseSavedDocument(stateBytes)?.state?.revision;
+      const latest = commits.reduce((max, record) => Math.max(max, Number.isSafeInteger(record?.revision) ? record.revision : Infinity), header.revision);
+      if (Number.isSafeInteger(revision) && latest <= revision) return { ...result, stale: true };
+      throw journalError('its records do not continue the saved checkpoint.');
+    }
+    if (!commits.length) return { ...result, header, bytes: stateBytes, backups: [] };
+    const text = Buffer.isBuffer(stateBytes) ? stateBytes.toString('utf8') : stateBytes;
+    let parts = documentParts(JSON.parse(text)), revision = partsRevision(parts);
+    if (assembleParts(parts) !== text || revision !== header.revision) throw journalError('the saved checkpoint does not match its journal header.');
+    const pending = [];
+    commits.forEach((record, seq) => {
+      if (record.kind !== 'commit' || record.base !== header.base || record.seq !== seq || record.from !== revision
+        || !Array.isArray(record.ops)) throw journalError(`record ${seq + 1} does not continue the journal.`);
+      if (record.backup !== null) {
+        const { id, at, evidence, ...extra } = record.backup ?? {};
+        if (!backupID.test(id ?? '') || Number(backupID.exec(id)[1]) !== revision || typeof at !== 'string' || !Number.isFinite(Date.parse(at))
+          || Object.keys(extra).length) throw journalError(`record ${seq + 1} has an invalid backup reference.`);
+        if (backups) pending.push({ file: path.join(backupsDir, id), at: new Date(at), evidence, document: assembleParts(parts) });
+      }
+      parts = applyOps(parts, record.ops);
+      revision = partsRevision(parts);
+      if (revision !== record.revision || partsLength(parts) !== record.length) throw journalError(`record ${seq + 1} does not reproduce its saved revision.`);
+    });
+    return { ...result, header, bytes: assembleParts(parts), parts, backups: pending };
+  }
+  async function stateGeneration() {
+    const info = await stat(stateFile, { bigint: true });
+    return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+  }
+  // A read-only opener races a live writer's compaction: state.json and its
+  // journal must come from one generation, so retry when state.json changed.
+  async function readDurableState(initialBytes) {
+    for (let attempt = 0; ; attempt++) {
+      const before = readOnly ? await stateGeneration() : undefined;
+      const bytes = !readOnly && initialBytes ? initialBytes : await readFile(stateFile);
+      try {
+        const replay = await readJournal(bytes, { backups: !readOnly });
+        if (!readOnly || before === await stateGeneration()) return { bytes: replay?.records && !replay.stale ? replay.bytes : bytes, replay };
+      } catch (error) {
+        if (!readOnly || error.code !== 'STORE_JOURNAL_CORRUPT' || attempt >= 10) throw error;
+      }
+      if (attempt >= 10) throw journalError('the save kept changing while it was read.');
+      await delay(20);
+    }
+  }
+  // Writable open: keep a matching journal as the append target (dropping a
+  // torn final append) and discard one an earlier checkpoint superseded.
+  async function adoptJournal(replay) {
+    if (!replay) return;
+    if (replay.stale || !replay.header) {
+      try { await unlink(journalFile); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      return;
+    }
+    const handle = await open(journalFile, 'r+');
+    try {
+      if (replay.end !== replay.size) { await handle.truncate(replay.end); await handle.datasync(); }
+    } catch (error) { await handle.close().catch(() => {}); throw error; }
+    journal = { handle, size: replay.end, base: replay.header.base, revision: replay.header.revision, records: replay.records };
+    journalOnDisk = true;
+    if (replay.parts) durableParts = { bytes: replay.bytes, parts: replay.parts };
+    for (const entry of replay.backups) {
+      try { await stat(entry.file); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; deferredBackups.push(entry); }
+    }
+  }
+  async function writeAll(handle, buffer, position) {
+    for (let offset = 0; offset < buffer.length;) offset += (await handle.write(buffer, offset, buffer.length - offset, position + offset)).bytesWritten;
+  }
+  async function createJournal() {
+    // Without an open journal, state.json holds exactly currentDiskSerialized.
+    const base = sha256(currentDiskSerialized), revision = current.revision;
+    const header = frameRecord(JSON.stringify({ kind: 'base', version: JOURNAL_VERSION, base, revision }));
+    const handle = await open(journalFile, 'w', 0o600);
+    journalOnDisk = true;
+    try {
+      await writeAll(handle, header, 0);
+      await handle.datasync();
+      let publication = { durable: true };
+      try { await syncDirectory(directory); } catch (error) { publication = { durable: false, error }; }
+      reportDurability(publication);
+    } catch (error) { await handle.close().catch(() => {}); throw error; }
+    journal = { handle, size: header.length, base, revision, records: 0 };
+  }
+  async function appendJournalRecord(payload) {
+    if (journalFailure) throw journalFailure;
+    if (!journal) await createJournal();
+    const target = journal, frame = frameRecord(payload(target)), offset = target.size;
+    try {
+      await writeAll(target.handle, frame, offset);
+      await target.handle.datasync();
+    } catch (error) {
+      // Roll back so the durable save stays at the previous record. If even
+      // that fails, the outcome is unknown: refuse writes until reopened.
+      try { await target.handle.truncate(offset); await target.handle.datasync(); }
+      catch (cause) {
+        journalFailure = Object.assign(new Error('The save journal could not be rolled back after a failed write. Reopen the store before saving again.', { cause }),
+          { status: 503, code: 'STORE_JOURNAL_UNCERTAIN' });
+      }
+      throw error;
+    }
+    target.size += frame.length; target.records++;
+  }
+  function canJournal(operation, backupLabel) {
+    return !!journalPolicy && !readOnly && !journalDisabled && !journalFailure && !backupLabel
+      && !['replace', 'catalogue-refresh'].includes(operation) && deferredBackups.length < 16;
+  }
+  // Ops only for a compact patch that sibling readers cannot observe: fields
+  // read straight from state.json (roster IDs, provenance evidence and owned
+  // bindings) change only through full checkpoints.
+  function journalOps(previousState, state, bytes) {
+    const previous = partsOfDurable(), next = lastParts?.bytes === bytes ? lastParts.parts : undefined;
+    if (!previous || !next || pendingPublication.dependencies.length || pendingPublication.preimages.length) return undefined;
+    const field = (parts, rows, key) => parts[rows].find(([name]) => name === key)?.[1];
+    for (const key of ['format', 'schemaVersion', 'storage']) if (field(previous, 'top', key) !== field(next, 'top', key)) return undefined;
+    const provenance = [field(previous, 'state', 'provenance'), field(next, 'state', 'provenance')];
+    if (provenance[0] !== provenance[1]) {
+      // Plugin currency facts are read only through the store; any other
+      // provenance change (item evidence, restores) is a full checkpoint.
+      const rest = raw => { const { pluginCurrencyFacts, ...value } = JSON.parse(raw ?? '{}') ?? {}; return JSON.stringify(value); };
+      if (rest(provenance[0]) !== rest(provenance[1])) return undefined;
+    }
+    if (previousState.members.length !== state.members.length
+      || previousState.members.some((member, index) => member.id !== state.members[index].id)) return undefined;
+    const ops = diffParts(previous, next);
+    if (!ops) return undefined;
+    let size = 0;
+    for (const op of ops) size += op.length + 1;
+    return size > Math.max(1024 * 1024, bytes.length / 2) ? undefined : ops;
+  }
+  const backupEstimate = entry => Math.ceil((entry.document.length + 4096) * backupRatio) + 4096;
+  async function materializeBackup(entry) {
+    entry.promise ??= (async () => {
+      const document = appendOptionalSidecarEvidence(entry.document, entry.evidence);
+      const bytes = await gzipAsync(document, { level: constants.Z_BEST_SPEED });
+      backupRatio = Math.min(1, Math.max(0.02, bytes.length / Math.max(1, document.length)) * 1.25);
+      // The commit already admitted this backup's estimated bytes.
+      await withStoreWrite(directory, () => budgeted([{ file: entry.file, bytes }], async () => {
+        await mkdir(backupsDir, { recursive: true });
+        reportDurability(await atomicWrite(entry.file, bytes));
+        await utimes(entry.file, entry.at, entry.at);
+      }, { maintenance: true }));
+      const index = deferredBackups.indexOf(entry);
+      if (index >= 0) deferredBackups.splice(index, 1);
+      entry.document = undefined;
+    })();
+    try { await entry.promise; } catch (error) { entry.promise = undefined; throw error; }
+  }
+  async function materializeDeferredBackups() {
+    while (deferredBackups.length) await materializeBackup(deferredBackups[0]);
+  }
+  function scheduleDeferredBackups() {
+    if (backupJob || !deferredBackups.length) return;
+    // Backup gzip and publication run beside gameplay, after the command's
+    // response. freeze/close await this queue; it is not retention work.
+    const job = maintenanceQueue.then(() => new Promise(resolve => setImmediate(resolve)))
+      .then(materializeDeferredBackups).catch(error => journalWarning('deferred backup', error))
+      .finally(() => { backupJob = undefined; });
+    backupJob = job;
+    maintenanceQueue = job;
+  }
+  async function checkpointWrite(write) {
+    if (journalFailure) throw journalFailure;
+    // The journal's records reference these backups; publish them before the
+    // checkpoint removes the journal.
+    if (deferredBackups.length) await materializeDeferredBackups();
+    const publication = await write();
+    await retireJournal(publication);
+    return publication;
+  }
+  async function retireJournal(publication) {
+    clearTimeout(journalTimer); journalTimer = undefined;
+    if (journal) { const { handle } = journal; journal = undefined; await handle.close().catch(() => {}); }
+    // A checkpoint whose rename may not survive a crash must not anchor new
+    // records. Full writes continue until one is durable.
+    if (publication?.durable === false) { journalDisabled = true; return; }
+    journalDisabled = false;
+    if (!journalOnDisk) return;
+    // A remaining file is stale (superseded by this checkpoint) either way.
+    try { await unlink(journalFile); journalOnDisk = false; }
+    catch (error) { if (error.code === 'ENOENT') journalOnDisk = false; else journalWarning('journal removal', error); }
+  }
+  async function compactJournal() {
+    if (journal || journalOnDisk) reportDurability(await writeState(currentDiskSerialized, { onPostPublishSyncError: 'warn' }));
+    else await materializeDeferredBackups();
+  }
+  function scheduleCompaction() {
+    clearTimeout(journalTimer); journalTimer = undefined;
+    if (!journal || !journalPolicy) return;
+    if (journal.records >= journalPolicy.maxRecords || journal.size >= journalPolicy.maxBytes) { queueCompaction(); return; }
+    journalTimer = setTimeout(queueCompaction, journalPolicy.idleMs);
+    journalTimer.unref?.();
+  }
+  function queueCompaction() {
+    clearTimeout(journalTimer); journalTimer = undefined;
+    if (compactionQueued || closing || frozen || !journal) return;
+    compactionQueued = true;
+    const run = queue.then(() => withStoreWrite(directory, () => withCatalogue(() => withPluginEvidence(directory, async () => {
+      compactionQueued = false;
+      if (!closing && !frozen) await compactJournal();
+    })))).catch(error => { compactionQueued = false; journalWarning('journal compaction', error); });
+    queue = run;
+  }
+  // freeze/close hand over a clean state.json with no journal beside it.
+  async function compactForHandover() {
+    clearTimeout(journalTimer); journalTimer = undefined;
+    if (readOnly || !journal && !deferredBackups.length && !journalOnDisk) return;
+    await withStoreWrite(directory, () => withCatalogue(() => withPluginEvidence(directory, compactJournal)));
   }
   let current;
   async function publicationState(state, previous) {
@@ -431,7 +705,17 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
   }
   // Registries and exact migration archives can dwarf gameplay. Compact JSON
   // keeps durable writes bounded without changing portable backup semantics.
-  const serialized = (state, ledger = receipts, currency = pluginCurrency, fields) => `${envelopePrefix}{${[...stateFields(state)].join('')}}${coordination.has(state) ? `,"coordination":${JSON.stringify(coordinationOf(state))}` : ''}${ledger ? `,"actionReceipts":${JSON.stringify(ledger)}` : ''}${currency ? `,"pluginCurrency":${JSON.stringify(currency)}` : ''}${fields ? `,"storage":${JSON.stringify({ schemaVersion: 1, fields })}` : ''}}\n`;
+  // Journaled stores serialize through parts, byte-identical to serialized():
+  // a record carries only the parts that differ from the durable document.
+  const serializedParts = (state, ledger = receipts, currency = pluginCurrency, fields) => rememberParts(documentParts({
+    format: BACKUP_FORMAT, schemaVersion: SCHEMA_VERSION, state,
+    ...(coordination.has(state) ? { coordination: coordinationOf(state) } : {}),
+    ...(ledger ? { actionReceipts: ledger } : {}), ...(currency ? { pluginCurrency: currency } : {}),
+    ...(fields ? { storage: { schemaVersion: 1, fields } } : {}) },
+  (key, value) => ownedStorage && key === 'identityRegistry' && value ? [...identityJSONParts(value)].join('') : fieldJSON(key, value)));
+  const serializedDocument = document => journalPolicy ? rememberParts(documentParts(document)) : `${JSON.stringify(document)}\n`;
+  const serialized = (state, ledger, currency, fields) => journalPolicy ? serializedParts(state, ledger, currency, fields) : envelopeSerialized(state, ledger, currency, fields);
+  const envelopeSerialized = (state, ledger = receipts, currency = pluginCurrency, fields) => `${envelopePrefix}{${[...stateFields(state)].join('')}}${coordination.has(state) ? `,"coordination":${JSON.stringify(coordinationOf(state))}` : ''}${ledger ? `,"actionReceipts":${JSON.stringify(ledger)}` : ''}${currency ? `,"pluginCurrency":${JSON.stringify(currency)}` : ''}${fields ? `,"storage":${JSON.stringify({ schemaVersion: 1, fields })}` : ''}}\n`;
   async function importDocument(bytes) {
     const document = await parseJSONStream([bytes], { maxBytes: MAX_PORTABLE_BACKUP_BYTES });
     return document;
@@ -564,9 +848,9 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       delete encoded.state[key];
     }
     if (Object.keys(fields).length) encoded.storage.fields = fields;
-    return `${JSON.stringify(encodeCompletions({ format: BACKUP_FORMAT, schemaVersion: SCHEMA_VERSION, ...encoded,
+    return serializedDocument(encodeCompletions({ format: BACKUP_FORMAT, schemaVersion: SCHEMA_VERSION, ...encoded,
       ...(coordination.has(state) ? { coordination: coordinationOf(state) } : {}),
-      ...(ledger ? { actionReceipts: ledger } : {}), ...(currency ? { pluginCurrency: currency } : {}) }))}\n`;
+      ...(ledger ? { actionReceipts: ledger } : {}), ...(currency ? { pluginCurrency: currency } : {}) }));
   }
   async function serializedFlatDiskState(state, ledger = receipts, currency = pluginCurrency) {
     // Preserve rejected metadata before ANY replacement can drop it. Evidence
@@ -590,10 +874,10 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     if (!completionCodec) {
       return serialized(compact, ledger, currency, fields);
     }
-    return `${JSON.stringify(encodeCompletions({ ...envelope(compact), ...(coordination.has(state) ? { coordination: coordinationOf(state) } : {}),
+    return serializedDocument(encodeCompletions({ ...envelope(compact), ...(coordination.has(state) ? { coordination: coordinationOf(state) } : {}),
       ...(ledger ? { actionReceipts: ledger } : {}),
       ...(currency ? { pluginCurrency: currency } : {}),
-      ...(Object.keys(fields).length ? { storage: { schemaVersion: 1, fields } } : {}) }))}\n`;
+      ...(Object.keys(fields).length ? { storage: { schemaVersion: 1, fields } } : {}) }));
   }
   function gameplayFingerprint() {
     seedResidentFingerprint(current);
@@ -833,6 +1117,11 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       pools: structuredClone(pools), ...(view === PLAY_VIEW ? { format: PLAY_VIEW, schemaVersion: 1 } : {}) };
   }
   async function retainBackup(state, operation, label) {
+    return stageBackup(await captureBackup(state, operation, label));
+  }
+  // Capture fixes the backup's identity, bytes, evidence and time. A journaled
+  // commit defers only the gzip and publication of this exact capture.
+  async function captureBackup(state, operation, label) {
     // Every attempt keeps its own durable preimage, including a refused hook.
     // A retry must preserve that snapshot even at the same revision and time.
     const name = `${String(state.revision).padStart(16, '0')}-${randomBytes(8).toString('hex')}.json.gz`;
@@ -843,12 +1132,15 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       ? pinSerializedDocument(currentDiskSerialized) : currentDiskSerialized;
     // Retained checkpoints capture readable registered evidence. Optional
     // failures preserve current atomic policy and never veto the backup.
-    const bytes = await gzipAsync(appendOptionalSidecarEvidence(document, await captureOptionalSidecarEvidence(state,
-      { dataDir: directory, retainCommittedReplay: true, storeOwned: true })), { level: constants.Z_BEST_SPEED });
-    const file = path.join(backupsDir, name);
-    const at = new Date(timestamp());
+    const evidence = await captureOptionalSidecarEvidence(state, { dataDir: directory, retainCommittedReplay: true, storeOwned: true });
+    return { file: path.join(backupsDir, name), document, evidence, label, at: new Date(timestamp()) };
+  }
+  async function stageBackup({ file, document, evidence, label, at }, { first = false } = {}) {
+    const bytes = await gzipAsync(appendOptionalSidecarEvidence(document, evidence), { level: constants.Z_BEST_SPEED });
     if (pendingPublication) {
-      pendingPublication.preimages.push({ file, bytes, at }, ...(label ? [{ file: `${file}.meta.json`, bytes: JSON.stringify({ label }) }] : []));
+      // A journal fallback stages its capture after serialization; keep the
+      // backup ahead of any quarantine diagnostic, as an ordinary save does.
+      pendingPublication.preimages[first ? 'unshift' : 'push']({ file, bytes, at }, ...(label ? [{ file: `${file}.meta.json`, bytes: JSON.stringify({ label }) }] : []));
       return;
     }
     if (importDependencies) {
@@ -1060,6 +1352,8 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
   }
   async function pruneBackups() {
     if (!policy) return;
+    // Retention decides over the complete set, including deferred backups.
+    await materializeDeferredBackups();
     const versions = new Map();
     const backups = (await standaloneBackups(versions)).sort((a, b) => b.revision - a.revision || b.at.localeCompare(a.at));
     if (backups.length < 2) return;
@@ -1205,6 +1499,8 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       const bytes = await readFile(stateFile);
       if (createHash('sha256').update(bytes).digest('hex') !== expectedCheckpoint.sha256
         || parseSavedDocument(bytes)?.state?.revision !== expectedCheckpoint.revision) throw new Error('Handover checkpoint changed.');
+      const replay = await readJournal(bytes);
+      if (replay && !replay.stale && replay.records) throw new Error('Handover checkpoint changed.');
     }
     if (!readOnly) { await mkdir(backupsDir, { recursive: true }); await mkdir(historyDir, { recursive: true }); }
     const tokenFile = path.join(directory, 'access-token');
@@ -1214,10 +1510,12 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       reportDurability(await atomicWrite(tokenFile, `${token}\n`, { onPostPublishSyncError: 'warn' }));
     }
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error('The persisted access token is malformed; inspect the private data directory.');
-    let existing = false;
+    let existing = false, startupJournal;
     const hydrateStarted = startupDiagnostics && performance.now();
     try {
-      const bytes = ownedStartupBytes ?? await readFile(stateFile), document = parseSavedDocument(bytes);
+      const durable = await readDurableState(ownedStartupBytes);
+      const bytes = durable.bytes, document = parseSavedDocument(bytes);
+      startupJournal = durable.replay;
       current = await importStoredBackup(document, true);
       pluginCurrency = document.pluginCurrency === undefined ? undefined : loadPluginCurrency(document.pluginCurrency);
       const metadata = receiptMetadata(document.actionReceipts, current.revision);
@@ -1225,7 +1523,10 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       receipts = acknowledged.ledger; acknowledgements = acknowledged.records; receiptQuarantine = metadata.quarantine;
       currentDiskSerialized = bytes; existing = true;
     } catch (error) {
-      if (error.code !== 'ENOENT') throw new Error(`Cannot load the saved state: ${error.message}`, { cause: error });
+      if (error.code !== 'ENOENT') {
+        throw Object.assign(new Error(`Cannot load the saved state: ${error.message}`, { cause: error }),
+          error.code === 'STORE_JOURNAL_CORRUPT' ? { code: error.code } : {});
+      }
       if (initialized || readOnly || expectedCheckpoint) throw error;
       const seed = initialState === undefined
         ? createGroupState((await loadGameDefaults()).members.map(({ id, name }) => ({ id, name })), registry)
@@ -1235,6 +1536,8 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       reportDurability(await writeState(currentDiskSerialized, { onPostPublishSyncError: 'warn' }));
     }
     if (startupDiagnostics) startupDiagnostics.storeHydrateValidateMs = performance.now() - hydrateStarted;
+    // Adopt (or discard) the journal before any startup checkpoint retires it.
+    if (!readOnly) await adoptJournal(startupJournal);
     currentDiskSerialized ??= await serializedDiskState(current);
     // Recover surviving review markers as optional input. Neither capture nor
     // frozen lowering may prevent the current picker from serving.
@@ -1355,6 +1658,11 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     // exclusive dependency-publication path.
     if (ownedStorage && !readOnly && ownedStartupBytes
       && parseSavedDocument(ownedStartupBytes).storage?.schemaVersion === 2) await ownedStorage.ensurePublished();
+    // A recovered journal is complete in memory. Fold it into state.json now;
+    // if that cannot happen yet, keep appending to it and compact later.
+    if (!readOnly && !liveSwapStrict && (journal?.records || deferredBackups.length)) {
+      try { await compactJournal(); } catch (error) { journalWarning('startup journal compaction', error); }
+    }
     if (startupDiagnostics) {
       startupDiagnostics.retentionMs = 0; // Retention runs after open, outside startup admission.
       startupDiagnostics.storeMigrateValidateMs ??= 0;
@@ -1415,6 +1723,48 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       }
     }));
   }
+  // The journaled counterpart of publishItemState: the same lowering, commit
+  // and name hooks run before one synced append makes the command durable.
+  async function publishJournalState(state, bytes, operation, ops, deferred, details = {}) {
+    const backups = deferred ? [...deferredBackups, deferred] : deferredBackups;
+    let estimate = 512;
+    for (const op of ops) estimate += op.length * 3 + 1;
+    try {
+      return await budgeted([{ file: journalFile, size: estimate, append: true },
+        ...backups.map(entry => ({ file: entry.file, size: backupEstimate(entry) }))], () => withPluginItemEvidenceWrite(directory, async () => {
+        let staged;
+        try { staged = await stagePluginItemDecisions(directory, state.provenance?.pluginItemEvidence,
+          { memberIds: state.members.map(member => member.id) }); }
+        catch { warnOptionalPluginData('item review lowering preparation'); }
+        try {
+          await committing(operation, state, details);
+          const names = memberNameChanges(current, state);
+          if (details.nameEditMemberId && !names.some(change => change.memberId === details.nameEditMemberId)) {
+            names.push({ memberId: details.nameEditMemberId, normalized: false });
+          }
+          if (names.length) await beforeMemberNameChange?.(names);
+          if (ownedStorage) {
+            await ownedStorage.crash?.('commit-hook-complete');
+            await ownedStorage.ensurePublished();
+            await ownedStorage.crash?.('dependencies-durable');
+          }
+          const backup = deferred ? JSON.stringify({ id: path.basename(deferred.file), at: deferred.at.toISOString(),
+            ...(deferred.evidence === undefined ? {} : { evidence: deferred.evidence }) }) : 'null';
+          await appendJournalRecord(target => `{"kind":"commit","base":"${target.base}","seq":${target.records},"from":${current.revision},"revision":${state.revision},"length":${bytes.length},"backup":${backup},"ops":[${ops.join(',')}]}`);
+          if (deferred) deferredBackups.push(deferred);
+          await ownedStorage?.crash?.('journal-record-durable');
+          try { await staged?.publish(); } catch { warnOptionalPluginData('item review lowering'); }
+          return { durable: true };
+        } finally {
+          try { await staged?.cancel(); } catch { warnOptionalPluginData('item review lowering cleanup'); }
+        }
+      }), { cachedUsage: true });
+    } catch (error) {
+      // A refused or failed attempt still keeps its own durable preimage.
+      if (deferred && !deferredBackups.includes(deferred)) await materializeBackup(deferred).catch(failure => journalWarning('refused-save backup', failure));
+      throw error;
+    }
+  }
   async function persist(...args) {
     return withPublicationPreparation(() => persistState(...args));
   }
@@ -1446,12 +1796,21 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       : coordination.get(next) ?? coordinationOf(current);
     if (claimOnly || coordination.has(next) || coordination.has(current)) coordination.set(validated,
       { ...previousCoordination, lastNonClaimRevision: claimOnly ? previousCoordination.lastNonClaimRevision : validated.revision });
-    // Preserve the old durable state before replacing its revision.
-    if (!cleanup) await retainBackup(current, operation, backupLabel);
+    // Preserve the old durable state before replacing its revision. A
+    // journaled commit captures the same backup and publishes it afterwards.
+    const journalCandidate = canJournal(operation, backupLabel);
+    const deferred = !cleanup && journalCandidate ? await captureBackup(current, operation, backupLabel) : undefined;
+    if (!cleanup && !deferred) await retainBackup(current, operation, backupLabel);
     const { ledger: nextReceipts, result: receiptResult } = commitActionReceipt(receipts, receipt, validated);
     const diskDocument = await serializedDiskState(validated, nextReceipts, currency);
-    const publication = await publishItemState(validated, diskDocument, operation,
-      { dependencies: pendingPublication.dependencies, nameEditMemberId });
+    const ops = journalCandidate ? journalOps(current, validated, diskDocument) : undefined;
+    let publication;
+    if (ops) publication = await publishJournalState(validated, diskDocument, operation, ops, deferred, { nameEditMemberId });
+    else {
+      if (deferred) await stageBackup(deferred, { first: true });
+      publication = await publishItemState(validated, diskDocument, operation,
+        { dependencies: pendingPublication.dependencies, nameEditMemberId });
+    }
     pendingPublication.published = true;
     const ownershipChanged = JSON.stringify(current.members.map(member => [member.id, member.unlocked]))
       !== JSON.stringify(validated.members.map(member => [member.id, member.unlocked]));
@@ -1488,6 +1847,10 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     receipts = nextReceipts;
     pluginCurrency = currency;
     currentDiskSerialized = diskDocument;
+    if (ops) {
+      if (lastParts?.bytes === diskDocument) durableParts = lastParts;
+      scheduleDeferredBackups(); scheduleCompaction();
+    }
     await ownedStorage?.crash?.('memory-published');
     reportDurability(publication);
     await syncRosterProjection();
@@ -1862,15 +2225,16 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       retention: { policy, activeHistoryEntries: current.history.length, historyArchives: current.provenance?.historyArchive?.length ?? 0,
         ...(retentionFailure ? { failure: retentionFailure } : {}) } }),
     prepareSnapshot: () => enqueueMaintenance(maintainRetention),
-    backup: () => isMainThread ? enqueueMaintenance(() => runImportJob({ kind: 'backup', dataDir: directory,
+    backup: () => isMainThread ? enqueueMaintenance(async () => (await materializeDeferredBackups(), runImportJob({ kind: 'backup', dataDir: directory,
       rules: registryMetadata(registry), retention: policy, completionCodec,
-      ...(ownedStorage ? { ownedFormat2: ownedStorage.readerOptions } : {}) }), { backupRead: true })
+      ...(ownedStorage ? { ownedFormat2: ownedStorage.readerOptions } : {}) })), { backupRead: true })
       : hydrateHistory(current).then(({ state }) => withOptionalSidecarEvidence(envelope(state), { dataDir: directory })),
-    exportBackup: ({ dataset, gzip = false, encoding } = {}) => enqueueMaintenance(() => runImportJob({ kind: 'export', dataDir: directory,
+    exportBackup: ({ dataset, gzip = false, encoding } = {}) => enqueueMaintenance(async () => (await materializeDeferredBackups(), runImportJob({ kind: 'export', dataDir: directory,
       exportDataset: dataset, gzip, encoding, rules: registryMetadata(registry), retention: policy, completionCodec,
-      ...(ownedStorage ? { ownedFormat2: ownedStorage.readerOptions } : {}) }), { backupRead: true }),
+      ...(ownedStorage ? { ownedFormat2: ownedStorage.readerOptions } : {}) })), { backupRead: true }),
     async listBackups() {
       return enqueueMaintenance(async () => {
+        await materializeDeferredBackups();
         const byId = new Map([...(await retainedArchiveIndex()).values()].map(item => [item.metadata.id, { ...item.metadata }]));
         for (const backup of await standaloneBackups()) byId.set(backup.id, backup);
         const backups = [...byId.values()].map(backup => ({ ...backup }));
@@ -1883,6 +2247,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     async readBackup(id, { forImport = false } = {}) {
       if (typeof id !== 'string' || !BACKUP_ID.test(id)) throw new TypeError('Invalid retained backup ID.');
       return enqueueMaintenance(async () => {
+        await materializeDeferredBackups();
         let file;
         try {
           const base = await realpath(backupsDir);
@@ -2025,6 +2390,8 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
           phaseStarted = performance.now();
           const bytes = await readFile(stateFile), document = parseSavedDocument(bytes);
           if (createHash('sha256').update(bytes).digest('hex') !== checkpoint.sha256 || document?.state?.revision !== checkpoint.revision) throw new Error('Handover checkpoint changed.');
+          const replay = await readJournal(bytes);
+          if (replay && !replay.stale && replay.records) throw new Error('Handover checkpoint changed.');
           if (ownedStorage) await selectOwnedStartupBase(document);
           const latest = await importStoredBackup(document, true);
           const metadata = receiptMetadata(document.actionReceipts, latest.revision);
@@ -2049,6 +2416,9 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
           receiptQuarantine = metadata.quarantine; currentDiskSerialized = bytes;
           releaseGuard = guard; releaseFileLock = fileLock;
           readOnly = false; frozen = false; liveSwapStrict = true;
+          // A checkpoint-matching header-only journal or a stale one is not an
+          // append target for this writer; the first record starts a new one.
+          journalOnDisk = !!replay;
           unregisterArtifacts ??= ownedStorage?.registerArtifacts();
           phaseStarted = performance.now();
           for (const listener of listeners) { try { listener({ revision: current.revision, ownershipChanged: true }); } catch {} }
@@ -2071,6 +2441,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       frozen = true;
       try {
         await queue; await maintenanceQueue;
+        await compactForHandover();
         if (maxSaveBytes !== undefined && Buffer.byteLength(currentDiskSerialized) > maxSaveBytes) throw Object.assign(new Error('The saved state exceeds the live update size limit. Please retry with a compatible release budget.'), { status: 503, code: 'LIVE_SWAP_BUSY' });
         // These are the exact bytes of the last completed, synced replacement.
         // The controller checks the physical file against this checkpoint before
@@ -2181,7 +2552,17 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     close({ beforeUnlock } = {}) {
       if (closePromise) return closePromise;
       closing = true;
-      closePromise = (async () => { await activationPending?.catch(() => {}); await queue; await Promise.allSettled(taskCompletionReads); if (!readOnly && !frozen && !liveSwapStrict) await enqueueMaintenance(maintainRetention, { allowClosing: true }); else await maintenanceQueue; await (typeof beforeUnlock === 'function' ? beforeUnlock() : beforeUnlock); listeners.clear(); await releaseLock(); })();
+      clearTimeout(journalTimer); journalTimer = undefined;
+      closePromise = (async () => {
+        await activationPending?.catch(() => {}); await queue; await Promise.allSettled(taskCompletionReads);
+        if (!readOnly && !frozen && !liveSwapStrict) await enqueueMaintenance(maintainRetention, { allowClosing: true }); else await maintenanceQueue;
+        // Leave a clean state.json. On failure the synced journal remains
+        // authoritative and the next open replays it.
+        // A frozen handover already compacted; its checkpoint must not move.
+        if (!frozen) try { await compactForHandover(); } catch (error) { journalWarning('closing journal compaction', error); }
+        if (journal) { const { handle } = journal; journal = undefined; await handle.close().catch(() => {}); }
+        await (typeof beforeUnlock === 'function' ? beforeUnlock() : beforeUnlock); listeners.clear(); await releaseLock();
+      })();
       return closePromise;
     },
   };

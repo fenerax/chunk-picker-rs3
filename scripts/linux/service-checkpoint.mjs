@@ -15,7 +15,7 @@ export { validateServicePaths };
 
 export const serviceFormat = 'picker-service-recovery-v2';
 export const pickerId = id => /^p_[0-9a-f]{32}$/.test(id);
-export const gameplayRoots = new Set(['state.json', 'static', 'history', 'backups', 'dataset-evidence.json', 'plugin-achievements.json', ...pluginItemFiles]);
+export const gameplayRoots = new Set(['state.json', 'state.journal', 'static', 'history', 'backups', 'dataset-evidence.json', 'plugin-achievements.json', ...pluginItemFiles]);
 export function pickerPath(settings, picker) {
   if (!pickerId(picker.id) || !['default', 'legacy-shared'].includes(picker.kind)) throw new Error('Invalid picker manifest.');
   return picker.kind === 'legacy-shared' ? settings.dataDir : path.join(settings.multiPicker.pickerRoot, picker.id);
@@ -77,7 +77,8 @@ async function copyGameplay(source, target, mutate) {
   const files = await inventory(source, { ignoreRoot: STORE_IDENTITY_EXCLUSIONS });
   await mutate('capture.gameplay', () => mkdir(target, { mode: 0o700 }));
   for (const row of files.filter(row => gameplayRoots.has(row.path.split('/')[0]))) {
-    if (row.path === 'state.json' || pluginItemFiles.includes(row.path)) continue;
+    // state.json and its save journal come from the evidence capture's generation.
+    if (row.path === 'state.json' || row.path === 'state.journal' || pluginItemFiles.includes(row.path)) continue;
     const to = path.join(target, row.path);
     if (row.directory) await mutate('capture.gameplay', () => mkdir(to, { mode: 0o700 }));
     else await mutate('capture.gameplay', () => copyFile(path.join(source, row.path), to, 1));

@@ -292,6 +292,16 @@ export async function buildSaveCorpus(t) {
   await store.prepareSnapshot();
   await capture('retention-archive');
   await store.close(); store = undefined;
+  // The opt-in journaled save appends state.journal; close compacts it back
+  // into state.json, so the snapshot is taken while the journal is live.
+  const journalDir = await scratch(t, 'journal');
+  const journaled = await openStore({ ...storeOptions, dataDir: journalDir, initialState: seed(), journaledSave: true });
+  try {
+    await journaled.command({ type: 'set-journal', memberId: roster[0].id, note: 'Synthetic journaled note' }, journaled.getInfo().revision);
+    const snapshot = await diskSnapshot(journalDir);
+    assert.ok(snapshot.files.includes('state.journal'), 'A journaled command appends state.journal');
+    snapshots.push({ feature: 'commands', ...snapshot, state: journaled.getState() });
+  } finally { await journaled.close(); }
   // Codec and recovery paths use independent synthetic saves. Fault injection
   // changes only these test-owned bytes, then invokes the normal writers.
   const recoveryDir = await scratch(t, 'recovery');
