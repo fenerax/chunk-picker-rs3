@@ -303,3 +303,37 @@ test('a diary tier waived by Show Diary Tasks Any adds no cost to the rare-drop 
     assert.equal(duty.unknownDropKills, Any ? 384 : undefined, `Any=${Any}`);
   }
 });
+
+test('itemPolicy fast paths match full source-matcher evaluation across ordinary, wield, and custom policies', () => {
+  const result = {
+    tasks: [
+      { id: 't:craft', category: 'Crafting', rawLabel: 'Craft blade', status: 'available', record: { Output: 'Blade' } },
+      { id: 't:ordinary', category: 'Cooking', rawLabel: 'Use blade', status: 'available', record: { Items: ['Blade'] } },
+      { id: 't:wield', category: 'Attack', rawLabel: 'Wield blade', status: 'available', record: { Items: ['Blade'] } },
+      { id: 't:nonshop', category: 'Cooking', rawLabel: 'NonShop blade', status: 'available', record: { Items: ['Blade'], NonShop: true } },
+    ],
+    items: [{
+      name: 'Blade',
+      sources: [
+        { kind: 'drop', source: 'Boss', rate: 'Rare' },
+        { kind: 'shop', source: 'Blade shop' },
+        { kind: 'task', category: 'Crafting', taskId: 't:craft' },
+      ],
+    }],
+  };
+  const allowed = (source, row) => {
+    if (source.processingMode === 'multi') return false;
+    if (row.category === 'Attack' && source.kind === 'task' && source.category === 'Crafting') return false;
+    if (row.record?.NonShop && source.kind === 'shop') return false;
+    return true;
+  };
+  const policy = row => row.record?.NonShop ? 'custom' : row.category === 'Attack' ? 'wield' : 'ordinary';
+  // Compare two fresh shallow-cloned result envelopes (contexts WeakMap keys on result identity).
+  const baseline = unknownDropContext({ ...result }, {}, allowed, {});
+  const fast = unknownDropContext({ ...result }, {}, allowed, {}, { itemPolicy: policy });
+  for (const row of result.tasks) {
+    assert.equal(fast.task(row.id), baseline.task(row.id), row.id);
+  }
+  assert.equal(fast.item('Blade'), baseline.item('Blade'));
+  assert.equal(fast.wield('Blade'), baseline.wield('Blade'));
+});

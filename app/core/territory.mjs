@@ -5,7 +5,10 @@ import { transportAccessEnabled, evaluateTransportRoutes, transportEdges, expand
   affordableTransportPaths, affordableTransportCost, addTransportCosts, physicalTransportRoutes, reviewedLodestoneUsable, transportReachabilityPaths } from './transport-access.mjs';
 import { automaticTransportEnabled } from './automatic-transport.mjs';
 
-const baseOf = id => id.split('-')[0];
+const baseOf = id => {
+  const dash = id.indexOf('-');
+  return dash === -1 ? id : id.slice(0, dash);
+};
 const sorted = values => [...values].sort();
 
 /** Pure directed travel over unlocked surface sections. Entry dependencies are
@@ -68,8 +71,9 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
       for (const owner of state.members) if (owner.id !== memberId) canonical[owner.id] = sorted(new Set([...canonical[owner.id],
         ...[...focusedReach].filter(id => (owner.unlocked ?? []).includes(baseOf(id)))]));
     }
-    const landing = id => componentLocations(world, id, { landing: true }).find(component => canonical[memberId]?.includes(component)
-      || Object.values(canonical).some(ids => ids.includes(component)));
+    const allCanonical = new Set();
+    for (const ids of Object.values(canonical)) for (let i = 0; i < ids.length; i++) allCanonical.add(ids[i]);
+    const landing = id => componentLocations(world, id, { landing: true }).find(component => allCanonical.has(component));
     const converted = { ...state, members: state.members.map(owner => ({ ...owner,
       teleports: (owner.teleports ?? []).map(teleport => ({ ...teleport, destination: landing(teleport.destination) })).filter(teleport => teleport.destination) })) };
     const stones = lodestones.map(stone => ({ ...stone, location: landing(stone.location ?? stone.chunkId) })).filter(stone => stone.location);

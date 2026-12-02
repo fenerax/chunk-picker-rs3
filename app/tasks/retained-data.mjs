@@ -32,35 +32,38 @@ export function retainedDataBytes(roots) {
       }
       return;
     }
-    if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) { bytes += 64 + value.byteLength; return; }
-    if (ArrayBuffer.isView(value)) { bytes += 128; visit(value.buffer); return; }
     if (isIdentityDictionary(value)) {
       bytes += 256;
       visit(identityRetentionRoots(value));
       return;
     }
-    if (value instanceof Map || value instanceof Set) {
-      bytes += 128 + value.size * 64;
-      if (value instanceof Map) for (const [key, child] of value) {
-        if (typeof key === 'string') bytes += 32 + 2 * key.length;
-        else visit(key);
-        const ct = typeof child;
-        if (ct === 'string') bytes += 32 + 2 * child.length;
-        else if (child !== null && (ct === 'object' || ct === 'function')) {
-          if (!seen.has(child)) visit(child);
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+      if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) { bytes += 64 + value.byteLength; return; }
+      if (ArrayBuffer.isView(value)) { bytes += 128; visit(value.buffer); return; }
+      if (value instanceof Map || value instanceof Set) {
+        bytes += 128 + value.size * 64;
+        if (value instanceof Map) for (const [key, child] of value) {
+          if (typeof key === 'string') bytes += 32 + 2 * key.length;
+          else visit(key);
+          const ct = typeof child;
+          if (ct === 'string') bytes += 32 + 2 * child.length;
+          else if (child !== null && (ct === 'object' || ct === 'function')) {
+            if (!seen.has(child)) visit(child);
+          }
         }
-      }
-      else for (const child of value) {
-        const ct = typeof child;
-        if (ct === 'string') bytes += 32 + 2 * child.length;
-        else if (child !== null && (ct === 'object' || ct === 'function')) {
-          if (!seen.has(child)) visit(child);
+        else for (const child of value) {
+          const ct = typeof child;
+          if (ct === 'string') bytes += 32 + 2 * child.length;
+          else if (child !== null && (ct === 'object' || ct === 'function')) {
+            if (!seen.has(child)) visit(child);
+          }
         }
+        return;
       }
-      return;
     }
     bytes += 64;
-    if (Object.getOwnPropertyDescriptor(value, 'baseFormat')?.value === OWNED_BASE_FORMAT) {
+    if (Object.hasOwn(value, 'baseFormat') && Object.getOwnPropertyDescriptor(value, 'baseFormat')?.value === OWNED_BASE_FORMAT) {
       const tasks = Object.getOwnPropertyDescriptor(value, 'tasks')?.value;
       if (Array.isArray(tasks)) {
         // Reserve the resident-copy taskBases Map, including its keys, whether

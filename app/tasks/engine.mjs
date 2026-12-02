@@ -894,8 +894,9 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       }
       const reads = new Map();
       let order;
+      const hasTask = task => { const present = parentTasks.has(task); reads.set(task, present); return present; };
       const tasks = new Proxy(accessValidTasks, { get(target, property) {
-        if (property === 'has') return task => { const present = parentTasks.has(task); reads.set(task, present); return present; };
+        if (property === 'has') return hasTask;
         if (taskSetReaders.has(property)) order ??= [...valid];
         return Reflect.get(parentTasks, property);
       } });
@@ -1018,9 +1019,9 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       const ownership = entries.find(value => value.own === previousBaseOwn && value.objects === previousBaseOwnObjects);
       if (ownership) {
         for (const name of ownership.ownItemNames) ownItems.add(name);
-        return ownership.flags;
+        return ownership;
       }
-      const flags = new Map(), ownItemNames = [];
+      const flags = new Map(), ownCounts = new Map(), ownItemNames = [];
       const ownLocCache = { drop: new Map(), shop: new Map(), object: new Map(), spawn: new Map() };
       const ownLocations = ownAccess.locations;
       const hasOwnLoc = (kind, entity, location) => {
@@ -1039,44 +1040,49 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       };
       for (const [name, list] of base.sources) {
         const values = new Array(list.length);
-        let anyOwn = false;
+        let ownCount = 0;
         for (let index = 0; index < list.length; index++) {
           const source = list[index];
           let own = hasOwnLoc(source.kind, source.kind === 'spawn' ? name : source.source, source.location);
           if (!own && source.kind === 'shop') own = ownLocation(source.location);
-          anyOwn ||= own;
+          if (own) ownCount++;
           values[index] = own;
         }
-        if (anyOwn) { ownItems.add(name); ownItemNames.push(name); }
+        if (ownCount > 0) { ownItems.add(name); ownItemNames.push(name); }
         flags.set(name, values);
+        ownCounts.set(name, ownCount);
       }
-      entries.push({ own: previousBaseOwn, objects: previousBaseOwnObjects, flags, ownItemNames });
+      const record = { own: previousBaseOwn, objects: previousBaseOwnObjects, flags, ownCounts, ownItemNames };
+      entries.push(record);
       replay.baseOwnership.set(previousBaseEntry, entries);
-      return flags;
+      return record;
     };
-    const initialFlags = computeBaseOwnership();
+    const initialOwnership = computeBaseOwnership();
+    const initialFlags = initialOwnership?.flags ?? null;
     const initialSources = new Map();
     const lastMergedBaseLen = new Map();
     const lastMergedAllOwn = new Map();
+    const lastMergedOwnCount = new Map();
     const mergedBaseTrue = new WeakSet();
     const mergedBaseFalse = new WeakSet();
     for (const [name, list] of base.sources) {
       const saved = initialFlags?.get(name);
       const copy = new Array(list.length);
-      let allOwn = true;
+      let ownCount = 0;
       for (let i = 0; i < list.length; i++) {
         const src = list[i];
         const own = saved ? saved[i] : true;
-        if (!own) allOwn = false;
-        if (own) mergedBaseTrue.add(src);
+        if (own) { ownCount++; mergedBaseTrue.add(src); }
         else mergedBaseFalse.add(src);
         copy[i] = { ...src, own };
       }
       initialSources.set(name, copy);
       lastMergedBaseLen.set(name, list.length);
-      if (allOwn) lastMergedAllOwn.set(name, true);
+      lastMergedOwnCount.set(name, ownCount);
+      if (ownCount === list.length) lastMergedAllOwn.set(name, true);
     }
     let lastMergedOwnAccess = cachedAccess.own, lastMergedOwnObjects = previousBaseOwnObjects, lastMergedProducedSig = '';
+    let lastMergedSpawns = access.spawns.size, lastMergedShops = access.shops.size, lastMergedMonsters = access.monsters.size, lastMergedObjects = access.objects.size, lastMergedOwnSections = ownAccess.sections.size;
     let items = watched('items', new Set(base.items)), sources = watched('sources', initialSources);
     const manualItems = [...Object.entries(legacy.manualMonsters?.Items ?? {}).map(([name, primary]) => [decodeLegacyText(name), primary, 'manual']), ...Object.keys(legacy.manualEquipment ?? {}).map(name => [decodeLegacyText(name), false, 'drop'])];
     const declaredNames = new Set(manualItems.map(([name]) => name));
@@ -1123,11 +1129,16 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const gateItem = name => items.has(name) && ordinaryItem(name) && !itemMembershipBlocker(name, f2p, definitions) && (!f2p || definitions.equipment?.[name]?.members !== true);
     const sourceName = value => typeof value === 'string' ? value : value.name ?? value.source ?? value.task ?? value.location ?? '';
     const sourceType = value => typeof value === 'string' ? value : value.kind ?? value.type ?? '';
+    const primarySpawnsEnabled = on(rules, 'Primary Spawns', true);
+    const farmingPrimaryEnabled = on(rules, 'Farming Primary', false);
+    const wieldCraftedEnabled = on(rules, 'Wield Crafted Items', false);
+    const multiStepEnabled = on(rules, 'Multi Step Processing', false);
     const sourcePrimary = source => {
-      if (sourceType(source) === 'drop') return passesRateCutoff(source.probability, rules, 'primary');
-      if (sourceType(source) === 'shop') return true;
-      if (sourceType(source) === 'spawn') return on(rules, 'Primary Spawns', true);
-      if (source.category === 'Farming' && !on(rules, 'Farming Primary', false)) return false;
+      const type = sourceType(source);
+      if (type === 'drop') return passesRateCutoff(source.probability, rules, 'primary');
+      if (type === 'shop') return true;
+      if (type === 'spawn') return primarySpawnsEnabled;
+      if (source.category === 'Farming' && !farmingPrimaryEnabled) return false;
       if (Object.hasOwn(source, 'probability')) return source.primary === true && passesRateCutoff(source.probability, rules, 'primary');
       return source.primary === true;
     };
@@ -1137,8 +1148,11 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       let allowMulti, rejectedMulti = false, rejectedCrafted = false;
       // Prayer recipes consume crafted materials (incense, urns, etc.). Wielding
       // restrictions apply to equipment/training rows, not those recipe inputs.
-      const prayerRecipe = category === 'Prayer' && array(record?.Output).length > 0 && !definitions.equipment?.[itemName];
-      const excludeCrafted = (MONSTER_TRAINING.has(category) || ['Ranged', 'Summoning', 'Necromancy'].includes(category) || category === 'Prayer' && !prayerRecipe || record?.Category?.includes('BIS Skilling')) && !record?.['Not Equip'] && !on(rules, 'Wield Crafted Items', false);
+      const excludeCrafted = !wieldCraftedEnabled && !record?.['Not Equip'] && (
+        MONSTER_TRAINING.has(category) || category === 'Ranged' || category === 'Summoning' || category === 'Necromancy'
+        || (category === 'Prayer' && !(array(record?.Output).length > 0 && !definitions.equipment?.[itemName]))
+        || Boolean(record?.Category?.includes('BIS Skilling'))
+      );
       // With an output, Source describes the produced loot/shop channel. Keep
       // Source-only selectors and the explicit input constraints above intact.
       let nonShop = !record?.NonShop, allowed = !record?.AllowedSources,
@@ -1147,8 +1161,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         if (ownOnly && source.own !== true) continue;
         if (source.processingMode === 'multi') {
           if (excludeMulti) continue;
-          allowMulti ??= on(rules, 'Multi Step Processing', false)
-            && !(['Extra', 'Nonskill'].includes(category) || (MONSTER_TRAINING.has(category) || ['Ranged', 'Prayer', 'Summoning', 'Necromancy'].includes(category)) && !record?.['Not Equip']);
+          allowMulti ??= multiStepEnabled
+            && !(category === 'Extra' || category === 'Nonskill' || (MONSTER_TRAINING.has(category) || category === 'Ranged' || category === 'Prayer' || category === 'Summoning' || category === 'Necromancy') && !record?.['Not Equip']);
           if (!(allowMulti && Number(record?.Level ?? 1) >= source.producerLevel)) { rejectedMulti = true; continue; }
         }
         const type = excludeCrafted || !nonShop || !channel ? sourceType(source) : null;
@@ -1172,12 +1186,15 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     };
     const matchesSingleItemSource = (source, record, category, itemName) => {
       if (source.processingMode === 'multi') {
-        const allowMulti = on(rules, 'Multi Step Processing', false)
-          && !(['Extra', 'Nonskill'].includes(category) || (MONSTER_TRAINING.has(category) || ['Ranged', 'Prayer', 'Summoning', 'Necromancy'].includes(category)) && !record?.['Not Equip']);
+        const allowMulti = multiStepEnabled
+          && !(category === 'Extra' || category === 'Nonskill' || (MONSTER_TRAINING.has(category) || category === 'Ranged' || category === 'Prayer' || category === 'Summoning' || category === 'Necromancy') && !record?.['Not Equip']);
         if (!(allowMulti && Number(record?.Level ?? 1) >= source.producerLevel)) return false;
       }
-      const prayerRecipe = category === 'Prayer' && array(record?.Output).length > 0 && !definitions.equipment?.[itemName];
-      const excludeCrafted = (MONSTER_TRAINING.has(category) || ['Ranged', 'Summoning', 'Necromancy'].includes(category) || category === 'Prayer' && !prayerRecipe || record?.Category?.includes('BIS Skilling')) && !record?.['Not Equip'] && !on(rules, 'Wield Crafted Items', false);
+      const excludeCrafted = !wieldCraftedEnabled && !record?.['Not Equip'] && (
+        MONSTER_TRAINING.has(category) || category === 'Ranged' || category === 'Summoning' || category === 'Necromancy'
+        || (category === 'Prayer' && !(array(record?.Output).length > 0 && !definitions.equipment?.[itemName]))
+        || Boolean(record?.Category?.includes('BIS Skilling'))
+      );
       const needNonShop = Boolean(record?.NonShop);
       const needAllowed = Boolean(record?.AllowedSources);
       const needChannel = Boolean(record?.Source && array(record.Output).length === 0);
@@ -1187,6 +1204,17 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (needAllowed && !record.AllowedSources.includes(sourceName(source))) return false;
       if (needChannel && !type.includes(record.Source)) return false;
       return true;
+    };
+    const warningItemPolicy = (row, itemName) => {
+      const record = row.record;
+      if (record?.NonShop || record?.AllowedSources || (record?.Source && array(record.Output).length === 0)) return 'custom';
+      const category = row.category;
+      const excludeCrafted = !wieldCraftedEnabled && !record?.['Not Equip'] && (
+        MONSTER_TRAINING.has(category) || category === 'Ranged' || category === 'Summoning' || category === 'Necromancy'
+        || (category === 'Prayer' && !(array(record?.Output).length > 0 && !definitions.equipment?.[itemName]))
+        || Boolean(record?.Category?.includes('BIS Skilling'))
+      );
+      return excludeCrafted ? 'wield' : 'ordinary';
     };
     const hasItemFresh = (name, record, category, own = false) => items.has(name) && matchesItemSources(sourceList(name), record, category, name, undefined, own, false);
     const taskRecords = memo ? new Map(compiled.map(task => [task.record, task])) : undefined;
@@ -1551,46 +1579,65 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     }
     const sourceIndexes = new Map();
     const sameTables = (a, b) => a === b || Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
-    const sourceKey = source => `${sourceName(source)}\0${sourceType(source)}\0${source.taskId ?? ''}\0${source.location ?? ''}\0${source.rate ?? ''}\0${source.quantity ?? ''}\0${source.tables ? source.tables.join('\x01') : ''}`;
+    const sourceKey = source => {
+      if (typeof source === 'string') return `${source}\0${source}\0\0\0\0\0`;
+      const sName = source.name ?? source.source ?? source.task ?? source.location ?? '';
+      const sType = source.kind ?? source.type ?? '';
+      const tables = source.tables;
+      return `${sName}\0${sType}\0${source.taskId ?? ''}\0${source.location ?? ''}\0${source.rate ?? ''}\0${source.quantity ?? ''}\0${tables ? (tables.length === 1 ? tables[0] : tables.join('\x01')) : ''}`;
+    };
     const matchesSource = (value, source, sName, sType) => sourceName(value) === sName && sourceType(value) === sType
       && value.taskId === source.taskId && value.location === source.location && value.rate === source.rate && value.quantity === source.quantity
       && sameTables(value.tables, source.tables);
+    const baseSourceKeys = replay.baseSourceKeys ??= new WeakMap();
     function addSource(name, source, ownOverride, precomputedKey, cloneOnInsert = false) {
       let list = sources.get(name);
       if (!list) list = [];
-      let index = sourceIndexes.get(name);
-      if (!index) {
-        index = new Map(); sourceIndexes.set(name, index);
-        for (let i = 0; i < list.length; i++) {
-          const value = list[i], key = sourceKey(value);
-          const slot = index.get(key);
-          if (slot === undefined) index.set(key, value);
-          else if (Array.isArray(slot)) slot.push(value);
-          else index.set(key, [slot, value]);
-        }
-      }
-      const key = precomputedKey ?? sourceKey(source);
-      const slot = index.get(key);
-      // Keep the original strict predicate: string keys can collide for null,
-      // undefined or nonfinite quantities, and the first match is authoritative.
       const sName = sourceName(source), sType = sourceType(source);
-      let existing;
-      if (slot !== undefined) {
-        if (Array.isArray(slot)) {
-          for (let i = 0; i < slot.length; i++) {
-            if (matchesSource(slot[i], source, sName, sType)) { existing = slot[i]; break; }
+      let index = sourceIndexes.get(name);
+      let existing, key, slot;
+      if (!index && list.length <= 4) {
+        for (let i = 0; i < list.length; i++) {
+          if (matchesSource(list[i], source, sName, sType)) { existing = list[i]; break; }
+        }
+      } else {
+        if (!index) {
+          index = new Map(); sourceIndexes.set(name, index);
+          for (let i = 0; i < list.length; i++) {
+            const value = list[i];
+            let vKey = baseSourceKeys.get(value);
+            if (vKey === undefined) { vKey = sourceKey(value); baseSourceKeys.set(value, vKey); }
+            const vSlot = index.get(vKey);
+            if (vSlot === undefined) index.set(vKey, value);
+            else if (Array.isArray(vSlot)) vSlot.push(value);
+            else index.set(vKey, [vSlot, value]);
           }
-        } else if (matchesSource(slot, source, sName, sType)) {
-          existing = slot;
+        }
+        key = precomputedKey ?? baseSourceKeys.get(source);
+        if (key === undefined) { key = sourceKey(source); if (typeof source === 'object' && source !== null) baseSourceKeys.set(source, key); }
+        slot = index.get(key);
+        // Keep the original strict predicate: string keys can collide for null,
+        // undefined or nonfinite quantities, and the first match is authoritative.
+        if (slot !== undefined) {
+          if (Array.isArray(slot)) {
+            for (let i = 0; i < slot.length; i++) {
+              if (matchesSource(slot[i], source, sName, sType)) { existing = slot[i]; break; }
+            }
+          } else if (matchesSource(slot, source, sName, sType)) {
+            existing = slot;
+          }
         }
       }
       const own = ownOverride !== undefined ? ownOverride : source.own;
       if (!existing) {
         const record = cloneOnInsert ? { ...source, own } : source;
         list.push(record); memo?.invalidate(list); sources.set(name, list);
-        if (slot === undefined) index.set(key, record);
-        else if (Array.isArray(slot)) slot.push(record);
-        else index.set(key, [slot, record]);
+        if (index) {
+          if (key !== undefined) baseSourceKeys.set(record, key);
+          if (slot === undefined) index.set(key, record);
+          else if (Array.isArray(slot)) slot.push(record);
+          else index.set(key, [slot, record]);
+        }
         obligationCache.clear();
         wakeList(itemWatchers, name);
         return true;
@@ -1847,40 +1894,52 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         syncSpatialWatchers();
         base = collectSources();
         if (!baseUnchanged) {
-          const baseFlags = computeBaseOwnership();
+          const baseOwnership = computeBaseOwnership();
+          const baseFlags = baseOwnership?.flags ?? null;
+          const baseOwnCounts = baseOwnership?.ownCounts ?? null;
           const sameOwn = cachedAccess.own === lastMergedOwnAccess && previousBaseOwnObjects === lastMergedOwnObjects;
           let yieldingProducedSig = '';
           for (const [objName, source] of producedObjects) {
             if (definitions.objectItems?.[objName]) yieldingProducedSig += `${objName}:${source.locations.join(',')}\0`;
           }
           const sameProduced = yieldingProducedSig === lastMergedProducedSig;
-          const canSkipUnchanged = !proof && sameProduced;
-          const baseSourceKeys = replay.baseSourceKeys ??= new WeakMap();
+          const monotoneAccess = access.spawns.size >= lastMergedSpawns && access.shops.size >= lastMergedShops
+            && access.monsters.size >= lastMergedMonsters && access.objects.size >= lastMergedObjects
+            && ownAccess.sections.size >= lastMergedOwnSections;
+          const canSkipUnchanged = !proof && sameProduced && monotoneAccess;
           for (const name of base.items) if (!items.has(name)) { items.add(name); wakeList(itemWatchers, name); changed = true; }
           for (const [name, list] of base.sources) {
-            if (canSkipUnchanged && list.length === lastMergedBaseLen.get(name) && (sameOwn || lastMergedAllOwn.get(name) === true)) continue;
+            if (canSkipUnchanged && list.length === lastMergedBaseLen.get(name)) {
+              if (sameOwn || lastMergedAllOwn.get(name) === true) continue;
+              const ownCount = baseOwnCounts ? baseOwnCounts.get(name) : list.length;
+              if (ownCount === lastMergedOwnCount.get(name)) continue;
+            }
             const saved = baseFlags?.get(name);
-            let allOwn = true;
+            let ownCount = 0;
             for (let i = 0; i < list.length; i++) {
               const src = list[i];
               const own = saved ? saved[i] : true;
-              if (!own) allOwn = false;
+              if (own) ownCount++;
               if (!proof && (mergedBaseTrue.has(src) || (!own && mergedBaseFalse.has(src)))) continue;
-              let key = baseSourceKeys.get(src);
-              if (key === undefined) { key = sourceKey(src); baseSourceKeys.set(src, key); }
-              addSource(name, src, own, key, true);
+              addSource(name, src, own, undefined, true);
               if (!proof) {
                 if (own) mergedBaseTrue.add(src);
                 else mergedBaseFalse.add(src);
               }
             }
             lastMergedBaseLen.set(name, list.length);
-            if (allOwn) lastMergedAllOwn.set(name, true);
+            lastMergedOwnCount.set(name, ownCount);
+            if (ownCount === list.length) lastMergedAllOwn.set(name, true);
             else lastMergedAllOwn.delete(name);
           }
           lastMergedOwnAccess = cachedAccess.own;
           lastMergedOwnObjects = previousBaseOwnObjects;
           lastMergedProducedSig = yieldingProducedSig;
+          lastMergedSpawns = access.spawns.size;
+          lastMergedShops = access.shops.size;
+          lastMergedMonsters = access.monsters.size;
+          lastMergedObjects = access.objects.size;
+          lastMergedOwnSections = ownAccess.sections.size;
         }
         changed = updateSkills() || changed;
         changed = updatePoints() || changed;
@@ -2088,13 +2147,23 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     for (const [name, list] of sources) {
       for (let i = 0; i < list.length; i++) if (list[i].own !== true) { nonOwnItems.add(name); break; }
     }
+    const emptyFilters = [];
+    const singleFilterCache = new Map();
+    const canonicalFilter = reason => {
+      let arr = singleFilterCache.get(reason);
+      if (!arr) { arr = [reason]; singleFilterCache.set(reason, arr); }
+      return arr;
+    };
     const projectedItemSources = new Map();
     const projectedSpatialSources = new Map();
     const projectTaskSources = task => {
       const taskSources = [];
-      for (const requirement of task.requirements) {
+      let singleItemProjected = null;
+      for (let r = 0; r < task.requirements.length; r++) {
+        const requirement = task.requirements[r];
         const names = requirement.alternatives ?? [requirement.clean];
-        for (const name of names) {
+        for (let n = 0; n < names.length; n++) {
+          const name = names[n];
           if (!(name === 'Monster[+]' ? access.monsters.size > 0 : requirementNameAvailable(requirement.field, name, task))) continue;
           if (requirement.field === 'Items') {
             let projected = projectedItemSources.get(name);
@@ -2107,23 +2176,37 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
               }
               projectedItemSources.set(name, projected);
             }
-            for (let i = 0; i < projected.length; i++) taskSources.push(projected[i]);
-          } else if (!task.sourceLocations.length) {
-            const spatialKey = `${requirement.field}\0${name}`;
-            let projected = projectedSpatialSources.get(spatialKey);
-            if (!projected) {
-              projected = { kind: requirement.field.toLowerCase(), name,
-                locations: [...(access.locations.get(`${requirement.field === 'Objects' ? 'Object' : requirement.field === 'NPCs' ? 'NPC' : requirement.field === 'Monsters' ? 'Monster' : 'Shop'}:${name}`) ?? [])] };
-              projectedSpatialSources.set(spatialKey, projected);
+            if (singleItemProjected === null && taskSources.length === 0) {
+              singleItemProjected = projected;
+            } else {
+              if (singleItemProjected !== null) {
+                for (let i = 0; i < singleItemProjected.length; i++) taskSources.push(singleItemProjected[i]);
+                singleItemProjected = null;
+              }
+              for (let i = 0; i < projected.length; i++) taskSources.push(projected[i]);
             }
-            taskSources.push(projected);
-          } else taskSources.push({ kind: requirement.field.toLowerCase(), name,
-            locations: [...(access.locations.get(`${requirement.field === 'Objects' ? 'Object' : requirement.field === 'NPCs' ? 'NPC' : requirement.field === 'Monsters' ? 'Monster' : 'Shop'}:${name}`) ?? [])]
-              .filter(location => task.sourceLocations.filter(selector => selector.field === requirement.field && selector.name === name)
-                .every(selector => selector.locations.includes(location))) });
+          } else {
+            if (singleItemProjected !== null) {
+              for (let i = 0; i < singleItemProjected.length; i++) taskSources.push(singleItemProjected[i]);
+              singleItemProjected = null;
+            }
+            if (!task.sourceLocations.length) {
+              const spatialKey = `${requirement.field}\0${name}`;
+              let projected = projectedSpatialSources.get(spatialKey);
+              if (!projected) {
+                projected = { kind: requirement.field.toLowerCase(), name,
+                  locations: [...(access.locations.get(`${requirement.field === 'Objects' ? 'Object' : requirement.field === 'NPCs' ? 'NPC' : requirement.field === 'Monsters' ? 'Monster' : 'Shop'}:${name}`) ?? [])] };
+                projectedSpatialSources.set(spatialKey, projected);
+              }
+              taskSources.push(projected);
+            } else taskSources.push({ kind: requirement.field.toLowerCase(), name,
+              locations: [...(access.locations.get(`${requirement.field === 'Objects' ? 'Object' : requirement.field === 'NPCs' ? 'NPC' : requirement.field === 'Monsters' ? 'Monster' : 'Shop'}:${name}`) ?? [])]
+                .filter(location => task.sourceLocations.filter(selector => selector.field === requirement.field && selector.name === name)
+                  .every(selector => selector.locations.includes(location))) });
+          }
         }
       }
-      return taskSources;
+      return singleItemProjected !== null ? singleItemProjected : taskSources;
     };
     if (transportBaseline && !proof) {
       if (projectionFast) { obligationCache.release(); ownRootProofs.clear(); }
@@ -2247,7 +2330,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         status = 'blocked';
         for (let i = 0; i < blockers.length; i++) if (blockers[i].kind === 'unsupported') { status = 'unsupported'; break; }
       }
-      const row = { id: task.id, label: task.label, rawLabel: task.rawLabel, category: task.category, obligation: own, level: task.level, primary: !!record.Primary, ...(excludedRecipe ? { sourceEligible: false } : {}), primaryMethod: (blockers.length > 0 || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary), status, blockers, sources: taskSources, explanation, personalCompleted: recordedCompleted.has(task.id), challengeSatisfied: challengeSatisfied(task.id), hidden: filters.length > 0, hiddenReasons: filters, wiki: task.wiki, baseQuest: record.BaseQuest, record };
+      const hiddenReasons = filters.length === 0 ? emptyFilters : filters.length === 1 ? canonicalFilter(filters[0]) : filters;
+      const row = { id: task.id, label: task.label, rawLabel: task.rawLabel, category: task.category, obligation: own, level: task.level, primary: !!record.Primary, ...(excludedRecipe ? { sourceEligible: false } : {}), primaryMethod: (blockers.length > 0 || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary), status, blockers, sources: taskSources, explanation, personalCompleted: recordedCompleted.has(task.id), challengeSatisfied: challengeSatisfied(task.id), hidden: filters.length > 0, hiddenReasons, wiki: task.wiki, baseQuest: record.BaseQuest, record };
       if (sourcePolicyRejections) {
         row.sourcePolicyRejections = sourcePolicyRejections;
         row.explanation += ` ${sourcePolicyRejections.map(reason => reason.detail).join(' ')}`;
@@ -2295,7 +2379,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       row.explanation = row.explanation.replace('You can make this recipe, but your processing rules exclude its products from available supplies and training.', row.sourceExclusion.detail);
     }
     const result = { tasks: rows, houseStorage: { ...houseStorage, tasks: undefined }, playerControls, effectiveSlayerLock, slayerLockRelease, bossGates, access: serializedAccess, obligationAccess: serializeAccess(ownAccess), ownItems: [...ownItems].sort(), ownItemOrigins, partnerConnections: connections ?? { regions: [], byChunk: {} }, items: [...items].sort().map(name => ({ name, sources: sourceList(name) })), equipment, training: Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, { level: levels[skill], cap: caps[skill], primary: trained.has(skill), passiveLevel: passive[skill], viaPartners: ownTraining.has(skill) ? [] : [...(trainingVia.get(skill) ?? [])], primaryOverride: playerControls.primaryOverrides[skill] ?? null, manualPrimary: playerControls.primaryOverrides[skill] === true, passiveOverride: playerControls.passiveLevels[skill] ?? null, maxOverride: playerControls.maxLevels[skill] ?? null, observedLevel: observedProgress[skill]?.level ?? null, observedXp: observedProgress[skill]?.xp ?? null, observedSource: observedProgress[skill]?.source ?? null, observedFetchedAt: observedProgress[skill]?.fetchedAt ?? null, observedRunescapeName: observedProgress[skill]?.runescapeName ?? null, observedCapabilityLevel: observedProgress[skill] ? Math.min(observedProgress[skill].level, caps[skill]) : null }])), points, metrics: { ...counters, elapsedMs: performance.now() - started, catalogueCount: compiled.length, availableCount: rows.filter(row => row.status === 'available' && row.obligation).length, unsupportedCount: unsupported }, diagnostics, coverage: { declaredTasks: compiled.length, supportedTasks: compiled.length - unsupported, unsupportedTasks: unsupported, supportedFields: [...KNOWN].filter(field => !['Categories', 'OutputVar'].includes(field)), unsupportedFields: ['Categories', 'OutputVar'], unsupportedRules: UNSUPPORTED_RULES, limitations: ['Some original highest-level task links and Best in Slot comparisons are still incomplete.', 'Some optional XP choices and special item sources are still incomplete. Tasks with unsupported requirements or unidentified sources are excluded.'] } };
-    addUnknownDropWarnings(rows, unknownDropContext(result, definitions, (source, row, name) => matchesSingleItemSource(source, row.record, row.category, name), rules), rules);
+    addUnknownDropWarnings(rows, unknownDropContext(result, definitions, (source, row, name) => matchesSingleItemSource(source, row.record, row.category, name), rules, { itemPolicy: warningItemPolicy }), rules);
     if (proof) Object.defineProperty(result, 'howProof', { value: proof.finish(howRequest.taskId, result, howRequest.context) });
     Object.defineProperty(result, 'processing', { value: processing });
     result.finiteRewards = rows.flatMap(row => row.finiteRewards ?? []);

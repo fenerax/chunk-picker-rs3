@@ -313,4 +313,65 @@ Each cell is **median / nearest-rank p95 / maximum** in seconds:
   primary differential cohort when beta feedback calls for incremental task
   calculation.
 
+## Browser re-measurement — December 1, 2026
+
+Re-measured end-to-end in headless Chrome (**roll click → `tasks-shown`**) for
+[issue #296](https://github.com/fenerax/chunk-picker-rs3/issues/296) after
+monotone warm-start processing closure continuation (PR `#411`) plus the Step 2
+access, warning-graph, base-merge, projection-sharing, heap-meter, and snapshot
+wire optimizations.
+
+Same machine, Node `v26.13.1`, headless Chrome `158.0.8127.37` at `1440×900`
+DPR 1, 30 Mbps / 40 ms RTT CDP network emulation, Personal view,
+`predictionPrewarm: false`, `maxCalculators: 1`, `seededRandom(1729)`, and full
+`duo-legacy` dataset digest
+`090c86bcc79fc23baae2cd01863549034fc90ff47552fc301e1d1d2dd7312c05` at
+`BelowNormal` priority. Both fixtures rolled the exact same 20 chunks in the
+exact same order with `0` prediction hits, `0` HTTP failures, and identical task
+counts (`20,605–20,621` F2P; `20,699–20,734` Members). A separate 40-roll
+standalone differential check confirmed **40/40 byte-identical normalized
+SHA-256 matches** (`0` differences) against cold `{ reuseEligibility: false }`
+evaluation across both cohorts, including the non-monotone fallback chunk
+`12345`.
+
+Each cell is **median / nearest-rank p95 / maximum** in seconds (measured just
+before the subsequent `snapshot-wire.mjs` L1/L2-cache LZ4 encoder refinement,
+which independently cut 28.9 MiB snapshot encoding from `174 ms` to `86 ms` at
+`5.16 MiB` wire size):
+
+| Interval | Nov 30 `main` (40-chunk F2P) | Dec 1 (40-chunk F2P) | Nov 30 `main` (100-chunk Members) | Dec 1 (100-chunk Members) |
+| --- | ---: | ---: | ---: | ---: |
+| Roll → tasks shown | 3.410 / 4.070 / 4.733 | **2.504 / 2.807 / 2.955** | 6.421 / 10.513 / 11.513 | **3.682 / 4.303 / 5.453** |
+| Worker calculation total | 2.267 / 3.092 / 3.393 | **1.600 / 1.770 / 1.825** | 4.997 / 9.243 / 10.308 | **2.729 / 3.099 / 4.516** |
+| Core engine (`engineMs`) | 1.128 / 1.712 / 1.790 | **0.700 / 0.806 / 0.809** | 2.799 / 7.729 / 8.509 | **1.538 / 1.855 / 3.351** |
+| Collection | 0.004 / 0.009 / 0.009 | 0.003 / 0.005 / 0.006 | 0.007 / 0.013 / 0.103 | 0.006 / 0.009 / 0.012 |
+| Equipment | 0.038 / 0.062 / 0.067 | 0.030 / 0.042 / 0.042 | 0.099 / 0.190 / 0.223 | 0.111 / 0.176 / 0.201 |
+| Presentation | 0.103 / 0.183 / 0.256 | 0.078 / 0.100 / 0.166 | 0.097 / 0.171 / 0.187 | 0.073 / 0.143 / 0.145 |
+| Worker total less named stages | 0.886 / 1.207 / 1.872 | **0.776 / 0.904 / 0.964** | 1.523 / 2.163 / 2.482 | **0.950 / 1.119 / 1.236** |
+| Browser after task JSON | 0.672 / 0.912 / 1.183 | 0.552 / 0.685 / 0.712 | 0.855 / 1.164 / 1.222 | 0.564 / 0.694 / 0.718 |
+| JSON read/parse | 0.171 / 0.181 / 0.182 | 0.165 / 0.191 / 0.193 | 0.231 / 0.253 / 0.261 | 0.221 / 0.234 / 0.242 |
+| Roll → successful command response complete | 3.033 / 3.800 / 4.385 | **2.251 / 2.548 / 2.658** | 5.896 / 10.064 / 11.057 | **3.338 / 3.940 / 5.121** |
+| Browser after both command and task inputs | 0.310 / 0.401 / 0.490 | 0.260 / 0.343 / 0.402 | 0.446 / 0.677 / 0.685 | 0.342 / 0.432 / 0.469 |
+| Rolls exceeding 3.0 s total | 15 / 20 (2 / 20 worker) | **0 / 20 (0 / 20 worker)** | 20 / 20 (20 / 20 worker) | **20 / 20 (4 / 20 worker)** |
+
+### Outcome for `#296`
+
+- **40-chunk F2P baseline (`#293` cohort):** Meets and exceeds the `< 3 s`
+  target across every single measured roll (**`2.504 s` median / `2.807 s` p95 /
+  `2.955 s` maximum**, `0/20` rolls over 3.0 s; **-64%** from Nov 16's `6.902 s`
+  and **-27%** from Nov 30's `3.410 s`).
+- **100-chunk Members fixture:** End-to-end median dropped by **43%**
+  (`6.421 s` → `3.682 s`), p95 by **59%** (`10.513 s` → `4.303 s`), and
+  maximum by **53%** (`11.513 s` → `5.453 s`). Worker calculation median is now
+  under 3 s (`2.729 s`, down from `4.997 s`), and `engineMs` p95 dropped **76%**
+  (`7.729 s` → `1.855 s`) as monotone warm-start continuation eliminated the
+  7–8.5 s high-fanout spikes (`13613`, `13356`, `11057`) while non-monotone
+  `12345` safely fell back (`3.351 s` `engineMs`).
+- **Remaining gap (for any future follow-up):** Pushing 100-chunk Members
+  end-to-end median below 3.0 s (`0.68 s` remaining) would require either
+  incremental cross-revision access/source updates inside a single pass or
+  reducing the remaining `0.95 s` worker snapshot/input remainder without
+  relaxing memory caps.
+
+
 

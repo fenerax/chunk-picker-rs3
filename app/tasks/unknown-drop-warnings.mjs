@@ -56,7 +56,7 @@ export function unknownDropEstimate(source) {
  * AND requirements use the largest figure, OR sources use the smallest.
  * This is a move-on hint for one required drop, not a total task kill estimate.
  */
-export function unknownDropContext(result, definitions = {}, allowedSource, rules = {}) {
+export function unknownDropContext(result, definitions = {}, allowedSource, rules = {}, { itemPolicy } = {}) {
   if (contexts.has(result)) return contexts.get(result);
   // The engine's consumer matcher admits virtual outputs only for the right
   // category and producer/consumer levels. Without that proof keep them out of
@@ -91,8 +91,17 @@ export function unknownDropContext(result, definitions = {}, allowedSource, rule
     }
     return cost;
   };
-  for (const row of result.tasks ?? []) { tasks.set(row.id, { row, node: node() }); keys.set(`${row.category}\0${row.rawLabel ?? row.label}`, row.id); }
-  for (const item of result.items ?? []) items.set(item.name, { ...item, node: node() });
+  const resultTasks = result.tasks ?? [];
+  for (let i = 0; i < resultTasks.length; i++) {
+    const row = resultTasks[i];
+    tasks.set(row.id, { row, node: node() });
+    keys.set(`${row.category}\0${row.rawLabel ?? row.label}`, row.id);
+  }
+  const resultItems = result.items ?? [];
+  for (let i = 0; i < resultItems.length; i++) {
+    const item = resultItems[i];
+    items.set(item.name, { name: item.name, sources: item.sources, node: INF, wield: INF, hasMulti: false });
+  }
   const aliases = definitions.codeItems?.itemsPlus ?? {};
   const taskAliases = definitions.codeItems?.tasksPlus ?? {};
   const itemChoicesCache = new Map();
@@ -114,21 +123,27 @@ export function unknownDropContext(result, definitions = {}, allowedSource, rule
     cache.set(raw, resolved);
     return resolved;
   }
+  const rawEstimateCache = new Map();
+  const estimateOf = source => {
+    if (Number.isFinite(source.probability)) return 0;
+    const raw = source.rawRate ?? source.rate;
+    if (typeof raw !== 'string') return 0;
+    let cached = rawEstimateCache.get(raw);
+    if (cached === undefined) { cached = unknownDropEstimate(source); rawEstimateCache.set(raw, cached); }
+    return cached;
+  };
   function sourceNode(source) {
     // Task outputs and task rewards both depend on their producing task. A
     // reward already received needs no new acquisition; a recipe output still
     // needs its supplies to make another.
     const producing = (source.kind === 'task' || source.kind === 'reward') && source.taskId !== undefined ? tasks.get(source.taskId) : undefined;
     const producer = producing && !(source.kind === 'reward' && producing.row.personalCompleted) ? producing.node : null;
-    const estimate = unknownDropEstimate(source);
-    if (!producer && estimate === 0) return ZERO;
+    const estimate = estimateOf(source);
+    if (!producer) return estimate === 0 ? ZERO : { id: -3, value: estimate, constant: true, parents: null };
+    if (estimate === 0) return producer;
     const target = node();
-    if (!producer) {
-      target.read = () => estimate;
-    } else {
-      addParent(producer, target);
-      target.read = () => Math.max(estimate, producer.value);
-    }
+    addParent(producer, target);
+    target.read = () => Math.max(estimate, producer.value);
     return target;
   }
   // The engine waives some diary tiers (Show Diary Tasks Any, Combat Mastery);
@@ -137,15 +152,15 @@ export function unknownDropContext(result, definitions = {}, allowedSource, rule
   const sourceNodes = new WeakMap(), wieldNodes = new Map();
   for (const item of items.values()) {
     const allSources = item.sources ?? [];
-    for (let i = 0; i < allSources.length; i++) sourceNodes.set(allSources[i], sourceNode(allSources[i]));
     // Virtual outputs can supply a particular task, but are not standalone
     // collection or equipment proof.
-    let itemZero = false, wieldZero = false;
+    let itemZero = false, wieldZero = false, hasMulti = false;
     const deps = [], wieldDeps = [];
     for (let i = 0; i < allSources.length; i++) {
       const source = allSources[i];
-      if (source.processingMode === 'multi') continue;
-      const sn = sourceNodes.get(source);
+      let sn = sourceNodes.get(source);
+      if (sn === undefined) { sn = sourceNode(source); sourceNodes.set(source, sn); }
+      if (source.processingMode === 'multi') { hasMulti = true; continue; }
       if (sn === ZERO) itemZero = true;
       else if (!itemZero) deps.push(sn);
       if (!craftedSource(source)) {
@@ -153,21 +168,31 @@ export function unknownDropContext(result, definitions = {}, allowedSource, rule
         else if (!wieldZero) wieldDeps.push(sn);
       }
     }
-    if (itemZero) item.node.read = () => 0;
-    else if (deps.length) configure(item.node, deps, minRead(deps));
+    item.hasMulti = hasMulti;
+    if (itemZero) item.node = ZERO;
+    else if (deps.length === 1) item.node = deps[0];
+    else if (deps.length > 1) { const n = node(); configure(n, deps, minRead(deps)); item.node = n; }
     // Equipment with Wield Crafted Items off admits no processing-task source
     // (the engine's equipment policy), so a recipe is no alternative there.
-    const wield = wieldZero ? ZERO : wieldDeps.length ? node() : INF;
-    if (!wieldZero && wieldDeps.length) configure(wield, wieldDeps, minRead(wieldDeps));
+    const wield = wieldZero ? ZERO : wieldDeps.length === 1 ? wieldDeps[0] : wieldDeps.length > 1 ? node() : INF;
+    if (!wieldZero && wieldDeps.length > 1) configure(wield, wieldDeps, minRead(wieldDeps));
+    item.wield = wield;
     wieldNodes.set(item.name, wield);
   }
   function itemChoice(name, row) {
+    const item = items.get(name);
+    if (!item || !item.sources?.length) return INF;
+    if (!allowedSource) return item.node;
+    if (itemPolicy && !item.hasMulti) {
+      const pol = itemPolicy(row, name);
+      if (pol === 'ordinary') return item.node;
+      if (pol === 'wield') return item.wield;
+    }
     const record = row.record;
-    if (wieldNodes.get(name) === ZERO && !record?.NonShop && !record?.AllowedSources && (!record?.Source || list(record.Output).length > 0)) {
+    if (item.wield === ZERO && !record?.NonShop && !record?.AllowedSources && (!record?.Source || list(record.Output).length > 0)) {
       return ZERO;
     }
-    const allSources = items.get(name)?.sources;
-    if (!allSources?.length) return INF;
+    const allSources = item.sources;
     let deps;
     for (let i = 0; i < allSources.length; i++) {
       const source = allSources[i];
@@ -188,8 +213,7 @@ export function unknownDropContext(result, definitions = {}, allowedSource, rule
     // Eligibility-cache copies retain the engine's source-policy proof in the
     // warning. Reuse it when the engine's private matcher is unavailable.
     if (!allowedSource && row.unknownDropKills > 0) {
-      const fixed = row.unknownDropKills / multiplier;
-      target.read = () => fixed;
+      target.value = row.unknownDropKills / multiplier;
       continue;
     }
     let impossible = false;
@@ -271,7 +295,7 @@ export function unknownDropContext(result, definitions = {}, allowedSource, rule
     }
     if (impossible) continue;
     if (groups.length === 0) {
-      target.read = () => 0;
+      target.value = 0;
       continue;
     }
     const allDeps = [];

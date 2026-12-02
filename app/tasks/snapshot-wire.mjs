@@ -10,21 +10,21 @@ export function encodeSnapshotBytes(raw) {
   const maxOutput = len + Math.ceil(len / 255) + 16;
   let cap = Math.min(maxOutput, Math.max(65536, (len >>> 2) + 65536));
   let output = Buffer.allocUnsafeSlow(cap);
-  const positions = new Int32Array(65536).fill(-1);
-  let cursor = 0, anchor = 0, written = 0, miss = 64;
+  const positions = new Int32Array(16384).fill(-1);
+  let cursor = 0, anchor = 0, written = 0, miss = 32;
   const limit = len - 12, matchLimit = len - 5;
   // Keep length emission inline with local integer state rather than a closure
   // over `written` (avoids context-slot traffic and Maglev miscompilation).
   while (cursor < limit) {
     const b0 = raw[cursor], b1 = raw[cursor + 1], b2 = raw[cursor + 2], b3 = raw[cursor + 3];
     const word = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0;
-    const hash = Math.imul(word, 0x9e3779b1) >>> 16;
+    const hash = Math.imul(word, 0x9e3779b1) >>> 18;
     const previous = positions[hash]; positions[hash] = cursor;
     if (previous < 0 || cursor - previous > 65535
       || raw[previous] !== b0 || raw[previous + 1] !== b1 || raw[previous + 2] !== b2 || raw[previous + 3] !== b3) {
-      cursor += miss++ >>> 6; continue;
+      cursor += miss++ >>> 5; continue;
     }
-    miss = 64;
+    miss = 32;
     let end = cursor + 4, source = previous + 4;
     while (end + 4 <= matchLimit
       && raw[end] === raw[source] && raw[end + 1] === raw[source + 1]

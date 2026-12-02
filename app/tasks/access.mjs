@@ -31,19 +31,28 @@ const itemCache = new WeakMap();
 const accessDetails = new WeakMap();
 const diagnosticKeys = new WeakMap();
 const mappingIndexCache = new WeakMap();
+const compiledRequirementsCache = new WeakMap();
 function mappingByLegacyFor(list) {
   if (!Array.isArray(list)) return null;
   let cached = mappingIndexCache.get(list);
   if (!cached || cached.length !== list.length) {
     const map = new Map();
+    const unresolvedCandidates = [];
     for (let i = 0; i < list.length; i++) {
       const record = list[i];
       if (!map.has(record.legacy)) map.set(record.legacy, record);
+      if (!record.components.length || record.project === false || record.resourceUnresolved) {
+        const legacy = record.legacy;
+        const dash = legacy.indexOf('-');
+        const base = dash === -1 ? legacy : legacy.slice(0, dash);
+        const location = legacy.endsWith('-0') ? base : legacy;
+        unresolvedCandidates.push({ mapping: record, legacy, base, location });
+      }
     }
-    cached = { length: list.length, map };
+    cached = { length: list.length, map, unresolvedCandidates };
     mappingIndexCache.set(list, cached);
   }
-  return cached.map;
+  return cached;
 }
 
 /** Copy mutable access containers while preserving private spawn provenance. */
@@ -98,6 +107,7 @@ function diagnosticKey(code, details) {
 }
 
 function diagnostic(list, code, details) {
+  if (!list) return;
   // A fixed point can revisit a failed edge many times.
   const key = diagnosticKey(code, details);
   let keys = diagnosticKeys.get(list);
@@ -247,7 +257,7 @@ export function buildAccessIndex(definitions, { dataset, cacheWalking, cacheReso
       // primary landing cannot stand in for all possible boundary witnesses.
       if (departure && !id.includes('-')) return componentLocations(world, id);
       const selector = id.includes('-') ? id : `${id}-${world.sectionTopology.get(id)?.has('0') ? '0' : '1'}`;
-      const mapping = mappingByLegacyFor(world.cacheWalking.mapping)?.get(selector);
+      const mapping = mappingByLegacyFor(world.cacheWalking.mapping)?.map.get(selector);
       // A point anchor certifies that landing, not the extent of a retained
       // approach with unlocated contents/entrances. Conflicting placements
       // likewise cannot prove every retained approach uses one component.
@@ -269,20 +279,36 @@ export function buildAccessIndex(definitions, { dataset, cacheWalking, cacheReso
 function taskRequirements(requirements, validTasks, diagnostics, context) {
   if (requirements === undefined || requirements === true) return true;
   if (requirements === false) return false;
-  if (Array.isArray(requirements)) return requirements.every(value => taskRequirements(value, validTasks, diagnostics, context));
+  if (Array.isArray(requirements)) {
+    for (let i = 0; i < requirements.length; i++) if (!taskRequirements(requirements[i], validTasks, diagnostics, context)) return false;
+    return true;
+  }
   if (!requirements || typeof requirements !== 'object') {
-    diagnostic(diagnostics, 'unsupported-condition', { ...context, condition: requirements });
+    if (diagnostics) diagnostic(diagnostics, 'unsupported-condition', { ...context, condition: requirements });
     return false;
   }
-  return Object.entries(requirements).every(([label, category]) => {
-    if (typeof category !== 'string') {
-      diagnostic(diagnostics, 'unsupported-condition', { ...context, condition: label });
+  let pairs = compiledRequirementsCache.get(requirements);
+  if (!pairs) {
+    const raw = Object.entries(requirements);
+    pairs = new Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      const [label, category] = raw[i];
+      pairs[i] = [label, category, typeof category === 'string' ? `${category}\u0000${label}` : null];
+    }
+    compiledRequirementsCache.set(requirements, pairs);
+  }
+  for (let i = 0; i < pairs.length; i++) {
+    const [label, category, key] = pairs[i];
+    if (key === null) {
+      if (diagnostics) diagnostic(diagnostics, 'unsupported-condition', { ...context, condition: label });
       return false;
     }
-    const valid = validTasks.has(`${category}\u0000${label}`);
-    if (!valid) diagnostic(diagnostics, 'task-required', { ...context, category, task: label });
-    return valid;
-  });
+    if (!validTasks.has(key)) {
+      if (diagnostics) diagnostic(diagnostics, 'task-required', { ...context, category, task: label });
+      return false;
+    }
+  }
+  return true;
 }
 
 function connectionGate(gate, validTasks, diagnostics, context) {
@@ -296,14 +322,15 @@ function connectionGate(gate, validTasks, diagnostics, context) {
     else {
       // No inventory/level evidence is available in this API. Do not silently
       // waive a condition merely because its spelling is recognizable.
-      diagnostic(diagnostics, 'unsupported-condition', { ...context, condition, requirement: value });
+      if (diagnostics) diagnostic(diagnostics, 'unsupported-condition', { ...context, condition, requirement: value });
       allowed = false;
     }
   }
   return allowed;
 }
 
-const connectionAllowedWithoutTasks = gate => connectionGate(gate, new Set(), [], {});
+const emptyValidTasks = new Set();
+const connectionAllowedWithoutTasks = gate => connectionGate(gate, emptyValidTasks, null, null);
 
 function overridesFor(state, member, legacy = personalAccessProfile(state, member)) {
   const sections = {};
@@ -358,12 +385,17 @@ export function calculateAccess(index, state, memberId, { validTasks = new Set()
   const retainedAccess = cacheSurface && index.retained ? (resolveAccess ?? calculateAccess)(index.retained, state, memberId,
     { validTasks, legacyRules, territory: retainedTerritory ?? territory, collectSources: false, membershipChecks, resolveAccess, getSurfaceEligibility, transportMemo }) : undefined;
   const retainedLocations = retainedAccess && accessDetails.get(retainedAccess).accessible;
+  const mappingIndex = cacheSurface ? mappingByLegacyFor(index.world.cacheWalking?.mapping) : null;
   const unresolvedLocations = new Map();
-  for (const mapping of index.world.cacheWalking?.mapping ?? []) if ((!mapping.components.length || mapping.project === false || mapping.resourceUnresolved)
-    && overrides.sections[mapping.legacy] !== false && !index.world.cacheWalking.fallback.has(mapping.legacy.split('-')[0])) {
-    const location = mapping.legacy.endsWith('-0') ? mapping.legacy.split('-')[0] : mapping.legacy;
-    if (f2p && overrides.sections[mapping.legacy] !== true && index.membersOnlyBases?.has(location.split('-')[0])) continue;
-    if (retainedLocations?.has(location)) unresolvedLocations.set(location, mapping);
+  if (mappingIndex && retainedLocations?.size) {
+    const candidates = mappingIndex.unresolvedCandidates;
+    const fallback = index.world.cacheWalking.fallback;
+    for (let i = 0; i < candidates.length; i++) {
+      const { mapping, legacy, base, location } = candidates[i];
+      if (overrides.sections[legacy] === false || fallback.has(base)) continue;
+      if (f2p && overrides.sections[legacy] !== true && index.membersOnlyBases?.has(base)) continue;
+      if (retainedLocations.has(location)) unresolvedLocations.set(location, mapping);
+    }
   }
   const surfaceLocation = id => /^\d+(?:-\d+)?$/.test(id) && index.world.cacheWalking?.topology.has(id.split('-')[0]);
   const admittedTerritorySections = territory && new Set([...territory.sections,
@@ -450,7 +482,7 @@ export function calculateAccess(index, state, memberId, { validTasks = new Set()
     else add(id, { manual: true });
   }
   const resourceCompatibilityTargets = cacheSurface ? new Set(index.resourceCompatibility.map(entry => entry.to)) : null;
-  const mappingByLegacy = cacheSurface ? mappingByLegacyFor(index.world.cacheWalking?.mapping) : null;
+  const mappingByLegacy = mappingIndex ? mappingIndex.map : null;
   if (territory) for (const id of territory.sections) {
     // Recompute uncertain resource selectors with provenance below. Carrying
     // them through capability collection must not promote them into seeds.
@@ -622,47 +654,61 @@ function collectAccessResources(index, result, { validTasks, membershipChecks })
   const sourceMembershipBlocker = membershipChecks?.source ?? evaluateSourceMembership;
   const accessSourceBlocker = membershipChecks?.accessSource ?? ((kind, name, location, freeOnly) =>
     membershipSourceBlocker(kind, name, location, freeOnly) ?? sourceMembershipBlocker(kind, name, freeOnly));
+  const locationSets = new Map();
+  const hasInvalidSourceGates = index.invalidSourceGates.size > 0;
+  const taskUnlocks = definitions.taskUnlocks;
+  const hasBacklogs = !!(backloggedSources.objects || backloggedSources.npcs || backloggedSources.monsters || backloggedSources.shops || backloggedSources.spawns || backloggedSources.items);
   function collect(kind, name, location, quantity = 1, gateLocations = []) {
-    if (name.includes('^') && kind === 'Shop') return;
+    if (kind === 'Shop' && name.includes('^')) return;
     const key = `${kind}:${name}`;
     // A published location already passed these fixed source-policy checks.
-    if (result.locations.get(key)?.includes(location)) return;
-    const membership = accessSourceBlocker(kind, name, location, f2p);
-    if (membership) {
-      diagnostic(result.diagnostics, 'members-only-source', { kind, source: name, location,
-        detail: membership.detail, evidence: membership.evidence, verifiedOn: membership.verifiedOn });
-      return;
+    let locSet = locationSets.get(key);
+    if (locSet !== undefined ? locSet.has(location) : result.locations.get(key)?.includes(location)) return;
+    if (f2p) {
+      const membership = accessSourceBlocker(kind, name, location, f2p);
+      if (membership) {
+        diagnostic(result.diagnostics, 'members-only-source', { kind, source: name, location,
+          detail: membership.detail, evidence: membership.evidence, verifiedOn: membership.verifiedOn });
+        return;
+      }
     }
-    if (index.invalidSourceGates.has(key)) {
+    if (hasInvalidSourceGates && index.invalidSourceGates.has(key)) {
       diagnostic(result.diagnostics, 'unresolved-source-gate', { kind, source: name, location, gateLocation: index.invalidSourceGates.get(key) });
       return;
     }
     const backlogKind = KINDS[kind];
-    if (backloggedSources[backlogKind]?.[name] || (kind === 'Spawn' && backloggedSources.items?.[name])) {
+    if (hasBacklogs && (backloggedSources[backlogKind]?.[name] || (kind === 'Spawn' && backloggedSources.items?.[name]))) {
       diagnostic(result.diagnostics, 'source-backlogged', { kind, source: name, location });
       return;
     }
-    const sourceGates = definitions.taskUnlocks?.[PLURALS[kind]]?.[name];
+    const sourceGates = taskUnlocks?.[PLURALS[kind]]?.[name];
     if (sourceGates) {
       const gate = sourceGates[location];
       const fallback = gate === undefined && SECTION.test(location) ? sourceGates[location.match(SECTION)[1]] : undefined;
       if (!taskRequirements(gate ?? fallback, validTasks, result.diagnostics, { kind, source: name, location })) return;
       for (let i = 0; i < gateLocations.length; i++) {
         const originalLocation = gateLocations[i];
-        const originalGate = sourceGates[originalLocation] ?? sourceGates[originalLocation.split('-')[0]];
+        const dash = originalLocation.indexOf('-');
+        const originalGate = sourceGates[originalLocation] ?? sourceGates[dash === -1 ? originalLocation : originalLocation.slice(0, dash)];
         if (!taskRequirements(originalGate, validTasks, result.diagnostics, { kind, source: name, location, retainedLocation: originalLocation })) return;
       }
       if (proof) proof.entity(kind, name, location, [gate ?? fallback, ...gateLocations.map(place => sourceGates[place] ?? sourceGates[place.split('-')[0]])]);
     } else if (proof) {
       proof.entity(kind, name, location, [undefined, ...gateLocations.map(() => undefined)]);
     }
-    const field = result[KINDS[kind]];
+    const field = result[backlogKind];
     if (field instanceof Map) field.set(name, (field.get(name) ?? 0) + (Number(quantity) || 1));
     else field.add(name);
     if (kind === 'Spawn') spawnQuantities.set(`${name}\u0000${location}`, Number(quantity) || 1);
     let locs = result.locations.get(key);
-    if (!locs) { locs = []; result.locations.set(key, locs); }
-    if (!locs.includes(location)) locs.push(location);
+    if (!locs) {
+      result.locations.set(key, [location]);
+    } else if (locSet !== undefined) {
+      if (!locSet.has(location)) { locSet.add(location); locs.push(location); }
+    } else if (!locs.includes(location)) {
+      locs.push(location);
+      if (locs.length >= 8) locationSets.set(key, new Set(locs));
+    }
   }
   for (const id of accessible) {
     const data = nodes.get(id)?.data;
@@ -760,7 +806,7 @@ function collectAccessResources(index, result, { validTasks, membershipChecks })
 /** Supported, task-gated numeric section routes for the pure travel graph.
  * Named interiors are not promoted into broad underground surface transit. */
 export function walkingConnections(index, validTasks) {
-  const routes = [], diagnostics = [];
+  const routes = [];
   for (const [from, edges] of index.reverse) if (/^\d+(?:-\d+)?$/.test(from)) for (const edge of edges) {
     if (edge.via !== 'connect' || !/^\d+(?:-\d+)?$/.test(edge.to)) continue;
     if (isCacheWorld(index.world)) {
@@ -772,7 +818,7 @@ export function walkingConnections(index, validTasks) {
         && !index.world.cacheWalking.fallback.has(from.split('-')[0])) continue;
       if (!componentLocations(index.world, from).length || !componentLocations(index.world, edge.to).length) continue;
     }
-    if (connectionGate(edge.gate, validTasks, diagnostics, { from, location: edge.to })) routes.push([from, edge.to]);
+    if (connectionGate(edge.gate, validTasks, null, null)) routes.push([from, edge.to]);
   }
   for (const connector of index.connectors) if (validTasks.has(`Nonskill\u0000${connector.label}`)) {
     const locations = connector.locations.filter(id => /^\d+(?:-\d+)?$/.test(id));

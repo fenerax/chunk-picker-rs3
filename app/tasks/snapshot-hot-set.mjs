@@ -34,33 +34,35 @@ export function createSnapshotHeapMeter({ byteLimit = Infinity } = {}) {
       }
       return;
     }
-    if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) { bytes += 64 + value.byteLength; return; }
-    if (ArrayBuffer.isView(value)) { bytes += 128; visitFast(value.buffer, false); return; }
-    if (value instanceof Map || value instanceof Set) {
-      bytes += 128 + 64 * value.size;
-      if (value instanceof Map) for (const [key, child] of value) {
-        if (bytes > byteLimit) break;
-        if (typeof key === 'string') bytes += 32 + 2 * key.length;
-        else visitFast(key, false);
-        if (bytes > byteLimit) break;
-        const ct = typeof child;
-        if (ct === 'string') bytes += 32 + 2 * child.length;
-        else if (child === null || ct !== 'object') {
-          if (ct === 'function' || ct === 'symbol') throw new TypeError('Unsupported hot snapshot value.');
-        } else if (!seen.has(child)) visitFast(child, false);
-      }
-      else for (const child of value) {
-        if (bytes > byteLimit) break;
-        const ct = typeof child;
-        if (ct === 'string') bytes += 32 + 2 * child.length;
-        else if (child === null || ct !== 'object') {
-          if (ct === 'function' || ct === 'symbol') throw new TypeError('Unsupported hot snapshot value.');
-        } else if (!seen.has(child)) visitFast(child, false);
-      }
-      return;
-    }
     const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null) throw new TypeError('Unsupported hot snapshot prototype.');
+    if (prototype !== Object.prototype && prototype !== null) {
+      if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) { bytes += 64 + value.byteLength; return; }
+      if (ArrayBuffer.isView(value)) { bytes += 128; visitFast(value.buffer, false); return; }
+      if (value instanceof Map || value instanceof Set) {
+        bytes += 128 + 64 * value.size;
+        if (value instanceof Map) for (const [key, child] of value) {
+          if (bytes > byteLimit) break;
+          if (typeof key === 'string') bytes += 32 + 2 * key.length;
+          else visitFast(key, false);
+          if (bytes > byteLimit) break;
+          const ct = typeof child;
+          if (ct === 'string') bytes += 32 + 2 * child.length;
+          else if (child === null || ct !== 'object') {
+            if (ct === 'function' || ct === 'symbol') throw new TypeError('Unsupported hot snapshot value.');
+          } else if (!seen.has(child)) visitFast(child, false);
+        }
+        else for (const child of value) {
+          if (bytes > byteLimit) break;
+          const ct = typeof child;
+          if (ct === 'string') bytes += 32 + 2 * child.length;
+          else if (child === null || ct !== 'object') {
+            if (ct === 'function' || ct === 'symbol') throw new TypeError('Unsupported hot snapshot value.');
+          } else if (!seen.has(child)) visitFast(child, false);
+        }
+        return;
+      }
+      throw new TypeError('Unsupported hot snapshot prototype.');
+    }
     const keys = Object.getOwnPropertyNames(value);
     const keyCount = keys.length;
     bytes += 64 + 32 * keyCount;
