@@ -757,17 +757,27 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
   function computeRollPools(captured) {
     // Cap concurrent roll-pool jobs below maxOutstandingJobsPerPicker (4) so
     // larger groups never trigger 429 main-thread fallbacks while duo groups
-    // still evaluate both members in parallel.
+    // still evaluate both members in parallel. On failure, stop dispatching new
+    // members and wait for all active lanes to settle before releasing the
+    // shared preparation slot so a retry cannot overlap in-flight work.
     const concurrency = Math.min(2, captured.members.length);
     const values = new Array(captured.members.length);
-    let nextIndex = 0;
-    return Promise.all(Array.from({ length: concurrency }, async () => {
-      while (nextIndex < captured.members.length) {
+    let nextIndex = 0, failed = false, firstError;
+    return Promise.allSettled(Array.from({ length: concurrency }, async () => {
+      while (!failed && nextIndex < captured.members.length) {
         const index = nextIndex++;
         const member = captured.members[index];
-        values[index] = [member.id, await computeRollPool(captured, member.id)];
+        try {
+          values[index] = [member.id, await computeRollPool(captured, member.id)];
+        } catch (error) {
+          if (!failed) { failed = true; firstError = error; }
+          return;
+        }
       }
-    })).then(() => values);
+    })).then(() => {
+      if (failed) throw firstError;
+      return values;
+    });
   }
   async function prepareRollPools() {
     refreshSnapshots();

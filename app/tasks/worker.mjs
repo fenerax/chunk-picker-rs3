@@ -589,6 +589,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     try {
       if (!(cancellation instanceof SharedArrayBuffer && Atomics.load(new Int32Array(cancellation), 0))
         && proofNamespace && chunkId?.namespace === proofNamespace && JSON.parse(chunkId.key)[0] === pickerId) {
+        bookkeeping.drain();
         const proof = engine.exportEligibilityProofChunk(chunkId.key, chunkId.maxBytes, chunkId.offset, chunkId.proofId);
         if (proof) result = { namespace: proofNamespace, key: chunkId.key, proof };
       }

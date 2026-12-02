@@ -268,6 +268,7 @@ export function createEligibilityCache({ limit = 2, byteLimit = 128 * 1024 * 102
     clear() { for (const [key, bytes] of entries) discard(key, bytes); },
     get size() { return entries.size; },
     get bytes() { return retainedBytes; },
+    proofTokens() { return [...entries.values()]; },
     exportProof(key, maxBytes) {
       const bytes = entries.get(key);
       if (!bytes || !Number.isSafeInteger(maxBytes) || backingBytes(bytes) > maxBytes) return;

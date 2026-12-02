@@ -119,3 +119,72 @@ test('releasing a variant discards its queued dependency base without charging i
   assert.deepEqual({ bytes: budget.bytes, size: budget.size }, before);
   assert.equal(engine.retentionLedger().evictions > 0, true);
 });
+
+test('deferred dependency-base admission preserves freshly admitted proofs under a tight cap', () => {
+  const state = input(), id = state.members[0].id;
+  // Measure the proof-only charge first, then set a tight cap that fits the proof
+  // alone (just as synchronous admission retains the proof over the base).
+  const probeJobs = [], probeBudget = createEligibilityBudget();
+  const probe = createTaskEngine(definitions, { eligibilityBudget: probeBudget, incrementalUnlocks: true, deferBookkeeping: job => probeJobs.push(job) });
+  probe.evaluate(state, id);
+  const proofOnlyBytes = probeBudget.bytes;
+  for (const job of probeJobs.splice(0)) job();
+  const bothBytes = probeBudget.bytes;
+  assert(bothBytes > proofOnlyBytes, 'base adds measurable bytes beyond the proof');
+  const tightLimit = Math.floor((proofOnlyBytes + bothBytes) / 2);
+
+  const syncBudget = createEligibilityBudget({ byteLimit: tightLimit });
+  const syncEngine = createTaskEngine(definitions, { eligibilityBudget: syncBudget, incrementalUnlocks: true });
+  syncEngine.evaluate(state, id);
+  const proofKey = syncEngine.eligibilityProofKey(state, id);
+  assert(syncEngine.exportEligibilityProof(proofKey, tightLimit), 'synchronous admission retains the proof');
+
+  const jobs = [], budget = createEligibilityBudget({ byteLimit: tightLimit });
+  const engine = createTaskEngine(definitions, { eligibilityBudget: budget, incrementalUnlocks: true, deferBookkeeping: job => jobs.push(job) });
+  engine.evaluate(state, id);
+  assert.equal(jobs.length, 1);
+  for (const job of jobs.splice(0)) job();
+  assert(engine.exportEligibilityProof(proofKey, tightLimit), 'deferred dependency base must not evict the freshly admitted proof');
+});
+
+test('reuseEligibility: false does not settle pending dependency bases, and read-side failures still report', () => {
+  const jobs = [], budget = createEligibilityBudget();
+  const engine = createTaskEngine(definitions, { eligibilityBudget: budget, incrementalUnlocks: true, deferBookkeeping: job => jobs.push(job) });
+  const state = input(), id = state.members[0].id;
+  engine.evaluate(state, id);
+  assert.equal(jobs.length, 1);
+  const before = { bytes: budget.bytes, size: budget.size };
+  // Automatic-travel roll pools disable eligibility reuse and must not run deferred base admission.
+  engine.evaluate(state, id, { reuseEligibility: false });
+  assert.deepEqual({ bytes: budget.bytes, size: budget.size }, before);
+  assert.equal(jobs.length, 1);
+
+  // If settling during a reuse read encounters an admission error, the evaluation
+  // succeeds (forfeiting reuse) and the failure still surfaces through bookkeeping.
+  const failingJobs = [];
+  const failingBudget = {
+    get byteLimit() { return 1024 * 1024; },
+    get entryLimit() { return 64; },
+    get eligibilityByteLimit() { return 1024 * 1024; },
+    get ownerByteLimit() { return 1024 * 1024; },
+    get pickerOwners() { return 0; },
+    get measuringResult() { return false; },
+    admit(_bytes, _onEvict, options) {
+      if (options?.cost !== undefined) throw new Error('synthetic base admission error');
+      return true;
+    },
+    forget() { return false; },
+    touch() { return true; },
+  };
+  const failEngine = createTaskEngine(definitions, { eligibilityBudget: failingBudget, incrementalUnlocks: true, deferBookkeeping: job => failingJobs.push(job) });
+  failEngine.evaluate(state, id);
+  assert.equal(failingJobs.length, 1);
+  const grown = input(); grown.members[0].unlocked.push('101');
+  const next = failEngine.evaluate(grown, id);
+  assert.equal(next.metrics.unlockCalculation.path, 'full');
+  let reported;
+  for (const job of failingJobs.splice(0)) {
+    try { job(); } catch (error) { reported ??= error; }
+  }
+  assert.equal(reported?.message, 'synthetic base admission error');
+});

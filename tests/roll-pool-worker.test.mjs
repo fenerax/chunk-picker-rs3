@@ -248,3 +248,50 @@ test('a save during a shared roll-pool preparation recomputes for the new revisi
   assert(calls.includes(0) && calls.includes(1), 'the stale preparation is not reused for the new revision');
   assert.deepEqual(command.pools.one, evaluateRollPool(world, store.getState(), 'one', registry));
 });
+
+test('a rejected multi-member roll-pool batch stops dispatching and waits to settle before a retry', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'roll-pool-rejected-retry-'));
+  const fourMembers = createGroupState([
+    { id: 'one', name: 'Synthetic One', unlocked: [ids[0]] },
+    { id: 'two', name: 'Synthetic Two', unlocked: [ids[0]] },
+    { id: 'three', name: 'Synthetic Three', unlocked: [ids[0]] },
+    { id: 'four', name: 'Synthetic Four', unlocked: [ids[0]] },
+  ]);
+  const calls = [];
+  let releaseSecond, failFirst = true;
+  const secondGate = new Promise(resolve => { releaseSecond = resolve; });
+  let inFlight = 0, overlapped = false;
+  const store = await openStore({ dataDir, initialState: fourMembers, world, registry,
+    async computeRollPool(state, memberId) {
+      calls.push(memberId);
+      inFlight++;
+      if (inFlight > 2) overlapped = true;
+      try {
+        if (memberId === 'one' && failFirst) {
+          failFirst = false;
+          throw new Error('synthetic pool failure');
+        }
+        if (memberId === 'two' && calls.length <= 2) await secondGate;
+        return { pool: evaluateRollPool(world, state, memberId, registry), partnerConnections: partnerConnections(world, state, memberId, registry) };
+      } finally {
+        inFlight--;
+      }
+    } });
+  t.after(async () => { releaseSecond(); await store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const firstAttempt = store.getStateSnapshot();
+  await new Promise(resolve => setImmediate(resolve));
+  // Even after member 'one' rejects, member 'two' is still in flight; neither
+  // 'three' nor 'four' may start, and the rejection waits until 'two' settles.
+  let settledEarly = false;
+  firstAttempt.catch(() => { settledEarly = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settledEarly, false, 'shared preparation stays active until in-flight lanes settle');
+  assert.deepEqual(calls, ['one', 'two'], 'failed batch stops dispatching remaining members');
+  releaseSecond();
+  await assert.rejects(firstAttempt, /synthetic pool failure/);
+  // Retry now runs cleanly with no overlapping lanes from the failed attempt.
+  const retry = await store.getStateSnapshot();
+  assert.equal(overlapped, false, 'retry never overlaps the failed batch');
+  assert.deepEqual(calls, ['one', 'two', 'one', 'two', 'three', 'four']);
+  assert.equal(Object.keys(retry.pools).length, 4);
+});

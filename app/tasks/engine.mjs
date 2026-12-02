@@ -2425,23 +2425,31 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     dependencyBases.delete(key);
     if (bytes) eligibilityBudget.forget(bytes);
   }
-  function storeDependencyBase(baseKey, unlocked, entries) {
+  function storeDependencyBase(baseKey, unlocked, entries, preserve = []) {
     const bytes = serialize({ unlocked, entries });
     forgetDependencyBase(baseKey);
     if (dependencyBases.size >= 2) forgetDependencyBase(dependencyBases.keys().next().value);
-    if (eligibilityBudget.admit(bytes, () => forgetDependencyBase(baseKey), { cost: bytes.buffer.byteLength + 128 + 2 * baseKey.length })) dependencyBases.set(baseKey, bytes);
+    if (eligibilityBudget.admit(bytes, () => forgetDependencyBase(baseKey), { cost: bytes.buffer.byteLength + 128 + 2 * baseKey.length, preserve })) {
+      dependencyBases.set(baseKey, bytes);
+      // Keep proofs admitted after this base newer in LRU order than the deferred base.
+      for (const token of preserve) eligibilityBudget.touch(token);
+    }
   }
   // A calculator may serialize the finished memo after its reply. Pending bases
-  // are uncharged request scratch: every read of dependencyBases settles them
-  // first, in completion order, so reuse sees the synchronous sequence. Release
-  // discards them uncharged. A base that cannot be stored only forfeits reuse;
-  // the deferred caller still reports the failure to its bookkeeping queue.
+  // are uncharged request scratch: every dependency-base read settles them
+  // first, in completion order, so reuse sees the synchronous sequence. Proofs
+  // admitted after finish() stay preserved so deferred admission cannot displace
+  // them. Release discards pending bases uncharged. A base that cannot be stored
+  // only forfeits reuse; failures still report through the bookkeeping queue.
   const pendingDependencyBases = [];
+  let pendingDependencyFailure;
   function settleDependencyBases() {
-    let failure;
+    let failure = pendingDependencyFailure;
+    pendingDependencyFailure = undefined;
     while (pendingDependencyBases.length) {
-      const { baseKey, unlocked, entries } = pendingDependencyBases.shift();
-      try { storeDependencyBase(baseKey, unlocked, entries); } catch (error) { failure ??= error; }
+      const { baseKey, unlocked, entries, priorProofs } = pendingDependencyBases.shift();
+      const preserve = priorProofs ? eligibilityCache.proofTokens().filter(token => !priorProofs.has(token)) : [];
+      try { storeDependencyBase(baseKey, unlocked, entries, preserve); } catch (error) { failure ??= error; }
     }
     return failure;
   }
@@ -2520,9 +2528,15 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const ownershipShape = state.members.every(owner => Array.isArray(owner.unlocked));
     const reuse = incrementalUnlocks && ownershipShape && options?.reuseEligibility !== false && !options?.howRequest && eligibilityBudget?.byteLimit > 0;
     const baseKey = reuse ? eligibilityInputKey({ ...state, members: state.members.map(owner => ({ ...owner, unlocked: [] })) }, memberId, options, ownedCatalogueSemantics) : undefined;
-    let seed, reason = incrementalUnlocks && !ownershipShape ? 'unsupported-ownership' : reuse ? 'missing-base' : 'disabled-or-proof';
-    settleDependencyBases();
-    const retainedBase = dependencyBases.get(baseKey);
+    let seed, retainedBase, reason = incrementalUnlocks && !ownershipShape ? 'unsupported-ownership' : reuse ? 'missing-base' : 'disabled-or-proof';
+    if (reuse) {
+      const failure = settleDependencyBases();
+      if (failure && deferBookkeeping) {
+        pendingDependencyFailure ??= failure;
+        deferBookkeeping(settleDeferredDependencyBases);
+      }
+      retainedBase = dependencyBases.get(baseKey);
+    }
     if (retainedBase) {
       const base = deserialize(retainedBase);
       const additions = state.members.some((owner, i) => owner.unlocked.length > base.unlocked[i].length);
@@ -2539,7 +2553,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         // Capture the finished inputs now; only serialization and admission wait.
         const unlocked = state.members.map(owner => [...owner.unlocked]), entries = dependencyMemo.export();
         if (deferBookkeeping) {
-          pendingDependencyBases.push({ baseKey, unlocked, entries });
+          pendingDependencyBases.push({ baseKey, unlocked, entries, priorProofs: new Set(eligibilityCache.proofTokens()) });
           deferBookkeeping(settleDeferredDependencyBases);
         } else storeDependencyBase(baseKey, unlocked, entries);
       }
@@ -2744,7 +2758,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       usefulGates, nexusDestinations, slayerGates, slayerEntranceTasks, catalogue, processingSetFields, emptyProcessingAccess,
       outputGates, producers, declaredOutputRoots, processingTasks, recipeIds, processingBoostFields,
       processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, accessRetentionRoots(definitions)],
-    release() { pendingDependencyBases.length = 0; eligibilityCache.clear(); clearClosureSeeds(); for (const key of dependencyBases.keys()) forgetDependencyBase(key); releaseAccessRetention(definitions); },
+    release() { pendingDependencyBases.length = 0; pendingDependencyFailure = undefined; eligibilityCache.clear(); clearClosureSeeds(); for (const key of dependencyBases.keys()) forgetDependencyBase(key); releaseAccessRetention(definitions); },
     eligibilityProofKey: (state, memberId, options) => eligibilityInputKey(projectedState(state), memberId, options, ownedCatalogueSemantics),
     exportEligibilityProof: (key, maxBytes) => eligibilityCache.exportProof(key, maxBytes),
     exportEligibilityProofChunk: (key, maxBytes, offset, proofId) => eligibilityCache.exportProofChunk(key, maxBytes, offset, proofId),

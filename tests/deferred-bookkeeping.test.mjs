@@ -68,8 +68,9 @@ async function calculator(t) {
     const id = ++sequence; pending.set(id, resolve);
     worker.postMessage({ id, memberId: 'one', type: 'evaluate', input: 'synthetic', ...message });
   });
-  const ledgers = async () => { port1.postMessage('read'); const [reply] = await once(port1, 'message'); return reply; };
-  return { send, ledgers };
+  const probe = async command => { port1.postMessage(command); const [reply] = await once(port1, 'message'); return reply; };
+  const ledgers = () => probe('read');
+  return { send, ledgers, probe };
 }
 
 test('a cache reader queued behind an evaluation sees its deferred snapshot admission', async t => {
@@ -86,18 +87,23 @@ test('a cache reader queued behind an evaluation sees its deferred snapshot admi
   assert.equal(why.result.task.status, play.tasks.find(task => task.id === subject).status);
 });
 
-test('ledger probes report settled, capped charges after a json-shared evaluation reply', async t => {
-  const { send, ledgers } = await calculator(t);
+test('ledger probes drain held deferred admissions and report settled, capped charges', async t => {
+  const { send, ledgers, probe } = await calculator(t);
+  await probe('hold');
   const state = syntheticState(), json = shared(state);
   const reply = await send({ pickerId: 'p_' + 'a'.repeat(32), stateTransport: 'json-shared-v1', stateJSON: json, stateJSONBytes: json.byteLength,
     stateRevision: state.revision, stateMemberIds: ['one'], input: 'synthetic-json', snapshotKey: JSON.stringify([state.revision, 'synthetic-json']),
     resultTransport: 'json-shared-v1', resultView: 'play-v1' });
   assert.equal(reply.error, undefined);
   assert(reply.playJSON instanceof SharedArrayBuffer);
+  // The scheduled check-phase callback is still held when the reply arrives, so
+  // only ownerLedgers()'s own drain can settle the snapshot charge.
+  assert((await probe('held-count')).held > 0, 'admission is still pending when the evaluation reply is sent');
   const census = await ledgers();
   assert.equal(census.error, undefined);
   const cache = census.ledgers.find(row => row.id === 'worker-cache');
   assert(cache.dimensions.every(row => row.used <= row.cap));
   assert(cache.dimensions.find(row => row.unit === 'entries').used > 0, 'the snapshot (and its proof) are charged once settled');
   assert(cache.partitions.snapshotBytes > 0);
+  await probe('release');
 });
