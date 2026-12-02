@@ -7,7 +7,6 @@ import { readHistoryEvents } from '../../app/storage/history-reader.mjs';
 import { createOwnedStorage } from '../../app/storage/owned-storage.mjs';
 import { acquireProcessGuard } from '../../app/storage/process-guard.mjs';
 import { lockRegistry } from '../../app/storage/registry-lock.mjs';
-import { JOURNAL_FILE } from '../../app/storage/store-journal.mjs';
 import { ownedRecoveryStates } from './owned-recovery.mjs';
 import { assertReleased, atomic, copyTree, directory, encode, exists, inventory, json, noLinks, outside, sha } from './files.mjs';
 import { syncRecoveryTree, syncRecoveryDirectory, pickerId, validateServicePaths } from './service-checkpoint.mjs';
@@ -15,7 +14,7 @@ import { serviceOperation } from './service-lock.mjs';
 import { openFrozenRuntime, FROZEN_RELEASE } from '../lib/frozen-runtime.mjs';
 import { isMain } from '../release/vps/entrypoint.mjs';
 
-const tool = 'inflate-owned-format-1', limit = 256 * 1024 * 1024, reserve = 64 * 1024 * 1024;
+const tool = 'inflate-owned-format-1', JOURNAL_FILE = 'state.journal', limit = 256 * 1024 * 1024, reserve = 64 * 1024 * 1024;
 const bytes = value => Buffer.from(JSON.stringify(value) + '\n');
 const digest = value => sha(JSON.stringify(value));
 const refuse = message => { throw new Error(`Owned inflater refused: ${message}`); };
