@@ -192,12 +192,15 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
       const canRetryClaims = !['sync-original', 'replace-member', 'restore', 'import', 'undo'].includes(payload.type)
         && !payload.previewId && (reviewedRevision === undefined || reviewedNote !== undefined || claimCommand);
       c.saved('Saving…');
-      let response, claimRetryRevision, retriedClaims = false;
+      let response, claimRetryRevision, retriedClaims = false, inlineTasks;
       for (let attempt = 0; ; attempt++) {
         const expectedRevision = reviewedNoteRevision(c.state, requestCommand, claimRetryRevision ?? reviewedRevision, reviewedNote);
-        const gameplayAttempt = !displayOnly && typeof c.beginGameplayAttempt === 'function' ? c.beginGameplayAttempt(expectedRevision) : undefined;
+        // Display-only saves keep their list; gameplay saves may receive the next one inline.
+        inlineTasks = !displayOnly && typeof c.inlineTaskRequest === 'function' ? c.inlineTaskRequest() : undefined;
+        const gameplayAttempt = !displayOnly && typeof c.beginGameplayAttempt === 'function' ? c.beginGameplayAttempt(expectedRevision, { inlineTasks: !!inlineTasks }) : undefined;
         try {
-          response = await c.api('/api/command', { expectedRevision, command: requestCommand, ...(acknowledgeDuplicate ? { acknowledgeDuplicate: true } : {}) });
+          response = await c.api('/api/command', { expectedRevision, command: requestCommand, ...(acknowledgeDuplicate ? { acknowledgeDuplicate: true } : {}) },
+            undefined, inlineTasks ? { inlineTasks } : undefined);
           if (displayOnly && c.state.revision === expectedRevision && response.state.revision === expectedRevision + 1) {
             c.rememberUnchangedTaskRevisions(expectedRevision, response.state.revision);
           }
@@ -227,6 +230,7 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
         if (response.state.revision < c.state.revision) c.renderMapState();
       }
       if (check) removeCheck(check);
+      if (typeof c.offerInlineTasks === 'function') c.offerInlineTasks(inlineTasks, response);
       c.adopt(response.state, response.pools, reuse);
       c.saved(checks.length ? 'Saving…' : 'Saved', false, c.state.revision, { confirmed: true }); return response;
     }).finally(() => finishQueued?.()).catch(error => {

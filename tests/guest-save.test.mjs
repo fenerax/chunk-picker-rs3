@@ -46,7 +46,9 @@ test('shared picker adapter keeps commands browser-owned and shares task reads w
   const guest = await createGuestTransport(options);
   const [one, two] = await Promise.all([guest.api('/api/tasks?view=play-v1'), guest.api('/api/tasks')]);
   assert.equal(one, two); assert.equal(requests.filter(value => value === 'tasks').length, 1);
-  await guest.commandClient.send({ command: { type: 'set-note' }, expectedRevision: 0 });
+  // Guest saves ignore an inline task opt-in; the browser loads tasks as before.
+  const sent = await guest.commandClient.send({ command: { type: 'set-note' }, expectedRevision: 0 }, { inlineTasks: { memberId: 'guest' } });
+  assert.equal(Object.hasOwn(sent.value, 'tasks'), false); assert.equal(sent.value.state.revision, 1);
   assert.equal(guest.backup.state.revision, 1); assert.equal(lockCount, 2);
   const reloaded = await createGuestTransport(options);
   assert.equal(reloaded.backup.state.revision, 1);

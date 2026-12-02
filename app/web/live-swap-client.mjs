@@ -126,6 +126,13 @@ export function createLiveSwapCommandClient({ storage = sessionStorage(), fetch 
     return body && integer(body.expectedRevision) && body.command && typeof body.command.type === 'string' && body.command.type !== 'sync-original'
       && (body.acknowledgeDuplicate === undefined || typeof body.acknowledgeDuplicate === 'boolean');
   }
+  // Optional inline play-v1 task list for the browser's active foreground view.
+  // It travels in the query, so outbox bytes and receipt identity are unchanged.
+  const commandPath = inlineTasks => {
+    const memberId = inlineTasks?.memberId, projection = inlineTasks?.projection;
+    if (typeof memberId !== 'string' || !memberId || (projection !== undefined && projection !== 'duo-sidebar-v1')) return '/api/command?view=play-v1';
+    return `/api/command?view=play-v1&tasks=play-v1&tasksMemberId=${encodeURIComponent(memberId)}${projection ? `&tasksProjection=${projection}` : ''}`;
+  };
   const commandPayload = body => ({
     expectedRevision: body.expectedRevision,
     command: body.command,
@@ -271,7 +278,8 @@ export function createLiveSwapCommandClient({ storage = sessionStorage(), fetch 
     },
     confirm: ({ signal, lazy = false } = {}) => lazy ? (scheduleAcknowledgement(), Promise.resolve())
       : Promise.resolve().then(async () => { clearTimeout(ackTimer); const record = read(); if (record && !record.body && !record.unsent) await acknowledge(record, signal); }),
-    send: (body, { signal, retry = false } = {}) => serialize(async () => {
+    send: (body, { signal, retry = false, inlineTasks } = {}) => serialize(async () => {
+      const path = commandPath(inlineTasks);
       let record = read();
       const fresh = !record?.body;
       if (record?.paused && !retry) { onRetry({ status: 'paused' }); throw pausedError(record); }
@@ -299,7 +307,7 @@ export function createLiveSwapCommandClient({ storage = sessionStorage(), fetch 
         persist(record);
       }
       let result;
-      try { result = await retryRequest('/api/command?view=play-v1', record.body, signal, record, budget); }
+      try { result = await retryRequest(path, record.body, signal, record, budget); }
       catch (error) {
         // A new, never-ambiguous dispatch, or the server's retained retirement
         // certificate, proves these bytes never committed. Keep the reviewed
@@ -314,7 +322,7 @@ export function createLiveSwapCommandClient({ storage = sessionStorage(), fetch 
         record = { ...record, body: JSON.stringify({ requestId: idFor(record.session, 1), requestAck: 0,
           ...commandPayload(pending) }), unsent: null };
         persist(record);
-        result = await retryRequest('/api/command?view=play-v1', record.body, signal, record, budget);
+        result = await retryRequest(path, record.body, signal, record, budget);
       }
       // An ordinary terminal rejection has no committed receipt. The caller may
       // explicitly review new bytes at this same unused sequence.

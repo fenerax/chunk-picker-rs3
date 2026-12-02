@@ -216,7 +216,10 @@ Each request also records numeric `startMs`, `responseMs`, and `endMs` relative 
 When available, the harness's document-start probe also observes the app's
 existing `Response.json()` call for `/api/tasks`, without parsing twice. It
 retains only player/revision, whitelisted cache/stage fields, and JSON read/parse
-start/end times under `taskResponses`. Matching response metadata supplies
+start/end times under `taskResponses`. A gameplay save's `/api/command` reply
+can carry its foreground list inline (no following `/api/tasks` request); the
+probe records that list the same way, with `inline: true`, and its read/parse
+time includes the whole command reply. Matching response metadata supplies
 `taskCalculation` when the app event omits a field. JSON read/parse time includes
 waiting for the body and browser scheduling; it is not isolated parse CPU.
 Response completion to task paint bounds subsequent indexing/rendering.

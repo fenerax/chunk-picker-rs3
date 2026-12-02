@@ -1600,8 +1600,11 @@ test('remote claim-only events repaint current rows without scheduling a task re
   assert.equal([...h.timers.values()].some(timer => timer.delay === 100), false);
 });
 
-async function sseWriteFixture(group = true) {
+// Without inline, the save asks for no task list in its reply, as against a
+// server that predates inline task lists, so the SSE prime covers every member.
+async function sseWriteFixture(group = true, { inline = false } = {}) {
   const h = harness(), f = duoFixture(h), acknowledgement = deferred(), selected = deferred(), peer = deferred();
+  if (!inline) h.run('inlineTaskRequest = () => undefined');
   const selectedResult = { ...f.resultFor('actor1', [f.own], 8), ...(group ? { projection: 'duo-sidebar-v1' } : {}) };
   const peerResult = f.resultFor('reed', [f.partner], 8), next = h.snapshot(); next.revision = 8; next.members[0].unlocked = ['12341'];
   h.route(path => path === '/api/command' ? acknowledgement.promise : path.includes('reed') ? peer.promise : selected.promise);
@@ -1791,6 +1794,63 @@ test('a newer SSE invalidates a fulfilled handoff before its continuation can re
   remote.resolve({ state: { ...f.next, revision: 9 }, pools: {} }); await newer; assert.equal(h.run('state.revision'), 9);
 });
 
+test('a gameplay save adopts its inline Personal task list without any task request', async () => {
+  const h = harness(), ack = deferred(); h.run('connectEvents()');
+  const preference = h.snapshot(); preference.revision = 8;
+  h.route(() => ({ state: preference, pools: {} }));
+  await h.run("command({type:'set-preference',memberId:'actor1',preferenceId:'theme',value:'dark'})");
+  assert.equal(h.calls[0].requestPath, '/api/command?view=play-v1', 'display-only saves ask for no task list');
+  const next = h.snapshot(); next.revision = 9; next.members[0].unlocked.push('12341');
+  const inline = { ...taskResult(9), format: 'play-v1' };
+  h.route(path => { assert.equal(path, '/api/command'); return ack.promise; });
+  const saving = h.run("command({type:'set-chunk',memberId:'actor1',chunkId:'12341',status:'unlocked'})"); await flush();
+  assert.equal(h.calls[1].requestPath, '/api/command?view=play-v1&tasks=play-v1&tasksMemberId=actor1');
+  assert.equal(Object.hasOwn(h.calls[1].body, 'tasks'), false, 'the opt-in stays out of the durable body');
+  const notification = h.eventSources[0].emit('revision', { data: JSON.stringify({ revision: 9 }) }); await flush();
+  assert.equal(h.calls.filter(call => call.path.startsWith('/api/tasks')).length, 0, 'the active list is not primed separately');
+  ack.resolve({ state: next, pools: {}, tasks: inline }); await saving; await notification;
+  assert.equal(h.run('inlineTaskLoad.revision'), 9);
+  await h.run('clearTimeout(syncTimer); syncTimer = null; loadTasks()'); await flush();
+  assert.deepEqual(h.calls.map(call => call.path), ['/api/command', '/api/command']);
+  assert.equal(h.run('result.stateRevision'), 9); assert.equal(h.run('foregroundSettled()'), true);
+  assert.equal(h.run('inlineTaskLoad'), undefined, 'an inline list is used once');
+});
+
+test('a Group gameplay save adopts its inline sidebar list and loads only the peer', async () => {
+  const f = await sseWriteFixture(true, { inline: true }), { h } = f, notification = f.notify(8); await flush();
+  assert.equal(h.calls[0].requestPath, '/api/command?view=play-v1&tasks=play-v1&tasksMemberId=actor1&tasksProjection=duo-sidebar-v1');
+  const reads = h.calls.filter(call => call.path.startsWith('/api/tasks?'));
+  assert.deepEqual(reads.map(call => call.requestPath), ['/api/tasks?memberId=reed&view=play-v1&lane=duo-v1&peerFor=actor1&revision=8']);
+  f.peer.resolve(f.peerResult);
+  f.acknowledgement.resolve({ state: f.next, pools: {}, tasks: f.selectedResult }); await f.saving; await notification;
+  await f.load(); await h.run('duoLoading?.promise'); await flush();
+  assert.equal(h.run('foregroundSettled()'), true); assert.equal(h.run('result.stateRevision'), 8);
+  assert.equal(h.calls.filter(call => call.path.startsWith('/api/tasks?')).length, 1, 'only the Group peer needs a task request');
+  assert.equal(h.calls.filter(call => call.path === '/api/state').length, 0);
+});
+
+test('omitted, mismatched or stale inline task lists fall back to the ordinary task request', async () => {
+  for (const change of ['omitted', 'revision', 'member-field', 'format', 'switch-member', 'switch-view', 'newer']) {
+    const f = await sseWriteFixture(true, { inline: true }), { h } = f;
+    const inline = { ...f.selectedResult, ...(change === 'revision' ? { stateRevision: 9 } : {}), ...(change === 'member-field' ? { memberId: 'reed' } : {}),
+      ...(change === 'format' ? { format: 'full' } : {}) };
+    h.route(path => {
+      const memberId = new URL(path, 'http://fixture.invalid').searchParams.get('memberId'), requested = h.calls.at(-1).requestPath;
+      return { ...f.f.resultFor(memberId, [], h.run('state.revision')), ...(requested.includes('projection=duo-sidebar-v1') ? { projection: 'duo-sidebar-v1' } : {}) };
+    });
+    if (change === 'switch-member') h.run("memberId = 'reed'; renderTasks()");
+    if (change === 'switch-view') h.run("document.getElementById('group-view').checked = false; renderTasks()");
+    f.acknowledgement.resolve({ state: f.next, pools: {}, ...(change === 'omitted' ? {} : { tasks: inline }) }); await f.saving;
+    if (change === 'newer') { assert.equal(h.run('inlineTaskLoad.revision'), 8); h.adopt({ ...f.next, revision: 9 }); }
+    await f.load(); await h.run('duoLoading?.promise'); await flush();
+    const active = h.run('memberId'), revision = h.run('state.revision');
+    assert.equal(revision, change === 'newer' ? 9 : 8, change);
+    assert.ok(h.calls.some(call => call.path === `/api/tasks?memberId=${active}` && !call.requestPath.includes('peerFor')), change);
+    assert.equal(h.run('result.stateRevision'), revision, change); assert.equal(h.run('result.memberId'), active, change);
+    assert.equal(h.run('inlineTaskLoad'), undefined, change);
+  }
+});
+
 function harness({ realPlanning = false, localStorage, documentEvents = false } = {}) {
   class Node {
     constructor(tag = 'div', text = '') { Object.assign(this, { tagName: tag.toUpperCase(), textContent: text, children: [], events: {}, attributes: {}, dataset: {}, value: '', style: { setProperty() {} } }); }
@@ -1858,7 +1918,7 @@ function harness({ realPlanning = false, localStorage, documentEvents = false } 
     addEventListener() {},
     setTimeout: (action, delay) => { const id = Symbol(); timers.set(id, { action, delay }); return id; }, clearTimeout: id => timers.delete(id),
     requestAnimationFrame: action => { Promise.resolve().then(action); return 1; }, performance: { now: () => 0, mark() {} },
-    fetch: async (requestPath, options) => { const url = new URL(requestPath, 'http://fixture.invalid'); url.searchParams.delete('view'); for (const parameter of ['lane', 'peerFor', 'revision', 'projection']) url.searchParams.delete(parameter); const path = url.pathname + url.search; let body; if (options?.headers?.['Content-Type'] === BACKUP_UPLOAD_TYPE) { const stream = Readable.fromWeb(options.body.stream()); stream.headers = Object.fromEntries(Object.entries(options.headers).map(([key, value]) => [key.toLowerCase(), value])); body = (await readBackupRequest(stream)).body; } else body = options?.body ? JSON.parse(options.body) : undefined; if (path === '/api/prediction-intent') { intentCalls.push({ body, options }); return { ok: true, json: async () => ({ ...body, stateRevision: body.revision, prepared: true }) }; } if (path.startsWith('/api/death-estimates?')) { deathCalls.push({ path, options }); const ownerId = new URL(path, 'http://fixture.invalid').searchParams.get('memberId'); return { ok: true, json: async () => ({ memberId: ownerId, stateRevision: run('state.revision'), candidateIds: [], estimates: [] }) }; } calls.push({ path, requestPath, body, options }); const value = await route(path, body); return value?.ok === false ? { ...value, json: async () => value.value } : { ok: true, json: async () => value }; },
+    fetch: async (requestPath, options) => { const url = new URL(requestPath, 'http://fixture.invalid'); url.searchParams.delete('view'); for (const parameter of ['lane', 'peerFor', 'revision', 'projection', 'tasks', 'tasksMemberId', 'tasksProjection']) url.searchParams.delete(parameter); const path = url.pathname + url.search; let body; if (options?.headers?.['Content-Type'] === BACKUP_UPLOAD_TYPE) { const stream = Readable.fromWeb(options.body.stream()); stream.headers = Object.fromEntries(Object.entries(options.headers).map(([key, value]) => [key.toLowerCase(), value])); body = (await readBackupRequest(stream)).body; } else body = options?.body ? JSON.parse(options.body) : undefined; if (path === '/api/prediction-intent') { intentCalls.push({ body, options }); return { ok: true, json: async () => ({ ...body, stateRevision: body.revision, prepared: true }) }; } if (path.startsWith('/api/death-estimates?')) { deathCalls.push({ path, options }); const ownerId = new URL(path, 'http://fixture.invalid').searchParams.get('memberId'); return { ok: true, json: async () => ({ memberId: ownerId, stateRevision: run('state.revision'), candidateIds: [], estimates: [] }) }; } calls.push({ path, requestPath, body, options }); const value = await route(path, body); return value?.ok === false ? { ...value, json: async () => value.value } : { ok: true, json: async () => value }; },
   });
   const run = code => runInContext(code, context);
   run(settingsSource); runScreenGraph(context, screenGraph);

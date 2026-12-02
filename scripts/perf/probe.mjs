@@ -8,10 +8,13 @@ export const probeSource = `(() => {
   const responseJSON = Response.prototype.json;
   Response.prototype.json = async function(...args) {
     const started = performance.now(), value = await responseJSON.apply(this,args);
-    if (new URL(this.url,location.href).pathname === '/api/tasks') {
-      const cache = value?.cache ?? {}, numeric = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
-      p.taskResponses.push({startMs:started,endMs:performance.now(),revision:numeric(value?.stateRevision),
-        memberId:['player1','player2'].includes(value?.memberId)?value.memberId:null,
+    const route = new URL(this.url,location.href).pathname;
+    // A gameplay save's reply may carry its foreground list inline.
+    const task = route === '/api/tasks' ? value : route === '/api/command' && value?.tasks && typeof value.tasks === 'object' ? value.tasks : null;
+    if (task) {
+      const cache = task?.cache ?? {}, numeric = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+      p.taskResponses.push({startMs:started,endMs:performance.now(),inline:route === '/api/command',revision:numeric(task?.stateRevision),
+        memberId:['player1','player2'].includes(task?.memberId)?task.memberId:null,
         cache:{hit:typeof cache.hit==='boolean'?cache.hit:null,
           unlockPredictionHit:typeof cache.unlockPredictionHit==='boolean'?cache.unlockPredictionHit:null,
           evaluationMs:numeric(cache.evaluationMs),requestMs:numeric(cache.requestMs),

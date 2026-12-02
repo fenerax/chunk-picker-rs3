@@ -107,10 +107,40 @@ export function createScreenLoading(c) {
     return !!attempt && attempt.observedRevision > c.state.revision && !c.sandbox.active;
   }
 
-  function beginGameplayAttempt(expectedRevision) {
-    c.discardEarlyTasks();
+  function beginGameplayAttempt(expectedRevision, { inlineTasks = false } = {}) {
+    c.discardEarlyTasks(); c.inlineTaskLoad = undefined;
     return c.pendingGameplayAttempt = { id: ++c.gameplayAttemptSequence, expectedRevision, revision: expectedRevision + 1,
-      memberId: c.memberId, projection: c.foregroundProjection(), memberIds: c.state.members.map(owner => owner.id), observedRevision: Math.max(expectedRevision, c.latestEventRevision) };
+      memberId: c.memberId, projection: c.foregroundProjection(), memberIds: c.state.members.map(owner => owner.id), observedRevision: Math.max(expectedRevision, c.latestEventRevision),
+      inlineTasks: inlineTasks === true };
+  }
+
+  // A gameplay save may ask its reply to carry the active foreground list, so
+  // the following load needs no second round trip. Anything else falls back.
+  function inlineTaskRequest() {
+    if (!c.canWrite() || c.sandbox.active || !c.state || !c.state.members.some(owner => owner.id === c.memberId)) return undefined;
+    const projection = c.foregroundProjection();
+    return { memberId: c.memberId, ...(projection ? { projection } : {}) };
+  }
+
+  function offerInlineTasks(requested, response) {
+    c.inlineTaskLoad = undefined;
+    const value = response?.tasks, revision = response?.state?.revision;
+    if (!requested || !value || typeof value !== 'object' || Array.isArray(value) || !Number.isSafeInteger(revision)) return;
+    if (value.memberId !== requested.memberId || value.stateRevision !== revision || value.format !== 'play-v1' || !Array.isArray(value.tasks)) return;
+    if (c.sandbox.active || c.memberId !== requested.memberId || c.foregroundProjection() !== requested.projection) return;
+    c.inlineTaskLoad = { memberId: requested.memberId, projection: requested.projection, revision, value };
+  }
+
+  function takeInlineTasks(memberId, revision, projection, peerFor, signal) {
+    const inline = c.inlineTaskLoad;
+    if (!inline) return undefined;
+    // A switched player/view, Sandbox or any other adopted revision makes it stale.
+    if (c.sandbox.active || inline.revision !== c.state?.revision || inline.memberId !== c.memberId || inline.projection !== c.foregroundProjection()) {
+      c.inlineTaskLoad = undefined; return undefined;
+    }
+    if (peerFor || memberId !== inline.memberId || revision !== inline.revision || projection !== inline.projection || signal?.aborted) return undefined;
+    c.inlineTaskLoad = undefined;
+    return inline.value;
   }
 
   function finishGameplayAttempt(attempt, revision) {
@@ -145,7 +175,9 @@ export function createScreenLoading(c) {
     // An older foreground response must not align itself by fetching state while
     // this command's captured baseline is waiting for its acknowledgement.
     clearTimeout(c.syncTimer); c.syncTimer = null; c.taskRequest++; c.taskController?.abort(); c.foregroundTaskLoad = undefined;
-    const ids = attempt.projection ? [attempt.memberId, ...attempt.memberIds.filter(id => id !== attempt.memberId)] : [attempt.memberId];
+    // An inline-requesting save receives its own foreground list in the reply.
+    const ids = (attempt.projection ? [attempt.memberId, ...attempt.memberIds.filter(id => id !== attempt.memberId)] : [attempt.memberId])
+      .filter(id => !attempt.inlineTasks || id !== attempt.memberId);
     for (const id of ids) {
       const controller = new AbortController(), entry = { controller, claimed: false, settled: false };
       const peerFor = id === attempt.memberId ? undefined : attempt.memberId;
@@ -164,6 +196,8 @@ export function createScreenLoading(c) {
   }
 
   function fetchSavedTasks(memberId, revision, projection, signal, peerFor) {
+    const inline = c.takeInlineTasks(memberId, revision, projection, peerFor, signal);
+    if (inline) return Promise.resolve(inline);
     if (c.earlyTaskLoad && !c.earlyTaskScopeCurrent(c.earlyTaskLoad)) c.discardEarlyTasks();
     const path = c.savedTaskPath(memberId, revision, projection, peerFor), record = c.earlyTaskLoad;
     const entry = record?.requests.get(memberId);
@@ -430,5 +464,5 @@ export function createScreenLoading(c) {
     return value;
   }
 
-  Object.assign(c, { foregroundProjection, foregroundCompatible, foregroundTaskPath, scheduleTasks, earlyTaskScopeCurrent, discardEarlyTasks, hasProvisionalTasks, beginGameplayAttempt, finishGameplayAttempt, clearClaimedEarlyTasks, savedTaskPath, primeSavedTasks, fetchSavedTasks, foregroundSettled, ensureForegroundSettled, advisoryApi, workerStatus, alignTaskResult, reconcileForegroundMode, loadTasks, runTaskLoad, showTaskLoadError, ensureResult, ensurePlanningResult, ensureFullDefinitions, ensureFullResult, ensureChunkSearch, acceptTaskResult, completedResult });
+  Object.assign(c, { foregroundProjection, foregroundCompatible, foregroundTaskPath, scheduleTasks, earlyTaskScopeCurrent, discardEarlyTasks, hasProvisionalTasks, beginGameplayAttempt, inlineTaskRequest, offerInlineTasks, takeInlineTasks, finishGameplayAttempt, clearClaimedEarlyTasks, savedTaskPath, primeSavedTasks, fetchSavedTasks, foregroundSettled, ensureForegroundSettled, advisoryApi, workerStatus, alignTaskResult, reconcileForegroundMode, loadTasks, runTaskLoad, showTaskLoadError, ensureResult, ensurePlanningResult, ensureFullDefinitions, ensureFullResult, ensureChunkSearch, acceptTaskResult, completedResult });
 }

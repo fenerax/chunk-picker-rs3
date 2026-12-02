@@ -53,6 +53,27 @@ test('a lost acknowledgement retries the exact stored roll, including its ID and
   assert.equal(JSON.parse(outbox.getItem(commandOutboxKey)).confirmed, 1);
 });
 
+test('an inline task opt-in travels only in the query and retries with the same stored bytes', async () => {
+  const outbox = storage(), requests = [];
+  const transport = client({ storage: outbox, fetch: async (path, options) => {
+    requests.push({ path, body: options.body });
+    if (requests.length === 1) return { status: 200, ok: true, json: async () => { throw new Error('response body lost after commit'); } };
+    return answer(200, { state: { revision: 8 }, tasks: { format: 'play-v1', memberId: 'a b', stateRevision: 8, tasks: [] } });
+  } });
+  const result = await transport.send(command(), { inlineTasks: { memberId: 'a b', projection: 'duo-sidebar-v1' } });
+  const inline = '/api/command?view=play-v1&tasks=play-v1&tasksMemberId=a%20b&tasksProjection=duo-sidebar-v1';
+  assert.deepEqual(requests.map(request => request.path), [inline, inline]);
+  assert.equal(requests[0].body, requests[1].body);
+  assert.deepEqual(JSON.parse(requests[0].body), { requestId: 'v2.0.1.1', requestAck: 0, expectedRevision: 7, command: { type: 'roll', memberId: 'a' } });
+  assert.equal(result.value.tasks.stateRevision, 8);
+  for (const inlineTasks of [undefined, {}, { memberId: '' }, { memberId: 'a', projection: 'duo-inspection-v1' }]) {
+    requests.length = 0;
+    await client({ storage: storage(), fetch: async (path, options) => { requests.push({ path, body: options.body }); return answer(200, { state: { revision: 8 } }); } })
+      .send(command(), { inlineTasks });
+    assert.deepEqual(requests.map(request => request.path), ['/api/command?view=play-v1'], JSON.stringify(inlineTasks));
+  }
+});
+
 test('network loss and warming responses preserve one request while later commands wait', async () => {
   const requests = [], outbox = storage();
   let release;
