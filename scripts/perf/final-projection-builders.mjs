@@ -7,9 +7,9 @@ export function instrumentProjection(source) {
   replace('    let disconnectedDetail;', "    const __fp = globalThis[Symbol.for('rs3.final.projection')].start();\n    let disconnectedDetail;");
   replace('    const rows = (proofSubject ? [proofSubject] : compiled).map(task => {', "    const rows = (proofSubject ? [proofSubject] : compiled).map(task => {\n      __fp.mark('checksMs');");
   for (const [anchor,phase] of [
-    ['      const taskSources = [];','sourcesMs'], ['      const sourcePolicyRejections = [];','sourcePoliciesMs'],
-    ['      const filters = [];','obligationsMs'], ['      const partnerTraining = [], partnerSupplies = [], partnerItemNeeds = [];','partnersMs'],
-    ['      const explanation = blockers.length ?', 'rowMs'], ['      if (sourcePolicyRejections.length) {','rewardsAndEvidenceMs'],
+    ['      const taskSources = [];','sourcesMs'], ['      let sourcePolicyRejections;','sourcePoliciesMs'],
+    ['      const filters = [];','obligationsMs'], ['      let partnerTraining, partnerSupplies, partnerItemNeeds;','partnersMs'],
+    ['      let explanation = blockers.length', 'rowMs'], ['      if (sourcePolicyRejections) {','rewardsAndEvidenceMs'],
     ["      Object.defineProperty(row, 'processingPrimary',",'primaryMs'],
     ['    const equipment = [];','equipmentAndStorageMs'], ['    const diagnostics = [...compileDiagnostics,','processingAndSerializationMs'],
     ['    addUnknownDropWarnings(rows,','unknownDropsMs'],
