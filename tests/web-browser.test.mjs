@@ -1877,29 +1877,50 @@ test('inline task lists are rejected when SSE already announced a newer revision
   assert.equal(steal.h.calls.filter(call => call.path.startsWith('/api/tasks')).length, getsBefore, 'foreground adoption still consumes inline list with no extra GET');
   assert.equal(steal.h.run('inlineTaskLoad'), undefined);
 
-  // 4. SSE revision 9 arriving mid-render cancels an in-flight revision 8 inline render and unsettles it.
+  // 4. SSE revision 9 arriving mid-render cancels an in-flight revision 8 inline render
+  //    and prevents a search redraw from repainting the superseded revision 8 rows.
   const mid = await sseWriteFixture(false, { inline: true });
-  mid.acknowledgement.resolve({ state: mid.next, pools: {}, tasks: mid.selectedResult }); await mid.saving;
-  let resumePaint;
-  const paintGate = new Promise(resolve => { resumePaint = resolve; });
-  mid.h.run(`(() => {
-    const orig = acceptTaskResult;
-    const origRender = renderTasks;
-    renderTasks = () => {
-      const gen = ++taskRenderGeneration;
-      taskRenderDone = globalThis.__midPaintGate.then(() => gen === taskRenderGeneration);
-    };
-  })()`);
-  globalThis.__midPaintGate = paintGate;
-  try {
-    const loading = mid.load(); await flush();
-    // SSE announces revision 9 while revision 8's inline render is paused mid-paint.
-    mid.notify(9); await flush();
-    resumePaint();
-    await loading; await flush();
-    assert.equal(mid.h.run('foregroundSettled()'), false, 'mid-render SSE supersede leaves revision 8 unsettled');
-    assert.equal(mid.h.run('result'), undefined, 'superseded inline result is cleared');
-  } finally { delete globalThis.__midPaintGate; }
+  const manyTasks = Array.from({ length: 24 }, (_, i) => ({
+    id: `Extra::mid-row-${i}`, label: `MidRow ${i}`, category: 'Extra', status: 'available', obligation: true,
+    presentation: { included: true }, blockers: [], sources: [],
+  }));
+  const manyInline = {
+    ...mid.selectedResult,
+    tasks: manyTasks,
+    presentation: { tasks: manyTasks.map(t => ({ id: t.id })), suppressed: {}, completedTasks: [] },
+    metrics: { availableCount: 24, catalogueCount: 24 },
+  };
+  let clock = 0;
+  const frames = [], marks = [];
+  mid.h.context.performance = { now: () => clock += 5, mark() {} };
+  mid.h.context.requestAnimationFrame = action => { frames.push(action); return frames.length; };
+  mid.h.run('(() => { const orig = perfMark; perfMark = (name, detail) => { globalThis.__marks.push({ name, detail }); orig(name, detail); }; })()');
+  mid.h.context.__marks = marks;
+  mid.acknowledgement.resolve({ state: mid.next, pools: {}, tasks: manyInline }); await mid.saving;
+  const loading = mid.load(); await flush();
+  // Execute the first frame only (pauses mid-render before all 24 rows are painted).
+  assert.ok(frames.length > 0, 'frame-sliced render queued a frame');
+  frames.shift()(); await flush();
+  const countRows = () => {
+    const collect = node => (node?.children ?? []).reduce((n, child) => n + (child?.className?.includes('task-row') ? 1 : 0) + collect(child), 0);
+    return collect(mid.h.context.document.getElementById('active-tasks'));
+  };
+  const paintedBeforeSse = countRows();
+  assert.ok(paintedBeforeSse > 0 && paintedBeforeSse < 24, `expected partial paint, got ${paintedBeforeSse}`);
+  // SSE announces revision 9 while /api/state is still pending.
+  mid.notify(9); await flush();
+  while (frames.length) { frames.shift()(); await flush(); }
+  await loading; await flush();
+  assert.equal(countRows(), paintedBeforeSse, 'superseded inline render paints no further rows');
+  assert.equal(marks.filter(m => m.name === 'tasks-shown' && m.detail?.revision === 8).length, 0, 'no tasks-shown mark for superseded revision 8');
+  assert.equal(mid.h.run('foregroundSettled()'), false, 'mid-render SSE supersede leaves revision 8 unsettled');
+  assert.equal(mid.h.run('result'), undefined, 'superseded inline result is cleared');
+  assert.notEqual(mid.h.run('shownResult?.stateRevision'), 8, 'superseded inline result is excluded from shownResult');
+  // Typing in the task filter must not repaint the 24 superseded revision 8 rows.
+  mid.h.context.document.getElementById('task-filter').value = 'MidRow';
+  mid.h.run('renderTasks()');
+  while (frames.length) { frames.shift()(); await flush(); }
+  assert.equal(countRows(), 0, 'search redraw does not repaint superseded revision 8 rows');
 });
 
 function harness({ realPlanning = false, localStorage, documentEvents = false } = {}) {

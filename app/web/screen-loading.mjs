@@ -168,8 +168,11 @@ export function createScreenLoading(c) {
     if (c.earlyTaskLoad && revision > c.earlyTaskLoad.revision) c.discardEarlyTasks();
     if (c.inlineTaskLoad && revision > c.inlineTaskLoad.revision) c.inlineTaskLoad = undefined;
     if (c.inlineTaskResult && revision > c.inlineTaskResult.stateRevision) {
-      if (c.result === c.inlineTaskResult) c.result = undefined;
-      c.inlineTaskResult = undefined;
+      const superseded = c.inlineTaskResult;
+      if (c.result === superseded) c.result = undefined;
+      if (c.shownResult === superseded) c.shownResult = c.inlineTaskPreviousShown;
+      if (c.normalPlayResults.get(superseded.memberId) === superseded) c.normalPlayResults.delete(superseded.memberId);
+      c.inlineTaskResult = undefined; c.inlineTaskPreviousShown = undefined;
       c.taskRenderGeneration++;
     }
     const attempt = c.pendingGameplayAttempt;
@@ -447,6 +450,7 @@ export function createScreenLoading(c) {
     }
     c.duoResults().remember(value);
     c.viewCache?.remember('play', value.projection ?? 'personal', c.state.revision, value);
+    c.inlineTaskPreviousShown = inline && c.shownResult !== value ? c.shownResult : undefined;
     c.inlineTaskResult = inline ? value : undefined;
     c.result = value; c.renderTasks(); c.refreshBossGates?.();
     let rendering, painted;
