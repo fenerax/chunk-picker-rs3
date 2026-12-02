@@ -30,6 +30,21 @@ const has = (object, key) => Object.hasOwn(object ?? {}, key);
 const itemCache = new WeakMap();
 const accessDetails = new WeakMap();
 const diagnosticKeys = new WeakMap();
+const mappingIndexCache = new WeakMap();
+function mappingByLegacyFor(list) {
+  if (!Array.isArray(list)) return null;
+  let cached = mappingIndexCache.get(list);
+  if (!cached || cached.length !== list.length) {
+    const map = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const record = list[i];
+      if (!map.has(record.legacy)) map.set(record.legacy, record);
+    }
+    cached = { length: list.length, map };
+    mappingIndexCache.set(list, cached);
+  }
+  return cached.map;
+}
 
 /** Copy mutable access containers while preserving private spawn provenance. */
 export function copyAccess(access) {
@@ -220,9 +235,6 @@ export function buildAccessIndex(definitions, { dataset, cacheWalking, cacheReso
     else mixedBases.add(component.base);
   }
   for (const base of mixedBases) membersOnlyBases.delete(base);
-  const mappingByLegacy = world.cacheWalking?.mapping
-    ? new Map(world.cacheWalking.mapping.map(record => [record.legacy, record])) : null;
-  const resourceCompatibilityTargets = new Set(resourceCompatibility.map(entry => entry.to));
   // Resource uncertainty cannot recover a positively absent region boundary
   // for partner travel. Unknown/missing coverage retains its previous policy.
   const resourceBoundaryAllowed = (from, to) => {
@@ -235,7 +247,7 @@ export function buildAccessIndex(definitions, { dataset, cacheWalking, cacheReso
       // primary landing cannot stand in for all possible boundary witnesses.
       if (departure && !id.includes('-')) return componentLocations(world, id);
       const selector = id.includes('-') ? id : `${id}-${world.sectionTopology.get(id)?.has('0') ? '0' : '1'}`;
-      const mapping = mappingByLegacy?.get(selector);
+      const mapping = mappingByLegacyFor(world.cacheWalking.mapping)?.get(selector);
       // A point anchor certifies that landing, not the extent of a retained
       // approach with unlocated contents/entrances. Conflicting placements
       // likewise cannot prove every retained approach uses one component.
@@ -250,7 +262,7 @@ export function buildAccessIndex(definitions, { dataset, cacheWalking, cacheReso
   };
   const retainedResourceWorld = retained && { ...retained.world, sectionTopology: new Map([...retained.world.sectionTopology].map(([base, parts]) => [base,
     new Map([...parts].map(([part, sources]) => [part, sources.filter(source => resourceBoundaryAllowed(source, `${base}-${part}`))]))])) };
-  return { definitions, nodes, aliases, reverse, topology, baseSections, connectors, resourceCompatibility, resourceCompatibilityTargets, mappingByLegacy, invalidSourceGates, diagnostics, resolve, world: travelWorld, retained, retainedResourceWorld, resourceBoundaryAllowed, membersOnlyBases,
+  return { definitions, nodes, aliases, reverse, topology, baseSections, connectors, resourceCompatibility, invalidSourceGates, diagnostics, resolve, world: travelWorld, retained, retainedResourceWorld, resourceBoundaryAllowed, membersOnlyBases,
     retentionRoots: { world, sectionEntrances, mixedBases, diagnosticKeys: diagnosticKeys.get(diagnostics) } };
 }
 
@@ -437,10 +449,12 @@ export function calculateAccess(index, state, memberId, { validTasks = new Set()
     if (!nodes.has(id)) diagnostic(result.diagnostics, 'missing-location', { location: id });
     else add(id, { manual: true });
   }
+  const resourceCompatibilityTargets = cacheSurface ? new Set(index.resourceCompatibility.map(entry => entry.to)) : null;
+  const mappingByLegacy = cacheSurface ? mappingByLegacyFor(index.world.cacheWalking?.mapping) : null;
   if (territory) for (const id of territory.sections) {
     // Recompute uncertain resource selectors with provenance below. Carrying
     // them through capability collection must not promote them into seeds.
-    if (cacheSurface && index.resourceCompatibilityTargets.has(id)) continue;
+    if (cacheSurface && resourceCompatibilityTargets.has(id)) continue;
     add(id);
   }
   for (const [id, enabled] of entries(overrides.areas)) if (enabled === true && nodes.has(id)) add(id, { manual: true });
@@ -506,7 +520,7 @@ export function calculateAccess(index, state, memberId, { validTasks = new Set()
       const walked = surfaceReachability(index.world, result.bases, walkingOverrides, {
         seeds: [...accessible].filter(id => nodes.get(id)?.kind === 'section' && !resourceOnlyLocations.has(id) && !typedSeedLocations.has(id))
           .concat([...transportResourceBases].map(base => `${base}-0`),
-            [...territory?.sections ?? []].filter(id => !unresolvedLocations.has(id) && !index.resourceCompatibilityTargets.has(id))),
+            [...territory?.sections ?? []].filter(id => !unresolvedLocations.has(id) && !resourceCompatibilityTargets.has(id))),
         seedBases: new Set(member.unlocked ?? []), f2p, eligibility: surfaceEligibility, proof,
       });
       const reached = expandTransportReachability(index.world, travelState, memberId, walked,
@@ -523,7 +537,7 @@ export function calculateAccess(index, state, memberId, { validTasks = new Set()
       }
       for (const base of result.bases) if (nodes.get(base)?.kind === 'base') changed = add(base) || changed;
       for (const id of projectLegacySections(index.world, reached)) if (nodes.has(id) && !unresolvedLocations.has(id)) {
-        const mapping = index.mappingByLegacy?.get(id);
+        const mapping = mappingByLegacy?.get(id);
         if (index.retained && mapping?.resourceUnresolved && !retainedLocations.has(id)) continue;
         const comps = componentLocations(index.world, id);
         const walkedFrom = comps.find(component => walked.has(component));
@@ -559,7 +573,7 @@ export function calculateAccess(index, state, memberId, { validTasks = new Set()
           const comps = index.world.cacheWalking.components;
           const destinations = getReachedForBase(base).filter(id => !labels.length || labels.includes(comps.get(id).label));
           const mappedSources = componentLocations(index.world, entry.from);
-          const sourceCandidates = index.mappingByLegacy?.get(entry.from)?.candidates ?? [];
+          const sourceCandidates = mappingByLegacy?.get(entry.from)?.candidates ?? [];
           const sources = new Set(getReachedForBase(sourceBase).filter(id => !entry.from.includes('-')
             || (mappedSources.length ? mappedSources.includes(id)
               : !sourceCandidates.length || sourceCandidates.includes(comps.get(id).label))));
