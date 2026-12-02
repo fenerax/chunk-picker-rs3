@@ -1880,6 +1880,7 @@ test('inline task lists are rejected when SSE already announced a newer revision
   // 4. SSE revision 9 arriving mid-render cancels an in-flight revision 8 inline render
   //    and prevents a search redraw from repainting the superseded revision 8 rows.
   const mid = await sseWriteFixture(false, { inline: true });
+  mid.h.run("viewCache.configure(['synthetic','actor1'])");
   const manyTasks = Array.from({ length: 24 }, (_, i) => ({
     id: `Extra::mid-row-${i}`, label: `MidRow ${i}`, category: 'Extra', status: 'available', obligation: true,
     presentation: { included: true }, blockers: [], sources: [],
@@ -1922,6 +1923,7 @@ test('inline task lists are rejected when SSE already announced a newer revision
   while (frames.length) { frames.shift()(); await flush(); }
   assert.equal(countRows(), 0, 'search redraw does not repaint superseded revision 8 rows');
   // A second Personal load while /api/tasks is pending must not repaint them from viewCache either.
+  assert.equal(mid.h.run("viewCache.peek('play','personal',8)"), undefined, 'superseded inline list is never remembered in viewCache');
   mid.h.context.document.getElementById('task-filter').value = '';
   const pendingReload = deferred();
   mid.h.route(() => pendingReload.promise);
