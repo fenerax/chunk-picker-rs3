@@ -187,5 +187,6 @@ export function createDuoResultCache({ getScope, fetchResult, onChange = () => {
     });
     await Promise.all(requests); return results();
   };
-  return { remember, ensure, results, clear };
+  const forget = value => { if (values.get(value?.memberId) === value) values.delete(value.memberId); };
+  return { remember, ensure, results, forget, clear };
 }

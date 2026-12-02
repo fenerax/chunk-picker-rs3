@@ -172,7 +172,12 @@ export function createScreenLoading(c) {
       if (c.result === superseded) c.result = undefined;
       if (c.shownResult === superseded) c.shownResult = c.inlineTaskPreviousShown;
       if (c.normalPlayResults.get(superseded.memberId) === superseded) c.normalPlayResults.delete(superseded.memberId);
-      c.inlineTaskResult = undefined; c.inlineTaskPreviousShown = undefined;
+      c.duoResultCache?.forget?.(superseded);
+      c.duoInspectionCache?.forget?.(superseded);
+      if (c.lastDuoResults?.includes(superseded)) c.lastDuoResults = c.inlineTaskPreviousLastDuo;
+      if (c.lastDuoInspectionResults?.includes(superseded)) c.lastDuoInspectionResults = undefined;
+      c.duoSelectionKey = undefined;
+      c.inlineTaskResult = undefined; c.inlineTaskPreviousShown = undefined; c.inlineTaskPreviousLastDuo = undefined;
       c.taskRenderGeneration++;
     }
     const attempt = c.pendingGameplayAttempt;
@@ -449,13 +454,15 @@ export function createScreenLoading(c) {
       c.normalPlayResults.set(value.memberId, value);
     }
     c.duoResults().remember(value);
-    c.viewCache?.remember('play', value.projection ?? 'personal', c.state.revision, value);
+    if (!inline) c.viewCache?.remember('play', value.projection ?? 'personal', c.state.revision, value);
     c.inlineTaskPreviousShown = inline && c.shownResult !== value ? c.shownResult : undefined;
+    c.inlineTaskPreviousLastDuo = inline ? c.lastDuoResults : undefined;
     c.inlineTaskResult = inline ? value : undefined;
     c.result = value; c.renderTasks(); c.refreshBossGates?.();
     let rendering, painted;
     do { rendering = c.taskRenderDone; painted = await rendering; } while (rendering !== c.taskRenderDone && c.result === value);
     if (!painted || c.result !== value || value.stateRevision !== c.state.revision || value.memberId !== c.memberId || (inline && c.latestEventRevision > value.stateRevision)) return;
+    if (inline) c.viewCache?.remember('play', value.projection ?? 'personal', c.state.revision, value);
     const timingMs = Object.fromEntries(['engineMs', 'collectionMs', 'equipmentMs', 'presentationMs', 'currentBiSMs', 'activityMs', 'predictionMs', 'deathMs', 'totalMs']
       .filter(key => Number.isFinite(value.cache?.timingMs?.[key])).map(key => [key, value.cache.timingMs[key]]));
     c.perfMark('tasks-shown', { revision: value.stateRevision, memberId: value.memberId,

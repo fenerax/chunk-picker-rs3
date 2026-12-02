@@ -1921,6 +1921,49 @@ test('inline task lists are rejected when SSE already announced a newer revision
   mid.h.run('renderTasks()');
   while (frames.length) { frames.shift()(); await flush(); }
   assert.equal(countRows(), 0, 'search redraw does not repaint superseded revision 8 rows');
+  // A second Personal load while /api/tasks is pending must not repaint them from viewCache either.
+  mid.h.context.document.getElementById('task-filter').value = '';
+  const pendingReload = deferred();
+  mid.h.route(() => pendingReload.promise);
+  void mid.h.run('loadTasks()'); await flush();
+  while (frames.length) { frames.shift()(); await flush(); }
+  assert.equal(countRows(), 0, 'second Personal load does not repaint superseded revision 8 rows from viewCache');
+
+  // 5. Same mid-render SSE supersede in Group view: searching must not repaint from duoResults.
+  const midGroup = await sseWriteFixture(true, { inline: true });
+  const groupTasks = Array.from({ length: 24 }, (_, i) => ({
+    id: `Extra::mid-group-${i}`, label: `MidGroup ${i}`, category: 'Extra', status: 'available', obligation: true,
+    presentation: { included: true }, blockers: [], sources: [],
+  }));
+  const groupInline = {
+    ...midGroup.selectedResult,
+    tasks: groupTasks,
+    presentation: { tasks: groupTasks.map(t => ({ id: t.id })), suppressed: {}, completedTasks: [] },
+    metrics: { availableCount: 24, catalogueCount: 24 },
+  };
+  let gClock = 0;
+  const gFrames = [];
+  midGroup.h.context.performance = { now: () => gClock += 5, mark() {} };
+  midGroup.h.context.requestAnimationFrame = action => { gFrames.push(action); return gFrames.length; };
+  midGroup.peer.resolve(midGroup.peerResult);
+  midGroup.acknowledgement.resolve({ state: midGroup.next, pools: {}, tasks: groupInline }); await midGroup.saving;
+  const gLoading = midGroup.load(); await flush();
+  assert.ok(gFrames.length > 0, 'Group inline render queued a frame');
+  gFrames.shift()(); await flush();
+  const countGroupRows = () => {
+    const collect = node => (node?.children ?? []).reduce((n, child) => n + (child?.className?.includes('task-row') ? 1 : 0) + collect(child), 0);
+    return collect(midGroup.h.context.document.getElementById('active-tasks'));
+  };
+  const gPainted = countGroupRows();
+  assert.ok(gPainted > 0 && gPainted < 24, `expected partial Group paint, got ${gPainted}`);
+  midGroup.notify(9); await flush();
+  while (gFrames.length) { gFrames.shift()(); await flush(); }
+  await gLoading; await flush();
+  assert.equal(countGroupRows(), gPainted, 'superseded Group inline render paints no further rows');
+  midGroup.h.context.document.getElementById('task-filter').value = 'MidGroup';
+  midGroup.h.run('renderTasks()');
+  while (gFrames.length) { gFrames.shift()(); await flush(); }
+  assert.equal(countGroupRows(), 0, 'Group search redraw does not repaint superseded revision 8 rows from duo cache');
 });
 
 function harness({ realPlanning = false, localStorage, documentEvents = false } = {}) {
