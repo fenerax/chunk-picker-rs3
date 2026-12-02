@@ -61,5 +61,7 @@ export function createTaskFocus({ document, host, scope, onRestore = () => {}, v
     /** Call when the current redraw has painted every row; an absent target is not replaced. */
     finish() { if (lease && !lease.waiting) lease = undefined; },
     pending: () => !!lease,
+    /** The row key a windowed list must keep mounted until it is offered. */
+    wanted: () => lease?.row,
   };
 }

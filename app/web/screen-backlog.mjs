@@ -30,7 +30,7 @@ export function selectBacklogGroups(tasks, status, search = '', locationName, se
 }
 
 // The Backlog keeps its search and folds per selected player, outside the save.
-export function createBacklogView({ document, getState, getMemberId, canEdit, command, showError, onChange, locationName, loadTasks, row, paint }) {
+export function createBacklogView({ document, getState, getMemberId, canEdit, command, showError, onChange, locationName, loadTasks, row, paint, windows = () => ({ virtual: false }), keyOf = task => task.id }) {
   const el = (tag, text, cls) => { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (cls) node.className = cls; return node; };
   const button = (text, action, cls) => { const node = el('button', text, cls); node.type = 'button'; node.addEventListener('click', action); return node; };
   const searches = new Map(), folds = new Map();
@@ -104,6 +104,8 @@ export function createBacklogView({ document, getState, getMemberId, canEdit, co
       restoreControl(restore, `Restore all (${ids.length})`, ids, revision, memberId, true);
     }
     target.replaceChildren();
+    // Opened reason groups with many rows mount only the rows in view.
+    const list = windows(target, open ? rows.length : 0, generation);
     if (!open) return { rows, total: allRows.length };
     if (!groups.length) target.append(el('p', search.value.trim() ? 'No backlogged tasks match your search.' : 'No backlogged tasks.', 'empty-list'));
     const expanded = folds.get(memberId) ?? new Set(); folds.set(memberId, expanded);
@@ -112,13 +114,14 @@ export function createBacklogView({ document, getState, getMemberId, canEdit, co
       heading.append(title); heading.setAttribute('aria-label', title.textContent);
       details.append(heading, body); section.append(details); target.append(section);
       let shown = 0;
-      const more = button('Show more', () => { more.remove(); return paint(rowJobs(), generation); }, 'wide-button');
-      const rowJobs = () => { const slice = group.tasks.slice(shown, shown + 70); shown += slice.length; return [...slice.map(task => () => body.append(row(task))), () => { if (shown < group.tasks.length) { more.textContent = `Show more (${group.tasks.length - shown})`; body.append(more); } }]; };
+      const win = list.virtual ? list.window(body, { render: row, keyOf }) : undefined, tail = () => win ? [list.flush] : [];
+      const more = button('Show more', () => { more.remove(); return paint([...rowJobs(), ...tail()], generation); }, 'wide-button');
+      const rowJobs = () => { const slice = group.tasks.slice(shown, shown + 70); shown += slice.length; return [...(win ? [() => win.add(slice)] : slice.map(task => () => body.append(row(task)))), () => { if (shown < group.tasks.length) { more.textContent = `Show more (${group.tasks.length - shown})`; body.append(more); } }]; };
       details.open = expanded.has(group.reason);
       if (details.open) jobs.push(...rowJobs());
       details.addEventListener('toggle', () => {
         if (memberId !== getMemberId() || revision !== getState().revision) return;
-        if (details.open) { expanded.add(group.reason); if (!shown) void paint(rowJobs(), generation); } else expanded.delete(group.reason);
+        if (details.open) { expanded.add(group.reason); if (!shown) void paint([...rowJobs(), ...tail()], generation); } else expanded.delete(group.reason);
       });
       if (canEdit()) {
         const restore = el('span', undefined, 'backlog-restore-actions');
@@ -127,6 +130,7 @@ export function createBacklogView({ document, getState, getMemberId, canEdit, co
         restoreControl(restore, 'Restore these', group.tasks.map(task => task.id), revision, memberId, false, `Restore these ${group.tasks.length} tasks: ${group.label}`);
       }
     }
+    if (list.virtual) jobs.push(list.settle);
     return { rows, total: allRows.length };
   }
   return { render };

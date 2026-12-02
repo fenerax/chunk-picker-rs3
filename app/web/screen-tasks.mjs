@@ -18,6 +18,7 @@ import { createDuoBacklogView } from './duo-backlog-view.mjs';
 import { createTickActiveTasks } from './tick-active-tasks.mjs';
 import { appendTaskWhy, catalogued, createRuleDescriber, savedTaskWhyResult, loadTaskWhyEvidence } from './task-why.mjs';
 import { createTaskFocus } from './task-focus.mjs';
+import { createVirtualTaskList, createRowHeights } from './virtual-task-list.mjs';
 import { isSlayerLockShortcutTask } from '../data/slayer-unlock-gates.mjs';
 
 // Main-screen tasks; shared values and callbacks live in the explicit screen context.
@@ -192,20 +193,66 @@ export function createScreenTasks(c) {
 
   function appendTaskRow(body, node) { body.append(node); c.taskFocus?.offer(node); }
 
+  // Lists above this many rows mount only the rows near the visible part of
+  // the sidebar (virtual-task-list.mjs). Smaller lists append every row.
+  const windowedRows = 120;
+  const plainList = { virtual: false, flush() {}, settle() {}, dispose() {} };
+  /**
+   * Replace the windowing for `target`, which the caller has just emptied. A
+   * render superseded before it settles mounts no further rows.
+   */
+  function taskWindows(target, total = 0, generation) {
+    c.taskWindowLists ??= new Map();
+    c.taskWindowLists.get(target)?.dispose();
+    if (typeof createVirtualTaskList !== 'function') { c.taskWindowLists.delete(target); return plainList; }
+    c.taskRowHeights ??= new Map();
+    if (!c.taskRowHeights.has(target)) c.taskRowHeights.set(target, createRowHeights());
+    const list = createVirtualTaskList({ host: target, document, view: globalThis, enabled: total > windowedRows, heights: c.taskRowHeights.get(target),
+      pinKey: () => c.taskFocus?.wanted?.(), onMount: node => c.taskFocus?.offer(node),
+      live: () => generation === undefined || generation === c.taskRenderGeneration });
+    c.taskWindowLists.set(target, list);
+    return list;
+  }
+
+  // One category body: a window when the list is windowed, plain rows
+  // otherwise. Either way rows arrive a Show more page at a time; `tail` places
+  // a later page or an opened category's rows when it is painted.
+  function categoryRows(list, body, row, keyOf) {
+    const win = list.virtual ? list.window(body, { render: row, keyOf }) : undefined;
+    return {
+      jobs: slice => win ? [() => win.add(slice)] : slice.map(item => () => appendTaskRow(body, row(item))),
+      tail: () => win ? [list.flush] : [],
+    };
+  }
+
+  /** Scroll a row of the active list into view and focus one of its controls. */
+  function revealTaskRow(key, role = 'open') {
+    const target = c.$('active-tasks'), list = c.taskWindowLists?.get(target);
+    const children = node => [...(node?.children ?? [])].filter(child => typeof child === 'object');
+    const search = (node, match) => { for (const child of children(node)) { if (match(child)) return child; const found = search(child, match); if (found) return found; } };
+    let row = list?.virtual ? list.reveal(key) : undefined;
+    if (!row) { row = search(target, node => node.dataset?.focusTask === key); row?.scrollIntoView?.({ block: 'center' }); }
+    search(row, node => node.dataset?.taskControl === role)?.focus?.({ preventScroll: true });
+    return row;
+  }
+
   function grouped(target, tasks, jobs = [], generation = c.taskRenderGeneration, fold = false, row = c.taskRow, keyOf = soloTaskFocusKey) {
-    target.replaceChildren(); if (!tasks.length) { target.append(c.el('p', 'No tasks in this view.', 'empty-list')); return; }
+    target.replaceChildren(); const list = c.taskWindows(target, tasks.length, generation);
+    if (!tasks.length) { target.append(c.el('p', 'No tasks in this view.', 'empty-list')); return; }
     const groups = new Map(); for (const task of tasks) { if (!groups.has(task.category)) groups.set(task.category, []); groups.get(task.category).push(task); }
     for (const [category, rows] of groups) {
       const heading = c.el('h3', `${category} (${rows.length})`, 'category-heading'); c.categoryIconPainter.append(heading, category);
       const section = c.el('section'), body = fold ? c.el('div', undefined, 'task-category-body') : section; section.append(heading); if (fold) section.append(body);
       let shown = 0, limit = categoryDepth(target, category, rows, keyOf);
+      const page = categoryRows(list, body, row, keyOf);
       const appendMore = () => { if (shown < rows.length) { more.textContent = `Show more ${category} tasks (${rows.length - shown})`; body.append(more); } };
-      const rowJobs = () => { const slice = rows.slice(shown, shown + limit); limit = 70; shown += slice.length; return [...slice.map(task => () => appendTaskRow(body, row(task))), appendMore]; };
-      const renderMore = async () => { more.disabled = true; more.remove(); try { const next = rowJobs(); rememberDepth(target, category, shown); await c.paintTaskJobs(next, generation); } finally { more.disabled = false; } };
+      const rowJobs = () => { const slice = rows.slice(shown, shown + limit); limit = 70; shown += slice.length; return [...page.jobs(slice), appendMore]; };
+      const renderMore = async () => { more.disabled = true; more.remove(); try { const next = rowJobs(); rememberDepth(target, category, shown); await c.paintTaskJobs([...next, ...page.tail()], generation); } finally { more.disabled = false; } };
       const more = c.button('Show more', renderMore, 'wide-button');
-      if (!fold || c.activeTaskFilters().category(heading, category, body, () => c.paintTaskJobs(rowJobs(), generation))) jobs.push(...rowJobs());
+      if (!fold || c.activeTaskFilters().category(heading, category, body, () => c.paintTaskJobs([...rowJobs(), ...page.tail()], generation))) jobs.push(...rowJobs());
       target.append(section);
     }
+    if (list.virtual) jobs.push(list.settle);
   }
 
   function activeTaskFilters() {
@@ -227,18 +274,20 @@ export function createScreenTasks(c) {
         getOwnerFilter: () => c.duoView().filter(), enabled: c.duoEnabled,
         canEdit: () => c.canWrite() && c.duoEnabled() && c.duoRowsReady, command: (...args) => c.command(...args), showError: c.showError,
         onChange: () => c.renderTasks(), locationName: id => (c.world?.chunks.get(id) ?? c.world?.areas.get(id))?.name ?? id,
-        loadTasks: id => c.api(`/api/backlog-search?memberId=${encodeURIComponent(id)}`), row: entry => c.duoView().row(entry, { backlogged: true }), paint: (...args) => c.paintTaskJobs(...args) });
+        loadTasks: id => c.api(`/api/backlog-search?memberId=${encodeURIComponent(id)}`), row: entry => c.duoView().row(entry, { backlogged: true }), paint: (...args) => c.paintTaskJobs(...args),
+        windows: (target, total, generation) => c.taskWindows(target, total, generation), keyOf: entry => c.duoView().focusKey(entry) });
       return c.duoBacklogView.render(c.$('backlog-actions'), c.$('backlog-tasks'), tasks, { open: c.$('backlog-details').open, jobs, generation });
     }
     c.backlogView ??= createBacklogView({ document, getState: taskDisplayState, getMemberId: () => c.memberId,
       canEdit: () => c.canWrite() && !c.sandbox.active, command: (...args) => c.command(...args), showError: c.showError,
       onChange: () => c.renderTasks(), locationName: id => (c.world?.chunks.get(id) ?? c.world?.areas.get(id))?.name ?? id,
-      loadTasks: id => c.api(`/api/backlog-search?memberId=${encodeURIComponent(id)}`), row: task => c.taskRow(task), paint: (...args) => c.paintTaskJobs(...args) });
+      loadTasks: id => c.api(`/api/backlog-search?memberId=${encodeURIComponent(id)}`), row: task => c.taskRow(task), paint: (...args) => c.paintTaskJobs(...args),
+      windows: (target, total, generation) => c.taskWindows(target, total, generation), keyOf: soloTaskFocusKey });
     return c.backlogView.render(c.$('backlog-actions'), c.$('backlog-tasks'), tasks, { open: c.$('backlog-details').open, jobs, generation });
   }
 
   function renderCompleted(tasks, jobs = [], generation = c.taskRenderGeneration) {
-    if (!c.$('completed-details').open) { c.$('completed-tasks').replaceChildren(); return; }
+    if (!c.$('completed-details').open) { c.$('completed-tasks').replaceChildren(); c.taskWindows(c.$('completed-tasks')); return; }
     if (c.duoEnabled()) c.grouped(c.$('completed-tasks'), tasks.map(entry => ({ ...entry, category: entry.task.category })), jobs, generation, false, entry => c.duoView().row(entry), entry => c.duoView().focusKey(entry));
     else c.grouped(c.$('completed-tasks'), tasks, jobs, generation);
   }
@@ -456,7 +505,7 @@ export function createScreenTasks(c) {
     const duo = c.duoSelection;
     const rows = c.activeTaskFilters().select(duo.rows, { state: c.state, memberId: c.memberId, ownerFilter }, { group: true, ownerHidden: duo.counts.union - duo.rows.length, search: filter, externalActive: personalFilter !== 'group' || ownerFilter !== 'all', doableFixed: personalFilter !== 'group' });
     c.copyActiveTasks = rows.map(entry => entry.task); c.activeDuoRows = rows;
-    target.replaceChildren();
+    target.replaceChildren(); const list = c.taskWindows(target, rows.length, generation);
     const loadError = inspect && baseReady ? c.duoInspectionError : c.duoLoadError;
     const waiting = loadError === 'waiting';
     // The status line above already carries the note when no list is saved yet.
@@ -469,10 +518,12 @@ export function createScreenTasks(c) {
     for (const [category, rows] of groups) {
       const section = c.el('section'), body = c.el('div', undefined, 'task-category-body'), heading = c.el('h3', `${category} (${rows.length})`, 'category-heading'); c.categoryIconPainter.append(heading, category); section.append(heading, body); target.append(section);
       let shown = 0, limit = categoryDepth(target, category, rows, entry => c.duoView().focusKey(entry));
-      const rowJobs = () => { const slice = rows.slice(shown, shown + limit); limit = 70; shown += slice.length; return [...slice.map(entry => () => appendTaskRow(body, c.duoView().row(entry))), () => { if (shown < rows.length) { more.textContent = `Show more ${category} tasks (${rows.length - shown})`; body.append(more); } }]; };
-      const more = c.button('Show more', async () => { more.remove(); const next = rowJobs(); rememberDepth(target, category, shown); await c.paintTaskJobs(next, generation); }, 'wide-button');
-      if (c.activeTaskFilters().category(heading, category, body, () => c.paintTaskJobs(rowJobs(), generation))) jobs.push(...rowJobs());
+      const page = categoryRows(list, body, entry => c.duoView().row(entry), entry => c.duoView().focusKey(entry));
+      const rowJobs = () => { const slice = rows.slice(shown, shown + limit); limit = 70; shown += slice.length; return [...page.jobs(slice), () => { if (shown < rows.length) { more.textContent = `Show more ${category} tasks (${rows.length - shown})`; body.append(more); } }]; };
+      const more = c.button('Show more', async () => { more.remove(); const next = rowJobs(); rememberDepth(target, category, shown); await c.paintTaskJobs([...next, ...page.tail()], generation); }, 'wide-button');
+      if (c.activeTaskFilters().category(heading, category, body, () => c.paintTaskJobs([...rowJobs(), ...page.tail()], generation))) jobs.push(...rowJobs());
     }
+    if (list.virtual) jobs.push(list.settle);
     const count = { union: rows.length, byMember: Object.fromEntries(c.state.members.map(owner => [owner.id, rows.filter(row => (row.displayMemberIds ?? row.memberIds).includes(owner.id)).length])), shared: rows.filter(row => (row.displayMemberIds ?? row.memberIds).length > 1).length };
     c.$('task-count').textContent = sourceValues.length ? `${c.state.members.length === 1 ? 'Your' : c.state.members.length === 2 ? 'Duo' : 'Group'} tasks ${count.union} · ${c.state.members.map(owner => `${owner.name} ${count.byMember[owner.id] ?? 0}`).join(' · ')} · shared ${count.shared}${ready ? '' : ' · previous counts, updating'}` : waiting ? `${c.state.members.length === 2 ? 'Duo' : 'Group'} tasks` : `Loading ${c.state.members.length === 2 ? 'duo' : 'group'} tasks…`;
     if (!baseReady) c.startDuoTaskLoad(c.foregroundTaskLoad?.memberId === c.memberId && c.foregroundTaskLoad.revision === c.state.revision);
@@ -592,7 +643,7 @@ export function createScreenTasks(c) {
   // View-only links never start calculations; a player's next visit fills them in.
   const viewerTaskWait = () => `Tasks will appear here when ${c.state.members.map(owner => owner.name).join(' or ')} opens the picker. This page updates by itself.`;
 
-  Object.assign(c, { viewerTaskWait, buildTaskFactsCache, taskFacts, backlogForm, taskRow, paintTaskJobs, grouped, activeTaskFilters, bindTaskSearch, renderBacklog, renderCompleted, duoEnabled, duoResults, startDuoTaskLoad, duoInspectionResults, startDuoInspectionLoad, refreshDuoInspection, ensureDuoDetails, attachDuoHover, duoView, renderDuoTasks, renderTasks });
+  Object.assign(c, { viewerTaskWait, buildTaskFactsCache, taskFacts, backlogForm, taskRow, paintTaskJobs, taskWindows, revealTaskRow, grouped, activeTaskFilters, bindTaskSearch, renderBacklog, renderCompleted, duoEnabled, duoResults, startDuoTaskLoad, duoInspectionResults, startDuoInspectionLoad, refreshDuoInspection, ensureDuoDetails, attachDuoHover, duoView, renderDuoTasks, renderTasks });
 
   if (typeof createTaskFocus === 'function') c.taskFocus = createTaskFocus({ document, host: () => c.$('active-tasks'),
     scope: () => JSON.stringify([c.duoEnabled(), c.memberId, c.sandbox.signature(), c.dialogGeneration, !!c.$('tool-dialog').open, c.duoTaskView?.filter(), c.duoTaskView?.personalFilter()]),

@@ -25,7 +25,7 @@ export function selectDuoBacklogGroups(entries, state, selectedMemberId, ownerFi
 
 // Group search and folds are local display state. Each restore is one explicit
 // player's revision-checked command, hence one ordinary Undo step.
-export function createDuoBacklogView({ document, getState, getMemberId, getOwnerFilter, enabled, canEdit, command, showError, onChange, locationName, loadTasks, row, paint }) {
+export function createDuoBacklogView({ document, getState, getMemberId, getOwnerFilter, enabled, canEdit, command, showError, onChange, locationName, loadTasks, row, paint, windows = () => ({ virtual: false }), keyOf = entry => entry.id }) {
   const el = (tag, text, cls) => { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (cls) node.className = cls; return node; };
   const button = (text, action) => { const node = el('button', text); node.type = 'button'; node.addEventListener('click', action); return node; };
   const searchLabel = el('label', 'Search backlog', 'backlog-search'), search = el('input');
@@ -96,25 +96,29 @@ export function createDuoBacklogView({ document, getState, getMemberId, getOwner
     }
     if (canEdit()) restorePlayers(actions, allRows, true, capturedScope);
     target.replaceChildren();
+    // Opened reason groups with many rows mount only the rows in view.
+    const list = windows(target, open ? rows.length : 0, generation);
     if (!open) return { rows, total: count(allRows) };
     if (!groups.length) target.append(el('p', search.value.trim() ? 'No backlogged tasks match your search.' : 'No backlogged tasks.', 'empty-list'));
     for (const group of groups) {
       const section = el('section', undefined, 'backlog-group'), details = el('details'), heading = el('summary'), title = el('span', `${group.label} (${group.tasks.length} reason row${group.tasks.length === 1 ? '' : 's'})`, 'backlog-group-title'), body = el('div');
       heading.append(title); details.append(heading, body); section.append(details); target.append(section);
       let shown = 0;
-      const more = button('Show more', () => { more.remove(); return paint(rowJobs(), generation); }); more.className = 'wide-button';
-      const rowJobs = () => { const slice = group.tasks.slice(shown, shown + 70); shown += slice.length; return [...slice.map(entry => () => body.append(row(entry))), () => { if (shown < group.tasks.length) { more.textContent = `Show more (${group.tasks.length - shown})`; body.append(more); } }]; };
+      const win = list.virtual ? list.window(body, { render: row, keyOf }) : undefined, tail = () => win ? [list.flush] : [];
+      const more = button('Show more', () => { more.remove(); return paint([...rowJobs(), ...tail()], generation); }); more.className = 'wide-button';
+      const rowJobs = () => { const slice = group.tasks.slice(shown, shown + 70); shown += slice.length; return [...(win ? [() => win.add(slice)] : slice.map(entry => () => body.append(row(entry)))), () => { if (shown < group.tasks.length) { more.textContent = `Show more (${group.tasks.length - shown})`; body.append(more); } }]; };
       details.open = folds.has(group.reason);
       if (details.open) jobs.push(...rowJobs());
       details.addEventListener('toggle', () => {
         if (scope() !== capturedScope) return;
-        if (details.open) { folds.add(group.reason); if (!shown) void paint(rowJobs(), generation); } else folds.delete(group.reason);
+        if (details.open) { folds.add(group.reason); if (!shown) void paint([...rowJobs(), ...tail()], generation); } else folds.delete(group.reason);
       });
       if (canEdit()) {
         const controls = el('span', undefined, 'backlog-restore-actions'); controls.addEventListener('click', event => event.preventDefault?.());
         heading.replaceChildren(controls, title); restorePlayers(controls, group.tasks, false, capturedScope);
       }
     }
+    if (list.virtual) jobs.push(list.settle);
     return { rows, total: count(allRows) };
   }
   return { render };

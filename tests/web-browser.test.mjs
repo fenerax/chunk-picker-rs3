@@ -5,6 +5,7 @@ import { retryStartupRead, showStartupRetry, showStartupError } from '../app/sta
 import { appendTaskClaim, createTaskClaimClock } from '../app/web/task-claims.mjs';
 import { observeScreenBars } from '../app/web/phone-layout.mjs';
 import { readScreenGraph, runScreenGraph } from './browser-screen-harness.mjs';
+import { installLayout } from './helpers/virtual-layout.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -5103,4 +5104,215 @@ test('on phone, tapping another chunk or empty map space closes open Chunk Info'
   await flush();
   assert.equal(h.nodes.get('chunk-info').hidden, false);
   assert.equal(h.run('chunkId'), '12342');
+});
+
+// Gate 1 A4: long task lists mount only the rows near the visible part of the
+// sidebar. The fake DOM gains a block layout: rows are 40 px, the sidebar shows
+// 600 px and scrolls, so 600 px of overscan each way allows about 50 rows.
+const windowedBound = 60;
+function windowedLayout(h, list = 'active-tasks') {
+  const document = h.context.document, sidebar = document.createElement('aside'); sidebar.connected = true;
+  sidebar.append(document.getElementById(list));
+  return installLayout({ proto: Object.getPrototypeOf(sidebar), view: h.context, scroller: sidebar, observeResize: true });
+}
+async function windowedFixture(h, { count = 5000, perCategory = 50, group = false } = {}) {
+  const layout = windowedLayout(h), pad = index => String(index).padStart(4, '0');
+  const tasks = Object.fromEntries(['actor1', 'reed'].map(owner => [owner, Array.from({ length: count }, (_, i) =>
+    ({ id: `rs3:task:${owner}-${pad(i)}`, label: `${owner} goal ${pad(i)}`, category: `Area ${pad(Math.floor(i / perCategory))}`, status: 'available', obligation: true }))]));
+  const resultFor = (owner, revision = 7) => ({ ...taskResult(revision), memberId: owner, format: 'play-v1', tasks: tasks[owner], presentation: { tasks: tasks[owner].map(({ id }) => ({ id })) } });
+  h.context.windowedResult = resultFor('actor1');
+  h.route(path => resultFor(path.includes('memberId=reed') ? 'reed' : 'actor1'));
+  h.run("state.tasks = []; memberId = 'actor1'; result = windowedResult; renderTasks()");
+  if (group) { await enableDuo(h); assert.equal(h.run('duoRowsReady'), true); }
+  await h.run('taskRenderDone'); await flush();
+  return { layout, tasks, resultFor };
+}
+const isRow = node => String(node.className ?? '').split(' ').includes('task-row');
+const activeRows = h => nodesIn(h.nodes.get('active-tasks')).filter(isRow);
+const rowIds = h => activeRows(h).map(row => row.dataset.taskId);
+const rowNumber = row => Number(row.dataset.taskId.slice(-4));
+const shownRows = h => activeRows(h).filter(row => row.getBoundingClientRect().height).map(rowNumber);
+// Some mounted row or heading covers this height of the sidebar: no blank gap.
+const covered = (h, y) => nodesIn(h.nodes.get('active-tasks')).some(node => (isRow(node) || node.tagName === 'H3') && (rect => rect.height && rect.top <= y && rect.bottom > y)(node.getBoundingClientRect()));
+const assertCovered = (h, message) => { for (const y of [0, 299, 599]) assert.ok(covered(h, y), `${message}: nothing at ${y} px`); };
+const soloKey = id => JSON.stringify(['solo', 'actor1', id, 'challenge']);
+
+test('A4: a 5,000-row Personal list mounts rows near the viewport, follows scrolling and reveals row 4,500', async t => {
+  const h = harness({ documentEvents: true }), f = await windowedFixture(h);
+  const host = h.nodes.get('active-tasks'), first = activeRows(h);
+  t.diagnostic(`Personal 5,000: ${first.length} rows, ${nodesIn(host).length} nodes mounted`);
+  assert.ok(first.length > 10 && first.length <= windowedBound, `mounted ${first.length}`);
+  assert.equal(first[0].dataset.taskId, 'rs3:task:actor1-0000');
+  assert.equal(nodesIn(host).filter(node => node.tagName === 'SECTION').length, 100, 'every category keeps its heading');
+  assertCovered(h, 'top');
+  // The full list's height is kept: 100 headings of 24 px and 5,000 rows.
+  assert.equal(f.layout.contentHeight(), 100 * 24 + 5000 * 40);
+
+  f.layout.scrollTo(100000); await flush();
+  const scrolled = activeRows(h).map(rowNumber);
+  assert.ok(scrolled.length <= windowedBound, `mounted ${scrolled.length}`);
+  assert.ok(scrolled[0] > 2300 && scrolled.at(-1) < 2600, `rows ${scrolled[0]}-${scrolled.at(-1)}`);
+  assertCovered(h, 'scrolled');
+
+  h.context.revealKey = soloKey('rs3:task:actor1-4500');
+  const row = h.run('revealTaskRow(revealKey)');
+  assert.equal(row.dataset.taskId, 'rs3:task:actor1-4500');
+  assert.equal(row.isConnected, true);
+  const rect = row.getBoundingClientRect();
+  assert.ok(rect.top >= 0 && rect.bottom <= 600, `row 4,500 at ${rect.top}`);
+  assert.equal(focused(h), focusControl(h, 'rs3:task:actor1-4500', 'open'), "the row's label button is focused");
+  assert.ok(activeRows(h).length <= windowedBound);
+  assertCovered(h, 'revealed');
+});
+
+test('A4: a focused row stays mounted off screen and a redraw restores its focus far from the viewport', async () => {
+  const h = harness({ documentEvents: true }), f = await windowedFixture(h);
+  h.context.revealKey = soloKey('rs3:task:actor1-4500'); h.run('revealTaskRow(revealKey)');
+  const control = focused(h);
+  f.layout.scrollTo(0); await flush();
+  assert.equal(control.isConnected, true, 'the focused row is kept while scrolled away');
+  assert.ok(rowIds(h).includes('rs3:task:actor1-4500'));
+  assert.ok(activeRows(h).length <= windowedBound + 1);
+  h.run('renderTasks()'); await h.run('taskRenderDone'); await flush();
+  assert.notEqual(focused(h), control, 'the redraw replaced the row');
+  assert.equal(focused(h), focusControl(h, 'rs3:task:actor1-4500', 'open'), 'focus followed the task to its new row');
+  assert.equal(focused(h).isConnected, true);
+  assert.equal(h.nodes.get('active-tasks').contains(focused(h)), true);
+  assert.ok(activeRows(h).length <= windowedBound + 1);
+  assertCovered(h, 'after redraw');
+});
+
+test('A4: search, folding and Show more keep a long Personal list windowed', async () => {
+  const h = harness({ documentEvents: true }), f = await windowedFixture(h);
+  const search = value => { h.nodes.get('task-filter').value = value; h.run('renderTasks()'); return h.run('taskRenderDone'); };
+  await search('actor1 goal 4'); await flush();
+  const matched = activeRows(h);
+  assert.ok(matched.length > 10 && matched.length <= windowedBound, `mounted ${matched.length}`);
+  assert.ok(matched.every(row => rowNumber(row) >= 4000), 'only matching rows are shown');
+  assert.equal(f.layout.contentHeight(), 20 * 24 + 1000 * 40, "the scroll height is the filtered list's");
+  await search('actor1 goal 4500'); await flush();
+  assert.deepEqual(rowIds(h), ['rs3:task:actor1-4500'], 'a short result is plain');
+  await search(''); await flush();
+  assert.equal(activeRows(h)[0].dataset.taskId, 'rs3:task:actor1-0000');
+
+  // Fold the first category: the next ones move up and are mounted.
+  const toggle = category => nodesIn(h.nodes.get('active-tasks')).find(node => node.tagName === 'BUTTON' && node.dataset.category === category);
+  await toggle('Area 0000').emit('click'); f.layout.resized(); await flush();
+  assert.equal(toggle('Area 0000').getAttribute('aria-expanded'), 'false');
+  const folded = shownRows(h);
+  assert.ok(folded[0] >= 50 && folded.includes(70), `visible rows ${folded[0]}-${folded.at(-1)}`);
+  assertCovered(h, 'folded');
+  await toggle('Area 0000').emit('click'); f.layout.resized(); await flush();
+  assert.equal(shownRows(h)[0], 0);
+  assertCovered(h, 'unfolded');
+
+  // Long categories still page by 70; each page is windowed too.
+  const g = harness({ documentEvents: true }), pages = await windowedFixture(g, { count: 600, perCategory: 300 });
+  assert.ok(g.find('button', 'Show more Area 0000 tasks (230)'));
+  await g.click('Show more Area 0000 tasks (230)'); await flush();
+  assert.ok(g.find('button', 'Show more Area 0000 tasks (160)'));
+  pages.layout.scrollTo(70 * 40); await flush();
+  const paged = shownRows(g);
+  assert.ok(paged.includes(60) && paged.includes(95), `visible rows ${paged[0]}-${paged.at(-1)}`);
+  assert.ok(activeRows(g).length <= windowedBound);
+});
+
+test('A4: a 5,000-row Group list mounts rows near the viewport, follows scrolling and reveals a deep row', async t => {
+  const h = harness({ documentEvents: true }), f = await windowedFixture(h, { count: 2500, perCategory: 25, group: true });
+  assert.match(h.nodes.get('task-count').textContent, /^Duo tasks 5000 /);
+  const host = h.nodes.get('active-tasks'), first = activeRows(h);
+  t.diagnostic(`Group 5,000: ${first.length} rows, ${nodesIn(host).length} nodes mounted`);
+  assert.ok(first.length > 10 && first.length <= windowedBound, `mounted ${first.length}`);
+  assertCovered(h, 'top');
+  f.layout.scrollTo(100000); await flush();
+  assert.ok(activeRows(h).length <= windowedBound);
+  assert.ok(!rowIds(h).includes(first[0].dataset.taskId), 'rows far above are removed');
+  assertCovered(h, 'scrolled');
+  h.context.revealKey = JSON.stringify(['group', 'reed', 'rs3:task:reed-2250', 'group']);
+  const row = h.run('revealTaskRow(revealKey)'), rect = row.getBoundingClientRect();
+  assert.equal(row.dataset.focusTask, h.context.revealKey);
+  assert.ok(rect.top >= 0 && rect.bottom <= 600, `row 4,500 at ${rect.top}`);
+  assertCovered(h, 'revealed');
+});
+
+test('A4: SSE superseding a long inline render mid-way stops the windowed list from mounting more rows', async () => {
+  const mid = await sseWriteFixture(false, { inline: true }), layout = windowedLayout(mid.h);
+  const pad = index => String(index).padStart(4, '0');
+  const manyTasks = Array.from({ length: 5000 }, (_, i) => ({ id: `Extra::long-${pad(i)}`, label: `LongRow ${pad(i)}`, category: `Area ${pad(Math.floor(i / 50))}`,
+    status: 'available', obligation: true, presentation: { included: true }, blockers: [], sources: [] }));
+  const manyInline = { ...mid.selectedResult, tasks: manyTasks, presentation: { tasks: manyTasks.map(t => ({ id: t.id })), suppressed: {}, completedTasks: [] },
+    metrics: { availableCount: 5000, catalogueCount: 5000 } };
+  const marks = [], frames = [];
+  let clock = 0;
+  mid.h.context.performance = { now: () => clock += 5, mark() {} };
+  mid.h.context.requestAnimationFrame = action => { frames.push(action); return frames.length; };
+  mid.h.context.__marks = marks;
+  mid.h.run('(() => { const orig = perfMark; perfMark = (name, detail) => { globalThis.__marks.push({ name, detail }); orig(name, detail); }; })()');
+  mid.acknowledgement.resolve({ state: mid.next, pools: {}, tasks: manyInline }); await mid.saving;
+  const loading = mid.load(); await flush();
+  const sections = () => nodesIn(mid.h.nodes.get('active-tasks')).filter(node => node.tagName === 'SECTION').length;
+  // Run frames one at a time until the first rows are on screen, well before every category is filled.
+  let shown = [];
+  while (frames.length && !shown.length) { frames.shift()(); await flush(); shown = activeRows(mid.h).map(row => row.dataset.taskId); }
+  assert.equal(sections(), 100);
+  assert.ok(shown.length > 0 && shown.length <= windowedBound, `expected a partial windowed paint, got ${shown.length}`);
+  assert.ok(frames.length > 0, 'the render is still in progress');
+  mid.notify(9); await flush();
+  while (frames.length) { frames.shift()(); await flush(); }
+  await loading; await flush();
+  assert.deepEqual(activeRows(mid.h).map(row => row.dataset.taskId), shown, 'the superseded render mounts no further rows');
+  layout.scrollTo(50000); await flush();
+  while (frames.length) { frames.shift()(); await flush(); }
+  assert.deepEqual(activeRows(mid.h).map(row => row.dataset.taskId), shown, 'scrolling a cancelled list mounts nothing either');
+  assert.equal(layout.listeners('scroll'), 0, 'the cancelled list stopped listening');
+  assert.equal(marks.filter(m => m.name === 'tasks-shown' && m.detail?.revision === 8).length, 0, 'no tasks-shown mark for superseded revision 8');
+  assert.equal(mid.h.run('result'), undefined, 'superseded inline result is cleared');
+});
+
+// Completed and Backlog reuse the same windows inside their own disclosure.
+async function longListFixture(h, list, { count = 2000, group = false, backlog = false } = {}) {
+  const layout = windowedLayout(h, list), pad = index => String(index).padStart(4, '0');
+  const tasks = Object.fromEntries(['actor1', 'reed'].map(owner => [owner, Array.from({ length: count }, (_, i) =>
+    ({ id: `rs3:task:${owner}-${pad(i)}`, label: `${owner} goal ${pad(i)}`, category: `Area ${pad(Math.floor(i / 50))}`, status: 'available', obligation: true }))]));
+  const resultFor = owner => ({ ...taskResult(7), memberId: owner, format: 'play-v1', tasks: tasks[owner], presentation: { tasks: tasks[owner].map(({ id }) => ({ id })) } });
+  const state = h.run('state');
+  for (const member of state.members) member.taskStatus = Object.fromEntries(tasks[member.id].map(row => [row.id, backlog ? { backlogged: true, backlogReason: 'Later' } : { challengeCompleted: true }]));
+  h.context.longResult = resultFor('actor1');
+  h.route(path => resultFor(path.includes('memberId=reed') ? 'reed' : 'actor1'));
+  h.run(`state.tasks = []; memberId = 'actor1'; result = longResult; document.getElementById('${backlog ? 'backlog' : 'completed'}-details').open = true; renderTasks()`);
+  if (group) { await enableDuo(h); assert.equal(h.run('duoRowsReady'), true); }
+  await h.run('taskRenderDone'); await flush();
+  const rows = () => nodesIn(h.nodes.get(list)).filter(isRow);
+  return { layout, rows, shown: () => rows().filter(row => row.getBoundingClientRect().height).map(rowNumber) };
+}
+
+for (const group of [false, true]) test(`A4: a long ${group ? 'Group' : 'Personal'} Completed list mounts rows near the viewport and follows scrolling`, async () => {
+  const h = harness({ documentEvents: true }), f = await longListFixture(h, 'completed-tasks', { group });
+  assert.equal(h.nodes.get('completed-count').textContent, `(${group ? 4000 : 2000})`);
+  const first = f.rows();
+  assert.ok(first.length > 10 && first.length <= windowedBound, `mounted ${first.length}`);
+  f.layout.scrollTo(30000); await flush();
+  const later = f.rows();
+  assert.ok(later.length > 10 && later.length <= windowedBound, `mounted ${later.length}`);
+  assert.ok(!later.includes(first[0]), 'rows far above are removed');
+  for (const y of [0, 299, 599]) assert.ok(later.some(row => (rect => rect.top <= y && rect.bottom > y)(row.getBoundingClientRect())), `a row at ${y} px`);
+});
+
+for (const group of [false, true]) test(`A4: a long ${group ? 'Group' : 'Personal'} Backlog group pages by 70 and mounts rows near the viewport`, async () => {
+  const h = harness({ documentEvents: true }), f = await longListFixture(h, 'backlog-tasks', { group, backlog: true });
+  const target = h.nodes.get('backlog-tasks'), details = nodesIn(target).find(node => node.tagName === 'DETAILS');
+  assert.equal(f.rows().length, 0, 'a folded reason group mounts nothing');
+  details.open = true; await details.emit('toggle'); await flush();
+  const total = group ? 4000 : 2000;
+  assert.ok(h.find('button', `Show more (${total - 70})`));
+  for (let page = 1; page < 6; page++) { await h.click(`Show more (${total - 70 * page})`); await flush(); }
+  assert.ok(h.find('button', `Show more (${total - 420})`), 'six pages are shown');
+  assert.ok(f.rows().length > 10 && f.rows().length <= windowedBound, `mounted ${f.rows().length}`);
+  f.layout.scrollTo(10000); await flush();
+  const later = f.rows();
+  assert.ok(later.length > 10 && later.length <= windowedBound, `mounted ${later.length}`);
+  for (const y of [0, 299, 599]) assert.ok(later.some(row => (rect => rect.top <= y && rect.bottom > y)(row.getBoundingClientRect())), `a row at ${y} px`);
+  // Folding the group hides it; nothing is placed while it is closed.
+  details.open = false; await details.emit('toggle'); f.layout.resized(); await flush();
+  assert.equal(f.rows().filter(row => row.getBoundingClientRect().height).length, 0);
 });

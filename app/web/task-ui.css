@@ -110,3 +110,5 @@
   :root .duo-task-row:has(>.task-how):has(>.duo-task-slayer-lock){grid-template-columns:var(--task-status-width,44px) minmax(0,1fr) auto auto auto auto}
   .task-how{min-height:44px}
 }
+/* Stand-ins for rows a long list has not mounted (virtual-task-list.mjs). Never a scroll anchor. */
+.virtual-task-spacer{display:block;margin:0;padding:0;border:0;overflow-anchor:none;pointer-events:none}

@@ -37,6 +37,7 @@ import { supportsDatasetFeature, applyDatasetFeatureControls, applyDatasetLaunch
 import { buildChunkPlanningIndex } from '../app/tasks/chunk-planning-index.mjs';
 import { createLiveSwapCommandClient } from '../app/web/live-swap-client.mjs';
 import { createTaskFocus } from '../app/web/task-focus.mjs';
+import { createVirtualTaskList, createRowHeights } from '../app/web/virtual-task-list.mjs';
 import { browserUUID, canSaveAddress } from '../app/web/save-address.mjs';
 import { resolveDeathSettings } from '../app/core/death-settings.mjs';
 import { isSlayerLockShortcutTask } from '../app/data/slayer-unlock-gates.mjs';
@@ -116,6 +117,8 @@ export function runScreenGraph(context, modules) {
   context.createMapAvailability ??= createMapAvailability;
   context.createMapActivityLayers ??= createMapActivityLayers;
   context.createTaskFocus ??= createTaskFocus;
+  context.createVirtualTaskList ??= createVirtualTaskList;
+  context.createRowHeights ??= createRowHeights;
   context.isSlayerLockShortcutTask ??= isSlayerLockShortcutTask;
   context.browserUUID ??= () => browserUUID(context.crypto ?? globalThis.crypto);
   context.canSaveAddress ??= () => canSaveAddress(context);

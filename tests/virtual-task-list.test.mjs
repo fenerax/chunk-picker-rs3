@@ -1,0 +1,294 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createRowHeights, createVirtualTaskList } from '../app/web/virtual-task-list.mjs';
+import { installLayout } from './helpers/virtual-layout.mjs';
+
+// A minimal document: enough tree, focus and listener behaviour for the
+// windowed list, with block layout from the shared helper.
+function fakeDocument() {
+  const listeners = new Map();
+  class Element {
+    constructor(tagName) { Object.assign(this, { tagName: tagName.toUpperCase(), children: [], parent: undefined, className: '', style: {}, dataset: {}, attributes: {}, hidden: false }); }
+    get parentElement() { return this.parent; }
+    get isConnected() { let node = this; while (node.parent) node = node.parent; return node === document.documentElement; }
+    get nextSibling() { const siblings = this.parent?.children; return siblings ? siblings[siblings.indexOf(this) + 1] ?? null : null; }
+    append(...nodes) { for (const node of nodes) { node.remove(); node.parent = this; this.children.push(node); } }
+    insertBefore(node, next) {
+      node.remove(); node.parent = this;
+      const at = next ? this.children.indexOf(next) : -1;
+      if (at < 0) this.children.push(node); else this.children.splice(at, 0, node);
+      return node;
+    }
+    remove() { if (!this.parent) return; this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = undefined; }
+    contains(node) { for (let item = node; item; item = item.parent) if (item === this) return true; return false; }
+    setAttribute(name, value) { this.attributes[name] = String(value); }
+    getAttribute(name) { return this.attributes[name] ?? null; }
+    querySelector(selector) {
+      assert.equal(selector, '[aria-expanded="true"], form');
+      for (const child of this.children) {
+        if (child.attributes['aria-expanded'] === 'true' || child.tagName === 'FORM') return child;
+        const found = child.querySelector(selector); if (found) return found;
+      }
+      return null;
+    }
+    focus() { document.activeElement = this; }
+    addEventListener(type, listener) { if (!listeners.has(this)) listeners.set(this, new Map()); const map = listeners.get(this); if (!map.has(type)) map.set(type, new Set()); map.get(type).add(listener); }
+    removeEventListener(type, listener) { listeners.get(this)?.get(type)?.delete(listener); }
+  }
+  const document = { createElement: tag => new Element(tag) };
+  document.documentElement = new Element('html');
+  document.body = new Element('body');
+  document.documentElement.append(document.body);
+  document.activeElement = document.body;
+  return { document, Element, listenerCount: (node, type) => listeners.get(node)?.get(type)?.size ?? 0 };
+}
+
+function fixture({ count = 5000, viewportHeight = 600, rowHeight = 40, heightOf, ...options } = {}) {
+  const { document, Element, listenerCount } = fakeDocument();
+  const frames = new Map();
+  let nextFrame = 0;
+  const view = {
+    requestAnimationFrame: callback => { frames.set(++nextFrame, callback); return nextFrame; },
+    cancelAnimationFrame: id => frames.delete(id),
+  };
+  const observed = new Set();
+  view.ResizeObserver = class { observe(node) { observed.add(node); } unobserve(node) { observed.delete(node); } disconnect() { observed.clear(); } };
+  const sidebar = document.createElement('aside'), host = document.createElement('div'), body = document.createElement('div');
+  document.body.append(sidebar); sidebar.append(host); host.append(body);
+  const layout = installLayout({ proto: Element.prototype, view, scroller: sidebar, rowHeight, viewportHeight });
+  const items = Array.from({ length: count }, (_, index) => ({ id: `task-${index}`, index }));
+  let renders = 0;
+  const mounted = [];
+  const render = item => {
+    renders++;
+    const row = document.createElement('div');
+    row.className = 'task-row'; row.dataset.focusTask = item.id; row.dataset.index = String(item.index);
+    const height = heightOf?.(item.index);
+    if (height !== undefined) row.layoutHeight = height;
+    const button = document.createElement('button'); row.append(button);
+    return row;
+  };
+  const list = createVirtualTaskList({ host, document, view, onMount: row => mounted.push(row), ...options });
+  return {
+    document, view, sidebar, host, body, items, list, layout, observed, mounted, listenerCount,
+    renders: () => renders,
+    /** Run every queued animation frame, including frames they queue, up to a limit. */
+    frames() { for (let round = 0; round < 20 && frames.size; round++) { const queued = [...frames.values()]; frames.clear(); for (const callback of queued) callback(); } return frames.size; },
+    pending: () => frames.size,
+    rows: () => body.children.filter(node => node.className === 'task-row'),
+    indexes() { return this.rows().map(row => Number(row.dataset.index)); },
+    visible() {
+      return this.rows().filter(row => { const rect = row.getBoundingClientRect(); return rect.bottom > 0 && rect.top < viewportHeight; }).map(row => Number(row.dataset.index));
+    },
+    window(rest = {}) { return list.window(body, { render, keyOf: item => item.id, ...rest }); },
+  };
+}
+
+const bound = ({ viewportHeight = 600, overscan = 600, rowHeight = 40 } = {}) => Math.ceil((viewportHeight + 2 * overscan) / rowHeight) + 2;
+
+test('a list without layout or below the threshold stays fully mounted', () => {
+  assert.equal(createVirtualTaskList({ host: {}, view: { getComputedStyle() {} } }).virtual, false);
+  assert.equal(createVirtualTaskList({ host: { getBoundingClientRect() {} }, view: {} }).virtual, false);
+  const { list } = fixture({ enabled: false });
+  assert.equal(list.virtual, false);
+  assert.equal(list.mounted(), 0);
+  assert.throws(() => list.window(), /not windowed/);
+});
+
+test('a 5,000-row list mounts only the rows near the viewport and keeps the full scroll height', t => {
+  const f = fixture();
+  const win = f.window();
+  f.items.reduce((slices, item, index) => { if (index % 70 === 0) slices.push([]); slices.at(-1).push(item); return slices; }, []).forEach(slice => win.add(slice));
+  assert.equal(win.size, 5000);
+  assert.equal(f.rows().length, 0, 'adding rows schedules placement instead of rendering');
+  f.list.flush();
+  assert.ok(f.rows().length > 0 && f.rows().length <= bound(), `mounted ${f.rows().length} rows`);
+  assert.equal(f.frames(), 0);
+  t.diagnostic(`mounted ${f.list.mounted()} of 5000 rows, ${f.renders()} renders`);
+  assert.ok(f.list.mounted() <= bound());
+  assert.deepEqual(f.visible(), Array.from({ length: 15 }, (_, index) => index));
+  // Every row is accounted for at its measured height: spacers plus mounted rows.
+  assert.equal(f.layout.height(f.body), 5000 * 40);
+  assert.equal(f.mounted.length, f.renders(), 'onMount runs once per rendered row');
+  assert.ok(f.mounted.every(row => row.isConnected));
+  assert.ok(f.renders() < 100);
+});
+
+test('scrolling replaces the mounted rows and keeps the count bounded', () => {
+  const f = fixture();
+  f.window().add(f.items);
+  f.list.flush(); f.frames();
+  f.layout.scrollTo(100000);
+  assert.equal(f.pending(), 1, 'a scroll schedules one frame');
+  f.layout.scrollTo(100040);
+  assert.equal(f.pending(), 1, 'scroll events in one frame share it');
+  f.frames();
+  const visible = f.visible();
+  assert.equal(visible[0], 2501);
+  assert.equal(visible.length, 15);
+  assert.ok(f.rows().length <= bound());
+  assert.ok(!f.indexes().includes(0), 'rows far above the viewport are removed');
+  assert.deepEqual(f.indexes(), [...f.indexes()].sort((a, b) => a - b), 'rows stay in list order');
+  assert.equal(f.layout.height(f.body), 5000 * 40);
+  f.layout.scrollTo(0); f.frames();
+  assert.deepEqual(f.visible(), Array.from({ length: 15 }, (_, index) => index));
+});
+
+test('reveal scrolls to row 4,500, mounts it and centres it', () => {
+  const f = fixture();
+  f.window().add(f.items);
+  f.list.flush(); f.frames();
+  const row = f.list.reveal('task-4500');
+  assert.equal(row?.dataset.focusTask, 'task-4500');
+  assert.ok(row.isConnected);
+  const rect = row.getBoundingClientRect();
+  assert.ok(rect.top >= 0 && rect.bottom <= 600, `row at ${rect.top}`);
+  assert.ok(Math.abs(rect.top - 280) <= 1, `centred, at ${rect.top}`);
+  assert.ok(f.rows().length <= bound());
+  f.frames();
+  assert.ok(row.isConnected, 'the revealed row stays put after measurement');
+  assert.equal(f.list.reveal('missing'), undefined);
+});
+
+test('reveal works before any row height was measured, with rows taller than the estimate', () => {
+  const f = fixture({ rowHeight: 64 });
+  f.window().add(f.items);
+  const row = f.list.reveal('task-4500');
+  const rect = row.getBoundingClientRect();
+  assert.ok(rect.top >= 0 && rect.bottom <= 600, `row at ${rect.top}`);
+});
+
+test('variable heights are measured, cached by key and kept across redraws', () => {
+  const heightOf = index => index % 10 === 0 ? 120 : 40;
+  const heights = createRowHeights();
+  const f = fixture({ heightOf, heights });
+  f.window().add(f.items);
+  f.list.flush(); f.frames();
+  assert.equal(heights.byKey.get('task-0'), 120);
+  assert.equal(heights.byKey.get('task-1'), 40);
+  for (const top of [20000, 90000, 150000]) {
+    f.layout.scrollTo(top); f.frames();
+    const visible = f.visible();
+    assert.ok(visible.length >= 600 / 120 && visible.length <= 16, `visible ${visible.length}`);
+    assert.deepEqual(visible, Array.from({ length: visible.length }, (_, index) => visible[0] + index), 'no hole in the viewport');
+  }
+  // A redraw that shares the cache starts from the measured heights.
+  const again = fixture({ heightOf, heights });
+  again.window().add(again.items);
+  again.list.flush();
+  // Spacers round to whole pixels, so allow a pixel or two; the 44 px estimate would be off by thousands.
+  assert.ok(Math.abs(again.layout.height(again.body) - f.layout.height(f.body)) <= 2);
+});
+
+test('the row on screen keeps its place while estimated spacers are corrected', () => {
+  const f = fixture({ estimate: 64 });
+  f.window().add(f.items);
+  f.layout.scrollTo(150000);
+  f.list.flush();
+  const [first] = f.visible(), row = f.rows().find(node => Number(node.dataset.index) === first), before = row.getBoundingClientRect().top;
+  // The next frame measures 40 px rows: the spacer above shrinks by thousands of pixels.
+  f.frames();
+  assert.ok(row.isConnected, 'the anchor row stays mounted');
+  assert.equal(row.getBoundingClientRect().top, before);
+  assert.equal(f.visible()[0], first);
+  assert.equal(f.layout.height(f.body), 5000 * 40);
+});
+
+test('focused rows, open panels and the pending focus row stay mounted while scrolled away', () => {
+  let pin = 'task-4000';
+  const f = fixture({ pinKey: () => pin });
+  f.window().add(f.items);
+  f.list.flush(); f.frames();
+  assert.ok(f.indexes().includes(4000), 'the pending focus row is mounted before it is reached');
+  assert.ok(f.mounted.some(row => row.dataset.focusTask === 'task-4000'), 'and offered to task focus');
+  pin = undefined;
+  const focused = f.rows()[3], focusedButton = focused.children[0];
+  focusedButton.focus();
+  const open = f.rows()[5];
+  open.children[0].setAttribute('aria-expanded', 'true');
+  f.layout.scrollTo(100000); f.frames();
+  assert.ok(focused.isConnected && open.isConnected);
+  assert.equal(f.document.activeElement, focusedButton);
+  assert.ok(!f.indexes().includes(4000), 'an offered pin is no longer kept');
+  assert.ok(f.rows().length <= bound() + 2);
+  // Spacers between the kept rows keep the list's height.
+  assert.equal(f.layout.height(f.body), 5000 * 40);
+  f.document.activeElement = f.document.body;
+  open.children[0].setAttribute('aria-expanded', 'false');
+  f.layout.scrollTo(100040); f.frames();
+  assert.ok(!focused.isConnected && !open.isConnected);
+});
+
+test('a collapsed section mounts nothing until it opens', () => {
+  const f = fixture();
+  const details = f.document.createElement('details'), summary = f.document.createElement('summary'), body = f.document.createElement('div');
+  details.append(summary, body); f.host.append(details);
+  const rows = f.list.window(body, { render: item => { const row = f.document.createElement('div'); row.className = 'task-row'; row.dataset.index = String(item.index); return row; }, keyOf: item => item.id });
+  rows.add(f.items.slice(0, 3000));
+  f.list.flush(); f.frames();
+  assert.equal(body.children.filter(node => node.className === 'task-row').length, 0);
+  details.open = true;
+  f.list.flush(); f.frames();
+  const mounted = body.children.filter(node => node.className === 'task-row').length;
+  assert.ok(mounted > 0 && mounted <= bound(), `mounted ${mounted}`);
+});
+
+test('dispose removes every listener and observer, and a detached list disposes itself', () => {
+  const f = fixture();
+  assert.equal(f.layout.listeners('scroll'), 1);
+  assert.equal(f.layout.listeners('resize'), 1);
+  assert.equal(f.listenerCount(f.host, 'focusin'), 1);
+  f.window().add(f.items);
+  f.list.flush(); f.frames();
+  assert.ok(f.observed.size > 1, 'rows and the sidebar are observed');
+  f.layout.scrollTo(100000); f.frames();
+  assert.ok(f.observed.size <= bound() + 1, 'removed rows are no longer observed');
+  f.list.dispose();
+  assert.equal(f.layout.listeners('scroll'), 0);
+  assert.equal(f.layout.listeners('resize'), 0);
+  assert.equal(f.listenerCount(f.host, 'focusin'), 0);
+  assert.equal(f.observed.size, 0);
+  f.layout.scrollTo(0);
+  assert.equal(f.pending(), 0);
+
+  const g = fixture();
+  g.window().add(g.items);
+  g.list.flush(); g.frames();
+  g.body.remove();
+  g.layout.scrollTo(400); g.frames();
+  assert.equal(g.layout.listeners('scroll'), 0, 'a list that left the document stops listening');
+});
+
+test('several windows in one list each mount only their visible part', () => {
+  const f = fixture();
+  const bodies = Array.from({ length: 50 }, () => { const body = f.document.createElement('div'); f.host.append(body); return body; });
+  bodies.forEach((body, group) => f.list.window(body, { render: item => { const row = f.document.createElement('div'); row.className = 'task-row'; row.dataset.index = String(item.index); return row; }, keyOf: item => item.id })
+    .add(f.items.slice(group * 100, group * 100 + 100)));
+  f.list.flush(); f.frames();
+  assert.ok(f.list.mounted() <= bound(), `mounted ${f.list.mounted()}`);
+  f.layout.scrollTo(150000); f.frames();
+  assert.ok(f.list.mounted() <= bound() + 2, `mounted ${f.list.mounted()}`);
+  const row = f.list.reveal('task-4500');
+  assert.equal(row?.dataset.index, '4500');
+  assert.ok(row.getBoundingClientRect().top >= 0 && row.getBoundingClientRect().bottom <= 600);
+});
+
+test('a render superseded before it settles mounts no further rows; a settled list keeps scrolling', () => {
+  let current = true;
+  const f = fixture({ live: () => current });
+  const win = f.window();
+  win.add(f.items.slice(0, 2000));
+  f.list.flush();
+  const before = f.indexes();
+  current = false;
+  win.add(f.items.slice(2000));
+  f.layout.scrollTo(40000); f.frames();
+  assert.deepEqual(f.indexes(), before);
+  assert.equal(f.layout.listeners('scroll'), 0, 'the cancelled list stopped listening');
+
+  const g = fixture({ live: () => current });
+  g.window().add(g.items);
+  g.list.settle();
+  g.layout.scrollTo(40000); g.frames();
+  assert.equal(g.visible()[0], 1000);
+});
