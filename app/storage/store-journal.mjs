@@ -6,49 +6,88 @@ import { createHash } from 'node:crypto';
 // have published, so recovery never re-runs hooks, commands or randomness.
 export const JOURNAL_FILE = 'state.journal';
 export const JOURNAL_VERSION = 1;
-const MAGIC = 'RJ1 ';
-const HEADER_LIMIT = 96;
+const HEADER_LIMIT = 128;
+// A commit frame is written with this final byte, synced, and only then
+// terminated with a newline in place. Readers never trust a final frame that
+// is still pending: its sync may yet fail and be rolled back.
+const PENDING = 0x00, NEWLINE = 0x0a;
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export const journalError = (message, cause) => Object.assign(new Error(`Save journal is unreadable: ${message} Restore from a retained backup or inspect the private data directory.`, cause ? { cause } : undefined), { code: 'STORE_JOURNAL_CORRUPT' });
 
-/** One record: `RJ1 <payload bytes> <sha256>\n<payload>\n`, written in one call. */
-export function frameRecord(payload) {
-  const body = Buffer.from(payload);
-  return Buffer.concat([Buffer.from(`${MAGIC}${body.length} ${sha256(body)}\n`), body, Buffer.from('\n')]);
+// The header digest covers the magic, the length and the payload digest, so a
+// damaged length cannot pass for a torn final append.
+const headerLine = (length, digest) => `RJ1 ${length} ${digest}`;
+const headerSum = (length, digest) => sha256(headerLine(length, digest)).slice(0, 16);
+/** One record: `RJ1 <length> <sha256> <header digest>\n<payload>\n`, written
+ * in one call. A pending frame ends with a NUL until its sync succeeds. */
+export function frameRecord(payload, { pending = false } = {}) {
+  const body = Buffer.from(payload), digest = sha256(body);
+  return Buffer.concat([Buffer.from(`${headerLine(body.length, digest)} ${headerSum(body.length, digest)}\n`), body, Buffer.from([pending ? PENDING : NEWLINE])]);
 }
 
-const HEADER = /^RJ1 (\d{1,10}) ([a-f0-9]{64})$/;
-const PARTIAL_HEADER = /^(?:R(?:J(?:1(?: (?:\d{1,10}(?: [a-f0-9]{0,64})?)?)?)?)?)?$/;
+const HEADER = /^RJ1 (\d{1,10}) ([a-f0-9]{64}) ([a-f0-9]{16})$/;
+const PARTIAL_HEADER = /^(?:R(?:J(?:1(?: (?:\d{1,10}(?: (?:[a-f0-9]{0,63}|[a-f0-9]{64}(?: [a-f0-9]{0,16})?))?)?)?)?)?)?$/;
+function validHeader(bytes) {
+  const newline = bytes.subarray(0, HEADER_LIMIT).indexOf(NEWLINE);
+  if (newline < 0) return undefined;
+  const header = HEADER.exec(bytes.subarray(0, newline).toString('latin1'));
+  if (!header || headerSum(Number(header[1]), header[2]) !== header[3]) return undefined;
+  return { length: Number(header[1]), digest: header[2], start: newline + 1 };
+}
+// Payloads are JSON text and never contain a raw newline. A verified frame
+// header after one inside a supposedly torn tail means a damaged frame hides
+// later records.
+function laterFrame(bytes) {
+  for (let index = bytes.indexOf(NEWLINE); index >= 0; index = bytes.indexOf(NEWLINE, index + 1)) {
+    if (validHeader(bytes.subarray(index + 1))) return true;
+  }
+  return false;
+}
+function trimZeros(bytes) {
+  let end = bytes.length;
+  while (end && bytes[end - 1] === 0) end--;
+  return bytes.subarray(0, end);
+}
 /** Classify a journal. A torn final append (short write, unsynced extension or
- * zero fill) is recoverable; anything else fails closed. */
-export function parseJournal(bytes) {
+ * zero fill) is recoverable; anything else fails closed. A final frame still
+ * pending its sync is invisible unless `pending` (the exclusive writer's
+ * recovery, when no live writer can roll it back) adopts it. */
+export function parseJournal(bytes, { pending: adoptPending = false } = {}) {
   const records = [];
   let offset = 0;
   while (offset < bytes.length) {
     const rest = bytes.subarray(offset);
-    const torn = reason => ({ records, end: offset, torn: reason });
+    const torn = (reason, tail = rest) => {
+      if (laterFrame(tail)) throw journalError(`damaged record at byte ${offset} precedes later records.`);
+      return { records, end: offset, torn: reason };
+    };
     if (rest.every(byte => byte === 0)) return torn('zero-fill');
-    const newline = rest.subarray(0, HEADER_LIMIT).indexOf(0x0a);
-    if (newline < 0) {
-      if (rest.length < HEADER_LIMIT && PARTIAL_HEADER.test(rest.toString('latin1'))) return torn('partial-header');
+    const header = validHeader(rest);
+    if (!header) {
+      // A header cut short (possibly followed by an unsynced zero extension)
+      // is torn. A complete header line that fails its digest is damage.
+      const prefix = trimZeros(rest);
+      if (prefix.length < HEADER_LIMIT && prefix.indexOf(NEWLINE) < 0 && PARTIAL_HEADER.test(prefix.toString('latin1'))) return torn('partial-header');
       throw journalError(`invalid record header at byte ${offset}.`);
     }
-    const header = HEADER.exec(rest.subarray(0, newline).toString('latin1'));
-    if (!header) throw journalError(`invalid record header at byte ${offset}.`);
-    const length = Number(header[1]), start = newline + 1, finish = start + length + 1;
-    if (finish > rest.length) return torn('incomplete-record');
-    const body = rest.subarray(start, start + length);
-    if (rest[finish - 1] !== 0x0a || sha256(body) !== header[2]) {
+    const { length, digest, start } = header, finish = start + length + 1;
+    if (finish > rest.length) return torn('incomplete-record', rest.subarray(start));
+    const body = rest.subarray(start, start + length), terminator = rest[finish - 1];
+    if (sha256(body) !== digest || terminator !== NEWLINE && terminator !== PENDING) {
       // Only the final append can be torn. A damaged earlier record is not.
-      if (finish === rest.length) return torn('checksum');
+      if (finish === rest.length) return torn('checksum', rest.subarray(start));
       throw journalError(`record checksum mismatch at byte ${offset}.`);
     }
+    // A pending frame followed by more bytes was terminated before the next
+    // append began; only the crash lost its newline.
+    const isPending = terminator === PENDING && finish === rest.length;
+    if (isPending && !adoptPending) return { records, end: offset, torn: 'pending' };
     let payload;
     try { payload = JSON.parse(body.toString('utf8')); }
     catch (error) { throw journalError(`record at byte ${offset} is not JSON.`, error); }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw journalError(`record at byte ${offset} is not an object.`);
-    records.push({ payload, start: offset, end: offset + finish });
+    records.push({ payload, start: offset, end: offset + finish, ...(isPending ? { pending: true } : {}) });
     offset += finish;
   }
   return { records, end: offset, torn: undefined };

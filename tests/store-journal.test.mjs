@@ -1,13 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFile, cp, mkdtemp, readFile, readdir, rm, stat, truncate, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, unlink, writeFile } from 'node:fs/promises';
+import fs from 'node:fs';
+import zlib from 'node:zlib';
+import { execFile } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import path from 'node:path';
 import os from 'node:os';
 import { openStore } from '../app/storage/store.mjs';
 import { createGroupState } from '../app/core/state.mjs';
-import { JOURNAL_FILE, parseJournal } from '../app/storage/store-journal.mjs';
+import { JOURNAL_FILE, frameRecord, parseJournal } from '../app/storage/store-journal.mjs';
+import { checkStoreInitialization } from '../app/storage/initialization.mjs';
+import { runtimeEnvironment } from '../scripts/linux/runtime.mjs';
 import { snapshotPath, snapshotStore } from '../app/storage/snapshot.mjs';
 import { capturePluginItemFiles } from '../app/storage/plugin-item-snapshot.mjs';
 import { fixture as ownedFixture, options as ownedOptions, commands as ownedCommands, now as ownedNow, world as ownedWorld,
@@ -83,6 +91,33 @@ async function play(stores, commands = script) {
     for (const store of stores) await store.command(command, [...revisions][0]);
   }
 }
+// Fault injection: wrap one fs/promises function for the rest of the test (or
+// until the returned restore runs). Named ESM imports follow the patch.
+function patchFs(t, name, wrap) {
+  const original = fs.promises[name];
+  fs.promises[name] = wrap(original);
+  syncBuiltinESMExports();
+  const restore = () => { if (fs.promises[name] !== original) { fs.promises[name] = original; syncBuiltinESMExports(); } };
+  t.after(restore);
+  return restore;
+}
+const failure = (code, message = 'Synthetic ' + code) => Object.assign(new Error(message), { code });
+const same = (a, b) => path.resolve(String(a)) === path.resolve(String(b));
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const quiet = t => t.mock.method(console, 'warn', () => {});
+const warned = (spy, pattern) => spy.mock.calls.some(call => pattern.test(String(call.arguments[0])));
+// A read-only opener in another process: no in-process lock orders it after
+// the live writer, as for a sibling server or an isolated export worker.
+const storeModule = pathToFileURL(path.resolve(import.meta.dirname, '../app/storage/store.mjs')).href;
+async function otherProcessRevision(dataDir) {
+  const code = `import { openStore } from ${JSON.stringify(storeModule)};
+const world = { chunks: new Map([['100', { id: '100' }], ['200', { id: '200' }]]), neighbors: new Map(), walkable: new Set(['100', '200']), f2p: new Set(['100', '200']) };
+const store = await openStore({ dataDir: process.argv[1], readOnly: true, world, now: () => new Date(${JSON.stringify(now().toISOString())}) });
+process.stdout.write(String(store.getState().revision));
+await store.close();`;
+  const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', code, dataDir], { timeout: 60000 });
+  return Number(stdout);
+}
 async function backupsOf(store) {
   const rows = await store.listBackups();
   return Promise.all(rows.map(async row => ({ id: row.id, revision: row.revision, state: (await store.readBackup(row.id)).state })));
@@ -156,7 +191,7 @@ test('journaled commands, receipts and plugin currency recover exactly across a 
 
 test('torn tails, mid-journal corruption, mismatched bases, stale journals and interrupted compaction', async t => {
   const root = await directory(t), open = opener(t), source = path.join(root, 'source');
-  const store = await open(source, { journaledSave: true });
+  const store = await open(source, { journaledSave: { idleMs: 3_600_000 } });
   await play([store], script.slice(0, 4));
   const journalBytes = await readFile(path.join(source, JOURNAL_FILE)), parsed = parseJournal(journalBytes);
   const image = async name => { const target = path.join(root, name); await crashImage(source, target); return target; };
@@ -164,10 +199,12 @@ test('torn tails, mid-journal corruption, mismatched bases, stale journals and i
   // A partial final append (header written, payload not) is ignored read-only
   // and truncated by a writer.
   const torn = await image('torn');
-  await appendFile(path.join(torn, JOURNAL_FILE), 'RJ1 400 ' + 'a'.repeat(64) + '\n{"kind":"com');
+  const unfinished = frameRecord(JSON.stringify({ kind: 'commit', padding: 'x'.repeat(300) }));
+  const tail = unfinished.subarray(0, unfinished.indexOf(0x0a) + 13);
+  await appendFile(path.join(torn, JOURNAL_FILE), tail);
   const tornReader = await open(torn, { readOnly: true });
   assert.equal(tornReader.getState().revision, 4); await tornReader.close();
-  assert.equal((await readFile(path.join(torn, JOURNAL_FILE))).length, journalBytes.length + 85, 'read-only leaves the tail');
+  assert.equal((await readFile(path.join(torn, JOURNAL_FILE))).length, journalBytes.length + tail.length, 'read-only leaves the tail');
   const tornWriter = await open(torn, { journaledSave: true });
   assert.equal(tornWriter.getState().revision, 4);
   assert.equal(await diskRevision(torn), 4);
@@ -190,19 +227,57 @@ test('torn tails, mid-journal corruption, mismatched bases, stale journals and i
   await assert.rejects(open(corrupt, { journaledSave: true }), { code: 'STORE_JOURNAL_CORRUPT' });
   assert.deepEqual(await readFile(path.join(corrupt, JOURNAL_FILE)), damaged, 'a refused open keeps the evidence');
 
+  // A damaged length in a middle frame header must not turn every later
+  // record into an ignorable torn tail. The header digest catches the damage;
+  // a length that still passes it (forged, or a digest collision) reaches past
+  // the end of the file, and the later intact frames are found anyway.
+  const second = parsed.records[2], lineEnd = journalBytes.indexOf(0x0a, second.start);
+  const [, length, digest, sum] = /^RJ1 (\d+) ([a-f0-9]{64}) ([a-f0-9]{16})$/.exec(journalBytes.subarray(second.start, lineEnd).toString('latin1'));
+  const withHeader = line => Buffer.concat([journalBytes.subarray(0, second.start), Buffer.from(line), journalBytes.subarray(lineEnd)]);
+  const longer = `RJ1 ${Number(length) + 100000} ${digest}`;
+  for (const [name, bytes] of [['relength', withHeader(`${longer} ${sum}`)], ['forged', withHeader(`${longer} ${sha256(longer).slice(0, 16)}`)]]) {
+    const target = await image(name);
+    await writeFile(path.join(target, JOURNAL_FILE), bytes);
+    assert.throws(() => parseJournal(bytes), { code: 'STORE_JOURNAL_CORRUPT' }, name);
+    await assert.rejects(open(target, { readOnly: true }), { code: 'STORE_JOURNAL_CORRUPT' }, name);
+    await assert.rejects(open(target, { journaledSave: true }), { code: 'STORE_JOURNAL_CORRUPT' }, name);
+    assert.deepEqual(await readFile(path.join(target, JOURNAL_FILE)), bytes, `${name}: nothing was truncated`);
+  }
+
+  // Another save's journal beside a checkpoint at the same revision is not
+  // proven stale: nothing in it names this state.json, so it is refused.
+  const foreign = await image('foreign'), other = path.join(root, 'other');
+  const otherStore = await open(other, { journaledSave: true });
+  await play([otherStore], script.slice(4, 8));
+  await otherStore.close();
+  assert.equal(await diskRevision(other), 4);
+  await cp(path.join(other, 'state.json'), path.join(foreign, 'state.json'));
+  await assert.rejects(open(foreign, { journaledSave: true }), { code: 'STORE_JOURNAL_CORRUPT' });
+  await assert.rejects(open(foreign), { code: 'STORE_JOURNAL_CORRUPT' });
+  assert.deepEqual(await readFile(path.join(foreign, JOURNAL_FILE)), journalBytes, 'the foreign journal is kept as evidence');
+
   // A journal whose base is not this state.json, which is not ahead of it.
   const rebased = await image('rebased'), checkpoint = JSON.parse(await readFile(path.join(rebased, 'state.json')));
   await writeFile(path.join(rebased, 'state.json'), JSON.stringify(checkpoint, null, 1));
   await assert.rejects(open(rebased, { journaledSave: true }), { code: 'STORE_JOURNAL_CORRUPT' });
   await assert.rejects(open(rebased), { code: 'STORE_JOURNAL_CORRUPT' }, 'a non-journaling writer refuses it too');
 
-  // Compaction replaced state.json, then the process died before removing
-  // the journal: the journal is stale and discarded.
-  const stale = await image('stale'), compacted = path.join(root, 'compacted');
-  await crashImage(source, compacted);
-  const folder = await open(compacted); await folder.close();
-  assert.equal(await exists(path.join(compacted, JOURNAL_FILE)), false);
-  await cp(path.join(compacted, 'state.json'), path.join(stale, 'state.json'));
+  // Compaction replaced state.json, then the journal was not removed (as if
+  // the process died first). Its final checkpoint marker names exactly that
+  // state.json, so the journal is provably stale and discarded.
+  quiet(t);
+  const stale = await image('stale'), staleJournal = path.join(stale, JOURNAL_FILE);
+  const keepJournal = patchFs(t, 'unlink', original => async function (file, ...rest) {
+    if (same(file, staleJournal)) throw failure('EBUSY');
+    return original.call(this, file, ...rest);
+  });
+  const folder = await open(stale);
+  assert.equal(await diskRevision(stale), 4, 'the recovering open compacted');
+  await assert.rejects(folder.close(), { code: 'STORE_JOURNAL_NOT_COMPACTED' }, 'close reports a journal it could not remove');
+  keepJournal();
+  const staleRecords = await journalRecords(stale);
+  assert.equal(staleRecords.at(-1).kind, 'checkpoint');
+  assert.equal(staleRecords.at(-1).next, sha256(await readFile(path.join(stale, 'state.json'))));
   const staleReader = await open(stale, { readOnly: true });
   assert.equal(staleReader.getState().revision, 4); await staleReader.close();
   const staleWriter = await open(stale, { journaledSave: true });
@@ -350,10 +425,20 @@ test('storage budget is enforced on appends and on compaction', async t => {
   assert.equal(limited.getState().revision, 2);
   assert.deepEqual(await readFile(path.join(dataDir, JOURNAL_FILE)), journal);
   assert.deepEqual(await readFile(path.join(dataDir, 'state.json')), checkpoint);
-  await assert.rejects(limited.command(script[2], 2), error => error.status === 507 && error.code === 'STORAGE_BUDGET_EXCEEDED');
+  // A save the budget refused was never admitted: unlike a hook refusal, it
+  // publishes no preimage backup, however often it is retried.
+  await limited.listBackups();
+  const backupFiles = await readdir(path.join(dataDir, 'backups'));
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await assert.rejects(limited.command(script[2], 2), error => error.status === 507 && error.code === 'STORAGE_BUDGET_EXCEEDED');
+  }
+  await limited.listBackups();
+  assert.deepEqual(await readdir(path.join(dataDir, 'backups')), backupFiles, 'refused saves published no backup');
   assert.equal(limited.getState().revision, 2);
   assert.deepEqual(await readFile(path.join(dataDir, JOURNAL_FILE)), journal);
-  await limited.close();
+  // close() must not look like a clean checkpoint while committed records
+  // remain only in the journal: a rollback relies on that.
+  await assert.rejects(limited.close(), error => error.code === 'STORE_JOURNAL_NOT_COMPACTED' && error.cause?.code === 'STORAGE_BUDGET_EXCEEDED');
   assert.deepEqual(await readFile(path.join(dataDir, JOURNAL_FILE)), journal, 'a refused closing compaction keeps the journal');
   delete process.env.RS3_STORE_MAX_BYTES;
   const reopened = await open(dataDir, { journaledSave: true });
@@ -390,6 +475,181 @@ test('owned format-2 stores journal ordinary commands and recover them exactly',
   assert.equal(JSON.parse(await readFile(path.join(crashed, 'state.json'))).storage.schemaVersion, 2);
   await recovered.close(); await journaled.close(); await plain.close();
   assert.deepEqual(await readFile(path.join(crashed, 'state.json')), await readFile(path.join(journaledDir, 'state.json')));
+});
+
+test('a journal whose directory entry cannot be synced is never used; the command takes a full checkpoint', async t => {
+  const warn = quiet(t);
+  const root = await directory(t), open = opener(t), dataDir = path.join(root, 'store');
+  const store = await open(dataDir, { journaledSave: true });
+  await store.listBackups();
+  // EIO is not one of the platform cases syncDirectory tolerates.
+  let failures = 0;
+  patchFs(t, 'open', original => async function (file, ...rest) {
+    if (failures < 1 && same(file, dataDir)) { failures++; throw failure('EIO'); }
+    return original.call(this, file, ...rest);
+  });
+  await store.command(script[0], 0);
+  assert.equal(failures, 1, 'the journal creation synced the directory');
+  assert(warned(warn, /journal creation failed \(EIO\)/));
+  assert.equal(store.getState().revision, 1);
+  assert.equal(await diskRevision(dataDir), 1, 'the command fell back to a full checkpoint');
+  assert.equal(await exists(path.join(dataDir, JOURNAL_FILE)), false, 'the unsynced journal was removed');
+  await store.command(script[1], 1);
+  assert.equal(await diskRevision(dataDir), 1);
+  assert.equal((await journalRecords(dataDir)).length, 2, 'the next command journals normally');
+});
+
+test('a commit frame is invisible to other readers until its sync succeeds, and a failed sync rolls it back', async t => {
+  const root = await directory(t), open = opener(t), dataDir = path.join(root, 'live'), journalPath = path.join(dataDir, JOURNAL_FILE);
+  let armed = false, reached, release;
+  const blocked = new Promise(resolve => { reached = resolve; });
+  patchFs(t, 'open', original => async function (file, ...rest) {
+    const handle = await original.call(this, file, ...rest);
+    if (same(file, journalPath)) {
+      const datasync = handle.datasync.bind(handle);
+      handle.datasync = async () => {
+        if (!armed) return datasync();
+        armed = false; reached();
+        await new Promise(resolve => { release = resolve; });
+        throw failure('EIO');
+      };
+    }
+    return handle;
+  });
+  const writer = await open(dataDir, { journaledSave: true });
+  await play([writer], script.slice(0, 2));
+  const before = await readFile(journalPath);
+  armed = true;
+  const command = writer.command(script[2], 2);
+  await blocked;
+  // The frame is fully written, but its sync has not returned and may fail.
+  const inFlight = await readFile(journalPath);
+  assert.equal(inFlight.length > before.length, true);
+  assert.equal(inFlight.at(-1), 0, 'the frame still carries its pending terminator');
+  assert.equal(parseJournal(inFlight).records.length, 3, 'readers ignore the pending frame');
+  assert.equal(parseJournal(inFlight, { pending: true }).records.length, 4, 'exclusive recovery would adopt it');
+  assert.equal(await otherProcessRevision(dataDir), 2, 'a reader in another process does not see the unsynced commit');
+  release();
+  await assert.rejects(command, { code: 'EIO' });
+  assert.deepEqual(await readFile(journalPath), before, 'the failed append was truncated away');
+  assert.equal(writer.getState().revision, 2);
+  assert.equal(await otherProcessRevision(dataDir), 2);
+  await writer.command(script[2], 2);
+  assert.equal(writer.getState().revision, 3);
+  assert.equal(await otherProcessRevision(dataDir), 3, 'a terminated frame is visible');
+
+  // A crash after the sync but before the newline: the record was durable, so
+  // the exclusive writer adopts (and terminates) it; read-only openers do not.
+  // A pending terminator before later records only lost its newline.
+  const crashed = path.join(root, 'crashed');
+  await crashImage(dataDir, crashed);
+  const bytes = await readFile(path.join(crashed, JOURNAL_FILE)), frames = parseJournal(bytes).records;
+  bytes[frames[1].end - 1] = 0; bytes[bytes.length - 1] = 0;
+  await writeFile(path.join(crashed, JOURNAL_FILE), bytes);
+  const reader = await open(crashed, { readOnly: true });
+  assert.equal(reader.getState().revision, 2); await reader.close();
+  assert.deepEqual(await readFile(path.join(crashed, JOURNAL_FILE)), bytes, 'a reader leaves the pending frame alone');
+  const recovered = await open(crashed, { journaledSave: { idleMs: 3_600_000 } });
+  assert.equal(recovered.getState().revision, 3);
+  assert.deepEqual(recovered.getState(), writer.getState());
+  assert.equal(await diskRevision(crashed), 3);
+});
+
+test('a save journal without state.json is prior gameplay evidence', async t => {
+  const root = await directory(t), open = opener(t), source = path.join(root, 'source'), orphan = path.join(root, 'orphan');
+  const store = await open(source, { journaledSave: true });
+  await play([store], script.slice(0, 2));
+  await mkdir(orphan);
+  await cp(path.join(source, JOURNAL_FILE), path.join(orphan, JOURNAL_FILE));
+  await cp(path.join(source, 'access-token'), path.join(orphan, 'access-token'));
+  await assert.rejects(checkStoreInitialization(orphan), { code: 'SAVED_STATE_MISSING' });
+  await assert.rejects(open(orphan, { journaledSave: true }), { code: 'SAVED_STATE_MISSING' });
+  assert.equal(await exists(path.join(orphan, 'state.json')), false, 'no fresh save replaced the lost one');
+  assert(await exists(path.join(orphan, JOURNAL_FILE)));
+});
+
+test('a restore publishes a backup the journal still owes instead of deadlocking on its background publication', async t => {
+  const root = await directory(t), dataDir = path.join(root, 'store'), backupsDir = path.join(dataDir, 'backups');
+  // A fresh store module whose gzip the test can hold.
+  let hold, held;
+  const gzip = zlib.gzip;
+  zlib.gzip = function (...args) {
+    if (!hold) return gzip.apply(this, args);
+    const gate = hold; hold = undefined; held();
+    const callback = args.at(-1);
+    return gzip.apply(this, [...args.slice(0, -1), (...result) => { void gate.then(() => callback(...result)); }]);
+  };
+  syncBuiltinESMExports();
+  let fresh;
+  try { fresh = await import('../app/storage/store.mjs?journal-restore-deadlock'); }
+  finally { zlib.gzip = gzip; syncBuiltinESMExports(); }
+  const store = await fresh.openStore({ dataDir, initialState: seed(), world, now, random: () => 0, journaledSave: { idleMs: 3_600_000 } });
+  cleanup(t).stores.push(store);
+  await store.command(script[0], 0);
+  await store.listBackups();
+  const document = await store.backup();
+
+  // The next commit's backup is owed; its background job is compressing,
+  // holding no lock, when the restore takes the store lock and budget gate.
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const compressing = new Promise(resolve => { held = resolve; });
+  hold = gate;
+  await store.command(script[1], 1);
+  await compressing;
+  const owed = (await journalRecords(dataDir)).at(-1).backup.id;
+  assert.equal(await exists(path.join(backupsDir, owed)), false);
+  let insideGate = false;
+  patchFs(t, 'open', original => async function (file, flags, ...rest) {
+    // The restore's own preimage publishes under the budget gate, before its
+    // checkpoint needs the owed backup.
+    if (!insideGate && flags === 'wx' && same(path.dirname(String(file)), backupsDir)) { insideGate = true; release(); }
+    return original.call(this, file, flags, ...rest);
+  });
+  const fallback = setTimeout(release, 10_000);
+  let timer;
+  const outcome = await Promise.race([store.replace(document, 2).then(() => 'restored'),
+    new Promise(resolve => { timer = setTimeout(resolve, 30_000, 'deadlocked'); })]);
+  clearTimeout(fallback); clearTimeout(timer);
+  assert(insideGate, 'the background job resumed while the restore held its locks');
+  assert.equal(outcome, 'restored');
+  assert.equal(store.getState().revision, 3);
+  assert(await exists(path.join(backupsDir, owed)), 'the owed backup was published once');
+  assert.equal(await exists(path.join(dataDir, JOURNAL_FILE)), false);
+  await store.listBackups();
+});
+
+test('one failing deferred backup does not block backup listing, reads or exports', async t => {
+  const warn = quiet(t);
+  const root = await directory(t), open = opener(t), dataDir = path.join(root, 'store'), backupsDir = path.join(dataDir, 'backups');
+  const store = await open(dataDir, { journaledSave: { idleMs: 3_600_000 } });
+  await store.command(script[0], 0);
+  const published = (await store.listBackups()).find(row => row.revision === 0);
+  assert(published);
+  let failing = true;
+  patchFs(t, 'open', original => async function (file, flags, ...rest) {
+    if (failing && flags === 'wx' && same(path.dirname(String(file)), backupsDir)) throw failure('EIO');
+    return original.call(this, file, flags, ...rest);
+  });
+  await store.command(script[1], 1);
+  const owed = (await journalRecords(dataDir)).at(-1).backup.id;
+  const rows = await store.listBackups();
+  assert(rows.some(row => row.id === published.id));
+  assert(!rows.some(row => row.id === owed));
+  assert.equal((await store.readBackup(published.id)).state.revision, 0);
+  assert((await store.exportBackup()).bytes.length > 0);
+  assert.equal((await store.backup()).state.revision, 2);
+  assert(warned(warn, /deferred backup failed \(EIO\)/));
+  failing = false;
+  assert((await store.listBackups()).some(row => row.id === owed), 'the owed backup is retried and published');
+});
+
+test('the managed Linux runtime passes RS3_JOURNALED_SAVE through to serving and probes', t => {
+  const previous = process.env.RS3_JOURNALED_SAVE;
+  t.after(() => { if (previous === undefined) delete process.env.RS3_JOURNALED_SAVE; else process.env.RS3_JOURNALED_SAVE = previous; });
+  process.env.RS3_JOURNALED_SAVE = '1';
+  assert.equal(runtimeEnvironment({ datasetId: 'open-f2p' }).RS3_JOURNALED_SAVE, '1');
+  assert.equal(runtimeEnvironment({ datasetId: 'open-f2p' }, { probe: true }).RS3_JOURNALED_SAVE, '1');
 });
 
 // Before/after latency on a multi-megabyte save. Deterministic pseudo-random

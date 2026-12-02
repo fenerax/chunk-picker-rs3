@@ -1322,7 +1322,7 @@
       "root": "state.journal",
       "checkpoint": true,
       "frozen": "private-droppable",
-      "rollForward": "The frozen release ignores the journaled-save log and would open the last state.json checkpoint. Before rollback, open and close the store once with the current release (close compacts every record into state.json), or freeze the store; a crash-left journal is replayed by the current release on its next open."
+      "rollForward": "The frozen release ignores the journaled-save log and would open the last state.json checkpoint, losing every record only in the journal. Roll back only from a verified clean checkpoint: a freeze or close with the current release that succeeded (both fail with STORE_JOURNAL_NOT_COMPACTED when the journal could not be folded into state.json and removed), and no state.journal left in the data directory. A crash-left journal is replayed by the current release on its next open."
     },
     {
       "path": "static/static-<sha256>.json.gz",

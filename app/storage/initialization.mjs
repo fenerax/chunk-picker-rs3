@@ -4,7 +4,8 @@ import path from 'node:path';
 // These sidecars are published only after the current gameplay state exists.
 // Binding, access-token, empty directories, static blobs and unpublished .tmp
 // files can precede the first state publication and do not prove a lost save.
-const savedSidecars = new Set(['action-acknowledgements.json', 'accounts.json',
+// A save journal is only ever created beside an existing checkpoint.
+const savedSidecars = new Set(['state.journal', 'action-acknowledgements.json', 'accounts.json',
   'invites.json', 'feedback.json', 'usage.json', 'plugin-keys.json', 'overlays.json',
   'plugin-achievements.json', 'plugin-items.json', 'plugin-item-journal-beta.json',
   'plugin-item-journal-unknown.json', 'plugin-item-journal-commits.json']);
