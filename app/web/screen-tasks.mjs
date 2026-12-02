@@ -191,7 +191,6 @@ export function createScreenTasks(c) {
         }
       }
       if (generation !== c.taskRenderGeneration) { cancelPendingTaskWindows(generation); return Promise.resolve(false); }
-      settlePendingTaskWindows(generation);
       return Promise.resolve(true);
     };
     return nextSlice(0);
@@ -281,10 +280,12 @@ export function createScreenTasks(c) {
     const groups = new Map(); for (const task of tasks) { if (!groups.has(task.category)) groups.set(task.category, []); groups.get(task.category).push(task); }
     for (const [category, rows] of groups) {
       const heading = c.el('h3', `${category} (${rows.length})`, 'category-heading'); c.categoryIconPainter.append(heading, category);
-      const section = c.el('section'), body = fold ? c.el('div', undefined, 'task-category-body') : section; section.append(heading); if (fold) section.append(body);
+      const section = c.el('section'), body = fold ? c.el('div', undefined, 'task-category-body') : c.el('div');
+      const moreHost = fold ? body : section;
+      section.append(heading, body);
       let shown = 0, limit = categoryDepth(target, category, rows, keyOf);
       const page = categoryRows(list, body, row, keyOf);
-      const appendMore = () => { if (shown < rows.length) { more.textContent = `Show more ${category} tasks (${rows.length - shown})`; body.append(more); } };
+      const appendMore = () => { if (shown < rows.length) { more.textContent = `Show more ${category} tasks (${rows.length - shown})`; moreHost.append(more); } };
       const rowJobs = () => { const slice = rows.slice(shown, shown + limit); limit = 70; shown += slice.length; return [...page.jobs(slice), appendMore]; };
       const renderMore = async () => { more.disabled = true; more.remove(); try { const next = rowJobs(); rememberDepth(target, category, shown); await c.paintTaskJobs([...next, ...page.tail()], generation); } finally { more.disabled = false; } };
       const more = c.button('Show more', renderMore, 'wide-button');
@@ -722,8 +723,10 @@ export function createScreenTasks(c) {
     c.taskRenderDone = c.paintTaskJobs(jobs, generation).then(async painted => {
       if (painted && generation === c.taskRenderGeneration) c.taskFocus?.finish();
       if (painted && typeof requestAnimationFrame === 'function') await new Promise(resolve => requestAnimationFrame(resolve));
-      if (painted && duoReady && generation === c.taskRenderGeneration && c.duoEnabled()) c.perfMark('duo-tasks-shown', { revision: c.state.revision, memberId: c.memberId, filter, generation });
-      if (painted && generation === c.taskRenderGeneration && c.foregroundSettled?.()) { c.deathChunks?.refresh(); c.syncPredictionIntents?.(); }
+      if (!painted || generation !== c.taskRenderGeneration) { cancelPendingTaskWindows(generation); return false; }
+      if (!c.inlineTaskResult) settlePendingTaskWindows(generation);
+      if (duoReady && c.duoEnabled()) c.perfMark('duo-tasks-shown', { revision: c.state.revision, memberId: c.memberId, filter, generation });
+      if (c.foregroundSettled?.()) { c.deathChunks?.refresh(); c.syncPredictionIntents?.(); }
       return painted;
     });
   }
@@ -731,7 +734,7 @@ export function createScreenTasks(c) {
   // View-only links never start calculations; a player's next visit fills them in.
   const viewerTaskWait = () => `Tasks will appear here when ${c.state.members.map(owner => owner.name).join(' or ')} opens the picker. This page updates by itself.`;
 
-  Object.assign(c, { viewerTaskWait, buildTaskFactsCache, taskFacts, backlogForm, taskRow, paintTaskJobs, cancelPendingTaskWindows, taskWindows, revealTaskRow, grouped, activeTaskFilters, bindTaskSearch, renderBacklog, renderCompleted, duoEnabled, duoResults, startDuoTaskLoad, duoInspectionResults, startDuoInspectionLoad, refreshDuoInspection, ensureDuoDetails, attachDuoHover, duoView, renderDuoTasks, renderTasks });
+  Object.assign(c, { viewerTaskWait, buildTaskFactsCache, taskFacts, backlogForm, taskRow, paintTaskJobs, settlePendingTaskWindows, cancelPendingTaskWindows, taskWindows, revealTaskRow, grouped, activeTaskFilters, bindTaskSearch, renderBacklog, renderCompleted, duoEnabled, duoResults, startDuoTaskLoad, duoInspectionResults, startDuoInspectionLoad, refreshDuoInspection, ensureDuoDetails, attachDuoHover, duoView, renderDuoTasks, renderTasks });
 
   if (typeof createTaskFocus === 'function') c.taskFocus = createTaskFocus({ document, host: () => c.$('active-tasks'),
     scope: () => JSON.stringify([c.duoEnabled(), c.memberId, c.sandbox.signature(), c.dialogGeneration, !!c.$('tool-dialog').open, c.duoTaskView?.filter(), c.duoTaskView?.personalFilter()]),

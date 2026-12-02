@@ -463,10 +463,12 @@ export function createScreenLoading(c) {
     c.result = value; c.renderTasks(); c.refreshBossGates?.();
     let rendering, painted;
     do { rendering = c.taskRenderDone; painted = await rendering; } while (rendering !== c.taskRenderDone && c.result === value);
+    const accepted = painted && c.result === value && value.stateRevision === c.state.revision && value.memberId === c.memberId && !(inline && c.latestEventRevision > value.stateRevision);
     if (c.inlineTaskResult === value) {
       c.inlineTaskResult = undefined; c.inlineTaskPreviousShown = undefined; c.inlineTaskPreviousLastDuo = undefined;
     }
-    if (!painted || c.result !== value || value.stateRevision !== c.state.revision || value.memberId !== c.memberId || (inline && c.latestEventRevision > value.stateRevision)) return;
+    if (!accepted) { c.cancelPendingTaskWindows?.(); return; }
+    c.settlePendingTaskWindows?.(c.taskRenderGeneration);
     if (inline) c.viewCache?.remember('play', value.projection ?? 'personal', c.state.revision, value);
     const timingMs = Object.fromEntries(['engineMs', 'collectionMs', 'equipmentMs', 'presentationMs', 'currentBiSMs', 'activityMs', 'predictionMs', 'deathMs', 'totalMs']
       .filter(key => Number.isFinite(value.cache?.timingMs?.[key])).map(key => [key, value.cache.timingMs[key]]));

@@ -5353,6 +5353,60 @@ test('A4: SSE superseding after Active flushes while Completed is still painting
   assert.equal(layout.listeners('scroll'), 0, 'provisional Active window was cancelled on supersede');
 });
 
+test('A4: Show more mid-render and post-paint rAF SSE supersede both cancel provisional windows cleanly', async () => {
+  for (const mode of ['show-more', 'post-paint-raf']) {
+    const mid = await sseWriteFixture(false, { inline: true }), layout = windowedLayout(mid.h);
+    const pad = index => String(index).padStart(4, '0');
+    const activeTasks = Array.from({ length: 200 }, (_, i) => ({ id: `Extra::review-${pad(i)}`, label: `Active ${pad(i)}`, category: 'Area 0000',
+      status: 'available', obligation: true, presentation: { included: true }, blockers: [], sources: [] }));
+    const completedTasks = Array.from({ length: 400 }, (_, i) => ({ id: `Extra::done-${pad(i)}`, label: `Done ${pad(i)}`, category: `Done ${pad(Math.floor(i / 50))}`,
+      status: 'available', obligation: true, presentation: { included: true }, blockers: [], sources: [] }));
+    const allTasks = [...activeTasks, ...completedTasks];
+    const next = structuredClone(mid.next);
+    next.members[0].taskStatus = Object.fromEntries(completedTasks.map(task => [task.id, { challengeCompleted: true }]));
+    const manyInline = { ...mid.selectedResult, tasks: allTasks, presentation: { tasks: allTasks.map(t => ({ id: t.id })), suppressed: {}, completedTasks },
+      metrics: { availableCount: allTasks.length, catalogueCount: allTasks.length } };
+    mid.h.nodes.get('completed-details').open = true;
+    const frames = [];
+    let clock = 0;
+    mid.h.context.performance = { now: () => clock += 5, mark() {} };
+    mid.h.context.requestAnimationFrame = action => { frames.push(action); return frames.length; };
+    mid.acknowledgement.resolve({ state: next, pools: {}, tasks: manyInline }); await mid.saving;
+    const loading = mid.load(); await flush();
+
+    let showMore;
+    if (mode === 'show-more') {
+      // Wait until Active painted its first 70 rows and Show more button, while Completed is still painting.
+      while (frames.length && !mid.h.find('button', 'Show more Area 0000 tasks (130)')) { frames.shift()(); await flush(); }
+      assert.ok(frames.length > 0, 'Completed is still painting');
+      showMore = mid.h.click('Show more Area 0000 tasks (130)'); await flush();
+      // Run one frame so the Show more paint finishes, while Completed still has queued work.
+      if (frames.length > 1) { frames.shift()(); await flush(); }
+      assert.ok(frames.length > 0, 'Completed still has queued frames after Show more');
+    } else {
+      // Drain frames until paintTaskJobs finishes and only the post-paint rAF before acceptTaskResult remains.
+      let paintDone = false;
+      mid.h.run('taskRenderDone').then(() => { paintDone = true; });
+      let steps = 0;
+      while (frames.length && !paintDone && steps++ < 40) {
+        if (frames.length === 1 && activeRows(mid.h).length > 0 && nodesIn(mid.h.nodes.get('completed-tasks')).filter(isRow).length > 0) break;
+        frames.shift()(); await flush();
+      }
+      assert.equal(paintDone, false, 'taskRenderDone is still waiting on the post-paint rAF before acceptance');
+      assert.equal(frames.length, 1, 'post-paint rAF is queued');
+    }
+
+    const shown = activeRows(mid.h).map(row => row.dataset.taskId);
+    mid.notify(9); await flush();
+    while (frames.length) { frames.shift()(); await flush(); }
+    await showMore; await loading; await flush();
+    layout.scrollTo(5000); await flush();
+    while (frames.length) { frames.shift()(); await flush(); }
+    assert.deepEqual(activeRows(mid.h).map(row => row.dataset.taskId), shown, `${mode}: no stale rows mounted after supersede`);
+    assert.equal(layout.listeners('scroll'), 0, `${mode}: provisional Active window was cancelled`);
+  }
+});
+
 test('A4: revealTaskRow unfolds a folded category and pages past Show more in Personal and Group views', async () => {
   const h = harness({ documentEvents: true });
   await windowedFixture(h, { count: 600, perCategory: 300 });

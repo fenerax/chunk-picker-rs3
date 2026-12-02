@@ -20,20 +20,27 @@ export function createRowHeights() {
 
 const inactive = Object.freeze({ virtual: false, settled: true, window() { throw new Error('This task list is not windowed.'); }, flush() {}, settle() {}, cancel() {}, reveal() {}, mounted: () => 0, dispose() {} });
 
+/** Whether a DOM element is natively or explicitly keyboard-focusable. */
+function isFocusable(child) {
+  const tag = child.tagName;
+  if (tag === 'INPUT' && child.type === 'hidden') return false;
+  const tabIndex = child.getAttribute?.('tabindex');
+  const nativeFocusable = tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'SUMMARY'
+    || (tag === 'A' && child.getAttribute?.('href') !== null && child.getAttribute?.('href') !== undefined);
+  return (nativeFocusable && tabIndex !== '-1') || (tabIndex !== null && tabIndex !== undefined && Number(tabIndex) >= 0);
+}
+
 /** Visible, enabled focusable descendants of `root`, in document order. */
-function focusableControls(root) {
+function focusableControls(root, view) {
   if (!root) return [];
   const list = [];
   const walk = node => {
     for (const child of node.children ?? []) {
       if (typeof child !== 'object' || !child) continue;
       if (child.hidden || child.disabled || child.getAttribute?.('aria-hidden') === 'true') continue;
-      const tag = child.tagName;
-      const tabIndex = child.getAttribute?.('tabindex');
-      const nativeFocusable = (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || (tag === 'A' && child.getAttribute?.('href') !== null && child.getAttribute?.('href') !== undefined));
-      if ((nativeFocusable && tabIndex !== '-1') || (tabIndex !== null && tabIndex !== undefined && Number(tabIndex) >= 0)) {
-        list.push(child);
-      }
+      const style = view?.getComputedStyle?.(child);
+      if (style?.display === 'none' || style?.visibility === 'hidden') continue;
+      if (isFocusable(child)) list.push(child);
       walk(child);
     }
   };
@@ -61,6 +68,7 @@ export function createVirtualTaskList({ host, document = globalThis.document, vi
     return !!row.querySelector?.('[aria-expanded="true"], form');
   });
   const windows = [];
+  const spacerRange = new WeakMap();
   let scrollers, frame = 0, disposed = false, settled = false;
   const later = view.requestAnimationFrame ? callback => view.requestAnimationFrame(callback) : callback => view.setTimeout(callback, 16);
   const cancelFrame = id => { if (view.cancelAnimationFrame) view.cancelAnimationFrame(id); else view.clearTimeout?.(id); };
@@ -71,26 +79,46 @@ export function createVirtualTaskList({ host, document = globalThis.document, vi
   const onKeyDown = event => {
     if (disposed || event.key !== 'Tab' || event.ctrlKey || event.altKey || event.metaKey) return;
     const active = document.activeElement;
-    if (!active || active === document.body) return;
-    for (const win of windows) {
-      if (hidden(win.top)) continue;
-      for (const [index, row] of win.rows) {
-        if (!row.contains?.(active)) continue;
-        const controls = focusableControls(row);
-        if (!controls.length) return;
-        const step = event.shiftKey ? -1 : 1;
-        const atBoundary = event.shiftKey ? active === controls[0] : active === controls[controls.length - 1];
-        if (!atBoundary) return;
-        const nextIndex = index + step;
-        if (nextIndex < 0 || nextIndex >= win.items.length || win.rows.has(nextIndex)) return;
-        event.preventDefault?.();
-        const targetRow = revealIndex(win, nextIndex);
-        const nextControls = focusableControls(targetRow);
-        const focusTarget = event.shiftKey ? nextControls[nextControls.length - 1] : nextControls[0];
-        focusTarget?.focus?.({ preventScroll: true });
-        return;
+    if (!active || active === document.body || !host.contains?.(active)) return;
+    const entries = [];
+    const walk = node => {
+      for (const child of node.children ?? []) {
+        if (typeof child !== 'object' || !child) continue;
+        const range = spacerRange.get(child);
+        if (range) {
+          if (range.win.items.length && !hidden(range.win.top)) entries.push({ sentinel: range });
+          continue;
+        }
+        if (child.hidden || child.disabled || child.getAttribute?.('aria-hidden') === 'true') continue;
+        const style = view?.getComputedStyle?.(child);
+        if (style?.display === 'none' || style?.visibility === 'hidden') continue;
+        if (isFocusable(child)) entries.push({ control: child });
+        if (child.tagName === 'DETAILS' && !child.open) {
+          for (const inner of child.children ?? []) {
+            if (typeof inner === 'object' && inner?.tagName === 'SUMMARY' && !inner.hidden) {
+              if (isFocusable(inner)) entries.push({ control: inner });
+              walk(inner);
+            }
+          }
+          continue;
+        }
+        walk(child);
       }
-    }
+    };
+    walk(host);
+    const pos = entries.findIndex(entry => entry.control === active);
+    if (pos < 0) return;
+    const step = event.shiftKey ? -1 : 1;
+    const neighbor = entries[pos + step];
+    if (!neighbor?.sentinel) return;
+    const { win, first, last } = neighbor.sentinel;
+    const targetIndex = step > 0 ? first : last;
+    if (targetIndex < 0 || targetIndex >= win.items.length || win.rows.has(targetIndex)) return;
+    event.preventDefault?.();
+    const targetRow = revealIndex(win, targetIndex);
+    const nextControls = focusableControls(targetRow, view);
+    const focusTarget = event.shiftKey ? nextControls[nextControls.length - 1] : nextControls[0];
+    focusTarget?.focus?.({ preventScroll: true });
   };
   // Scroll events do not bubble; a capturing window listener sees the
   // sidebar's own scrolling and the page's.
@@ -129,13 +157,17 @@ export function createVirtualTaskList({ host, document = globalThis.document, vi
     return low;
   }
   function hidden(node) {
+    for (let item = node, child; item; child = item, item = item.parentElement) {
+      if (item.hidden) return true;
+      if (item.tagName === 'DETAILS' && !item.open && child?.tagName !== 'SUMMARY') return true;
+    }
     if (node.getClientRects) return node.getClientRects().length === 0;
-    for (let item = node; item; item = item.parentElement) if (item.hidden || (item.tagName === 'DETAILS' && !item.open)) return true;
     return false;
   }
   function clearWindow(win) {
     for (const [index, row] of win.rows) { row.remove(); win.rows.delete(index); resize?.unobserve?.(row); }
-    for (const gap of win.gaps.splice(0)) gap.remove();
+    for (const gap of win.gaps.splice(0)) { spacerRange.delete(gap); gap.remove(); }
+    spacerRange.delete(win.top); spacerRange.delete(win.bottom);
     setHeight(win.top, 0); setHeight(win.bottom, 0);
     win.placed = false;
   }
@@ -179,25 +211,37 @@ export function createVirtualTaskList({ host, document = globalThis.document, vi
     // Existing connected rows remain in strictly increasing index order; never
     // re-insert them so browser focus inside a retained row is never dropped.
     const retained = new Set(win.rows.values());
-    for (const index of order) if (!win.rows.has(index)) {
-      const row = win.render(win.items[index]);
-      row.setAttribute?.('aria-setsize', String(n)); row.setAttribute?.('aria-posinset', String(index + 1));
-      win.rows.set(index, row); fresh.push(row);
+    const sizeText = String(n);
+    for (const index of order) {
+      let row = win.rows.get(index);
+      if (!row) {
+        row = win.render(win.items[index]);
+        if (!row.getAttribute?.('role')) row.setAttribute?.('role', 'listitem');
+        win.rows.set(index, row); fresh.push(row);
+      }
+      if (row.getAttribute?.('aria-setsize') !== sizeText) row.setAttribute?.('aria-setsize', sizeText);
+      const posText = String(index + 1);
+      if (row.getAttribute?.('aria-posinset') !== posText) row.setAttribute?.('aria-posinset', posText);
     }
     // Detach old gap spacers before splicing new ones around retained rows.
-    for (const gap of win.gaps) gap.remove();
+    for (const gap of win.gaps) { spacerRange.delete(gap); gap.remove(); }
     // Spacers stand for each unmounted run: before, between and after.
     const sequence = []; let gaps = 0, previous = -1;
     setHeight(win.top, order.length ? prefix[order[0]] : prefix[n]);
+    const topEnd = order.length ? order[0] - 1 : n - 1;
+    if (n && topEnd >= 0) spacerRange.set(win.top, { win, first: 0, last: topEnd }); else spacerRange.delete(win.top);
     for (const index of order) {
       if (previous >= 0 && index > previous + 1) {
         const gap = win.gaps[gaps] ??= spacer(); gaps++;
-        setHeight(gap, prefix[index] - prefix[previous + 1]); sequence.push(gap);
+        setHeight(gap, prefix[index] - prefix[previous + 1]);
+        spacerRange.set(gap, { win, first: previous + 1, last: index - 1 });
+        sequence.push(gap);
       }
       sequence.push(win.rows.get(index)); previous = index;
     }
-    win.gaps.splice(gaps);
+    for (const unused of win.gaps.splice(gaps)) spacerRange.delete(unused);
     setHeight(win.bottom, order.length ? prefix[n] - prefix[previous + 1] : 0);
+    if (order.length && previous < n - 1) spacerRange.set(win.bottom, { win, first: previous + 1, last: n - 1 }); else spacerRange.delete(win.bottom);
     let next = win.bottom;
     for (let index = sequence.length - 1; index >= 0; index--) {
       const node = sequence[index];
@@ -230,7 +274,10 @@ export function createVirtualTaskList({ host, document = globalThis.document, vi
         if (win.rows.size || win.gaps.length || win.placed) clearWindow(win);
         continue;
       }
-      if (!win.placed && !win.rows.size) setHeight(win.top, offsets(win)[win.items.length]);
+      if (!win.placed && !win.rows.size) {
+        setHeight(win.top, offsets(win)[win.items.length]);
+        spacerRange.set(win.top, { win, first: 0, last: win.items.length - 1 });
+      }
     }
     let created = false;
     for (let pass = 0; pass < 3; pass++) {
@@ -294,13 +341,17 @@ export function createVirtualTaskList({ host, document = globalThis.document, vi
     get settled() { return settled; },
     /** A window inside `body`; rows are appended to it with add(). */
     window(body, { render, keyOf }) {
+      if (!body.getAttribute?.('role')) body.setAttribute?.('role', 'list');
       const win = { body, render, keyOf, items: [], keys: [], rows: new Map(), gaps: [], top: spacer(), bottom: spacer(), prefix: undefined, placed: false };
       body.append(win.top, win.bottom); windows.push(win);
       return {
         add(items) {
           for (const item of items) { win.items.push(item); win.keys.push(keyOf(item)); }
           win.prefix = undefined;
-          if (!win.placed && !win.rows.size && !hidden(win.top)) setHeight(win.top, offsets(win)[win.items.length]);
+          if (!win.placed && !win.rows.size && !hidden(win.top) && win.items.length) {
+            setHeight(win.top, offsets(win)[win.items.length]);
+            spacerRange.set(win.top, { win, first: 0, last: win.items.length - 1 });
+          }
           schedule();
         },
         get size() { return win.items.length; },

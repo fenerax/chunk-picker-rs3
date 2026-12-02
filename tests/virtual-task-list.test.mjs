@@ -364,19 +364,34 @@ test('closing a populated section releases its mounted rows and ResizeObserver e
   const baseObserved = 2; // host + sidebar
   assert.equal(f.observed.size, baseObserved + f.list.mounted());
 
+  // Simulate Chromium returning a stale client rect for a spacer inside a closed <details>.
+  const topSpacer = body.children[0];
+  topSpacer.getClientRects = () => [{ top: 0, bottom: 0, height: 0, width: 0 }];
   details.open = false;
   f.list.flush(); f.frames();
-  assert.equal(f.list.mounted(), 0, 'closing section unmounts its rows');
+  assert.equal(f.list.mounted(), 0, 'closing section unmounts its rows even with a non-empty client rect');
   assert.equal(f.observed.size, baseObserved, 'closed rows are unobserved');
 });
 
 test('Tab and Shift+Tab cross unmounted row boundaries and rows expose ARIA list position', () => {
   const f = fixture();
-  f.window().add(f.items);
+  const win = f.window();
+  win.add(f.items.slice(0, 200));
   f.list.flush(); f.frames();
+  assert.equal(f.body.getAttribute('role'), 'list');
   const firstRow = f.rows()[0];
-  assert.equal(firstRow.getAttribute('aria-setsize'), '5000');
+  assert.equal(firstRow.getAttribute('role'), 'listitem');
+  assert.equal(firstRow.getAttribute('aria-setsize'), '200');
   assert.equal(firstRow.getAttribute('aria-posinset'), '1');
+
+  // Appending another Show more page updates aria-setsize on already-mounted retained rows.
+  win.add(f.items.slice(200, 270));
+  f.list.flush(); f.frames();
+  assert.equal(firstRow.getAttribute('aria-setsize'), '270');
+
+  win.add(f.items.slice(270));
+  f.list.flush(); f.frames();
+  assert.equal(firstRow.getAttribute('aria-setsize'), '5000');
 
   // Focus row 100, then scroll far away so rows 99 and 101 are unmounted.
   const row100 = f.list.reveal('task-100');
@@ -397,4 +412,59 @@ test('Tab and Shift+Tab cross unmounted row boundaries and rows expose ARIA list
   f.host.dispatch('keydown', { key: 'Tab', shiftKey: true, preventDefault() { prevented = true; } });
   assert.equal(prevented, true, 'Shift+Tab at an unmounted boundary intercepts default');
   assert.equal(f.document.activeElement.parentElement.dataset.focusTask, 'task-100');
+});
+
+test('Tab and Shift+Tab cross adjacent category windows while preserving intervening controls', () => {
+  const f = fixture({ count: 300 });
+  const render = item => {
+    const row = f.document.createElement('div');
+    row.className = 'task-row'; row.dataset.focusTask = item.id; row.dataset.index = String(item.index);
+    const btn = f.document.createElement('button'); row.append(btn);
+    return row;
+  };
+  const makeSection = (items, { toggle = false } = {}) => {
+    const section = f.document.createElement('section');
+    const heading = f.document.createElement('h3');
+    let toggleButton;
+    if (toggle) { toggleButton = f.document.createElement('button'); heading.append(toggleButton); }
+    const body = f.document.createElement('div');
+    section.append(heading, body); f.host.append(section);
+    f.list.window(body, { render, keyOf: item => item.id }).add(items);
+    return { section, heading, toggleButton, body };
+  };
+  makeSection(f.items.slice(0, 70));
+  makeSection(f.items.slice(70, 140));
+  const catC = makeSection(f.items.slice(140, 210), { toggle: true });
+  f.list.flush(); f.frames();
+
+  // Focus last row of Category A (task-69), scroll far below so task-70 unmounts, then Tab -> task-70.
+  const row69 = f.list.reveal('task-69');
+  row69.children[0].focus();
+  f.layout.scrollTo(8000); f.frames();
+  let prevented = false;
+  f.host.dispatch('keydown', { key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, 'Tab crosses directly into adjacent category window');
+  assert.equal(f.document.activeElement.parentElement.dataset.focusTask, 'task-70');
+
+  // Scroll back to top so task-69 unmounts while task-70 stays focused, then Shift+Tab -> task-69.
+  f.layout.scrollTo(0); f.frames();
+  prevented = false;
+  f.host.dispatch('keydown', { key: 'Tab', shiftKey: true, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, 'Shift+Tab crosses back into previous category window');
+  assert.equal(f.document.activeElement.parentElement.dataset.focusTask, 'task-69');
+
+  // With an intervening toggle button before Category C, Tab from task-139 does NOT skip the button.
+  const row139 = f.list.reveal('task-139');
+  row139.children[0].focus();
+  f.layout.scrollTo(0); f.frames();
+  prevented = false;
+  f.host.dispatch('keydown', { key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, 'Tab lets browser move to intervening category toggle button');
+
+  // Tab from the intervening toggle button mounts and focuses Category C's first unmounted row (task-140).
+  catC.toggleButton.focus();
+  prevented = false;
+  f.host.dispatch('keydown', { key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, 'Tab from toggle button crosses into unmounted first row of Category C');
+  assert.equal(f.document.activeElement.parentElement.dataset.focusTask, 'task-140');
 });

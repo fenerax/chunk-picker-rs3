@@ -54,10 +54,12 @@ export function createScreenControls(c) {
     for (const id of ['hide-completed', 'show-blocked', 'show-all']) c.$(id).addEventListener('change', c.renderTasks);
     for (const [detailId, listId] of [['completed-details', 'completed-tasks'], ['backlog-details', 'backlog-tasks']]) c.$(detailId).addEventListener('toggle', () => {
       if (!c.$(detailId).open) { c.taskWindowLists?.get(c.$(listId))?.flush?.(); return; }
-      const jobs = [];
-      if (listId === 'backlog-tasks') c.renderBacklog(c.taskListRows.get(listId) ?? [], jobs);
-      else c.renderCompleted(c.taskListRows.get(listId) ?? [], jobs);
-      void c.paintTaskJobs(jobs, c.taskRenderGeneration);
+      const jobs = [], generation = c.taskRenderGeneration;
+      if (listId === 'backlog-tasks') c.renderBacklog(c.taskListRows.get(listId) ?? [], jobs, generation);
+      else c.renderCompleted(c.taskListRows.get(listId) ?? [], jobs, generation);
+      void c.paintTaskJobs(jobs, generation).then(painted => {
+        if (painted && generation === c.taskRenderGeneration && !c.inlineTaskResult) c.settlePendingTaskWindows?.(generation);
+      });
     });
     c.$('accessible-areas').parentElement?.addEventListener('toggle', () => { if (c.$('accessible-areas').parentElement.open) c.$('accessible-areas').replaceChildren(c.list(c.result?.access.areas ?? [])); });
     const actions = { 'search-open': c.searchDialog, 'rules-open': c.rulesDialog, 'settings-open': c.settingsPanels.settings, 'unpick': c.unpickDialog, 'bis-open': c.infoPanels.currentBiS, 'activity-open': c.infoPanels.activityInfo, 'teleports-open': c.teleportsDialog, 'history-open': c.historyDialog, 'backup-open': c.backupDialog, 'original-sync-open': c.originalSync.open, 'empty-import': c.backupDialog, 'custom-task-open': c.customTaskDialog }; for (const [id, action] of Object.entries(actions)) c.$(id)?.addEventListener('click', () => Promise.resolve().then(action).catch(c.showError));
