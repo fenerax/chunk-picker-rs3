@@ -1605,7 +1605,10 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (!task.record.Primary) return task.record.Primary;
       if (task.hasSecondaryPrimaryTag && !on(rules, 'Secondary Primary', false)) return false;
       const maybeTags = task.maybePrimaryTags;
-      for (let i = 0; i < maybeTags.length; i++) if (!on(rules, maybeTags[i])) return false;
+      for (let i = 0; i < maybeTags.length; i++) {
+        const tag = maybeTags[i];
+        if (!on(rules, tag)) return false;
+      }
       const starred = task.starredItemRequirements;
       for (let i = 0; i < starred.length; i++) {
         const requirement = starred[i];
