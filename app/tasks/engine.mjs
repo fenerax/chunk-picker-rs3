@@ -2431,24 +2431,24 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     if (dependencyBases.size >= 2) forgetDependencyBase(dependencyBases.keys().next().value);
     if (eligibilityBudget.admit(bytes, () => forgetDependencyBase(baseKey), { cost: bytes.buffer.byteLength + 128 + 2 * baseKey.length, preserve })) {
       dependencyBases.set(baseKey, bytes);
-      // Keep proofs admitted after this base newer in LRU order than the deferred base.
+      // Restore synchronous LRU order: entries admitted after finish() stay newer than this base.
       for (const token of preserve) eligibilityBudget.touch(token);
     }
   }
   // A calculator may serialize the finished memo after its reply. Pending bases
   // are uncharged request scratch: every dependency-base read settles them
-  // first, in completion order, so reuse sees the synchronous sequence. Proofs
-  // admitted after finish() stay preserved so deferred admission cannot displace
-  // them. Release discards pending bases uncharged. A base that cannot be stored
-  // only forfeits reuse; failures still report through the bookkeeping queue.
+  // first, in completion order, so reuse sees the synchronous sequence. Recording
+  // only the ledger's admission sequence preserves every proof or snapshot
+  // admitted after finish() without retaining strong references to evicted buffers.
+  // Release discards pending bases uncharged. A base that cannot be stored only
+  // forfeits reuse; failures still report through the bookkeeping queue.
   const pendingDependencyBases = [];
-  let pendingDependencyFailure;
   function settleDependencyBases() {
-    let failure = pendingDependencyFailure;
-    pendingDependencyFailure = undefined;
+    let failure;
     while (pendingDependencyBases.length) {
-      const { baseKey, unlocked, entries, priorProofs } = pendingDependencyBases.shift();
-      const preserve = priorProofs ? eligibilityCache.proofTokens().filter(token => !priorProofs.has(token)) : [];
+      const { baseKey, unlocked, entries, queuedAt } = pendingDependencyBases.shift();
+      const preserve = queuedAt !== undefined && typeof eligibilityBudget.tokensAdmittedAfter === 'function'
+        ? eligibilityBudget.tokensAdmittedAfter(queuedAt) : [];
       try { storeDependencyBase(baseKey, unlocked, entries, preserve); } catch (error) { failure ??= error; }
     }
     return failure;
@@ -2531,10 +2531,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     let seed, retainedBase, reason = incrementalUnlocks && !ownershipShape ? 'unsupported-ownership' : reuse ? 'missing-base' : 'disabled-or-proof';
     if (reuse) {
       const failure = settleDependencyBases();
-      if (failure && deferBookkeeping) {
-        pendingDependencyFailure ??= failure;
-        deferBookkeeping(settleDeferredDependencyBases);
-      }
+      if (failure && deferBookkeeping) deferBookkeeping(() => { throw failure; });
       retainedBase = dependencyBases.get(baseKey);
     }
     if (retainedBase) {
@@ -2553,7 +2550,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         // Capture the finished inputs now; only serialization and admission wait.
         const unlocked = state.members.map(owner => [...owner.unlocked]), entries = dependencyMemo.export();
         if (deferBookkeeping) {
-          pendingDependencyBases.push({ baseKey, unlocked, entries, priorProofs: new Set(eligibilityCache.proofTokens()) });
+          pendingDependencyBases.push({ baseKey, unlocked, entries, queuedAt: eligibilityBudget.admissionSequence });
           deferBookkeeping(settleDeferredDependencyBases);
         } else storeDependencyBase(baseKey, unlocked, entries);
       }
@@ -2758,7 +2755,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       usefulGates, nexusDestinations, slayerGates, slayerEntranceTasks, catalogue, processingSetFields, emptyProcessingAccess,
       outputGates, producers, declaredOutputRoots, processingTasks, recipeIds, processingBoostFields,
       processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, accessRetentionRoots(definitions)],
-    release() { pendingDependencyBases.length = 0; pendingDependencyFailure = undefined; eligibilityCache.clear(); clearClosureSeeds(); for (const key of dependencyBases.keys()) forgetDependencyBase(key); releaseAccessRetention(definitions); },
+    release() { pendingDependencyBases.length = 0; eligibilityCache.clear(); clearClosureSeeds(); for (const key of dependencyBases.keys()) forgetDependencyBase(key); releaseAccessRetention(definitions); },
     eligibilityProofKey: (state, memberId, options) => eligibilityInputKey(projectedState(state), memberId, options, ownedCatalogueSemantics),
     exportEligibilityProof: (key, maxBytes) => eligibilityCache.exportProof(key, maxBytes),
     exportEligibilityProofChunk: (key, maxBytes, offset, proofId) => eligibilityCache.exportProofChunk(key, maxBytes, offset, proofId),

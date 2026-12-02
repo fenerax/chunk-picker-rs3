@@ -160,7 +160,8 @@ test('reuseEligibility: false does not settle pending dependency bases, and read
   assert.equal(jobs.length, 1);
 
   // If settling during a reuse read encounters an admission error, the evaluation
-  // succeeds (forfeiting reuse) and the failure still surfaces through bookkeeping.
+  // succeeds (forfeiting reuse) and the failure still surfaces through bookkeeping,
+  // even if the variant is evicted before bookkeeping drains.
   const failingJobs = [];
   const failingBudget = {
     get byteLimit() { return 1024 * 1024; },
@@ -176,15 +177,45 @@ test('reuseEligibility: false does not settle pending dependency bases, and read
     forget() { return false; },
     touch() { return true; },
   };
-  const failEngine = createTaskEngine(definitions, { eligibilityBudget: failingBudget, incrementalUnlocks: true, deferBookkeeping: job => failingJobs.push(job) });
+  const sizeProbe = createTaskEngine(definitions, { eligibilityBudget: createEligibilityBudget(), incrementalUnlocks: true });
+  sizeProbe.evaluate(state, id);
+  const oneVariantBytes = sizeProbe.retentionLedger().parsedBytes;
+  const failEngine = createTaskEngine(definitions, { eligibilityBudget: failingBudget, incrementalUnlocks: true, deferBookkeeping: job => failingJobs.push(job), variantByteLimit: oneVariantBytes });
   failEngine.evaluate(state, id);
   assert.equal(failingJobs.length, 1);
   const grown = input(); grown.members[0].unlocked.push('101');
   const next = failEngine.evaluate(grown, id);
   assert.equal(next.metrics.unlockCalculation.path, 'full');
+  // Evict the first variant by evaluating another variant under a 1-variant byte cap.
+  const otherVariant = input(); otherVariant.rules['tasks.cache-skill-guide'] = true;
+  failEngine.evaluate(otherVariant, id);
+  assert(failEngine.retentionLedger().evictions > 0, 'first variant was evicted before draining');
   let reported;
   for (const job of failingJobs.splice(0)) {
     try { job(); } catch (error) { reported ??= error; }
   }
   assert.equal(reported?.message, 'synthetic base admission error');
+});
+
+test('deferred dependency-base admission preserves inline snapshots at the entry limit', () => {
+  const state = input(), id = state.members[0].id;
+  // Cap entries to 2: room for the proof and one inline snapshot, matching a
+  // full 512-entry ledger where synchronous admission retains the newer snapshot.
+  const syncBudget = createEligibilityBudget({ entryLimit: 2 });
+  const syncEngine = createTaskEngine(definitions, { eligibilityBudget: syncBudget, incrementalUnlocks: true });
+  syncEngine.evaluate(state, id);
+  let syncSnapshotEvicted = false;
+  const syncSnap = Buffer.alloc(64);
+  assert.equal(syncBudget.admit(syncSnap, () => { syncSnapshotEvicted = true; }, { owner: 'picker:one', cost: 64 }), true);
+  assert.equal(syncSnapshotEvicted, false);
+
+  const jobs = [], budget = createEligibilityBudget({ entryLimit: 2 });
+  const engine = createTaskEngine(definitions, { eligibilityBudget: budget, incrementalUnlocks: true, deferBookkeeping: job => jobs.push(job) });
+  engine.evaluate(state, id);
+  let deferredSnapshotEvicted = false;
+  const snap = Buffer.alloc(64);
+  assert.equal(budget.admit(snap, () => { deferredSnapshotEvicted = true; }, { owner: 'picker:one', cost: 64 }), true);
+  for (const job of jobs.splice(0)) job();
+  assert.equal(deferredSnapshotEvicted, false, 'deferred dependency base must not evict an inline snapshot admitted after finish()');
+  assert.equal(budget.size, syncBudget.size);
 });

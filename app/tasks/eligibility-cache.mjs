@@ -124,7 +124,7 @@ const backingBytes = bytes => bytes.buffer.byteLength;
 export function createEligibilityBudget({ byteLimit = 384 * 1024 * 1024, entryLimit = 512, ownerByteLimit = byteLimit, eligibilityByteLimit = ownerByteLimit, snapshotByteLimit = byteLimit } = {}) {
   if (!Number.isSafeInteger(byteLimit) || byteLimit < 0 || !Number.isSafeInteger(entryLimit) || entryLimit < 0 || !Number.isSafeInteger(ownerByteLimit) || ownerByteLimit < 0 || !Number.isSafeInteger(eligibilityByteLimit) || eligibilityByteLimit < 0 || !Number.isSafeInteger(snapshotByteLimit) || snapshotByteLimit < 0) throw new TypeError('Invalid eligibility byte budget.');
   const retained = new Map();
-  let measuringResult = false, handoff;
+  let measuringResult = false, handoff, admissionSequence = 0;
   let retainedBytes = 0, snapshotRetainedBytes = 0;
   const owners = new Map();
   const release = (token, entry) => {
@@ -160,6 +160,12 @@ export function createEligibilityBudget({ byteLimit = 384 * 1024 * 1024, entryLi
     get eligibilityByteLimit() { return eligibilityByteLimit; },
     get bytes() { return retainedBytes; },
     get size() { return retained.size; },
+    get admissionSequence() { return admissionSequence; },
+    tokensAdmittedAfter(sequence) {
+      const newer = [];
+      for (const [token, entry] of retained) if (entry.seq > sequence) newer.push(token);
+      return newer;
+    },
     retentionLedger() {
       if (retained.size > entryLimit || retainedBytes > byteLimit || snapshotRetainedBytes > snapshotByteLimit
         || [...owners].some(([owner, bytes]) => bytes > (owner === 'eligibility' ? eligibilityByteLimit : ownerByteLimit)))
@@ -196,6 +202,7 @@ export function createEligibilityBudget({ byteLimit = 384 * 1024 * 1024, entryLi
     touch(bytes) {
       const entry = retained.get(bytes);
       if (!entry) return false;
+      entry.seq = ++admissionSequence;
       retained.delete(bytes); retained.set(bytes, entry);
       return true;
     },
@@ -221,7 +228,7 @@ export function createEligibilityBudget({ byteLimit = 384 * 1024 * 1024, entryLi
         const [oldest, entry] = [...retained].find(([token]) => !protectedEntries.has(token));
         release(oldest, entry); entry.onEvict();
       }
-      retained.set(bytes, { cost, owner, onEvict }); retainedBytes += cost;
+      retained.set(bytes, { cost, owner, onEvict, seq: ++admissionSequence }); retainedBytes += cost;
       if (owner !== 'eligibility') snapshotRetainedBytes += cost;
       owners.set(owner, (owners.get(owner) ?? 0) + cost);
       return true;
@@ -268,7 +275,6 @@ export function createEligibilityCache({ limit = 2, byteLimit = 128 * 1024 * 102
     clear() { for (const [key, bytes] of entries) discard(key, bytes); },
     get size() { return entries.size; },
     get bytes() { return retainedBytes; },
-    proofTokens() { return [...entries.values()]; },
     exportProof(key, maxBytes) {
       const bytes = entries.get(key);
       if (!bytes || !Number.isSafeInteger(maxBytes) || backingBytes(bytes) > maxBytes) return;
