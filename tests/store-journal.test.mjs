@@ -76,9 +76,19 @@ async function journalRecords(dataDir) {
 }
 // The files a power cut would leave: everything but the live writer's lock.
 // Backups the journal still owes can optionally be dropped, as if the
-// process died before its background backup publication.
+// process died before its background backup publication. Skips atomic .tmp
+// files and tolerates a live background rename out from under readdir.
+async function copyCrashTree(source, target) {
+  await mkdir(target, { recursive: true });
+  for (const entry of await readdir(source, { withFileTypes: true })) {
+    if (entry.name.startsWith('store.lock') || entry.name.endsWith('.tmp')) continue;
+    const from = path.join(source, entry.name), to = path.join(target, entry.name);
+    if (entry.isDirectory()) { await copyCrashTree(from, to); continue; }
+    try { await cp(from, to); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
 async function crashImage(source, target, { dropDeferred = false } = {}) {
-  await cp(source, target, { recursive: true, filter: file => !path.basename(file).startsWith('store.lock') });
+  await copyCrashTree(source, target);
   if (!dropDeferred) return [];
   const ids = (await journalRecords(target)).filter(record => record.backup).map(record => record.backup.id);
   for (const id of ids) await unlink(path.join(target, 'backups', id)).catch(error => { if (error.code !== 'ENOENT') throw error; });
