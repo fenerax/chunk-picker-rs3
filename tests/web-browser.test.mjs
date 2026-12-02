@@ -1876,6 +1876,30 @@ test('inline task lists are rejected when SSE already announced a newer revision
   await steal.load(); await flush();
   assert.equal(steal.h.calls.filter(call => call.path.startsWith('/api/tasks')).length, getsBefore, 'foreground adoption still consumes inline list with no extra GET');
   assert.equal(steal.h.run('inlineTaskLoad'), undefined);
+
+  // 4. SSE revision 9 arriving mid-render cancels an in-flight revision 8 inline render and unsettles it.
+  const mid = await sseWriteFixture(false, { inline: true });
+  mid.acknowledgement.resolve({ state: mid.next, pools: {}, tasks: mid.selectedResult }); await mid.saving;
+  let resumePaint;
+  const paintGate = new Promise(resolve => { resumePaint = resolve; });
+  mid.h.run(`(() => {
+    const orig = acceptTaskResult;
+    const origRender = renderTasks;
+    renderTasks = () => {
+      const gen = ++taskRenderGeneration;
+      taskRenderDone = globalThis.__midPaintGate.then(() => gen === taskRenderGeneration);
+    };
+  })()`);
+  globalThis.__midPaintGate = paintGate;
+  try {
+    const loading = mid.load(); await flush();
+    // SSE announces revision 9 while revision 8's inline render is paused mid-paint.
+    mid.notify(9); await flush();
+    resumePaint();
+    await loading; await flush();
+    assert.equal(mid.h.run('foregroundSettled()'), false, 'mid-render SSE supersede leaves revision 8 unsettled');
+    assert.equal(mid.h.run('result'), undefined, 'superseded inline result is cleared');
+  } finally { delete globalThis.__midPaintGate; }
 });
 
 function harness({ realPlanning = false, localStorage, documentEvents = false } = {}) {

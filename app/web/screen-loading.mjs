@@ -167,6 +167,11 @@ export function createScreenLoading(c) {
     c.latestEventRevision = Math.max(c.latestEventRevision, revision);
     if (c.earlyTaskLoad && revision > c.earlyTaskLoad.revision) c.discardEarlyTasks();
     if (c.inlineTaskLoad && revision > c.inlineTaskLoad.revision) c.inlineTaskLoad = undefined;
+    if (c.inlineTaskResult && revision > c.inlineTaskResult.stateRevision) {
+      if (c.result === c.inlineTaskResult) c.result = undefined;
+      c.inlineTaskResult = undefined;
+      c.taskRenderGeneration++;
+    }
     const attempt = c.pendingGameplayAttempt;
     if (!attempt) return;
     attempt.observedRevision = Math.max(attempt.observedRevision, revision);
@@ -220,6 +225,7 @@ export function createScreenLoading(c) {
 
   function foregroundSettled() {
     if (c.hasProvisionalTasks()) return false;
+    if (c.inlineTaskResult && c.result === c.inlineTaskResult && c.latestEventRevision > c.result.stateRevision) return false;
     if (!c.state || !c.result || c.sandbox.active || c.result.memberId !== c.memberId || c.result.stateRevision !== c.state.revision) return false;
     if (!c.duoEnabled()) return true;
     const results = c.duoResults().results();
@@ -310,7 +316,7 @@ export function createScreenLoading(c) {
     if (!c.result && cached?.value.memberId === c.memberId) { c.shownResult = cached.value; c.renderTasks(); }
     c.$('task-engine-status').textContent = !c.canWrite() ? 'Loading saved tasks…' : ['sleeping', 'waking', 'starting'].includes(c.taskHealth?.status)
       ? 'Waking up the task calculator…' : c.result || c.shownResult?.memberId === c.memberId ? 'Updating… · Last known tasks' : 'Calculating tasks…';
-    try { const inlineValue = c.takeInlineTasks(requestedMember, c.state.revision, projection, undefined, controller.signal); const foregroundResponse = inlineValue ? Promise.resolve(inlineValue) : c.fetchSavedTasks(requestedMember, c.state.revision, projection, controller.signal); c.startDuoTaskLoad(true); const value = await foregroundResponse; if (inlineValue && c.latestEventRevision > value.stateRevision) { if (request === c.taskRequest && requestedMember === c.memberId) c.scheduleTasks(); return; } if (!await c.alignTaskResult(value, requestedMember, () => request === c.taskRequest && (!projection || c.duoEnabled()) && (!inlineValue || c.latestEventRevision <= value.stateRevision), controller.signal)) { if (request === c.taskRequest && requestedMember === c.memberId) c.scheduleTasks(); return; } await c.acceptTaskResult(value); if (request !== c.taskRequest || requestedMember !== c.memberId || value.stateRevision !== c.state.revision || (inlineValue && c.latestEventRevision > value.stateRevision)) return; c.$('task-engine-status').replaceChildren(c.el('span', c.taskEngineCount(value)), ...(c.advanced() ? [c.button('Details', c.engineDetails)] : [])); if (c.taskHealth && !c.taskHealth.ready) c.workerStatus(c.taskHealth); } catch (error) { if (request === c.taskRequest && error.code === 'TASK_RESULTS_UNAVAILABLE') { c.$('task-engine-status').replaceChildren(c.el('span', c.viewerTaskWait())); return; } if (request === c.taskRequest && error.name !== 'AbortError') c.showTaskLoadError(error); }
+    try { const inlineValue = c.takeInlineTasks(requestedMember, c.state.revision, projection, undefined, controller.signal); const foregroundResponse = inlineValue ? Promise.resolve(inlineValue) : c.fetchSavedTasks(requestedMember, c.state.revision, projection, controller.signal); c.startDuoTaskLoad(true); const value = await foregroundResponse; if (inlineValue && c.latestEventRevision > value.stateRevision) { if (request === c.taskRequest && requestedMember === c.memberId) c.scheduleTasks(); return; } if (!await c.alignTaskResult(value, requestedMember, () => request === c.taskRequest && (!projection || c.duoEnabled()) && (!inlineValue || c.latestEventRevision <= value.stateRevision), controller.signal)) { if (request === c.taskRequest && requestedMember === c.memberId) c.scheduleTasks(); return; } await c.acceptTaskResult(value, { inline: !!inlineValue }); if (request !== c.taskRequest || requestedMember !== c.memberId || c.result !== value || value.stateRevision !== c.state.revision || (inlineValue && c.latestEventRevision > value.stateRevision)) return; c.$('task-engine-status').replaceChildren(c.el('span', c.taskEngineCount(value)), ...(c.advanced() ? [c.button('Details', c.engineDetails)] : [])); if (c.taskHealth && !c.taskHealth.ready) c.workerStatus(c.taskHealth); } catch (error) { if (request === c.taskRequest && error.code === 'TASK_RESULTS_UNAVAILABLE') { c.$('task-engine-status').replaceChildren(c.el('span', c.viewerTaskWait())); return; } if (request === c.taskRequest && error.name !== 'AbortError') c.showTaskLoadError(error); }
     finally { if (c.taskController === controller) c.taskInFlight = false; }
   }
 
@@ -341,8 +347,8 @@ export function createScreenLoading(c) {
       const value = await foregroundResponse;
       if (inlineValue && c.latestEventRevision > value.stateRevision) throw new Error('The selected map changed while loading. Open the panel again.');
       if (!await c.alignTaskResult(value, requestedMember, () => requestId === c.taskRequest && requestedMember === c.memberId && c.foregroundCompatible(request) && (!inlineValue || c.latestEventRevision <= value.stateRevision), controller.signal)) throw new Error('The selected map changed while loading. Open the panel again.');
-      await c.acceptTaskResult(value);
-      if (requestedMember !== c.memberId || c.result?.memberId !== requestedMember || c.result.stateRevision !== c.state.revision || (inlineValue && c.latestEventRevision > value.stateRevision)) throw new Error('The selected map changed while loading. Open the panel again.');
+      await c.acceptTaskResult(value, { inline: !!inlineValue });
+      if (requestedMember !== c.memberId || c.result !== value || c.result.stateRevision !== c.state.revision || (inlineValue && c.latestEventRevision > value.stateRevision)) throw new Error('The selected map changed while loading. Open the panel again.');
       c.$('task-engine-status').replaceChildren(c.el('span', c.taskEngineCount(value)), ...(c.advanced() ? [c.button('Details', c.engineDetails)] : []));
       if (c.taskHealth && !c.taskHealth.ready) c.workerStatus(c.taskHealth);
       return c.result;
@@ -432,18 +438,20 @@ export function createScreenLoading(c) {
     return c.chunkSearchRequest;
   }
 
-  async function acceptTaskResult(value) {
+  async function acceptTaskResult(value, { inline = false } = {}) {
     if (value.projection && !c.duoEnabled()) return;
+    if (inline && c.latestEventRevision > value.stateRevision) return;
     if (!value.projection) {
       for (const [id, cached] of c.normalPlayResults) if (cached.stateRevision !== c.state.revision || !c.state.members.some(owner => owner.id === id)) c.normalPlayResults.delete(id);
       c.normalPlayResults.set(value.memberId, value);
     }
     c.duoResults().remember(value);
     c.viewCache?.remember('play', value.projection ?? 'personal', c.state.revision, value);
+    c.inlineTaskResult = inline ? value : undefined;
     c.result = value; c.renderTasks(); c.refreshBossGates?.();
     let rendering, painted;
     do { rendering = c.taskRenderDone; painted = await rendering; } while (rendering !== c.taskRenderDone && c.result === value);
-    if (!painted || c.result !== value || value.stateRevision !== c.state.revision || value.memberId !== c.memberId) return;
+    if (!painted || c.result !== value || value.stateRevision !== c.state.revision || value.memberId !== c.memberId || (inline && c.latestEventRevision > value.stateRevision)) return;
     const timingMs = Object.fromEntries(['engineMs', 'collectionMs', 'equipmentMs', 'presentationMs', 'currentBiSMs', 'activityMs', 'predictionMs', 'deathMs', 'totalMs']
       .filter(key => Number.isFinite(value.cache?.timingMs?.[key])).map(key => [key, value.cache.timingMs[key]]));
     c.perfMark('tasks-shown', { revision: value.stateRevision, memberId: value.memberId,

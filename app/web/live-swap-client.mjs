@@ -323,7 +323,7 @@ export function createLiveSwapCommandClient({ storage = sessionStorage(), fetch 
         record = { ...record, body: JSON.stringify({ requestId: idFor(record.session, 1), requestAck: 0,
           ...commandPayload(pending) }), unsent: null };
         persist(record);
-        result = await retryRequest(path, record.body, signal, record, budget);
+        result = await retryRequest(plainPath, record.body, signal, record, budget, false, plainPath);
       }
       // An ordinary terminal rejection has no committed receipt. The caller may
       // explicitly review new bytes at this same unused sequence.

@@ -72,6 +72,19 @@ test('an inline task opt-in travels only in the query and omits inline tasks on 
       .send(command(), { inlineTasks });
     assert.deepEqual(requests.map(request => request.path), ['/api/command?view=play-v1'], JSON.stringify(inlineTasks));
   }
+  // Retired-session renewal uses the receipt-only route for both the renewed dispatch and its retries.
+  const renewed = [], renewOutbox = storage();
+  let sessions = 0;
+  const renewTransport = client({ storage: renewOutbox, fetch: async (path, options) => {
+    if (path === '/api/action-session') return { status: 200, ok: true, json: async () => ({ slot: 0, generation: ++sessions, sequence: 0, acknowledged: 0 }) };
+    renewed.push({ path, body: options.body });
+    if (renewed.length === 1) return { status: 409, ok: false, json: async () => ({ code: 'ACTION_SESSION_RETIRED', safeToRetry: true }) };
+    if (renewed.length === 2) return { status: 503, ok: false, json: async () => ({ code: 'PICKER_WARMING' }) };
+    return answer(200, { state: { revision: 8 }, receipt: { requestId: JSON.parse(options.body).requestId, revision: 8 } });
+  } });
+  await renewTransport.send(command(), { inlineTasks: { memberId: 'a b', projection: 'duo-sidebar-v1' } });
+  assert.deepEqual(renewed.map(request => request.path), [inline, '/api/command?view=play-v1', '/api/command?view=play-v1']);
+  assert.equal(renewed[1].body, renewed[2].body, 'renewed retry keeps identical outbox bytes');
 });
 
 test('network loss and warming responses preserve one request while later commands wait', async () => {
