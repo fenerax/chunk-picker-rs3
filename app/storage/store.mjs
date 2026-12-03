@@ -33,6 +33,7 @@ import { cloneResidentState, isResidentState, shareResidentCatalogue, reconcileR
 import { applyResidentCommand, materializeResidentState, validateResidentState } from '../core/state.mjs';
 import { identityValue, identityJSONParts } from '../tasks/identity-dictionary.mjs';
 import { ownedCalculatorInput } from '../tasks/owned-transport.mjs';
+import { STATIC_STATE_FIELDS, staticStateTransfer } from '../tasks/static-state-transfer.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { generateToken } from '../security/tokens.mjs';
 import { gzip, gunzip, constants } from 'node:zlib';
@@ -762,7 +763,22 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     }
     return value;
   }
-  const reusableFields = new Set(['tasks', 'identityRegistry', 'legacy', 'provenance']);
+  const reusableFields = new Set(STATIC_STATE_FIELDS);
+  // Calculator static-field tokens: opaque, per store, keyed by immutable value.
+  const staticTransferNonce = randomBytes(16).toString('hex');
+  const staticTransferTokens = new WeakMap(), staticFieldByteLengths = new WeakMap();
+  let staticTransferCount = 0;
+  const staticTransferFields = { fieldJSON: (key, value) => flatFieldJSON(key, value),
+    tokenFor(value) {
+      let token = staticTransferTokens.get(value);
+      if (!token) staticTransferTokens.set(value, token = `${staticTransferNonce}:${++staticTransferCount}`);
+      return token;
+    },
+    bytesFor(value, json) {
+      let bytes = staticFieldByteLengths.get(value);
+      if (bytes === undefined) staticFieldByteLengths.set(value, bytes = Buffer.byteLength(json));
+      return bytes;
+    } };
   const fingerprint = createGameplayFingerprint();
   // Commands publish immutable events. Reuse only an identical event prefix;
   // Undo, compaction and caller preparation fall back to full serialization.
@@ -1100,7 +1116,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       input.history = randomStarts.length ? history : [];
       if (ownedStorage && provenance?.ownedCatalogue) input.provenance = { ownedCatalogue: provenance.ownedCatalogue };
       if (ownedStorage) adoptResidentState(input, residentBase(current));
-      let state, stateJSON, taskInputKey, rollInputKey, residentState, ownedInput, readState;
+      let state, stateJSON, stateStatic, taskInputKey, rollInputKey, residentState, ownedInput, readState;
       const revision = current.revision, members = Object.freeze(current.members.map(member => Object.freeze({ id: member.id })));
       const inputKey = gameplayFingerprint();
       calculationSnapshot = { revision, members, inputKey, hasPendingRoll: current.members.some(member => member.pendingRoll.length > 0),
@@ -1126,6 +1142,13 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
             for (const part of parts) offset += bytes.write(part, offset);
           }
           return stateJSON;
+        },
+        // Flat json-shared-v1 only: the same document with unchanged static
+        // fields replaced by tokens the calculator may already hold.
+        get stateStatic() {
+          if (ownedStorage) return undefined;
+          if (stateStatic === undefined) stateStatic = staticStateTransfer(input, staticTransferFields) ?? null;
+          return stateStatic ?? undefined;
         } };
     }
     return calculationSnapshot;

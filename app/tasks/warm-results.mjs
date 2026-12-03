@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { hasResidentIdentities } from '../core/resident-copy.mjs';
 import { identityJSONParts } from './identity-dictionary.mjs';
 import { PLAY_V2_FIELDS } from '../play-v2-fields.mjs';
+import { STATIC_STATE_FIELDS } from './static-state-transfer.mjs';
 
 // Compact play-v2 twins persist with their catalogue digest tag; HTTP serves
 // them only under a matching catalogue, so a stale stored twin is play-v1.
@@ -53,16 +54,31 @@ export function warmResultNamespace(data, environment) {
     return warmHash(serialize([1, environment ?? { source: preparationSourceDigest(), node: process.versions.node, v8: process.versions.v8 }, semantic]));
   } catch { /* Unserializable injected inputs disable optional persistence. */ }
 }
-export function warmResultKey(namespace, request) {
+const staticKeys = new Set(STATIC_STATE_FIELDS);
+function contentDigest(value, resident) {
+  if (!resident) return warmHash(JSON.stringify(value));
+  const hash = createHash('sha256');
+  for (const part of identityJSONParts(value)) hash.update(part);
+  return hash.digest('hex');
+}
+// Full hydrated calculation content plus revision: inputKey alone is never
+// trusted as proof of save identity, even for direct calculator clients. Large
+// static fields enter as SHA-256 digests of their exact JSON, listed in state
+// order beside the remaining state, so the key still binds every byte. A caller
+// that owns immutable inputs may pass a WeakMap to memoize those digests by
+// value identity; the default recomputes them for every call.
+export function warmResultKey(namespace, request, digests = new WeakMap()) {
   try {
     if (!/^[a-f0-9]{64}$/.test(namespace) || !['evaluate', 'predict', 'roll-pool'].includes(request.type)
       || !Number.isSafeInteger(request.state?.revision) || request.state.revision < 0) return;
-    // Full hydrated calculation bytes plus revision: inputKey alone is never
-    // trusted as proof of save identity, even for direct calculator clients.
-    if (!hasResidentIdentities(request.state)) return warmHash(JSON.stringify([1, namespace, request]));
-    const hash = createHash('sha256');
-    for (const part of identityJSONParts([1, namespace, request])) hash.update(part);
-    return hash.digest('hex');
+    const resident = hasResidentIdentities(request.state), state = {}, statics = [];
+    for (const [key, value] of Object.entries(request.state)) {
+      if (!staticKeys.has(key) || value === null || typeof value !== 'object') { state[key] = value; continue; }
+      let digest = digests.get(value);
+      if (digest === undefined) digests.set(value, digest = contentDigest(value, resident));
+      statics.push([key, digest]);
+    }
+    return contentDigest([2, namespace, { ...request, state }, statics], resident);
   } catch { /* Optional miss. */ }
 }
 export function createWarmResults(data, options = {}) {
@@ -70,8 +86,11 @@ export function createWarmResults(data, options = {}) {
   const namespace = Object.hasOwn(options, 'namespace') ? options.namespace : warmResultNamespace(data);
   const store = createWarmStore(path.join(data.warmStoreDirectory, 'results'), WARM_RESULT_LIMITS);
   if (!namespace || !store) return;
+  // Calculator inputs are immutable once admitted; their static field values
+  // are shared across revisions, so each is digested once.
+  const digests = new WeakMap();
   return {
-    key: request => warmResultKey(namespace, request),
+    key: request => warmResultKey(namespace, request, digests),
     get(key) {
       if (!warmStoreAllowed() || !key) return;
       try {

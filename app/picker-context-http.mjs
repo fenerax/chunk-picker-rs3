@@ -142,13 +142,13 @@ export function acceptsFastGzip(request) {
   try { return negotiateEncoding(`${request.headers['accept-encoding'] ?? ''}, br;q=0`) === 'gzip'; }
   catch (error) { if (error.status !== 406) throw error; return false; }
 }
-export async function jsonBytes(request, response, status, bytes, headers = {}, { identityETag } = {}) {
+export async function jsonBytes(request, response, status, bytes, headers = {}, { identityETag, fastGzip = false } = {}) {
   const unacceptable = () => { response.writeHead(406, { 'Cache-Control': PRIVATE_NO_STORE, Vary: 'Accept-Encoding', 'Content-Length': 0 }); response.end(); };
   if (status === 406) { unacceptable(); return; }
   try {
     // Error bodies also negotiate encoding. An unacceptable encoding inside
     // the outer request catch must not become an unhandled handler rejection.
-    const compactTasks = (request.url ?? '').split('?')[0] === '/api/tasks' && isPlayTaskView(new URL(request.url, 'http://localhost').searchParams.get('view'));
+    const compactTasks = fastGzip || (request.url ?? '').split('?')[0] === '/api/tasks' && isPlayTaskView(new URL(request.url, 'http://localhost').searchParams.get('view'));
     const transport = compactTasks && acceptsFastGzip(request) ? { method: request.method,
       headers: { ...request.headers, 'accept-encoding': 'gzip, identity;q=0' } } : request;
     return await sendRepresentation(transport, response, createRepresentation(bytes, { cacheControl: PRIVATE_NO_STORE, identityETag }),
@@ -189,7 +189,10 @@ export async function commandJSON(request, response, saved, tasks) {
   const view = saved.format ? `,"format":${JSON.stringify(saved.format)},"schemaVersion":1` : '';
   const receipt = saved.receipt ? `,"receipt":${JSON.stringify(saved.receipt)}` : '';
   const head = `{"state":${saved.stateJSON},"pools":${JSON.stringify(saved.pools)}${metadata}${view}${receipt}`;
-  return jsonBytes(request, response, 200, tasks ? Buffer.concat([Buffer.from(`${head},"tasks":`), tasks, Buffer.from('}')]) : Buffer.from(`${head}}`));
+  // Inline tasks make a command reply as large as a task read: prefer level-1
+  // gzip over Brotli whenever the client accepts gzip, exactly as /api/tasks.
+  if (!tasks) return jsonBytes(request, response, 200, Buffer.from(`${head}}`));
+  return jsonBytes(request, response, 200, Buffer.concat([Buffer.from(`${head},"tasks":`), tasks, Buffer.from('}')]), {}, { fastGzip: true });
 }
 // The routing boundary parses an admitted owner backup before handle(). Retain
 // the byte count so the handler's smaller route-specific limit still applies.

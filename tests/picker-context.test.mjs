@@ -6,7 +6,7 @@ import { mkdtemp, rm, readFile, writeFile, cp, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
-import { Gzip } from 'node:zlib';
+import { Gzip, gunzipSync, brotliDecompressSync } from 'node:zlib';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { createUsageRateLimit } from '../app/usage-route.mjs';
 import { usageEvents } from '../app/web/usage-catalogue.mjs';
@@ -96,7 +96,7 @@ async function send(context, route, { body, key, cookie, stream = false, encodin
   if (!stream) assert.ok(response.writableEnded, `${route} finished`);
   const text = () => Buffer.concat(chunks).toString('utf8');
   return { status: response.statusCode, body: stream ? undefined : JSON.parse(text() || 'null'),
-    headers, response, request, text };
+    headers, response, request, text, bytes: () => Buffer.concat(chunks) };
 }
 async function fixture(t, { runtimeOptions = {}, ...options } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'picker-context-'));
@@ -872,6 +872,32 @@ test('only writable player activity retains calculators and an SSE lease ends wi
   assert.equal(opened, 1); assert.equal(released, 0);
   player.response.destroy(); await nextTurn();
   assert.equal(released, 1);
+});
+
+test('inline-task command replies prefer fast gzip only when accepted; other command replies keep negotiation', async t => {
+  const { PLAY_V2_DIGEST } = await import('../app/play-v2-fields.mjs');
+  const { a, runtime } = await fixture(t);
+  const catalogueDigest = 'e'.repeat(64), play = Buffer.from(JSON.stringify({ format: 'play-v1', tasks: [], presentation: { tasks: [], completedTasks: [] } }));
+  const compact = Buffer.from(JSON.stringify({ format: 'play-v2', catalogueDigest, tasks: { runs: [] }, presentation: { tasks: [], completedTasks: [] } }));
+  runtime.taskWorker.evaluate = async () => ({ hit: true, evaluationMs: 0, timingMs: {}, cancelled: false, resultCache: { unlockPredictionHit: true },
+    [PLAY_V2_DIGEST]: catalogueDigest, playJSON: play, duoJSON: play, duoSidebarJSON: play, playV2JSON: compact, duoV2JSON: compact, duoSidebarV2JSON: compact });
+  const inline = `/api/command?view=play-v1&tasks=play-v2&tasksMemberId=one&tasksCatalogue=${catalogueDigest}`;
+  const command = async (route, encoding, text) => send(a, route, { encoding, stream: true,
+    body: { expectedRevision: a.store.getInfo().revision, command: note(text) } });
+  const decode = (reply, encoding) => JSON.parse((encoding === 'gzip' ? gunzipSync : encoding === 'br' ? brotliDecompressSync : value => value)(reply.bytes()).toString('utf8'));
+  for (const [accept, encoding, route] of [['br, gzip', 'gzip', inline], ['gzip', 'gzip', inline], ['br', 'br', inline], ['br, gzip;q=0', 'br', inline],
+    ['identity', 'identity', inline], ['br, gzip', 'br', '/api/command?view=play-v1']]) {
+    const reply = await command(route, accept, `Encoding ${accept} ${route.length}`);
+    assert.equal(reply.status, 200, accept);
+    assert.equal(reply.headers.get('content-encoding'), encoding === 'identity' ? undefined : encoding, `${accept} ${route}`);
+    assert.equal(reply.headers.get('vary'), 'Accept-Encoding'); assert.equal(reply.headers.get('cache-control'), 'private, no-store');
+    const body = decode(reply, encoding);
+    assert.equal(body.state.revision, a.store.getInfo().revision);
+    if (route === inline) assert.equal(body.tasks.format, 'play-v2');
+    else assert.equal(body.tasks, undefined);
+  }
+  const refused = await command(inline, 'gzip;q=0, identity;q=0', 'Refused encoding');
+  assert.equal(refused.status, 406); assert.equal(refused.headers.get('vary'), 'Accept-Encoding');
 });
 
 test('reused lazy task lists never invoke sync getters on inline POST /api/command, GET /api/tasks, or background retention', async t => {

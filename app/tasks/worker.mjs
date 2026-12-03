@@ -6,6 +6,7 @@ import { createWorkerCacheBudget, trackPlanningIndex, trackSnapshotCore } from '
 import { createSerializedSnapshotCache } from './serialized-snapshot-cache.mjs';
 import { createSnapshotHotSet } from './snapshot-hot-set.mjs';
 import { createDeferredBookkeeping } from './deferred-bookkeeping.mjs';
+import { createStaticStateResolver } from './static-state-transfer.mjs';
 import { createHowCache } from './how-cache.mjs';
 import { taskWhyDisplay, createTaskWhyIndex } from './task-why-display.mjs';
 import { startupPhase } from '../startup-timing.mjs';
@@ -93,7 +94,25 @@ const snapshotBudget = createWorkerCacheBudget(boundedMemoryOption(process.env.R
 const inputByteCeiling = memoryBudget.stateBytes === null ? null : Math.floor(memoryBudget.stateBytes / 2);
 // Cache admissions a finished request queues behind its reply. See
 // deferred-bookkeeping.mjs; cache readers and ledger probes drain it first.
-const bookkeeping = createDeferredBookkeeping({ limit: 8 });
+// A command reply is usually followed at once by its roll-pool jobs, which
+// read none of those caches. The check-phase run therefore waits a short grace
+// period, re-armed after each roll-pool or rule-preparation reply, and never
+// longer than BOOKKEEPING_MAX_DELAY_MS in total. The queue stays bounded by
+// its limit, and every cache reader still drains it synchronously first.
+const BOOKKEEPING_GRACE_MS = 25, BOOKKEEPING_MAX_DELAY_MS = 750;
+let bookkeepingRun, bookkeepingTimer, bookkeepingDeadline = 0;
+function armBookkeeping() {
+  clearTimeout(bookkeepingTimer);
+  bookkeepingTimer = setTimeout(() => {
+    const run = bookkeepingRun;
+    bookkeepingRun = bookkeepingTimer = undefined;
+    run?.();
+  }, Math.max(0, Math.min(BOOKKEEPING_GRACE_MS, bookkeepingDeadline - performance.now())));
+}
+const bookkeeping = createDeferredBookkeeping({ limit: 8, schedule: run => setImmediate(() => {
+  bookkeepingRun = run; bookkeepingDeadline = performance.now() + BOOKKEEPING_MAX_DELAY_MS;
+  armBookkeeping();
+}) });
 const engineOptions = { eligibilityBudget: snapshotBudget, dataset: selectedDataset, ...workerData.datasetOptions,
   variantByteLimit: boundedMemoryOption(process.env.RS3_ENGINE_VARIANT_BYTES ?? workerData.datasetOptions?.variantByteLimit, memoryBudget.engineBytes),
   skillGuideCatalogue: workerData.skillGuideCatalogue, ownedCatalogueSemantics: workerData.ownedCatalogueSemantics === true,
@@ -672,18 +691,32 @@ const receiveOwnedState = createOwnedCalculatorReceiver(selectedDataset.digest, 
   maxEntries: memoryBudget.enforced ? 2 : null,
   maxBytes: boundedMemoryOption(process.env.RS3_STATE_SNAPSHOT_BYTES, inputByteCeiling),
   onEvict: key => evictedOwnedBases.add(key) });
-function serializedState({ stateJSON, stateJSONBytes, stateRevision, stateMemberIds, snapshotKey, input, pickerId, stateSnapshotInput }) {
+const staticStates = createStaticStateResolver();
+// Resident inputs of one picker that may hold this revision's static fields.
+function pickerStates(pickerId) {
+  const prefix = `${JSON.stringify([pickerId]).slice(0, -1)},`;
+  return stateSnapshots.entries().filter(([key]) => key.startsWith(prefix)).map(([, state]) => state);
+}
+function serializedState({ stateJSON, stateJSONBytes, stateRevision, stateMemberIds, snapshotKey, input, pickerId, stateSnapshotInput, stateStatic }) {
   if (typeof input !== 'string' || !Number.isSafeInteger(stateRevision) || stateRevision < 0
     || typeof snapshotKey !== 'string' || snapshotKey !== JSON.stringify([stateRevision, input])
     || !Number.isSafeInteger(stateJSONBytes) || stateJSONBytes < 1
     || !Array.isArray(stateMemberIds) || stateMemberIds.length < 1 || !stateMemberIds.every(id => typeof id === 'string' && id.length > 0)
     || new Set(stateMemberIds).size !== stateMemberIds.length
-    || stateSnapshotInput !== undefined && (typeof stateSnapshotInput !== 'string' || !stateSnapshotInput || stateJSON !== undefined)) throw new TypeError('Worker serialized state metadata is invalid.');
+    || stateSnapshotInput !== undefined && (typeof stateSnapshotInput !== 'string' || !stateSnapshotInput || stateJSON !== undefined)
+    || stateStatic !== undefined && stateJSON === undefined) throw new TypeError('Worker serialized state metadata is invalid.');
   let state, rebound = false;
   if (stateJSON !== undefined) {
     if (!(stateJSON instanceof SharedArrayBuffer) || stateJSON.byteLength !== stateJSONBytes) throw new TypeError('Worker serialized state bytes are invalid.');
-    try { state = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(stateJSON)); }
-    catch { throw new TypeError('Worker state JSON is invalid.'); }
+    // Unchanged static fields resolve to this picker's resident values; any
+    // miss or mismatch parses the complete bytes that always travel with them.
+    const transfer = stateStatic === undefined ? undefined : staticStates.validate(stateStatic, stateJSONBytes);
+    if (transfer) state = staticStates.resolve(transfer, pickerStates(pickerId));
+    if (!state) {
+      try { state = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(stateJSON)); }
+      catch { throw new TypeError('Worker state JSON is invalid.'); }
+      if (transfer && state && typeof state === 'object') staticStates.remember(state, transfer);
+    }
   } else if (stateSnapshotInput !== undefined) {
     // Exact-revision alias (e.g. roll-pool reusing the stateJSON just parsed
     // for evaluate at the same revision): never rebind across revisions.
@@ -704,7 +737,7 @@ function serializedState({ stateJSON, stateJSONBytes, stateRevision, stateMember
   return state;
 }
 const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate', state, memberId, chunkId, draft, chunkIds = [], revision, input, snapshotKey, resultTransport, resultView = 'full', cancellation, predictionProgress = false, previewProgress = false,
-  stateTransport, stateJSON, stateJSONBytes, stateRevision, stateMemberIds, duoProjection = false, duoSidebarProjection = false, stateSnapshotInput, reportProgress = false, residentOnly = false, seedEligibility = false, proof, ownedDocument, ownedBase, playV2Deadline }) => {
+  stateTransport, stateJSON, stateStatic, stateJSONBytes, stateRevision, stateMemberIds, duoProjection = false, duoSidebarProjection = false, stateSnapshotInput, reportProgress = false, residentOnly = false, seedEligibility = false, proof, ownedDocument, ownedBase, playV2Deadline }) => {
   if (type === 'eligibility-seed') {
     const reply = requests.get(id)?.pickerId === pickerId ? requests.get(id).seedReply : undefined;
     if (reply) reply(proof); else releaseEligibilityChunk({ type, proof });
@@ -746,12 +779,12 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
   requests.set(id, request);
   try {
     if (stateTransport === OWNED_CALCULATOR_TRANSPORT) {
-      if (state !== undefined || stateJSON !== undefined || pickerId === 'legacy-shared') throw new TypeError('Worker owned state transport is invalid.');
+      if (state !== undefined || stateJSON !== undefined || stateStatic !== undefined || pickerId === 'legacy-shared') throw new TypeError('Worker owned state transport is invalid.');
       state = receiveOwnedState({ document: ownedDocument, installation: ownedBase });
       if (ownedBase) parentPort.postMessage({ id, type: 'progress', ownedBaseInstalled: ownedDocument.storage.base.sha256 });
-    } else if (stateTransport !== undefined || stateJSON !== undefined) {
+    } else if (stateTransport !== undefined || stateJSON !== undefined || stateStatic !== undefined) {
       if (stateTransport !== 'json-shared-v1' || !['evaluate', 'chunk-planning', 'sandbox', 'area-check', 'how-task', 'why-task', 'roll-pool'].includes(type) || state !== undefined) throw new TypeError('Worker state transport is invalid.');
-      state = serializedState({ stateJSON, stateJSONBytes, stateRevision, stateMemberIds, snapshotKey, input, pickerId, stateSnapshotInput });
+      state = serializedState({ stateJSON, stateJSONBytes, stateRevision, stateMemberIds, snapshotKey, input, pickerId, stateSnapshotInput, stateStatic });
     }
     if (snapshotKey !== undefined && stateSnapshotInput === undefined) {
       if (typeof snapshotKey !== 'string') throw new TypeError('Worker snapshotKey must be a string.');
@@ -970,7 +1003,11 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     notifyPredictionMetadata();
     parentPort.postMessage({ id, error: { name: error.name, message: error.message,
       ...(error.code === 'OWNED_CALCULATOR_BASE_REFUSED' ? { code: error.code } : {}) }, evaluationMs: timingMs.totalMs, timingMs });
-  } finally { completeCache.releaseTransient(); sandboxCache.releaseTransient(); requests.delete(id); }
+  } finally {
+    completeCache.releaseTransient(); sandboxCache.releaseTransient(); requests.delete(id);
+    // Admissions still waiting yield to the next queued roll-pool job.
+    if (bookkeepingTimer && (type === 'roll-pool' || type === 'prepare-rules')) armBookkeeping();
+  }
 };
 if (PROFILE_ENABLED) profile.installWorker(parentPort, handleMessage);
 else parentPort.on('message', handleMessage);

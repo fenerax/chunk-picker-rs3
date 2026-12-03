@@ -914,6 +914,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     // callers are charged for every byte retained while they wait.
     const owned = deferred ? undefined : entry.stateInput?.owned ?? (isResidentState(entry.state) ? ownedCalculatorInput(entry.state) : undefined);
     const shared = !deferred && !owned ? entry.stateInput?.stateJSON : undefined;
+    const stateStatic = shared ? entry.stateInput.stateStatic : undefined;
     const prediction = entry.type === 'predict' ? { rules: entry.state.rules, taskRules: entry.state.taskRules,
       legacy: { maps: Object.fromEntries((entry.state.members ?? []).filter(member => member.sourceMapId !== undefined)
         .map(member => [member.sourceMapId, { rules: entry.state.legacy?.maps?.[member.sourceMapId]?.rules }])) } } : {};
@@ -924,10 +925,10 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     const bytes = serialize({ ...captured, chunkId: entry.chunkId, chunkIds: entry.chunkIds });
     // Draft arguments and opaque response keys can also be large. Charge them
     // even when the state itself is deferred; queue metadata is not a loophole.
-    const cost = bytes.byteLength + (shared?.byteLength ?? 0) + [entry.key, entry.originalKey, entry.input, entry.admissionSlot]
+    const cost = bytes.byteLength + (shared?.byteLength ?? 0) + (stateStatic?.delta?.byteLength ?? 0) + [entry.key, entry.originalKey, entry.input, entry.admissionSlot]
       .reduce((sum, value) => sum + (typeof value === 'string' ? Buffer.byteLength(value) : 0), 0);
     if (queuedInputBytes + cost > maxQueuedInputBytes) return false;
-    entry.queuedInput = { bytes, cost, shared, installation: owned?.installation };
+    entry.queuedInput = { bytes, cost, shared, stateStatic, installation: owned?.installation };
     queuedInputBytes += cost;
     if (!deferred) { entry.state = undefined; entry.stateInput = undefined; }
     entry.chunkId = undefined; entry.chunkIds = undefined;
@@ -935,10 +936,11 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
   }
   function loadInput(entry) {
     if (entry.queuedInput) {
-      const { bytes, installation, shared } = entry.queuedInput;
+      const { bytes, installation, shared, stateStatic } = entry.queuedInput;
       const loaded = deserialize(bytes);
       if (installation) loaded.stateInput.owned.installation = installation;
       if (shared) loaded.stateInput.stateJSON = shared;
+      if (stateStatic) loaded.stateInput.stateStatic = stateStatic;
       releaseQueuedInput(entry);
       Object.assign(entry, loaded);
     }
@@ -1182,6 +1184,10 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       stateMemberIds: entry.state.members.map(member => member.id), stateJSONBytes: entry.stateInput.stateJSON.byteLength,
       ...(aliasInput !== undefined ? { stateSnapshotInput: aliasInput } : {}),
       ...(fresh ? { stateJSON: entry.stateInput.stateJSON } : {}) } : {};
+    // A fresh send may let the calculator rebuild unchanged static fields from
+    // values it already holds; the full bytes travel too, for any miss.
+    const stateStatic = fresh && !owned ? entry.stateInput?.stateStatic : undefined;
+    if (stateStatic) serialized.stateStatic = stateStatic;
     entry.snapshotKey = snapshotKey;
     try { const workerMessage = { id: entry.id, pickerId: entry.pickerId, type: entry.type, reportProgress: true, state, snapshotKey, input: entry.input, memberId: entry.memberId, chunkId: entry.chunkId, chunkIds: entry.chunkIds, cancellation: entry.cancellation,
       ...(entry.residentOnly ? { residentOnly: true } : {}),

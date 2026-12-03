@@ -180,7 +180,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       const input = rollPoolCache.input(state), key = JSON.stringify(['roll-pool', memberId, input, draft]);
       const candidate = store?.getInfo().revision === state.revision ? store.getCalculationSnapshot() : undefined;
       const captured = candidate?.rollInputKey === input ? candidate : undefined;
-      const stateInput = captured ? { get owned() { return captured.owned; }, get stateJSON() { return captured.stateJSON; }, inputKey: input } : undefined;
+      const stateInput = captured ? { get owned() { return captured.owned; }, get stateJSON() { return captured.stateJSON; }, get stateStatic() { return captured.stateStatic; }, inputKey: input } : undefined;
       const evaluation = await taskWorker.evaluate(stateInput ? { revision: state.revision, members: captured.members } : state,
         memberId, 'roll-pool', draft, key, input, undefined, [], 'full', stateInput);
       Object.assign(timing, { source: evaluation.hit && !evaluation.coalesced ? 'cache' : 'computed', coalesced: evaluation.coalesced, calculatorStarted: evaluation.calculatorStarted, stages: evaluation.timingMs?.stages ?? evaluation.timingMs });

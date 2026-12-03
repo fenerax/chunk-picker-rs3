@@ -51,7 +51,9 @@ owned document. Worker drafts clone group facts and share immutable catalogue
 trees. Predictions still validate their complete logical state.
 
 Format-1 and legacy-shared requests retain their existing object and
-`json-shared-v1` message properties, omission rules and bytes. The plugin 1.0.0
+`json-shared-v1` message properties, omission rules and bytes. A fresh flat
+send may add the optional `stateStatic` delta (`app/tasks/static-state-transfer.mjs`)
+next to the unchanged complete `stateJSON`; owned requests never carry it. The plugin 1.0.0
 and browser response schemas and meanings are unchanged. Full browser replies
 still contain their existing catalogue data; slice 8 owns any negotiated change.
 

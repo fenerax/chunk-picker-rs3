@@ -6,6 +6,9 @@ import { OWNED_BASE_FORMAT } from '../storage/owned-base-schema.mjs';
 // must include closure-owned data; functions themselves receive fixed slack.
 // A fresh walk deduplicates object identities and complete backing allocations.
 export function retainedDataBytes(roots) {
+  return Math.ceil(rawRetainedDataBytes(roots) / 8) * 8;
+}
+function rawRetainedDataBytes(roots) {
   const seen = new WeakSet();
   let bytes = 0;
   function visit(value) {
@@ -100,13 +103,46 @@ export function retainedDataBytes(roots) {
     }
   }
   for (const root of roots) visit(root);
+  return bytes;
+}
+
+// A plain data root (a parsed calculator state) whose properties are ordinary
+// values. Anything with hidden retention or accessors takes the full walk.
+function plainDataRoot(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype
+    || residentBase(value) || isIdentityDictionary(value) || Object.getOwnPropertySymbols(value).length) return;
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  if (Object.hasOwn(descriptors, 'baseFormat')) return;
+  for (const key in descriptors) if (!('value' in descriptors[key])) return;
+  return descriptors;
+}
+// Root charge with per-child memoized subtree walks. Consecutive revisions
+// share their unchanged static field objects, so only changed fields are
+// walked again. Each child is charged as if no other child shared its
+// objects: equal to one fresh walk when children are disjoint (JSON-derived
+// inputs), and an over-charge, never an under-charge, when they overlap.
+function memoizedRootBytes(state, children) {
+  const descriptors = plainDataRoot(state);
+  if (!descriptors) return retainedDataBytes([state]);
+  let bytes = 64;
+  for (const key in descriptors) {
+    const child = descriptors[key].value, type = typeof child;
+    bytes += 64 + 2 * key.length;
+    if (type === 'string') bytes += 32 + 2 * child.length;
+    else if (child !== null && (type === 'object' || type === 'function')) {
+      let cost = children.get(child);
+      if (cost === undefined) { cost = rawRetainedDataBytes([child]); children.set(child, cost); }
+      bytes += cost;
+    }
+  }
   return Math.ceil(bytes / 8) * 8;
 }
 
 export function createStateSnapshotCache({ maxEntries = 2, maxBytes = null, onEvict = () => {} } = {}) {
   if (![maxEntries, maxBytes].every(n => n === null || Number.isSafeInteger(n) && n >= 0)) throw new TypeError('Invalid state input cap.');
   const byteCeiling = maxBytes ?? Infinity, entryCeiling = maxEntries ?? Infinity;
-  const rows = new Map(), sizes = new WeakMap();
+  // Admitted inputs are immutable: both memo tables key by object identity.
+  const rows = new Map(), sizes = new WeakMap(), children = new WeakMap();
   let bytes = 0;
   function remove(key, notify = true) {
     const row = rows.get(key); if (!row) return;
@@ -117,13 +153,15 @@ export function createStateSnapshotCache({ maxEntries = 2, maxBytes = null, onEv
     set(key, state) {
       remove(key, false);
       let cost = sizes.get(state);
-      if (cost === undefined) { cost = retainedDataBytes([state]); sizes.set(state, cost); }
+      if (cost === undefined) { cost = memoizedRootBytes(state, children); sizes.set(state, cost); }
       cost += retainedDataBytes([key]) + 256;
       if (!entryCeiling || cost > byteCeiling) { onEvict(key); return; }
       while (rows.size >= entryCeiling || bytes + cost > byteCeiling) remove(rows.keys().next().value);
       rows.set(key, { state, bytes: cost }); bytes += cost;
     },
     get size() { return rows.size; }, get bytes() { return bytes; },
+    // Read-only listing; it does not refresh recency.
+    entries: () => [...rows].map(([key, row]) => [key, row.state]),
     clear() { for (const key of rows.keys()) remove(key); },
     retentionRoots: () => [...rows].flatMap(([key, row]) => [key, row.state]),
     retentionLedger() {
