@@ -88,12 +88,14 @@ export function createDependencyMemo(seed = []) {
       reads = captured;
       try {
         const value = operation();
-        candidates.unshift({ reads: [...captured.values()], dependencies: counters.dependencyChecks - before,
-          value: key.endsWith(':true') ? structuredClone(value) : value });
+        // Copy-on-write so sibling memos created from the same seed cannot
+        // observe speculative misses added by another pass.
         // Different fixed-point stages can have different predicate values.
         // Bound their count as well as the retained byte admission below.
-        candidates.length = Math.min(candidates.length, 4);
-        entries.set(key, candidates);
+        const updated = [{ reads: [...captured.values()], dependencies: counters.dependencyChecks - before,
+          value: key.endsWith(':true') ? structuredClone(value) : value }, ...candidates];
+        updated.length = Math.min(updated.length, 4);
+        entries.set(key, updated);
         return value;
       } finally { reads = previous; }
     },

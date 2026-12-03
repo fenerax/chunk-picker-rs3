@@ -65,3 +65,29 @@ test('consumer predicates track admission instead of unrelated source provenance
   assert.deepEqual(check(), [true]);
   assert.equal(runs, 2);
 });
+
+test('sibling dependency memos created from the same seed do not share speculative misses', () => {
+  const baseValues = { flag: false };
+  const base = createDependencyMemo();
+  base.root('state', () => baseValues);
+  const baseState = base.wrap('state', baseValues);
+  base.check('k:false', () => (baseState.flag ? 1 : 0), { dependencyChecks: 0 });
+  const seed = base.export();
+
+  const speculative = createDependencyMemo(seed);
+  const fallback = createDependencyMemo(seed);
+  const nextValues = { flag: true };
+  speculative.root('state', () => nextValues);
+  fallback.root('state', () => nextValues);
+  const specState = speculative.wrap('state', nextValues);
+  const fallbackState = fallback.wrap('state', nextValues);
+
+  assert.equal(speculative.check('k:false', () => (specState.flag ? 1 : 0), { dependencyChecks: 0 }), 1);
+  assert.equal(speculative.hits, 0);
+  assert.equal(speculative.misses, 1);
+
+  // Fallback must miss on the new state rather than hitting speculative's entry.
+  assert.equal(fallback.check('k:false', () => (fallbackState.flag ? 1 : 0), { dependencyChecks: 0 }), 1);
+  assert.equal(fallback.hits, 0);
+  assert.equal(fallback.misses, 1);
+});
