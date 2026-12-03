@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { serialize, deserialize } from 'node:v8';
 import { compilePack } from './pack-compiler.mjs';
-import { MAGIC, VERSION, I32, SECTIONS, SECTION_INDEX, DIMS, DIM, LK } from './pack-format.mjs';
+import { MAGIC, VERSION, I32, U8, SECTIONS, SECTION_INDEX, DIMS, DIM, LK } from './pack-format.mjs';
 import { stateScopeProblems, bindState } from './state-bind.mjs';
 
 export const WASM_URL = new URL('./cold-solver.wasm', import.meta.url);
@@ -187,30 +187,79 @@ export function decodePackEntry(key, value) {
     return { bytes, taskIds, bindNames: names, binding, gates, packMs: 0 };
   } catch { /* Malformed bytes are a cache miss. */ }
 }
+function sameStringList(left, right) {
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return false;
+  return true;
+}
+function sameTupleList(left, right) {
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    const a = left[i], b = right[i];
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let j = 0; j < a.length; j++) if (!Object.is(a[j], b[j])) return false;
+  }
+  return true;
+}
+function sameProbList(packProbs, bindProbs) {
+  if (!Array.isArray(packProbs) || !Array.isArray(bindProbs) || packProbs.length !== bindProbs.length) return false;
+  for (let i = 0; i < bindProbs.length; i++) {
+    if (Number.isNaN(bindProbs[i])) { if (packProbs[i] !== null) return false; }
+    else if (!Object.is(packProbs[i], bindProbs[i])) return false;
+  }
+  return true;
+}
 function packBindingMatchesBinary(entry) {
-  const { bytes, taskIds, binding } = entry;
+  const { bytes, taskIds, bindNames, binding } = entry;
   const headerEnd = 16 + SECTIONS.length * 16;
   if (!(bytes instanceof Uint8Array) || bytes.byteLength < headerEnd) return false;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (view.getUint32(0, true) !== MAGIC || view.getUint32(4, true) !== VERSION
     || view.getUint32(8, true) !== SECTIONS.length) return false;
-  const sectionI32 = index => {
+  const section = (index, expectedDtype, itemBytes) => {
     const at = 16 + index * 16;
     const dtype = view.getUint32(at, true), count = view.getUint32(at + 4, true), offset = view.getUint32(at + 8, true);
-    if (dtype !== I32 || offset + count * 4 > bytes.byteLength) return null;
+    if (dtype !== expectedDtype || offset + count * itemBytes > bytes.byteLength) return null;
     return { count, offset };
   };
-  const dims = sectionI32(SECTION_INDEX.dims);
+  const dims = section(SECTION_INDEX.dims, I32, 4);
   if (!dims || dims.count < DIMS.length) return false;
   if (view.getInt32(dims.offset + DIM.tasks * 4, true) !== taskIds.length
     || view.getInt32(dims.offset + DIM.items * 4, true) !== binding.dim.items
-    || view.getInt32(dims.offset + DIM.lits * 4, true) !== binding.dim.lits) return false;
+    || view.getInt32(dims.offset + DIM.lits * 4, true) !== binding.dim.lits
+    || view.getInt32(dims.offset + DIM.rules * 4, true) !== bindNames.rules.length
+    || view.getInt32(dims.offset + DIM.probs * 4, true) !== bindNames.probs.length) return false;
   for (const [secIndex, array] of [[SECTION_INDEX.litKind, binding.litKind], [SECTION_INDEX.litArg, binding.litArg]]) {
-    const sec = sectionI32(secIndex);
+    const sec = section(secIndex, I32, 4);
     if (!sec || sec.count !== array.length) return false;
     for (let i = 0; i < sec.count; i++) if (view.getInt32(sec.offset + i * 4, true) !== array[i]) return false;
   }
-  return true;
+  const tkI = section(SECTION_INDEX.tkI, I32, 4);
+  if (!tkI) return false;
+  if (tkI.count > 0) {
+    if (tkI.count < 10) return false;
+    const m = view.getInt32(tkI.offset + 4, true);
+    const nb = view.getInt32(tkI.offset + 8, true);
+    const atoms = view.getInt32(tkI.offset + 16, true);
+    if (m !== bindNames.maxMembers || nb !== bindNames.bases.length || atoms !== bindNames.transportAtoms.length
+      || tkI.count < 10 + atoms) return false;
+    for (let a = 0; a < atoms; a++) {
+      if (view.getInt32(tkI.offset + (10 + a) * 4, true) !== bindNames.transportAtoms[a][0]) return false;
+    }
+  }
+  const namesSec = section(SECTION_INDEX.names, U8, 1);
+  if (!namesSec || !namesSec.count) return false;
+  let packNames;
+  try {
+    packNames = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(namesSec.offset, namesSec.offset + namesSec.count)));
+  } catch { return false; }
+  return packNames?.maxMembers === bindNames.maxMembers
+    && sameStringList(packNames.tasks, taskIds)
+    && sameStringList(packNames.bases, bindNames.bases)
+    && sameTupleList(packNames.rules, bindNames.rules)
+    && sameTupleList(packNames.rawRules, bindNames.rawRules)
+    && sameTupleList(packNames.transportAtoms, bindNames.transportAtoms)
+    && sameProbList(packNames.probs, bindNames.probs);
 }
 /** Validates that a decoded pack's binary bytes and binding metadata match and load cleanly into WASM. */
 export function validatePackBinary(entry, taskCount, { module = solverModule() } = {}) {

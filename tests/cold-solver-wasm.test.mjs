@@ -653,7 +653,7 @@ test('compiled packs persist in the warm store and load in cached mode without c
   const directory = mkdtempSync(path.join(tmpdir(), 'rs3-cold-solver-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   // Production limits, except room for the extra namespaces this test files.
-  const store = createWarmStore(path.join(directory, 'cold-solver'), { ...WARM_COLD_SOLVER_LIMITS, entries: 10, bytes: 5 * WARM_COLD_SOLVER_LIMITS.bytes });
+  const store = createWarmStore(path.join(directory, 'cold-solver'), { ...WARM_COLD_SOLVER_LIMITS, entries: 12, bytes: 6 * WARM_COLD_SOLVER_LIMITS.bytes });
   const cacheFor = namespace => ({ namespace, has: key => !!store.reference(key), get: key => store.get(key), put: (key, bytes) => store.put(key, bytes) });
   const namespace = 'c'.repeat(64), key = packCacheKey(namespace, 'false:false:false:false');
   const js = createTaskEngine(native.definitions, { dataset: selectedDataset });
@@ -760,7 +760,8 @@ test('compiled packs persist in the warm store and load in cached mode without c
   assert.deepEqual([repairedInner.published, repairedInner.reason], [true, 'compiled']);
   assert.equal(withMode(undefined, () => badInner.coldSolverPackMissing()), false);
 
-  // Tampered binding.dim.items against a valid inner pack is also rejected as missing.
+  // Tampered binding.dim.items or bindNames.transportAtoms against a valid
+  // inner pack is also rejected as missing and replaced cleanly.
   const badItemsNamespace = '8'.repeat(64), badItemsKey = packCacheKey(badItemsNamespace, 'false:false:false:false');
   store.put(badItemsKey, encodePackEntry(badItemsKey, { ...entry, binding: { ...entry.binding, dim: { ...entry.binding.dim, items: entry.binding.dim.items + 1 } } }));
   const badItems = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(badItemsNamespace) });
@@ -768,6 +769,14 @@ test('compiled packs persist in the warm store and load in cached mode without c
   const repairedItems = withMode(undefined, () => badItems.publishColdSolverPack());
   assert.deepEqual([repairedItems.published, repairedItems.reason], [true, 'compiled']);
   assert.equal(withMode(undefined, () => badItems.coldSolverPackMissing()), false);
+
+  const badAtomsNamespace = '7'.repeat(64), badAtomsKey = packCacheKey(badAtomsNamespace, 'false:false:false:false');
+  store.put(badAtomsKey, encodePackEntry(badAtomsKey, { ...entry, bindNames: { ...entry.bindNames, transportAtoms: entry.bindNames.transportAtoms.slice(1) } }));
+  const badAtoms = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(badAtomsNamespace) });
+  assert.equal(withMode(undefined, () => badAtoms.coldSolverPackMissing()), true, 'tampered transportAtoms advertises missing');
+  const repairedAtoms = withMode(undefined, () => badAtoms.publishColdSolverPack());
+  assert.deepEqual([repairedAtoms.published, repairedAtoms.reason], [true, 'compiled']);
+  assert.equal(withMode(undefined, () => badAtoms.coldSolverPackMissing()), false);
 
   // A cached pack that does not fit the variant byte cap is refused.
   withMode('0', () => js.prepare({}));
