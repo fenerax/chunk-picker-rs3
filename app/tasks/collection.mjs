@@ -92,10 +92,16 @@ export function selectCollectionGoals(presentation, state, memberId, { adopt = f
     if (conflicts) diagnostics.push({ kind: 'conflicting-collection-alternatives', item, preferences: conflicts, chosen: chosen.id,
       detail: 'Older saved choices disagree about the source for this item. The first reachable source in alphabetical order is shown; all saved choices are kept.' });
     if (preferred && !exact) diagnostics.push({ kind: 'unavailable-collection-alternative', item, preferred, chosen: chosen.id, detail: 'Saved Every Drop source is unavailable; the first alphabetical reachable alternative is shown.' });
-    retained.add(chosen.id); alternatives[chosen.id] = peers.filter(row => row !== chosen).map(row => row.id);
+    retained.add(chosen.id);
+    const setOwn = (object, prop, value) => {
+      if (prop === '__proto__') Object.defineProperty(object, prop, { value, enumerable: true, configurable: true, writable: true });
+      else object[prop] = value;
+    };
+    setOwn(alternatives, chosen.id, peers.filter(row => row !== chosen).map(row => row.id));
     for (const row of peers) if (row !== chosen) {
+      const existing = Object.hasOwn(suppressed, row.id) ? suppressed[row.id] : [];
       if (adopt && !Object.hasOwn(suppressed, row.id)) suppressedCount++;
-      suppressed[row.id] = [...(suppressed[row.id] ?? []), 'An alternative source for the same Every Drop item.'];
+      setOwn(suppressed, row.id, [...existing, 'An alternative source for the same Every Drop item.']);
     }
   }
   const tasks = presentation.tasks.filter(row => retained.has(row.id));

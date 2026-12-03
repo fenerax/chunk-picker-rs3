@@ -119,6 +119,10 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   const record = row => row.record ?? challenges?.[row.category]?.[row.rawLabel] ?? noRecord;
   const isSkill = row => Object.hasOwn(skillCaps, row.category);
   const suppressed = {}, alternatives = {}, effectiveLevels = {}, diagnostics = [];
+  const setOwn = (object, key, value) => {
+    if (key === '__proto__') Object.defineProperty(object, key, { value, enumerable: true, configurable: true, writable: true });
+    else object[key] = value;
+  };
   // Generated task IDs are not interned property keys. Look rows up in Maps
   // and write each serializable record key once; count keys as they appear.
   const suppressedById = new Map(), levelById = new Map();
@@ -127,7 +131,7 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
     const id = row.id, reasons = suppressedById.get(id);
     if (reasons === undefined) {
       const created = [reason];
-      suppressedById.set(id, created); suppressed[id] = created; suppressedCount++;
+      suppressedById.set(id, created); setOwn(suppressed, id, created); suppressedCount++;
     } else reasons.push(reason);
   };
   const items = new Map((result.items ?? []).map(item => [item.name, item]));
@@ -206,7 +210,8 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
     }
     const effective = Math.max(1, requirement - boost - saw);
     levelById.set(row.id, effective);
-    return effectiveLevels[row.id] = effective;
+    setOwn(effectiveLevels, row.id, effective);
+    return effective;
   }
 
   // One pass reads each row's display facts. Later passes, which append their
@@ -351,7 +356,7 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
     if (preferred && !exact) diagnostics.push({ kind: 'unavailable-task-alternative', category, group: String(highest), preferred: savedChoice, chosen: chosen.id,
       detail: `Your saved task choice “${plainLabel(state.tasks?.find(task => task.id === savedChoice)?.label ?? savedChoice)}” is unavailable or could not be matched for ${category} level ${highest}. Showing “${plainLabel(chosen.label ?? chosen.rawLabel)}”, the highest-ranked available alternative.` });
     selected.push(chosen);
-    alternatives[chosen.id] = peers.filter(row => row !== chosen).map(row => row.id);
+    setOwn(alternatives, chosen.id, peers.filter(row => row !== chosen).map(row => row.id));
     for (const row of group) if (row !== chosen) hide(row, level(row) === highest ? 'An alternative at the current goal level.' : 'A higher skill goal is available.');
   }
   selected.sort((a, b) => order.get(a.id) - order.get(b.id));

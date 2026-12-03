@@ -1,6 +1,10 @@
 // @test dataset=open-f2p
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { Worker } from 'node:worker_threads';
+import { createHash } from 'node:crypto';
+import { genericWorkerData } from './helpers/worker-dataset.mjs';
 import { createTaskEngine, taskId } from '../app/tasks/engine.mjs';
 import { evaluateEquipment } from '../app/tasks/equipment.mjs';
 import { selectPresentedTasks } from '../app/tasks/presentation.mjs';
@@ -87,7 +91,8 @@ function postEngine({ definitions, engine, collection, world }, state, memberId,
     : selectCollectionGoals(presented, state, memberId, { adopt: true });
   result.presentation.alternatives = { ...result.presentation.alternatives, ...equipment.alternatives };
   const visible = new Set(equipment.catalogue.map(task => task.id));
-  const hiddenDuties = dutyEquipment.catalogue.filter(task => !visible.has(task.id)).map(task => ({ ...task, hidden: true }));
+  const hiddenDuties = dutyEquipment.catalogue.filter(task => !visible.has(task.id)).map(task => ({ ...task,
+    hidden: true, hiddenReasons: [...(task.hiddenReasons ?? []), 'Hidden by the Show Best in Slot Tasks display setting.'] }));
   if (reference) result.tasks = [...new Map([...result.tasks, ...equipment.catalogue, ...hiddenDuties].map(task => [task.id, task])).values()];
   else {
     const merged = new Map();
@@ -141,4 +146,82 @@ test('map badges index only presented rows and keep the last catalogue row for a
   assert.equal(Object.hasOwn(later, badged), false);
   assert.deepEqual(projectMapTaskLocations(context.definitions,
     { ...result, presentation: { ...result.presentation, tasks: result.presentation.tasks.map(task => task.id) } }, context.world), locations);
+});
+
+// Exact SHA-256 digests (first 16 hex chars) of real worker.mjs payloads captured
+// on 5f4a06f1 before post-engine optimizations, with elapsedMs normalized away.
+const BASELINE_WORKER_DIGESTS = {
+  'empty:bisOn:a': { play: 'f3cc5b37ba0142ee', duo: '8e184a994b26efef', sidebar: '8e184a994b26efef', full: '9a8e72cf11f17608', hiddenBisCount: 0 },
+  'empty:bisOn:b': { play: 'dd61807f51beb8e0', duo: '0a7d0fbcc5848e6e', sidebar: '0a7d0fbcc5848e6e', full: '3a5a4e73244f0fa0', hiddenBisCount: 0 },
+  'empty:bisOff:a': { play: '9d08ce7f66a672f4', duo: 'aaac824297309c06', sidebar: 'aaac824297309c06', full: '9699f063d44791a2', hiddenBisCount: 1 },
+  'empty:bisOff:b': { play: '611fa01d85def800', duo: '199eb48e51260a54', sidebar: '199eb48e51260a54', full: 'fa7d4f7b8157bb59', hiddenBisCount: 1 },
+  'progress:bisOn:a': { play: '4257f2fa2fe977a0', duo: '96720eedb1637e45', sidebar: '96720eedb1637e45', full: '5c5c13ab5d610f80', hiddenBisCount: 0 },
+  'progress:bisOn:b': { play: '3e1443a70ff6a59c', duo: '5e6b87606bf89b3e', sidebar: '5e6b87606bf89b3e', full: 'b36db52b94314f8e', hiddenBisCount: 0 },
+  'progress:bisOff:a': { play: 'd22c1114c07e6122', duo: '8ac2e8fd21bdb8d4', sidebar: '8ac2e8fd21bdb8d4', full: '828a763fda4b7a9e', hiddenBisCount: 1 },
+  'progress:bisOff:b': { play: 'b811bd2223b44a96', duo: '25130d84dfb8c2e8', sidebar: '25130d84dfb8c2e8', full: 'dfe44b2a17761838', hiddenBisCount: 1 },
+};
+
+test('real worker outputs match 5f4a06f1 baseline across duo saves, progress, hidden Best in Slot reasons and play-v2 hydration', async t => {
+  const { definitions, world } = fixture();
+  const worker = new Worker(new URL('../app/tasks/worker.mjs', import.meta.url), {
+    workerData: genericWorkerData({
+      definitions,
+      world: { chunks: world.chunks, surface: world.surface },
+      playV2: true,
+      publishTaskCatalogue: true,
+    }),
+  });
+  t.after(() => worker.terminate());
+  let catalogueBytes;
+  worker.on('message', msg => { if (msg.type === 'task-catalogue') catalogueBytes = Buffer.from(msg.bytes).toString('utf8'); });
+  const [ready] = await once(worker, 'message');
+  assert.equal(ready.type, 'ready');
+  const ask = msg => new Promise((resolve, reject) => {
+    const onMsg = reply => {
+      if (reply.id === msg.id && reply.type !== 'progress') {
+        worker.off('message', onMsg);
+        if (reply.error) reject(new Error(reply.error)); else resolve(reply);
+      }
+    };
+    worker.on('message', onMsg);
+    worker.postMessage(msg);
+  });
+  const sha = text => createHash('sha256').update(text).digest('hex').slice(0, 16);
+  const decode = sab => JSON.parse(Buffer.from(sab).toString('utf8'));
+  let reqId = 1, rev = 0;
+  for (const progress of [false, true]) for (const bisOff of [false, true]) for (const memberId of ['a', 'b']) {
+    const label = `${progress ? 'progress' : 'empty'}:${bisOff ? 'bisOff' : 'bisOn'}:${memberId}`;
+    const expected = BASELINE_WORKER_DIGESTS[label];
+    const state = { ...save(progress, bisOff), revision: rev++ };
+    const playRes = await ask({ id: reqId++, type: 'evaluate', state, memberId, input: `p-${label}`, resultTransport: 'json-shared-v1', resultView: 'play-v1', duoProjection: true, duoSidebarProjection: true });
+    const fullRes = await ask({ id: reqId++, type: 'evaluate', state, memberId, input: `f-${label}`, resultTransport: 'json-shared-v1', resultView: 'full' });
+    const play = decode(playRes.playJSON);
+    const duo = decode(playRes.duoJSON);
+    const sidebar = decode(playRes.duoSidebarJSON);
+    const full = decode(fullRes.resultJSON);
+    assert.equal(sha(bytes(play)), expected.play, `${label}: playJSON matches 5f4a06f1 baseline`);
+    assert.equal(sha(bytes(duo)), expected.duo, `${label}: duoJSON matches 5f4a06f1 baseline`);
+    assert.equal(sha(bytes(sidebar)), expected.sidebar, `${label}: duoSidebarJSON matches 5f4a06f1 baseline`);
+    assert.equal(sha(bytes(full)), expected.full, `${label}: full resultJSON matches 5f4a06f1 baseline`);
+    assert.ok(playRes.playV2JSON && catalogueBytes, `${label}: play-v2 emitted`);
+    assert.equal(bytes(hydratePlayV2(decode(playRes.playV2JSON), JSON.parse(catalogueBytes))), bytes(play), `${label}: play-v2 hydrates identically`);
+    const hiddenBis = full.tasks.filter(task => task.hidden && task.hiddenReasons?.includes('Hidden by the Show Best in Slot Tasks display setting.'));
+    assert.equal(hiddenBis.length, expected.hiddenBisCount, `${label}: hidden Best in Slot reasons`);
+  }
+});
+
+test('direct presentation selector handles Object.prototype keys (__proto__, constructor, toString) as own properties', () => {
+  const { definitions } = fixture();
+  const state = save(false, false);
+  const rows = [
+    { id: '__proto__', label: 'Blocked proto', rawLabel: 'Blocked proto', category: 'Extra', status: 'blocked', hidden: false, obligation: true, record: {} },
+    { id: 'constructor', label: 'Available ctor', rawLabel: 'Available ctor', category: 'Extra', status: 'available', hidden: false, obligation: true, record: {} },
+    { id: 'toString', label: 'Available toString', rawLabel: 'Available toString', category: 'Extra', status: 'available', hidden: false, obligation: true, record: {} },
+  ];
+  const presented = selectPresentedTasks({ tasks: rows, items: [], access: {}, training: {}, metrics: { processingPasses: 1 } }, state, 'a', definitions);
+  assert.equal(Object.getPrototypeOf(presented.suppressed), Object.prototype, 'suppressed prototype is not mutated');
+  assert.equal(Object.hasOwn(presented.suppressed, '__proto__'), true, '__proto__ is stored as an own suppression key');
+  assert.deepEqual(presented.suppressed['__proto__'], ['Task is not available.']);
+  assert.equal(presented.metrics.suppressedCount, Object.keys(presented.suppressed).length);
+  assert.deepEqual(presented.tasks.map(row => row.id), ['constructor', 'toString']);
 });
