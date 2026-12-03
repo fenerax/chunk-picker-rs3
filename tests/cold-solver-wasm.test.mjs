@@ -15,6 +15,8 @@ import { createGroupState } from '../app/core/state.mjs';
 import { SKILL_GUIDE_TASKS_RULE } from '../app/data/skill-guide-rules.mjs';
 import { SECTIONS, DIM, writePack } from '../app/tasks/cold-solver/pack-format.mjs';
 import { solverModule, instantiateSolver, wasmSolverEnabled, ST } from '../app/tasks/cold-solver/solver.mjs';
+import { stateScopeProblems } from '../app/tasks/cold-solver/state-bind.mjs';
+import { runtimeEnvironment } from '../scripts/linux/runtime.mjs';
 
 // ---- module and pack validation (no dataset) -------------------------------
 
@@ -54,6 +56,51 @@ test('the solver module is validated before use and requires opt-in RS3_WASM_SOL
   assert.equal(wasmSolverEnabled({}), false);
   assert.equal(wasmSolverEnabled({ RS3_WASM_SOLVER: '1' }), true);
   assert.equal(wasmSolverEnabled({ RS3_WASM_SOLVER: '0' }), false);
+  // Linux service runtimeEnvironment preserves opt-in RS3_WASM_SOLVER.
+  const prev = process.env.RS3_WASM_SOLVER;
+  process.env.RS3_WASM_SOLVER = '1';
+  try {
+    const env = runtimeEnvironment({ datasetId: 'duo-legacy' }, { probe: true });
+    assert.equal(env.RS3_WASM_SOLVER, '1');
+  } finally {
+    if (prev === undefined) delete process.env.RS3_WASM_SOLVER; else process.env.RS3_WASM_SOLVER = prev;
+  }
+});
+
+const withSolver = (enabled, run) => {
+  const before = process.env.RS3_WASM_SOLVER;
+  process.env.RS3_WASM_SOLVER = enabled ? '1' : '0';
+  try { return run(); } finally { if (before === undefined) delete process.env.RS3_WASM_SOLVER; else process.env.RS3_WASM_SOLVER = before; }
+};
+// Enumerable result fields; elapsed time is the only expected difference.
+const comparable = result => JSON.parse(JSON.stringify({ ...result, metrics: { ...result.metrics, elapsedMs: 0 } }));
+
+test('migrated gameplay randomLootSources with no legacy.maps is rejected at scope and preserves NoXp cycle diagnostics', () => {
+  // Synthetic two-recipe NoXp cycle: Recipe A has no ingredients and outputs
+  // Widget; Recipe B requires MigratedShard (from legacy.gameplayMigration.randomLootSources,
+  // with no legacy.maps entry) and also outputs Widget.
+  const defs = {
+    chunks: { '12850': {} },
+    sections: { '12850': { '0': [] } },
+    walkableChunks: ['12850'],
+    walkableChunksF2P: ['12850'],
+    challenges: {
+      Cooking: {
+        'Make Widget A': { Level: 1, NoXp: true, Output: ['Widget'], Chunks: ['12850'] },
+        'Make Widget B': { Level: 1, NoXp: true, Items: ['MigratedShard'], Output: ['Widget'], Chunks: ['12850'] },
+      },
+    },
+  };
+  const state = createGroupState([{ id: 'p1', name: 'P1', unlocked: ['12850'], sourceMapId: 'map1' }]);
+  state.legacy = { gameplayMigration: { randomLootSources: { map1: { Items: { MigratedShard: true } } } } };
+  assert(stateScopeProblems(state, 'p1', { maxMembers: 5 }).some(p => p.includes('legacy.gameplayMigration')),
+    'migrated gameplay sources must be rejected at scope');
+  const engine = createTaskEngine(defs);
+  const jsResult = withSolver(false, () => engine.evaluate(state, 'p1'));
+  const wasmResult = withSolver(true, () => engine.evaluate(state, 'p1'));
+  assert(jsResult.diagnostics.some(d => d.kind === 'processing-source-cycle'), 'synthetic two-recipe NoXp cycle emits diagnostic');
+  assert.equal(jsResult.items.some(item => item.name === 'Widget'), false, 'cyclic NoXp output is excluded');
+  assert.deepEqual(comparable(wasmResult), comparable(jsResult));
 });
 
 test('malformed packs are refused and malformed inputs never reach the solve', () => {
@@ -99,17 +146,16 @@ const native = await (async () => {
     const loaded = await loadDatasetInputs(selectedDataset, { loadTaskMap: false });
     const definitions = prepareServerDefinitions(JSON.parse(loaded.definitionBytes), selectedDataset, { reviewedOverlays: true });
     return { definitions, world: buildWorld(definitions, { dataset: selectedDataset, reviewedOverlays: true }) };
-  } catch { return null; }
+  } catch (error) {
+    if (process.env.RS3_COLD_SOLVER_REQUIRE_NATIVE === '1') throw error;
+    return null;
+  }
 })();
+if (process.env.RS3_COLD_SOLVER_REQUIRE_NATIVE === '1' && !native) {
+  throw new Error('cold-solver CI requires the native cache-walking dataset; refusing to skip parity tests.');
+}
 const skip = native ? false : 'needs the native cache-walking dataset';
 
-const withSolver = (enabled, run) => {
-  const before = process.env.RS3_WASM_SOLVER;
-  process.env.RS3_WASM_SOLVER = enabled ? '1' : '0';
-  try { return run(); } finally { if (before === undefined) delete process.env.RS3_WASM_SOLVER; else process.env.RS3_WASM_SOLVER = before; }
-};
-// Enumerable result fields; elapsed time is the only expected difference.
-const comparable = result => JSON.parse(JSON.stringify({ ...result, metrics: { ...result.metrics, elapsedMs: 0 } }));
 // The default catalogue variant carries the solver.
 const counts = engine => ({ ...engine.coldSolverState().variants['false:false:false:false'] });
 function region(start, size) {
@@ -182,13 +228,24 @@ test('the WASM closure matches JS discovery on raw-state, transport, Boosting an
     assert.equal(actual.metrics.coldSolver, undefined, label);
   }
 
-  // How proofs and the RS3_WASM_SOLVER=0 toggle never consult the solver.
+  // An out-of-scope first evaluation must not compile or load the solver pack.
+  const cold = createTaskEngine(native.definitions, { dataset: selectedDataset });
+  const unknownBaseState = duo(10);
+  unknownBaseState.members[0].unlocked = [...unknownBaseState.members[0].unlocked, '99999999'];
+  withSolver(true, () => cold.evaluate(unknownBaseState, 'p1'));
+  assert.equal(cold.coldSolverState().compiles, 0, 'out-of-scope state must not trigger pack compilation');
+  assert.equal(counts(cold).status, 'idle');
+
+  // How proofs and disabling RS3_WASM_SOLVER never consult the solver or leak cached coldSolver metrics.
   const state = duo(20), before = counts(wasm);
   const howTask = js.evaluate(state, 'p1').tasks.find(task => task.status === 'available');
   withSolver(true, () => wasm.how(state, 'p1', howTask.id));
+  withSolver(true, () => wasm.evaluate(state, 'p1'));
+  const cachedDisabled = withSolver(false, () => wasm.evaluate(state, 'p1'));
+  assert.equal(cachedDisabled.metrics.coldSolver, undefined, 'disabled flag must not expose cached coldSolver metrics');
   const toggled = withSolver(false, () => wasm.evaluate(duo(21), 'p1'));
   assert.equal(toggled.metrics.coldSolver, undefined);
-  assert.equal(counts(wasm).proposed, before.proposed);
+  assert.equal(counts(wasm).proposed, before.proposed + 1);
 });
 
 test('a solver that does not fit the variant byte cap is refused and JS discovery answers', { skip }, () => {

@@ -339,7 +339,7 @@ jobs:
   # The Rust closure solver: crate tests on the pinned compiler, a byte-for-byte
   # rebuild of the committed module, then WASM/JS parity on the native packs.
   cold-solver:
-    needs: gate
+    needs: [gate, inputs]
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -377,6 +377,8 @@ jobs:
       - name: Configure public test inputs
         run: node scripts/ci/coverage-inputs.mjs . "${{ runner.temp }}/packs/tree"
       - name: WASM and JS parity
+        env:
+          RS3_COLD_SOLVER_REQUIRE_NATIVE: '1'
         run: node --test --test-concurrency=1 tests/cold-solver-wasm.test.mjs
 
   coverage:

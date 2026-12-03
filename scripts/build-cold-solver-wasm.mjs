@@ -18,6 +18,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const crate = path.join(root, 'rust', 'cold-solver');
 const installed = path.join(root, 'app', 'tasks', 'cold-solver', 'cold-solver.wasm');
 const target = 'wasm32-unknown-unknown';
+const targetDir = path.join(crate, 'target');
 const check = process.argv.includes('--check');
 
 const run = (command, args, options = {}) => {
@@ -42,11 +43,11 @@ const cargoHome = process.env.CARGO_HOME ?? path.join(homedir(), '.cargo');
 // Windows separators are mapped to the Linux spelling CI builds with.
 const sources = ['lib.rs', 'transport.rs'].map(file => `--remap-path-prefix=src\\${file}=src/${file}`);
 const rustflags = [`--remap-path-prefix=${crate}=/cold-solver`, `--remap-path-prefix=${cargoHome}=/cargo`, ...(process.platform === 'win32' ? sources : []), '-Cstrip=symbols'];
-run('cargo', ['build', '--locked', '--release', '--lib', '--target', target], {
+run('cargo', ['build', '--locked', '--release', '--lib', '--target', target, '--target-dir', targetDir], {
   stdio: ['ignore', 'inherit', 'inherit'],
   env: { ...process.env, CARGO_ENCODED_RUSTFLAGS: rustflags.join('\x1f'), RUSTFLAGS: '', CARGO_INCREMENTAL: '0' },
 });
-const built = readFileSync(path.join(crate, 'target', target, 'release', 'cold_solver.wasm'));
+const built = readFileSync(path.join(targetDir, target, 'release', 'cold_solver.wasm'));
 // The module must not embed local paths.
 for (const needle of [crate, root, homedir()]) {
   for (const form of new Set([needle, needle.replaceAll('\\', '/')])) {

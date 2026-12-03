@@ -15,11 +15,36 @@ import { stateScopeProblems, bindState } from './state-bind.mjs';
 
 export const WASM_URL = new URL('./cold-solver.wasm', import.meta.url);
 export const ST = Object.freeze({ READY: 1, VALID: 2, AVAILABLE: 4, ADMITTED: 8, MULTI: 16 });
+export const MAX_COMPILED_MEMBERS = 5;
 const STAT_NAMES = ['rounds', 'resets', 'resumes', 'fired', 'cycle', 'restarts', 'limit', 'tkSteps', 'tkUntyped', 'baselines'];
 const EXPORTS = ['memory', 'cs_alloc', 'cs_free', 'cs_load', 'cs_tasks', 'cs_input', 'cs_solve', 'cs_error', 'cs_stats', 'cs_drop'];
 const BASE = /^\d+$/;
 
 export const wasmSolverEnabled = (env = process.env) => env.RS3_WASM_SOLVER === '1';
+
+/** Fast pre-compile scope check using prepared accessIndex (avoids compiling the pack on out-of-scope states). */
+export function precompileScopeProblems(definitions, accessIndex, state, memberId, maxMembers = MAX_COMPILED_MEMBERS) {
+  const problems = stateScopeProblems(state, memberId, { maxMembers });
+  if (!accessIndex?.world?.cacheWalking || !accessIndex?.retained) {
+    problems.push('accessIndex lacks cache-surface retained index');
+    return problems;
+  }
+  const chunks = definitions?.chunks ?? {};
+  const worldChunks = accessIndex.world.chunks;
+  const topology = accessIndex.world.cacheWalking.topology;
+  const retainedChunks = accessIndex.retained.world.chunks;
+  for (const member of state.members) {
+    if (!Array.isArray(member.unlocked)) { problems.push(`${member.id}.unlocked shape`); continue; }
+    for (const base of member.unlocked) {
+      if (typeof base !== 'string' || !BASE.test(base)
+        || !(Object.hasOwn(chunks, base) || worldChunks.has(base) || topology.has(base) || retainedChunks.has(base))) {
+        problems.push(`${member.id}.unlocked outside the compiled universe`);
+        break;
+      }
+    }
+  }
+  return problems;
+}
 
 // One compiled module per process and byte source; instances are per variant.
 let cachedModule;
@@ -109,7 +134,7 @@ export function createColdSolver(roots, { skillCaps, f2pCap, module = solverModu
         if (status[t] & ST.ADMITTED) admitted.add(taskIds[t]);
         if (status[t] & ST.MULTI) multiAdmitted.add(taskIds[t]);
       }
-      return { admitted, multiAdmitted, stats: solved.stats };
+      return { admitted, multiAdmitted, status, taskIds, stats: solved.stats };
     },
     // Linear memory holds the parsed pack and solver state; names and binding
     // tables stay in JS.

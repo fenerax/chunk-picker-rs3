@@ -564,10 +564,16 @@ impl Solver {
         if at == 0 { self.solve_one(blob, None)?; return Ok(&self.status); }
         let tk = self.p.tk.clone().ok_or(Error::Payload)?;
         let mut tin = transport::payload(&tk, blob, at)?;
+        let mut base_cycle = 0u32;
+        let mut base_limit = 0u32;
+        let mut base_restarts = 0u32;
         if tin.ctx.automatic {
             for m in 0..tin.baselines.len() {
                 let (start, len) = tin.baselines[m]; let base = &blob[start..start + len];
                 self.solve_one(base, None)?;
+                base_cycle |= self.stats.cycle;
+                base_limit |= self.stats.limit;
+                base_restarts += self.stats.restarts;
                 let input = Input::decode(base, &self.p)?;
                 let auto = tk.auto_facts(&self.p, &tin.ctx.members[m].facts, tin.ctx.f2p, &self.fired, &self.levels, input.base_has);
                 tin.ctx.members[m].auto = Some(auto);
@@ -576,6 +582,9 @@ impl Solver {
         let baselines = tin.baselines.len() as u32;
         self.solve_one(blob, Some(Session::new(tk, tin)))?;
         self.stats.baselines = baselines;
+        self.stats.cycle |= base_cycle;
+        self.stats.limit |= base_limit;
+        self.stats.restarts += base_restarts;
         Ok(&self.status)
     }
     /// computeEligibility control flow for one blob .

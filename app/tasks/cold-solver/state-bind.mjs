@@ -57,7 +57,10 @@ export function stateScopeProblems(state, memberId, { maxMembers }) {
   const problems = [];
   if (!state.members.some(member => member.id === memberId)) problems.push(`unknown member ${memberId}`);
   if (state.members.length > maxMembers) problems.push(`${state.members.length} members > ${maxMembers} compiled slots`);
-  if (nonEmpty(state.legacy?.maps)) problems.push('legacy map migration');
+  if (state.legacy !== undefined && state.legacy !== null) {
+    if (typeof state.legacy !== 'object' || Array.isArray(state.legacy)) problems.push('legacy shape');
+    else for (const [key, value] of Object.entries(state.legacy)) if (nonEmpty(value)) problems.push(`legacy.${key}`);
+  }
   // Catalogue variants (engine.mjs variantForRules / variantForMember): skill
   // guide tasks, corrections and milestones, and the focused member's resolved
   // Early Travel Unlocks rule.

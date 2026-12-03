@@ -8,7 +8,7 @@ import { eligibilityInputKey } from './eligibility-cache.mjs';
 import { serialize, deserialize } from 'node:v8';
 import { createDependencyMemo } from './dependency-memo.mjs';
 import { retainedDataBytes } from './retained-data.mjs';
-import { createColdSolver, wasmSolverEnabled } from './cold-solver/solver.mjs';
+import { createColdSolver, precompileScopeProblems, ST, wasmSolverEnabled } from './cold-solver/solver.mjs';
 import { boundedMemoryOption, serviceMemoryBudget } from '../service-memory-budget.mjs';
 import { accessRetentionRoots, accessRetentionState, accessRetentionVersion, releaseAccessRetention } from './access.mjs';
 import { hasResidentIdentities } from '../core/resident-copy.mjs';
@@ -2574,6 +2574,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   }
   function proposeClosure(state, memberId, options) {
     if (!coldSolverAdmission || options?.howRequest || options?.[TRANSPORT_BASELINE] || !recipeIds.size || !wasmSolverEnabled()) return null;
+    prepareEvaluation();
+    if (precompileScopeProblems(definitions, accessIndex, state, memberId).length) { coldSolverCounts.outOfScope++; return null; }
     if (coldSolverStatus === 'idle') loadColdSolver();
     if (!coldSolver) return null;
     if (coldSolver.scopeProblems(state, memberId).length) { coldSolverCounts.outOfScope++; return null; }
@@ -2585,15 +2587,35 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       releaseColdSolver(`trap:${String(error?.message ?? error).slice(0, 200)}`);
       return null;
     }
-    // Cycle, bounded-pass and full-discovery restarts publish JS-specific
-    // diagnostics and metrics; those inputs keep the JS discovery.
+    // Cycle, bounded-pass and full-discovery restarts (including on automatic
+    // transport baselines) publish JS-specific diagnostics and metrics; keep JS discovery.
     const { stats } = solved;
     if (stats.cycle || stats.limit || stats.restarts) { coldSolverCounts.rejected++; return null; }
     coldSolverCounts.proposed++;
     return { admitted: new Set([...solved.admitted].filter(id => recipeIds.has(id))), multiAdmitted: new Set([...solved.multiAdmitted].filter(id => recipeIds.has(id))),
-      stats, solveMs: performance.now() - started };
+      status: solved.status, taskIds: solved.taskIds, stats, solveMs: performance.now() - started };
   }
   const sameIds = (left, right) => left.size === right.size && [...left].every(id => right.has(id));
+  function proposalTasksMatch(rows, status, taskIds) {
+    const byId = new Map(rows.map(row => [row.id, row]));
+    for (let t = 0; t < taskIds.length; t++) {
+      const row = byId.get(taskIds[t]);
+      if (!row || (row.status === 'available') !== ((status[t] & ST.AVAILABLE) !== 0)) return false;
+    }
+    return true;
+  }
+  function hasSeededSourceExclusion(proposed, seededAdmitted) {
+    const exclusions = Object.values(proposed.processing.sourceExclusions ?? {});
+    if (!exclusions.length) return false;
+    const itemsByName = new Map(proposed.items.map(item => [item.name, item.sources]));
+    for (const exclusion of exclusions) {
+      for (const itemName of exclusion.items ?? []) {
+        const sources = itemsByName.get(itemName) ?? [];
+        if (!sources.some(source => !seededAdmitted.has(source.taskId))) return true;
+      }
+    }
+    return false;
+  }
   function computeEligibility(state, memberId, options) {
     const started = performance.now();
     prepareEvaluation();
@@ -2680,21 +2702,25 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     let evaluation, processing, retainedClosure = false;
     const proposal = proposeClosure(state, memberId, options);
     if (proposal) {
-      // The same fresh final pass the JS discovery ends with.
-      const proposed = evaluatePass(state, memberId, options, proposal.admitted, proposal.multiAdmitted, replay, true).next().value;
+      // Run the speculative final pass with isolated replay counters so a
+      // rejected proposal cannot contaminate JS fallback metrics.
+      const specReplay = { dependencyMemo, access: [], rawAccess: new Map(), transportMemo: {}, surfaceEligibility: new WeakMap(), spatialFailures: new WeakMap(), base: new Map(), baseOwnership: new WeakMap(), expansions: new Map(), entitySources: new Map(), accessEvaluations: 0, rawAccessEvaluations: 0, baseCollections: 0,
+        incrementalPasses: 0, finalizations: 0, membership: replay.membership };
+      const proposed = evaluatePass(state, memberId, options, proposal.admitted, proposal.multiAdmitted, specReplay, true).next().value;
       const finalAdmitted = new Set(proposed.processing.eligibleTaskIds.filter(id => recipeIds.has(id)));
       const finalMulti = new Set(proposed.processing.multiTaskIds.filter(id => recipeIds.has(id)));
-      if (sameIds(finalAdmitted, proposal.admitted) && sameIds(finalMulti, proposal.multiAdmitted)) {
+      if (sameIds(finalAdmitted, proposal.admitted) && sameIds(finalMulti, proposal.multiAdmitted)
+        && proposalTasksMatch(proposed.tasks, proposal.status, proposal.taskIds)
+        && !hasSeededSourceExclusion(proposed, proposal.admitted)) {
         coldSolverCounts.accepted++;
         Object.defineProperty(proposed.metrics, 'processingPasses', { value: 1, configurable: true });
-        Object.defineProperty(proposed.metrics, 'coldSolver', { value: { solveMs: proposal.solveMs, ...proposal.stats } });
+        Object.defineProperty(proposed.metrics, 'coldSolver', { value: { solveMs: proposal.solveMs, ...proposal.stats }, configurable: true });
         proposed.metrics.elapsedMs = performance.now() - started;
         proposed.diagnostics.push(...proposed.processing.diagnostics);
         if (canSeedClosure) storeClosureSeed(seedKey, state, finalAdmitted, finalMulti, resultClosureMeta.get(proposed));
         return finish(proposed);
       }
-      // Not a fixpoint of this engine: discard it and discover in JS. Replay
-      // caches hold only immutable per-evaluation facts.
+      // Not a verified fixpoint matching empty-start discovery: discard it and discover in JS.
       coldSolverCounts.rejected++;
     }
     if (canSeedClosure) {
@@ -2826,6 +2852,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   function evaluate(state, memberId, options) {
     state = projectedState(state);
     const result = eligibilityCache.evaluate(state, memberId, options, () => computeProfiledEligibility(state, memberId, options));
+    if (!wasmSolverEnabled() && Object.hasOwn(result.metrics, 'coldSolver')) delete result.metrics.coldSolver;
     if (result.metrics.processingFallbacks === 0) howInputs.set(result.processing, eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics));
     return result;
   }
