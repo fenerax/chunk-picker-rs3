@@ -126,8 +126,15 @@ sections, nine-word input header) and the pack-cache version is 2, so older
 cached packs are misses.
 
 `engine.coldSolverState()` reports admission and per-variant status and counts.
-Pack roots and the WASM memory are part of `retentionRoots()`, and the solver
-status is part of `retentionState().structural`.
+Pack roots and the WASM memory are part of `retentionRoots()`. The solver
+status is part of `retentionState().structural`; its linear-memory size is
+`retentionState().coldSolverBytes`, charged as an exact additive delta like
+parsed drop rates, so memory growth does not walk every retained graph. Without
+a variant byte cap, structural changes no longer walk the graphs either:
+`retentionLedger()` measures them itself when it is read. That removes two
+walks of about 1.1 s each from the first preparation and evaluation of an
+uncapped engine. With a cap, every growth is still checked against it, solvers
+are released first and variants evicted after, as before.
 
 ## Direct projection (not implemented)
 

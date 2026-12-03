@@ -272,6 +272,9 @@ export function createTaskEngine(definitions, options = {}) {
   fixedRoots = [definitions, catalogue, initial.catalogue, baseOptions];
   fixedBytes = retainedDataBytes(fixedRoots);
   trimVariants();
+  // Without a cap the walk only feeds retentionLedger(), which measures again
+  // itself; with one, the cap is enforced after every operation that grew.
+  const trimIfCapped = () => { if (variantByteLimit !== null) trimVariants(); };
   function use(compiled, operation) {
     let completed = false;
     try { const result = operation(compiled); completed = true; return result; }
@@ -279,16 +282,19 @@ export function createTaskEngine(definitions, options = {}) {
       const next = compiled.retentionState();
       const prev = versions.get(compiled);
       if (!completed || !prev || prev.structural !== next.structural) {
-        versions.set(compiled, next); trimVariants();
+        versions.set(compiled, next); trimIfCapped();
         // Versions never keep an evicted engine alive.
         for (const key of versions.keys()) if (![...variants.values()].includes(key)) versions.delete(key);
-      } else if (next.parsedRatesBytes !== prev.parsedRatesBytes) {
-        const delta = next.parsedRatesBytes - prev.parsedRatesBytes;
+      } else if (next.parsedRatesBytes !== prev.parsedRatesBytes || next.coldSolverBytes !== prev.coldSolverBytes) {
+        // Parsed drop rates and the solver's linear memory only grow while the
+        // structure is unchanged. Linear memory is one ArrayBuffer, charged at
+        // 64 bytes plus its length, so its growth is an exact additive delta.
+        const rates = next.parsedRatesBytes - prev.parsedRatesBytes, memory = next.coldSolverBytes - prev.coldSolverBytes;
         versions.set(compiled, next);
-        if (delta > 0) {
-          retainedBytes += Math.ceil(delta / 8) * 8;
+        if (rates >= 0 && memory >= 0) {
+          retainedBytes += Math.ceil(rates / 8) * 8 + memory;
           if (variantByteLimit !== null && retainedBytes > variantByteLimit) trimVariants();
-        } else trimVariants();
+        } else trimIfCapped();
       }
     }
   }
@@ -2962,7 +2968,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     retentionVersion: () => `${evaluationPrepared}:${!!accessIndex}:${accessRetentionVersion(definitions)}`,
     retentionState: () => {
       const access = accessRetentionState(definitions);
-      return { structural: `${evaluationPrepared}:${!!accessIndex}:${access.ready}:${coldSolverStatus}:${coldSolver?.memoryBytes() ?? 0}`, parsedRatesBytes: access.parsedRatesBytes };
+      return { structural: `${evaluationPrepared}:${!!accessIndex}:${access.ready}:${coldSolverStatus}`, parsedRatesBytes: access.parsedRatesBytes, coldSolverBytes: coldSolver?.memoryBytes() ?? 0 };
     },
     coldSolverState: () => ({ status: coldSolverStatus, ...coldSolverCounts, timings: coldSolver?.timings ?? null }),
     releaseColdSolver,
