@@ -968,7 +968,15 @@ test('compiled packs persist in the warm store and load in cached mode without c
   assert.deepEqual([repairedTk.published, repairedTk.reason], [true, 'compiled']);
   assert.equal(withMode(undefined, () => emptyTk.coldSolverPackMissing()), false);
 
-  // A cached pack that does not fit the variant byte cap is refused.
+  // A cached pack that does not fit the variant byte cap is refused, while a
+  // cap equal to the deduplicated ledger charge admits it without double-counting.
+  const exactCap = cached.retentionLedger().parsedBytes;
+  const fitting = createTaskEngine(native.definitions, { dataset: selectedDataset, variantByteLimit: exactCap, coldSolverCache: cacheFor(namespace) });
+  const fittingResult = withMode(undefined, () => fitting.evaluate(state, 'p1'));
+  assert.deepEqual([counts(fitting).status, counts(fitting).accepted, fitting.coldSolverState().compiles], ['ready', 1, 0]);
+  assert.deepEqual(comparable(fittingResult), comparable(otherResult));
+  assert(fitting.retentionLedger().parsedBytes <= exactCap);
+
   withMode('0', () => js.prepare({}));
   const limit = js.retentionLedger().parsedBytes + 8 * 1024 * 1024;
   const capped = createTaskEngine(native.definitions, { dataset: selectedDataset, variantByteLimit: limit, coldSolverCache: cacheFor(namespace) });

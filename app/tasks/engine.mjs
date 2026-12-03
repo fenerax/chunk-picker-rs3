@@ -200,7 +200,7 @@ export function createTaskEngine(definitions, options = {}) {
     const value = variants.get(key);
     value?.release(); variants.delete(key); versions.delete(value); evictions++; sweepIndexes();
   };
-  const measureVariants = () => retainedDataBytes([...(fixedRoots ?? []), ...[...variants.values()].flatMap(value => value.retentionRoots())]) - fixedBytes;
+  const measureVariants = (extraRoots = []) => retainedDataBytes([...(fixedRoots ?? []), ...[...variants.values()].flatMap(value => value.retentionRoots()), ...extraRoots]) - fixedBytes;
   const trimVariants = () => {
     if (!fixedRoots) return;
     retainedBytes = measureVariants();
@@ -218,8 +218,8 @@ export function createTaskEngine(definitions, options = {}) {
   // pack again only to be refused or released.
   const coldSolverAdmission = {
     open: true, compiles: 0,
-    admit(bytes) {
-      if (this.open && (variantByteLimit === null || !fixedRoots || measureVariants() + bytes <= variantByteLimit)) return true;
+    admit(extraRoots = []) {
+      if (this.open && (variantByteLimit === null || !fixedRoots || measureVariants(extraRoots) <= variantByteLimit)) return true;
       this.open = false;
       return false;
     },
@@ -2607,7 +2607,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     if (!cached && !compile) { coldSolverStatus = 'missing'; coldSolverCheckedAt = performance.now(); return; }
     prepareEvaluation();
     // A variant set already over its cap is refused before the compile or load.
-    if (!coldSolverAdmission.admit(0)) { coldSolverStatus = 'refused:memory-cap'; return; }
+    if (!coldSolverAdmission.admit()) { coldSolverStatus = 'refused:memory-cap'; return; }
     const roots = coldSolverRoots();
     let module;
     try { module = solverModule(); } catch (error) { coldSolverFailed(error); return; }
@@ -2629,7 +2629,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         solver = openColdSolver(entry, roots, { module });
       } catch (error) { coldSolverFailed(error); return; }
     }
-    if (!coldSolverAdmission.admit(retainedDataBytes(solver.retentionRoots()))) { solver.release(); coldSolverStatus = 'refused:memory-cap'; return; }
+    if (!coldSolverAdmission.admit(solver.retentionRoots())) { solver.release(); coldSolverStatus = 'refused:memory-cap'; return; }
     coldSolver = solver; coldSolverStatus = 'ready';
   }
   // A cached-mode miss is rechecked at most every COLD_SOLVER_RECHECK_MS, so a
@@ -2657,7 +2657,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     if (validCachedPack(module)) return { published: false, reason: 'cached' };
     prepareEvaluation();
     if (!accessIndex?.world?.cacheWalking || !accessIndex?.retained) return { published: false, reason: 'unsupported-dataset' };
-    if (!coldSolverAdmission.admit(0)) return { published: false, reason: 'memory-cap' };
+    if (!coldSolverAdmission.admit()) return { published: false, reason: 'memory-cap' };
     coldSolverAdmission.compiles++;
     const entry = compileColdSolverPack(coldSolverRoots(), { skillCaps, f2pCap });
     const stored = storeColdSolverPack(entry);
