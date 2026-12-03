@@ -2700,9 +2700,10 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   const sameIds = (left, right) => left.size === right.size && [...left].every(id => right.has(id));
   // Availability must match exactly. Obligation is not part of the proposal;
   // its mismatches are only counted (metrics.coldSolver.obligationMismatches).
-  // Compare in catalogue order so rows that share a PickerId are checked pairwise.
+  // Compare the compiled prefix in catalogue order so rows that share a PickerId
+  // are checked pairwise and generated suffix rows (e.g. house storage) stay allowed.
   function proposalTasksMatch(rows, status, taskIds) {
-    if (rows.length !== taskIds.length) return null;
+    if (rows.length < taskIds.length) return null;
     let obligationMismatches = 0;
     for (let t = 0; t < taskIds.length; t++) {
       const row = rows[t];

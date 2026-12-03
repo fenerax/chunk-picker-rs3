@@ -13,6 +13,7 @@ import { buildWorld } from '../app/data/world.mjs';
 import { createTaskEngine } from '../app/tasks/engine.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { SKILL_GUIDE_TASKS_RULE } from '../app/data/skill-guide-rules.mjs';
+import { houseStorageCatalogue, houseStorageRule } from '../app/data/poh-storage.mjs';
 import { SECTIONS, DIM, LK, writePack, readPack } from '../app/tasks/cold-solver/pack-format.mjs';
 import { solverModule, instantiateSolver, wasmSolverMode, ST, PACK_CACHE_VERSION, packCacheKey, encodePackEntry, decodePackEntry, validatePackBinary } from '../app/tasks/cold-solver/solver.mjs';
 import { stateScopeProblems, CLOSURE_NEUTRAL_FIELDS, PERSONAL_FIELDS, BOUND_PERSONAL_FIELDS } from '../app/tasks/cold-solver/state-bind.mjs';
@@ -203,14 +204,16 @@ if (process.env.RS3_COLD_SOLVER_REQUIRE_NATIVE === '1' && !native) {
 }
 const skip = native ? false : 'needs the native cache-walking dataset';
 
-test('duplicate PickerIds defer early NoXp rejection, compare obligations in order, intern raw NoXp outputs and validate cached gate counts', { skip }, () => {
-  const baseDefs = challenges => ({
-    chunks: { '12850': { areas: ['Lumbridge'], spawns: { Flour: 1 } }, '12851': { areas: ['Varrock'] } },
-    sections: { '12850': { '0': [] }, '12851': { '0': [] } },
-    walkableChunks: ['12850', '12851'],
-    walkableChunksF2P: ['12850', '12851'],
+test('duplicate PickerIds defer early NoXp rejection, compare obligations in order, intern raw NoXp outputs, allow generated suffix rows and validate cached gate counts', { skip }, () => {
+  const baseDefs = (challenges, extraChunk = {}) => ({
+    chunks: {
+      '12854': { Spawn: { Flour: 1 }, ...extraChunk },
+      '12855': {},
+    },
+    walkableChunks: ['12854', '12855'],
+    walkableChunksF2P: ['12854', '12855'],
     equipment: { Widget: { slot: 'weapon', stats: {} } },
-    dropTables: { Widget: [{ item: 'Shard', probability: 1 }] },
+    codeItems: { dropTables: { Widget: { Shard: '1/1@1' } } },
     challenges,
   });
 
@@ -218,39 +221,85 @@ test('duplicate PickerIds defer early NoXp rejection, compare obligations in ord
   // sharing a PickerId with [true, false] obligations.
   const dupDefs = baseDefs({
     Cooking: {
-      'Cook A': { PickerId: 'rs3:task:dup-cook', Level: 1, Items: ['Flour'], Output: ['Bread'], Chunks: ['12850'] },
-      'Cook B': { PickerId: 'rs3:task:dup-cook', Level: 1, NoXp: true, Items: ['Flour'], Output: ['Bread'], Chunks: ['12850'] },
+      'Cook A': { PickerId: 'rs3:task:dup-cook', Level: 1, Items: ['Flour'], Output: ['Bread'], Chunks: ['12854'] },
+      'Cook B': { PickerId: 'rs3:task:dup-cook', Level: 1, NoXp: true, Items: ['Flour'], Output: ['Bread'], Chunks: ['12854'] },
     },
     Extra: {
-      'Own Blocked': { PickerId: 'rs3:task:dup-extra', Level: 1, Items: ['MissingItem'], Chunks: ['12850'] },
-      'Partner Blocked': { PickerId: 'rs3:task:dup-extra', Level: 1, Items: ['MissingItem'], Chunks: ['12851'] },
+      'Own Blocked': { PickerId: 'rs3:task:dup-extra', Level: 1, Items: ['MissingItem'], Chunks: ['12854'] },
+      'Partner Blocked': { PickerId: 'rs3:task:dup-extra', Level: 1, Items: ['MissingItem'], Chunks: ['12855'] },
     },
   });
   const engineOpts = { dataset: selectedDataset, cacheWalking: true, reviewedOverlays: false, retainedTaskCorrections: false, retainedUnsupportedCorrections: false, divinationTraining: false };
-  const dupState = createGroupState([{ id: 'p1', name: 'P1', unlocked: ['12850'] }, { id: 'p2', name: 'P2', unlocked: ['12851'] }]);
+  const dupState = createGroupState([{ id: 'p1', name: 'P1' }, { id: 'p2', name: 'P2' }]);
+  dupState.members[0].unlocked = ['12854']; dupState.members[1].unlocked = ['12855'];
+  dupState.rules['content.f2p'] = false;
   const dupJs = createTaskEngine(dupDefs, engineOpts);
   const dupWasm = createTaskEngine(dupDefs, engineOpts);
   const expectedDup = withSolver(false, () => dupJs.evaluate(dupState, 'p1'));
   const actualDup = withSolver(true, () => dupWasm.evaluate(dupState, 'p1'));
   assert.deepEqual(comparable(actualDup), comparable(expectedDup));
   assert.equal(actualDup.metrics.processingPasses, 1, 'duplicate PickerId NoXp proposal is still accepted when JS sourceExclusions is empty');
+  assert.equal(actualDup.metrics.coldSolver.noxpDup, 1, 'solver flagged noxpDup on the duplicate PickerId pair');
   assert.equal(actualDup.metrics.coldSolver.obligationMismatches, 0, 'duplicate PickerId rows compare obligations in catalogue order');
 
-  // 2. Raw NoXp Output name expanding as a drop table still detects recorded equipment.
+  // 2. Raw NoXp Output name expanding as a drop table still detects recorded equipment before proposing.
   const rawDefs = baseDefs({
     Cooking: {
-      'Make Widget': { Level: 1, NoXp: true, Output: ['Widget'], Chunks: ['12850'] },
+      'Make Widget': { Level: 1, NoXp: true, Items: ['Flour'], Output: ['Widget'], Chunks: ['12854'] },
     },
   });
-  const rawState = createGroupState([{ id: 'p1', name: 'P1', unlocked: ['12850'], obtainedEquipment: ['Widget'] }]);
+  const rawUnrecorded = createGroupState([{ id: 'p1', name: 'P1' }]);
+  rawUnrecorded.members[0].unlocked = ['12854'];
+  rawUnrecorded.rules['content.f2p'] = false;
+  const rawState = createGroupState([{ id: 'p1', name: 'P1' }]);
+  rawState.members[0].unlocked = ['12854'];
+  rawState.members[0].obtainedEquipment = ['Widget'];
+  rawState.rules['content.f2p'] = false;
   const rawJs = createTaskEngine(rawDefs, engineOpts);
   const rawWasm = createTaskEngine(rawDefs, engineOpts);
+  assert(withSolver(false, () => rawJs.evaluate(rawUnrecorded, 'p1')).items.some(item => item.name === 'Shard'), 'Widget expands through codeItems.dropTables to Shard');
   const expectedRaw = withSolver(false, () => rawJs.evaluate(rawState, 'p1'));
   const actualRaw = withSolver(true, () => rawWasm.evaluate(rawState, 'p1'));
   assert.deepEqual(comparable(actualRaw), comparable(expectedRaw));
-  assert.equal(rawWasm.coldSolverState().variants['false:false:false:false'].rejected, 1, 'raw NoXp drop-table output recorded as obtained equipment rejects early');
+  assert.deepEqual([rawWasm.coldSolverState().variants['false:false:false:false'].proposed, rawWasm.coldSolverState().variants['false:false:false:false'].rejected], [0, 1],
+    'raw NoXp drop-table output recorded as obtained equipment rejects before proposing');
 
-  // 3. Cached v3 pack entry with tampered gates metadata is rejected.
+  // 3. Generated house-storage suffix rows do not cause proposalTasksMatch to reject.
+  const storageSlot = houseStorageCatalogue.slots.find(slot => slot.generateTasks !== false && slot.active !== false && slot.historical !== true);
+  const storageFurniture = houseStorageCatalogue.furniture.find(furniture => furniture.family === storageSlot.family
+    && furniture.active === true && furniture.generateTasks !== false && furniture.function !== 'automatic-book-retrieval'
+    && (!storageSlot.rewardTier || furniture.rewardTiers?.includes(storageSlot.rewardTier)));
+  const storageSpawns = { Flour: 1 };
+  for (const alts of storageSlot.parts) storageSpawns[alts[0]] = 1;
+  for (const material of Object.keys(storageFurniture.materials)) storageSpawns[material] = 1;
+  const storageDefs = baseDefs({
+    Cooking: {
+      'Bake Bread': { Level: 1, Items: ['Flour'], Output: ['Bread'], Chunks: ['12854'] },
+    },
+    Quest: {
+      [houseStorageCatalogue.housing.quest]: { BaseQuest: houseStorageCatalogue.housing.quest, QuestPoints: 1, Level: 1, Chunks: ['12854'] },
+    },
+    Construction: {
+      'Train Construction': { Level: 1, Primary: true, Chunks: ['12854'] },
+    },
+  }, {
+    Object: { [houseStorageCatalogue.housing.workbench]: 1, [houseStorageCatalogue.housing.storage]: 1 },
+    Spawn: storageSpawns,
+  });
+  const storageState = createGroupState([{ id: 'p1', name: 'P1' }]);
+  storageState.members[0].unlocked = ['12854'];
+  storageState.members[0].taskRules = { [houseStorageRule]: true };
+  storageState.rules['content.f2p'] = false;
+  const storageJs = createTaskEngine(storageDefs, engineOpts);
+  const storageWasm = createTaskEngine(storageDefs, engineOpts);
+  const expectedStorage = withSolver(false, () => storageJs.evaluate(storageState, 'p1'));
+  const actualStorage = withSolver(true, () => storageWasm.evaluate(storageState, 'p1'));
+  assert(expectedStorage.tasks.length > 3, 'fixture appends at least one generated house-storage task');
+  assert.deepEqual(comparable(actualStorage), comparable(expectedStorage));
+  assert.equal(actualStorage.metrics.processingPasses, 1, 'generated house-storage suffix rows still accept the WASM proposal');
+  assert.equal(actualStorage.metrics.coldSolver.obligationMismatches, 0);
+
+  // 4. Cached v3 pack entry with tampered gates metadata is rejected.
   const entries = new Map();
   const cache = { namespace: '2'.repeat(64), get: k => entries.get(k), put: (k, v) => { entries.set(k, v); return true; } };
   const pubEngine = createTaskEngine(rawDefs, { ...engineOpts, coldSolverCache: cache });
