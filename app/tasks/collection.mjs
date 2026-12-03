@@ -54,14 +54,19 @@ export function collectionRules(state, memberId) {
  * label/ID wins when present. An unavailable saved choice falls back with a
  * diagnostic, consistently with the ordinary skill-goal selector. This changes
  * presentation only, leaving the full eligibility catalogue and checks intact.
+ * adopt lets a caller that discards its fresh selector result hand over the
+ * alternatives and suppressed records instead of copying every key.
  */
-export function selectCollectionGoals(presentation, state, memberId) {
+export function selectCollectionGoals(presentation, state, memberId, { adopt = false } = {}) {
   const savedMember = state.members?.find(value => value.id === memberId);
   if (!savedMember) throw new TypeError(`Unknown member: ${memberId}`);
   if (!Array.isArray(presentation?.tasks)) throw new TypeError('Collection selection needs presentation tasks');
   const member = projectMemberTaskFacts(state, savedMember, presentation.tasks);
   const choices = resolveTaskAlternatives(state, member);
-  const groups = new Map(), retained = new Set(), alternatives = { ...presentation.alternatives }, suppressed = { ...presentation.suppressed };
+  const groups = new Map(), retained = new Set();
+  const alternatives = adopt ? presentation.alternatives : { ...presentation.alternatives };
+  const suppressed = adopt ? presentation.suppressed : { ...presentation.suppressed };
+  let suppressedCount = adopt ? presentation.metrics.suppressedCount : undefined;
   const diagnostics = [...(presentation.diagnostics ?? [])];
   for (const row of presentation.tasks) {
     if (row.record?.Label !== 'Every Drop' || typeof row.item !== 'string') { retained.add(row.id); continue; }
@@ -88,11 +93,14 @@ export function selectCollectionGoals(presentation, state, memberId) {
       detail: 'Older saved choices disagree about the source for this item. The first reachable source in alphabetical order is shown; all saved choices are kept.' });
     if (preferred && !exact) diagnostics.push({ kind: 'unavailable-collection-alternative', item, preferred, chosen: chosen.id, detail: 'Saved Every Drop source is unavailable; the first alphabetical reachable alternative is shown.' });
     retained.add(chosen.id); alternatives[chosen.id] = peers.filter(row => row !== chosen).map(row => row.id);
-    for (const row of peers) if (row !== chosen) suppressed[row.id] = [...(suppressed[row.id] ?? []), 'An alternative source for the same Every Drop item.'];
+    for (const row of peers) if (row !== chosen) {
+      if (adopt && !Object.hasOwn(suppressed, row.id)) suppressedCount++;
+      suppressed[row.id] = [...(suppressed[row.id] ?? []), 'An alternative source for the same Every Drop item.'];
+    }
   }
   const tasks = presentation.tasks.filter(row => retained.has(row.id));
   return { ...presentation, tasks, alternatives, suppressed, diagnostics,
-    metrics: { ...presentation.metrics, presentedCount: tasks.length, suppressedCount: Object.keys(suppressed).length } };
+    metrics: { ...presentation.metrics, presentedCount: tasks.length, suppressedCount: adopt ? suppressedCount : Object.keys(suppressed).length } };
 }
 
 /** Compile potential collection IDs once. This catalogue is a derived lookup,

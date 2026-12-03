@@ -8,9 +8,15 @@ const isCustom = task => task?.id?.startsWith('custom:') || task?.id?.startsWith
  */
 export function projectMapTaskLocations(definitions, result, world) {
   const tasks = Array.isArray(result?.tasks) ? result.tasks : [];
-  const byId = new Map(tasks.map(task => [task.id, task]));
+  // Index only presented IDs; the last catalogue row for an ID wins, as in a
+  // complete ID map, without one map entry per catalogue row.
+  const references = result?.presentation?.tasks ?? [];
+  const wanted = new Set();
+  for (const reference of references) wanted.add(typeof reference === 'string' ? reference : reference?.id);
+  const byId = new Map();
+  for (const task of tasks) { const id = task.id; if (wanted.has(id)) byId.set(id, task); }
   const candidates = new Map();
-  for (const reference of result?.presentation?.tasks ?? []) {
+  for (const reference of references) {
     const task = byId.get(typeof reference === 'string' ? reference : reference?.id);
     if (task) candidates.set(task.id, task);
   }

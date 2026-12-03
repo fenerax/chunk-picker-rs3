@@ -22,13 +22,23 @@ const compareScores = (a, b) => {
   return 0;
 };
 
+const specialistTags = new Set(['BIS Skilling', 'BIS Skilling Relics', 'PvM Relics']);
+const unlockTags = new Set(['Permanent Unlockables', 'Unlock Abilities', 'Unlock Prayers']);
+// list(value).some(tag => tags.has(tag)) without a wrapper array per row.
+const hasTag = (value, tags) => value == null ? false : Array.isArray(value) ? value.some(tag => tags.has(tag)) : tags.has(value);
+// Sort tiebreak on the joined item names, joining each loadout once.
+const itemOrder = () => {
+  const joined = new Map();
+  const key = value => { let text = joined.get(value); if (text === undefined) { text = value.items.join('|'); joined.set(value, text); } return text; };
+  return (a, b) => key(a).localeCompare(key(b));
+};
+
 function declarativeSpecialists(result, rules, definitions, reuse = true) {
   // These are exactly the category predicates consumed below. Other tasks
   // cannot contribute specialist rows, so their membership work is unnecessary.
   const candidate = row => {
-    const tags = list(row.record?.Category);
-    return tags.includes('BIS Skilling') || tags.some(tag => ['BIS Skilling Relics', 'PvM Relics'].includes(tag))
-      || row.category === 'Extra' && tags.some(tag => ['Permanent Unlockables', 'Unlock Abilities', 'Unlock Prayers'].includes(tag));
+    const tags = row.record?.Category;
+    return hasTag(tags, specialistTags) || row.category === 'Extra' && hasTag(tags, unlockTags);
   };
   result = { ...result, tasks: (result.tasks ?? []).filter(row => (!reuse || candidate(row)) && row.obligation !== false && (!rules.F2P ||
     !row.record?.['Not F2P'] && row.record?.members !== true && !row.blockers?.some(blocker => blocker.kind === 'membership') &&
@@ -247,7 +257,14 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
     const names = unique(selectors.flatMap(selector => definitions.codeItems?.itemsPlus?.[selector] ?? [selector])).filter(name => byName.has(name));
     return { required: selectors.length > 0, names };
   };
-  const prepare = row => ({ ...row, ammunition: ammoFor(row) });
+  // Compatible ammunition depends only on the weapon name and the fixed
+  // eligible rows, so each style reuses the first lookup.
+  const ammunitionByName = new Map();
+  const prepare = row => {
+    let ammunition = ammunitionByName.get(row.name);
+    if (!ammunition) { ammunition = ammoFor(row); ammunitionByName.set(row.name, ammunition); }
+    return { ...row, ammunition };
+  };
   const usable = (row, style) => {
     if (style !== 'Prayer' && (row.power.damage <= 0 || row.slot !== 'off-hand weapon' && row.power.accuracy <= 0)) return false;
     if (row.ammunition.required && !row.ammunition.names.length) {
@@ -317,7 +334,8 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
       for (const shield of shields) for (const ammo of ammoOptions([main])) candidates.push(describe(style, 'shield', main, shield, ammo));
     }
     // Exact ties go to the two-handed weapon: one item to get instead of two, and the original picker lands on the 2h for equal gravite tiers.
-    candidates.sort((a, b) => (Math.abs(b.score - a.score) > epsilon ? b.score - a.score : 0) || b.defence.armour - a.defence.armour || b.defence.lifePoints - a.defence.lifePoints || Number(b.mode === 'two-handed') - Number(a.mode === 'two-handed') || a.items.join('|').localeCompare(b.items.join('|')));
+    const byItems = itemOrder();
+    candidates.sort((a, b) => (Math.abs(b.score - a.score) > epsilon ? b.score - a.score : 0) || b.defence.armour - a.defence.armour || b.defence.lifePoints - a.defence.lifePoints || Number(b.mode === 'two-handed') - Number(a.mode === 'two-handed') || byItems(a, b));
     if (!candidates.length || style === 'Prayer' && candidates[0].score <= 0) continue;
     addLoadoutPaths(style, candidates, style === 'Prayer' ? 'Combined prayer bonus of compatible hands.' : 'Complete weapon loadout score, with compatible ammunition and both hands coupled.');
     const best = candidates[0];
@@ -410,7 +428,8 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
         for (const main of mains) candidate(main, offhand, offhand.slot === 'off-hand' ? 'shield' : 'dual-wield');
       }
       for (const main of mains) candidate(main, null, 'one-handed');
-      candidates.sort((a, b) => b.score - a.score || b.defence.armour - a.defence.armour || b.defence.lifePoints - a.defence.lifePoints || a.items.join('|').localeCompare(b.items.join('|')));
+      const byItems = itemOrder();
+      candidates.sort((a, b) => b.score - a.score || b.defence.armour - a.defence.armour || b.defence.lifePoints - a.defence.lifePoints || byItems(a, b));
       if (!candidates.length) continue;
       addLoadoutPaths(`${style} Tank`, candidates, 'Slot winners use armour then life points; compatible hand modes compare total armour + life points.');
       const best = candidates[0], winners = [best];

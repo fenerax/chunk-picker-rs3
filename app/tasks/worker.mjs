@@ -395,13 +395,16 @@ function evaluateFull(state, memberId, { includeViews = true, timingMs, cacheSiz
     dutyEquipment = timed(timingMs, 'equipmentMs', () => evaluateEquipment(result, dutyState, memberId, definitions));
   }
   const displayTasks = workerData.ownedCatalogueSemantics && hasResidentIdentities(state) ? applyOwnedCatalogueRows([...result.tasks, ...equipment.tasks], state) : [...result.tasks, ...equipment.tasks];
-  result.presentation = timed(timingMs, 'presentationMs', () => selectCollectionGoals(selectPresentedTasks({ ...result, tasks: displayTasks }, state, memberId, definitions), state, memberId));
+  result.presentation = timed(timingMs, 'presentationMs', () => selectCollectionGoals(selectPresentedTasks({ ...result, tasks: displayTasks }, state, memberId, definitions), state, memberId, { adopt: true }));
   result.presentation.alternatives = { ...result.presentation.alternatives, ...equipment.alternatives };
   const visibleEquipmentIds = new Set(equipment.catalogue.map(task => task.id));
   const hiddenDuties = dutyEquipment.catalogue.filter(task => !visibleEquipmentIds.has(task.id)).map(task => ({ ...task,
     hidden: true, hiddenReasons: [...(task.hiddenReasons ?? []), 'Hidden by the Show Best in Slot Tasks display setting.'] }));
-  result.tasks = [...new Map([...result.tasks, ...equipment.catalogue, ...hiddenDuties].map(task => [task.id, task])).values()];
-  const present = new Set(result.tasks.map(task => task.id));
+  // First position, last row per ID, as a Map built from the joined lists.
+  const merged = new Map();
+  for (const rows of [result.tasks, equipment.catalogue, hiddenDuties]) for (const task of rows) merged.set(task.id, task);
+  result.tasks = [...merged.values()];
+  const present = new Set(merged.keys());
   // Saved checks/backlogs remain facts, but a missing known derived row
   // must not be resurrected by the browser's unresolved-import fallback.
   const ownSaved = new Set(result.collectionPlanning.obligationIds), ownItems = new Set(result.ownItemOrigins);
@@ -420,7 +423,9 @@ function evaluateFull(state, memberId, { includeViews = true, timingMs, cacheSiz
   }
   viewContexts.set(result, { equipment, state: viewContextState(state), memberId });
   if (includeViews) appendViews(result, timingMs);
-  result.metrics.availableCount = result.tasks.filter(task => task.status === 'available' && task.obligation !== false).length;
+  let availableCount = 0;
+  for (const task of result.tasks) if (task.status === 'available' && task.obligation !== false) availableCount++;
+  result.metrics.availableCount = availableCount;
   return result;
 }
 

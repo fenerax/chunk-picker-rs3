@@ -12,6 +12,8 @@ import { taskRuleEnabled } from './rule-defaults.mjs';
 const list = value => value == null ? [] : Array.isArray(value) ? value : [value];
 const enabled = taskRuleEnabled;
 const clean = value => String(value).replace(/\*/g, '');
+// Read-only stand-in for a missing authored record. Selection never mutates it.
+const noRecord = Object.freeze({});
 
 /** An explicit member restriction remains authoritative for custom definitions.
  * Unknown names retain their existing eligibility instead of guessing membership.
@@ -19,6 +21,15 @@ const clean = value => String(value).replace(/\*/g, '');
 export const equipmentMembersOnly = (name, data = {}) => data.members === true || itemMembership(name).members === true;
 
 function membersTokenRequirement(cleaned, definitions, membersOnly) {
+  // Without a [+] group marker the alias pattern cannot match. A plain name
+  // that is not a declared group is one required item, needed once.
+  if (!cleaned.includes('[+]')) {
+    const group = definitions.codeItems?.itemsPlus?.[cleaned];
+    if (group == null) {
+      const data = definitions.equipment?.[cleaned];
+      return !!data && !!membersOnly(cleaned, data);
+    }
+  }
   const alias = /^(.*\[\+\])(?:x(\d+))?$/.exec(cleaned);
   const names = [...new Set(list(definitions.codeItems?.itemsPlus?.[alias?.[1] ?? cleaned] ?? cleaned))];
   const needed = alias?.[2] ? Number(alias[2]) : 1;
@@ -46,9 +57,11 @@ function createMembershipSelection(definitions) {
     return names.get(name);
   };
   const tokenRequirement = token => {
-    const cleaned = clean(token);
-    if (!tokens.has(cleaned)) tokens.set(cleaned, membersTokenRequirement(cleaned, definitions, membersOnly));
-    return tokens.get(cleaned);
+    // clean() leaves a string without '*' unchanged.
+    const cleaned = typeof token === 'string' && !token.includes('*') ? token : clean(token);
+    let required = tokens.get(cleaned);
+    if (required === undefined) { required = membersTokenRequirement(cleaned, definitions, membersOnly); tokens.set(cleaned, required); }
+    return required;
   };
   return { membersOnly, tokenRequirement };
 }
@@ -102,15 +115,39 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   const taskAlternatives = resolveTaskAlternatives(state, member);
   const rows = result.tasks;
   const membershipSelection = reuse ? createMembershipSelection(definitions) : undefined;
-  const record = row => row.record ?? definitions.challenges?.[row.category]?.[row.rawLabel] ?? {};
-  // Alternative access gates are objectives in their own right. Their neutral
-  // Level:1 is not a training milestone to suppress or rank against skill goals.
+  const challenges = definitions.challenges;
+  const record = row => row.record ?? challenges?.[row.category]?.[row.rawLabel] ?? noRecord;
   const isSkill = row => Object.hasOwn(skillCaps, row.category);
-  const isSkillGoal = row => isSkill(row) && !(record(row).RequirementAlternatives && Number(row.level ?? record(row).Level ?? 1) === 1);
   const suppressed = {}, alternatives = {}, effectiveLevels = {}, diagnostics = [];
-  const hide = (row, reason) => { (suppressed[row.id] ??= []).push(reason); };
+  // Generated task IDs are not interned property keys. Look rows up in Maps
+  // and write each serializable record key once; count keys as they appear.
+  const suppressedById = new Map(), levelById = new Map();
+  let suppressedCount = 0;
+  const hide = (row, reason) => {
+    const id = row.id, reasons = suppressedById.get(id);
+    if (reasons === undefined) {
+      const created = [reason];
+      suppressedById.set(id, created); suppressed[id] = created; suppressedCount++;
+    } else reasons.push(reason);
+  };
   const items = new Map((result.items ?? []).map(item => [item.name, item]));
-  const byId = new Map(rows.map(row => [row.id, row]));
+  // Rule switches are fixed for this selection; resolve each once.
+  const rule = {
+    boosting: enabled(rules, 'Boosting', false),
+    skills: enabled(rules, 'Skills') && enabled(rules, 'Show Skill Tasks'),
+    partial: enabled(rules, 'Hide Partial Products', false),
+    shortcut: enabled(rules, 'Shortcut Task'),
+    nonPermanent: enabled(rules, 'Non-permanent BiS'),
+    herbs: enabled(rules, 'Cleaning Herbs'),
+    quests: enabled(rules, 'Quests') && enabled(rules, 'Show Quest Tasks'),
+    questComplete: enabled(rules, 'Show Quest Tasks Complete', false),
+    achievement: enabled(rules, 'Achievement'),
+    diaryComplete: enabled(rules, 'Show Diary Tasks Complete', false),
+    bisSkilling: enabled(rules, 'BIS Skilling'),
+    nonskill: enabled(rules, 'Show Nonskill Tasks', false),
+    bis: enabled(rules, 'Show Best in Slot Tasks'),
+  };
+  const f2p = state.rules?.['content.f2p'] ?? true;
   // Legacy status fields and completed IDs are fixed for this selection. Keep
   // reuse local so a later save or caller mutation always gets a fresh view.
   const completedIds = reuse ? new Set(member.completedTasks ?? []) : undefined;
@@ -125,22 +162,33 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
     categories.set(category, flags);
     return flags;
   };
+  // Most saves carry no legacy flags for a category. An empty decoded record
+  // cannot own either spelling, so skip the per-row label rewrite.
+  const emptyFlags = new WeakSet();
   const legacyFlags = (row, field) => {
     const flags = flagsFor(field, row.category);
+    if (reuse && typeof row.rawLabel === 'string') {
+      if (emptyFlags.has(flags)) return false;
+      if (Object.keys(flags).length === 0) { emptyFlags.add(flags); return false; }
+    }
     return Object.hasOwn(flags, row.rawLabel) || Object.hasOwn(flags, row.rawLabel?.replace(/#/g, '/'));
   };
+  const taskStatus = member.taskStatus;
+  // Inherited properties never own a status field, so own entries decide.
+  const statusById = reuse ? new Map(Object.entries(taskStatus ?? {})) : undefined;
   const statusFlag = (row, field, legacyField) => {
-    const status = member.taskStatus?.[row.id] ?? {};
-    return Object.hasOwn(status, field) ? !!status[field] : legacyFlags(row, legacyField);
+    const status = reuse ? statusById.get(row.id) : taskStatus?.[row.id];
+    return status != null && Object.hasOwn(status, field) ? !!status[field] : legacyFlags(row, legacyField);
   };
   const done = row => row.challengeSatisfied || row.personalCompleted || (reuse ? completedIds.has(row.id) : member.completedTasks?.includes(row.id)) || statusFlag(row, 'challengeCompleted', 'completedChallenges');
   const backlog = row => statusFlag(row, 'backlogged', 'backlog');
 
   function level(row) {
-    if (effectiveLevels[row.id] !== undefined) return effectiveLevels[row.id];
+    const known = levelById.get(row.id);
+    if (known !== undefined) return known;
     let boost = 0, saw = 0;
     const data = record(row), requirement = Number(row.level ?? data.Level ?? 1);
-    if (enabled(rules, 'Boosting', false) && !data.NoBoost) {
+    if (rule.boosting && !data.NoBoost) {
       for (const [source, amount] of Object.entries(definitions.codeItems?.boostItems?.[row.category] ?? {})) {
         if (definitions.codeItems?.boostTaskBans?.[row.category]?.[row.rawLabel]?.includes(source)) continue;
         const [name, field = 'items'] = source.split('~');
@@ -156,22 +204,47 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
         } else diagnostics.push({ kind: 'unsupported-presentation-boost', taskId: row.id, source, detail: 'This boost formula does not participate in presentation ranking.' });
       }
     }
-    return effectiveLevels[row.id] = Math.max(1, requirement - boost - saw);
+    const effective = Math.max(1, requirement - boost - saw);
+    levelById.set(row.id, effective);
+    return effectiveLevels[row.id] = effective;
   }
 
-  for (const row of rows) {
+  // One pass reads each row's display facts. Later passes, which append their
+  // reasons after every first-pass reason, revisit only the rows they need.
+  const goalRows = new Uint8Array(rows.length), diaryRows = [], diaryByLabel = new Map(), completedLevels = new Map();
+  // Engine results carry the admitted source frontier; every other row's ID is
+  // in that frontier, so only its own rejected rows need a later reason.
+  const engineSources = result.metrics?.processingPasses != null, sourceRejected = [];
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index];
     if (row.obligation === false) hide(row, row.sourcePolicyRejections?.some(reason => reason.local)
       ? 'Local supplies do not meet this task’s source conditions.' : 'Outside this member’s own obligation map.');
     const data = record(row);
-    if ((state.rules?.['content.f2p'] ?? true) && membersEquipmentRequirement(row, data, definitions, membershipSelection)) hide(row, 'This equipment requires membership in free-to-play mode.');
+    if (f2p && membersEquipmentRequirement(row, data, definitions, membershipSelection)) hide(row, 'This equipment requires membership in free-to-play mode.');
     if (row.status !== 'available') hide(row, 'Task is not available.');
     if (row.hidden) hide(row, 'Hidden by the engine display filters.');
-    if (done(row)) hide(row, 'Challenge already satisfied.');
+    const isDone = done(row);
+    if (isDone) hide(row, 'Challenge already satisfied.');
     if (backlog(row)) hide(row, 'Task is backlogged.');
     if (data.NeverShow) hide(row, 'Task metadata excludes it from the active view.');
+    const category = row.category;
+    if (category === 'Diary') {
+      diaryByLabel.set(row.rawLabel, row).set(row.rawLabel?.replace(/#/g, '/'), row);
+      diaryRows.push(row);
+    }
+    if (engineSources && row.sourceEligible === false) sourceRejected.push(row);
     if (isSkill(row)) {
-      level(row);
-      if (!enabled(rules, 'Skills') || !enabled(rules, 'Show Skill Tasks')) hide(row, 'Skill tasks are hidden.');
+      const effective = level(row);
+      // Alternative access gates are objectives in their own right. Their neutral
+      // Level:1 is not a training milestone to suppress or rank against skill goals.
+      const skillGoal = !(data.RequirementAlternatives && Number(row.level ?? data.Level ?? 1) === 1);
+      goalRows[index] = skillGoal ? 1 : 0;
+      // The reference cutoff reads every completed challenge (worker.js:9858), so a
+      // tick still counts after a map change (an F2P-to-members restart can move or
+      // wipe chunks). challengeSatisfied already applies the group completion rule:
+      // under the shared default, a partner's higher goal also covers lower ones.
+      if (skillGoal && isDone) completedLevels.set(category, Math.max(completedLevels.get(category) ?? 0, effective));
+      if (!rule.skills) hide(row, 'Skill tasks are hidden.');
       // The reference highest-goal scan requires checkPrimaryMethod first
       // (index.js:7385; worker.js:5528). Secondary supplies do not establish
       // a primary route; non-primary pets cannot replace the suppressed recipe.
@@ -179,33 +252,33 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
       const explicitTraining = training?.manualPrimary || training?.primaryOverride === true
         || training?.passiveOverride != null && Number(training.passiveOverride) >= level(row)
         || training?.observedCapabilityLevel != null && Number(training.observedCapabilityLevel) >= level(row);
-      if (isSkillGoal(row) && row.primaryMethod === false && training?.primary === false && !explicitTraining) {
+      if (skillGoal && row.primaryMethod === false && training?.primary === false && !explicitTraining) {
         hide(row, 'This method has no reachable primary training route.');
       }
-      if (enabled(rules, 'Hide Partial Products', false) && data.Partial && row.level > 1) hide(row, 'Partial products are hidden.');
-      if (!enabled(rules, 'Shortcut Task') && list(data.Category).includes('Shortcut') && row.level > 1) hide(row, 'Shortcut tasks are hidden.');
+      if (rule.partial && data.Partial && row.level > 1) hide(row, 'Partial products are hidden.');
+      if (!rule.shortcut && list(data.Category).includes('Shortcut') && row.level > 1) hide(row, 'Shortcut tasks are hidden.');
       // Wield/wear goals whose every qualifying item crumbles, runs out or is temporary follow the Non-permanent BiS rule too.
-      if (!enabled(rules, 'Non-permanent BiS') && /^(?:Wield|Wear|Equip)\b/i.test(row.rawLabel ?? row.label ?? '')) {
+      if (!rule.nonPermanent && /^(?:Wield|Wear|Equip)\b/i.test(row.rawLabel ?? row.label ?? '')) {
         const sourced = (row.sources ?? []).map(source => source.item).filter(Boolean);
         // Sources name the actual items; Items can be a group reference like CorruptDragonWeapon[+].
         const items = [...new Set(sourced.length ? sourced : list(data.Items).filter(name => definitions.equipment?.[name]))];
         if (items.length && items.every(name => isNonPermanentEquipment(name, definitions.equipment?.[name]))) hide(row, 'Every qualifying item is non-permanent (Non-permanent BiS rule).');
       }
-      if (row.category === 'Herblore' && !enabled(rules, 'Cleaning Herbs') && row.level > 1 && /Clean a|\(unf\)|\(unfinished\)/.test(row.rawLabel)) hide(row, 'Herb cleaning and unfinished potions are hidden.');
+      if (row.category === 'Herblore' && !rule.herbs && row.level > 1 && /Clean a|\(unf\)|\(unfinished\)/.test(row.rawLabel)) hide(row, 'Herb cleaning and unfinished potions are hidden.');
     } else if (row.category === 'Quest') {
-      if (!enabled(rules, 'Quests') || !enabled(rules, 'Show Quest Tasks')) hide(row, 'Quest tasks are hidden.');
+      if (!rule.quests) hide(row, 'Quest tasks are hidden.');
       // The upstream completion marker is property presence, including zero-QP miniquests.
-      if (enabled(rules, 'Show Quest Tasks Complete', false) && !Object.hasOwn(data, 'QuestPoints')) hide(row, 'Only whole quest completion tasks are shown.');
+      if (rule.questComplete && !Object.hasOwn(data, 'QuestPoints')) hide(row, 'Only whole quest completion tasks are shown.');
     } else if (row.category === 'Diary') {
-      if (!enabled(rules, 'Achievement')) hide(row, 'Achievement tasks are hidden by Achievement.');
-      if (enabled(rules, 'Show Diary Tasks Complete', false) && !Object.hasOwn(data, 'ManualShow')) hide(row, 'Only complete achievement tiers are shown.');
+      if (!rule.achievement) hide(row, 'Achievement tasks are hidden by Achievement.');
+      if (rule.diaryComplete && !Object.hasOwn(data, 'ManualShow')) hide(row, 'Only complete achievement tiers are shown.');
     } else if (row.category === 'Extra' && list(data.Category).includes('BIS Skilling')) {
-      if (!enabled(rules, 'BIS Skilling')) hide(row, 'Skilling equipment goals are hidden by the BIS Skilling rule.');
+      if (!rule.bisSkilling) hide(row, 'Skilling equipment goals are hidden by the BIS Skilling rule.');
     } else if (row.category === 'Nonskill') {
-      if (!enabled(rules, 'Show Nonskill Tasks', false)) hide(row, 'Access and source prerequisites are kept in the catalogue.');
+      if (!rule.nonskill) hide(row, 'Access and source prerequisites are kept in the catalogue.');
     } else if (row.category === 'BiS') {
-      if (!enabled(rules, 'Show Best in Slot Tasks')) hide(row, 'Equipment tasks are hidden.');
-      if (!enabled(rules, 'Non-permanent BiS') && list(row.equipmentName ?? data.Items).some(name => isNonPermanentEquipment(name, definitions.equipment?.[name]))) hide(row, 'Non-permanent equipment is excluded from Best in Slot tasks.');
+      if (!rule.bis) hide(row, 'Equipment tasks are hidden.');
+      if (!rule.nonPermanent && list(row.equipmentName ?? data.Items).some(name => isNonPermanentEquipment(name, definitions.equipment?.[name]))) hide(row, 'Non-permanent equipment is excluded from Best in Slot tasks.');
     }
   }
 
@@ -213,10 +286,8 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   // eligible catalogue intact: hidden children still carry skill requirements,
   // supply provenance and historical checks. ManualShow tier markers remain
   // separate goals, as in the reference worker's markSubTasks selection.
-  const diaryByLabel = new Map(rows.filter(row => row.category === 'Diary').flatMap(row =>
-    [[row.rawLabel, row], [row.rawLabel?.replace(/#/g, '/'), row]]));
-  for (const parent of rows) {
-    if (parent.category !== 'Diary' || parent.status !== 'available' || parent.obligation === false || backlog(parent)) continue;
+  for (const parent of diaryRows) {
+    if (parent.status !== 'available' || parent.obligation === false || backlog(parent)) continue;
     const data = record(parent);
     if (!data.BaseQuest) continue;
     for (const [dependency, category] of Object.entries(data.Tasks ?? {})) {
@@ -236,14 +307,15 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
 
   // Engine results carry the admitted source frontier. Standalone row fixtures
   // use the same selector; display filters never become source production rules.
-  const sourceSelection = result.metrics?.processingPasses != null
-    ? { eligibleTaskIds: rows.filter(row => row.sourceEligible !== false).map(row => row.id), diagnostics: [] }
-    : result.processing ?? selectProcessingSources(rows, result.items ?? [], result.training, rules, definitions, result.access);
-  diagnostics.push(...sourceSelection.diagnostics);
-  const sourceIds = new Set(sourceSelection.eligibleTaskIds);
-  for (const row of rows) if (row.sourceEligible === false || row.status === 'available' && !sourceIds.has(row.id)) {
-    hide(row, row.sourceExclusion?.detail ?? sourceSelection.sourceExclusions?.[row.id]?.detail
-      ?? 'A lower-level processing method or its source frontier excludes this recipe.');
+  const sourceDefault = 'A lower-level processing method or its source frontier excludes this recipe.';
+  if (engineSources) for (const row of sourceRejected) hide(row, row.sourceExclusion?.detail ?? sourceDefault);
+  else {
+    const sourceSelection = result.processing ?? selectProcessingSources(rows, result.items ?? [], result.training, rules, definitions, result.access);
+    diagnostics.push(...sourceSelection.diagnostics);
+    const sourceIds = new Set(sourceSelection.eligibleTaskIds);
+    for (const row of rows) if (row.sourceEligible === false || row.status === 'available' && !sourceIds.has(row.id)) {
+      hide(row, row.sourceExclusion?.detail ?? sourceSelection.sourceExclusions?.[row.id]?.detail ?? sourceDefault);
+    }
   }
   const priority = row => {
     const number = Number(record(row).Priority ?? record(row).priority);
@@ -251,24 +323,25 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   };
   const primary = row => row.primary ?? !!(record(row).Primary ?? record(row).Priamry ?? record(row).primary);
 
-  const completedLevels = new Map();
-  // The reference cutoff reads every completed challenge (worker.js:9858), so a
-  // tick still counts after a map change (an F2P-to-members restart can move or
-  // wipe chunks). challengeSatisfied already applies the group completion rule:
-  // under the shared default, a partner's higher goal also covers lower ones.
-  for (const row of rows) if (isSkillGoal(row) && done(row)) completedLevels.set(row.category, Math.max(completedLevels.get(row.category) ?? 0, level(row)));
   const skills = new Map();
   const selected = [];
-  for (const row of rows) {
-    if (suppressed[row.id]) continue;
-    if (!isSkillGoal(row)) { selected.push(row); continue; }
+  // The last position of each ID orders the selection, as before.
+  const order = new Map();
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index], id = row.id;
+    order.set(id, index);
+    if (suppressedById.has(id)) continue;
+    if (!goalRows[index]) { selected.push(row); continue; }
     if (level(row) <= (completedLevels.get(row.category) ?? 0)) { hide(row, 'A goal at this skill level or higher is already satisfied.'); continue; }
     if (level(row) <= 1 && !primary(row)) { hide(row, 'A level-one prerequisite is not a primary training goal.'); continue; }
     const group = skills.get(row.category) ?? [];
     group.push(row); skills.set(row.category, group);
   }
   for (const [category, group] of skills) {
-    const ranked = group.slice().sort((a, b) => level(b) - level(a) || priority(a) - priority(b) || Number(primary(b)) - Number(primary(a)));
+    // Decorate once: the comparator reads the same deterministic keys.
+    const keyed = group.map(row => ({ row, level: level(row), priority: priority(row), primary: Number(primary(row)) }));
+    keyed.sort((a, b) => b.level - a.level || a.priority - b.priority || b.primary - a.primary);
+    const ranked = keyed.map(entry => entry.row);
     const highest = level(ranked[0]);
     const peers = ranked.filter(row => level(row) === highest);
     const savedChoice = taskAlternatives[category]?.[String(highest)];
@@ -281,10 +354,9 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
     alternatives[chosen.id] = peers.filter(row => row !== chosen).map(row => row.id);
     for (const row of group) if (row !== chosen) hide(row, level(row) === highest ? 'An alternative at the current goal level.' : 'A higher skill goal is available.');
   }
-  const order = new Map(rows.map((row, index) => [row.id, index]));
   selected.sort((a, b) => order.get(a.id) - order.get(b.id));
   return { tasks: selected, alternatives, suppressed, effectiveLevels, diagnostics,
-    metrics: { catalogueCount: rows.length, presentedCount: selected.length, suppressedCount: Object.keys(suppressed).length },
+    metrics: { catalogueCount: rows.length, presentedCount: selected.length, suppressedCount },
     coverage: { limitations: [
       'Required highest-task links and XP-based boost ranking remain partial.',
       'Cross-skill goals keep their original owning category; prerequisite duplication into another skill heading is not implemented.',
