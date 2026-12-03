@@ -50,8 +50,9 @@ export function precompileScopeProblems(definitions, accessIndex, state, memberI
   const retainedChunks = accessIndex.retained.world.chunks;
   for (const member of state.members) {
     if (!Array.isArray(member.unlocked)) { problems.push(`${member.id}.unlocked shape`); continue; }
-    for (const base of member.unlocked) {
-      if (typeof base !== 'string' || !BASE.test(base)
+    for (let i = 0; i < member.unlocked.length; i++) {
+      const base = member.unlocked[i];
+      if (!Object.hasOwn(member.unlocked, i) || typeof base !== 'string' || !BASE.test(base)
         || !(Object.hasOwn(chunks, base) || worldChunks.has(base) || topology.has(base) || retainedChunks.has(base))) {
         problems.push(`${member.id}.unlocked outside the compiled universe`);
         break;
@@ -313,7 +314,13 @@ export function openColdSolver(entry, roots, { module = solverModule(), source =
     const problems = stateScopeProblems(state, memberId, { maxMembers: bindNames.maxMembers });
     for (const member of state.members) {
       if (!Array.isArray(member.unlocked)) { problems.push(`${member.id}.unlocked shape`); continue; }
-      if (member.unlocked.some(base => typeof base !== 'string' || !BASE.test(base) || !baseSet.has(base))) problems.push(`${member.id}.unlocked outside the compiled universe`);
+      for (let i = 0; i < member.unlocked.length; i++) {
+        const base = member.unlocked[i];
+        if (!Object.hasOwn(member.unlocked, i) || typeof base !== 'string' || !BASE.test(base) || !baseSet.has(base)) {
+          problems.push(`${member.id}.unlocked outside the compiled universe`);
+          break;
+        }
+      }
     }
     if (!problems.length) problems.push(...personal.scopeProblems(state, memberId));
     return problems;
@@ -336,11 +343,11 @@ export function openColdSolver(entry, roots, { module = solverModule(), source =
       }
       return { admitted, multiAdmitted, status, taskIds, stats: solved.stats };
     },
-    // Linear memory holds the parsed pack and solver state; names and binding
-    // tables stay in JS.
-    retentionRoots: () => [bindNames, baseSet, taskIds, binding, instance?.memory.buffer ?? null],
+    // Linear memory holds the parsed pack and solver state; names, binding
+    // tables and personal-binder indexes stay in JS.
+    retentionRoots: () => [bindNames, baseSet, taskIds, binding, ...personal.retentionRoots(), instance?.memory.buffer ?? null],
     /** Linear memory size; it grows when a larger state is bound. */
     memoryBytes: () => instance?.memory.buffer.byteLength ?? 0,
-    release() { instance?.drop(); instance = null; },
+    release() { personal.release(); instance?.drop(); instance = null; },
   };
 }

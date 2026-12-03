@@ -61,6 +61,8 @@ impl Error { pub fn code(self) -> i32 { self as i32 } }
 
 fn rd_u32(b: &[u8], at: usize) -> Option<u32> { b.get(at..at.checked_add(4)?).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])) }
 
+const DATA_START: usize = 16 + SECTION_COUNT * 16;
+
 struct Table<'a> { b: &'a [u8] }
 impl<'a> Table<'a> {
     fn entry(&self, k: usize, dtype: u32, size: usize) -> Result<(usize, usize), Error> {
@@ -68,6 +70,7 @@ impl<'a> Table<'a> {
         if rd_u32(self.b, at).ok_or(Error::SectionBounds)? != dtype { return Err(Error::SectionType); }
         let n = rd_u32(self.b, at + 4).ok_or(Error::SectionBounds)? as usize;
         let o = rd_u32(self.b, at + 8).ok_or(Error::SectionBounds)? as usize;
+        if o < DATA_START || o % 8 != 0 { return Err(Error::SectionBounds); }
         let end = n.checked_mul(size).and_then(|bytes| o.checked_add(bytes)).ok_or(Error::SectionBounds)?;
         if end > self.b.len() { return Err(Error::SectionBounds); }
         Ok((n, o))
@@ -137,7 +140,19 @@ pub struct Pack {
 impl Pack {
     pub fn parse(b: &[u8]) -> Result<Pack, Error> {
         if rd_u32(b, 0) != Some(MAGIC) || rd_u32(b, 4) != Some(VERSION) { return Err(Error::Header); }
-        if rd_u32(b, 8) != Some(SECTION_COUNT as u32) || b.len() < 16 + SECTION_COUNT * 16 { return Err(Error::SectionCount); }
+        if rd_u32(b, 8) != Some(SECTION_COUNT as u32) || b.len() < DATA_START { return Err(Error::SectionCount); }
+        let mut cursor = DATA_START;
+        for k in 0..SECTION_COUNT {
+            let at = 16 + k * 16;
+            let dtype = rd_u32(b, at).ok_or(Error::SectionBounds)?;
+            let size = match dtype { 1 | 4 => 4usize, 2 => 1, 3 => 8, _ => return Err(Error::SectionType) };
+            let n = rd_u32(b, at + 4).ok_or(Error::SectionBounds)? as usize;
+            let o = rd_u32(b, at + 8).ok_or(Error::SectionBounds)? as usize;
+            if o < cursor || o % 8 != 0 { return Err(Error::SectionBounds); }
+            let end = n.checked_mul(size).and_then(|bytes| o.checked_add(bytes)).ok_or(Error::SectionBounds)?;
+            if end > b.len() { return Err(Error::SectionBounds); }
+            cursor = end;
+        }
         let tb = Table { b };
         let dims = tb.i32s(sec::DIMS)?;
         if dims.len() <= dim::CAT_MAGIC { return Err(Error::Dims); }
@@ -234,8 +249,11 @@ impl<'a> Input<'a> {
         idx(&fire, 0, p.g).map_err(|_| Error::BlobIndex)?;
         let passive = words(fire_end, lit_start);
         if passive.iter().any(|&v| !(1..=MAX_PASSIVE).contains(&v)) { return Err(Error::BlobIndex); }
+        let lit_true = &b[lit_start..lit_start + lits];
+        let base_has = &b[lit_start + lits..lit_start + lits + items];
+        if lit_true.iter().any(|&v| v > 1) || base_has.iter().any(|&v| v > 1) { return Err(Error::BlobIndex); }
         Ok(Input { f2p: h[0] != 0, highest: h[1] != 0, multi: h[2] != 0, farming: h[3] != 0, fire, passive,
-            lit_true: &b[lit_start..lit_start + lits], base_has: &b[lit_start + lits..lit_start + lits + items] })
+            lit_true, base_has })
     }
 }
 
@@ -863,6 +881,22 @@ mod tests {
         assert_eq!(done[0] & (ST_READY | ST_VALID | ST_AVAILABLE | ST_ADMITTED), ST_VALID | ST_AVAILABLE | ST_ADMITTED);
         let open = solver.solve(&blob(header, &[0])).unwrap().to_vec();
         assert_eq!(open[0] & (ST_VALID | ST_AVAILABLE | ST_ADMITTED), 0);
+        // Boolean literal/base bytes must be strictly 0 or 1.
+        assert_eq!(err(solver.solve(&blob(header, &[2]))), Error::BlobIndex);
+    }
+
+    #[test]
+    fn section_offsets_inside_header_or_overlapping_are_rejected() {
+        let mut bytes = write(&sections());
+        let at = 16 + sec::TASK_AVAIL * 16;
+        bytes[at + 8..at + 12].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(err(Pack::parse(&bytes)), Error::SectionBounds);
+
+        let mut overlap = write(&sections());
+        let first_off = rd_u32(&overlap, 16 + sec::DIMS * 16 + 8).unwrap();
+        let next_at = 16 + sec::G_NEED8 * 16;
+        overlap[next_at + 8..next_at + 12].copy_from_slice(&first_off.to_le_bytes());
+        assert_eq!(err(Pack::parse(&overlap)), Error::SectionBounds);
     }
 
     #[test]

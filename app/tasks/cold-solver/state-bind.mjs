@@ -59,8 +59,16 @@ export const PERSONAL_FIELDS = ['teleports', 'teleportOverrides', 'sectionOverri
 // (evaluatePass challengeSatisfied is false; only the final overlay applies it).
 export const BOUND_PERSONAL_FIELDS = ['completedTasks', 'obtainedEquipment', 'skillProgress', 'questProgress'];
 const plainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const denseStrings = value => {
+  if (!Array.isArray(value)) return false;
+  for (let i = 0; i < value.length; i++) if (!Object.hasOwn(value, i) || typeof value[i] !== 'string') return false;
+  return true;
+};
+const optionalString = value => value === undefined || typeof value === 'string';
+const validProvenance = entry => optionalString(entry.source) && optionalString(entry.memberId)
+  && optionalString(entry.runescapeName) && optionalString(entry.fetchedAt);
 const hasPersonalProgress = member => BOUND_PERSONAL_FIELDS.some(field => nonEmpty(member[field]))
-  || Object.values(member.taskStatus ?? {}).some(status => status?.backlogged);
+  || Object.values(member.taskStatus ?? {}).some(status => status?.backlogged === true);
 // Personal fields the task engine's closure never reads, so any value leaves
 // the processing closure unchanged. Achievement and item progress, and the
 // RuneMetrics and original-picker sync records, are read only by the browser
@@ -100,8 +108,32 @@ export function stateScopeProblems(state, memberId, { maxMembers }) {
     for (const [field, value] of Object.entries(member)) if (!COMPILED_MEMBER_FIELDS.has(field) && nonEmpty(value)) problems.push(`${member.id}.${field} (not compiled)`);
     for (const field of PERSONAL_FIELDS) if (nonEmpty(member[field])) problems.push(`${member.id}.${field}`);
     for (const field of ['completedTasks', 'obtainedEquipment']) if (member[field] !== undefined && member[field] !== null
-      && !(Array.isArray(member[field]) && member[field].every(value => typeof value === 'string'))) problems.push(`${member.id}.${field} shape`);
-    for (const field of ['skillProgress', 'questProgress', 'taskStatus']) if (member[field] !== undefined && member[field] !== null && !plainObject(member[field])) problems.push(`${member.id}.${field} shape`);
+      && !denseStrings(member[field])) problems.push(`${member.id}.${field} shape`);
+    if (member.skillProgress !== undefined && member.skillProgress !== null) {
+      if (!plainObject(member.skillProgress)) problems.push(`${member.id}.skillProgress shape`);
+      else for (const [skill, entry] of Object.entries(member.skillProgress)) {
+        if (!plainObject(entry) || !Number.isSafeInteger(entry.level) || entry.level < 1 || entry.level > 120
+          || typeof entry.xp !== 'number' || !Number.isFinite(entry.xp) || entry.xp < 0
+          || !validProvenance(entry)) problems.push(`${member.id}.skillProgress.${skill} shape`);
+      }
+    }
+    if (member.questProgress !== undefined && member.questProgress !== null) {
+      if (!plainObject(member.questProgress)) problems.push(`${member.id}.questProgress shape`);
+      else for (const [id, entry] of Object.entries(member.questProgress)) {
+        if (!plainObject(entry) || typeof entry.title !== 'string' || !entry.title.trim()
+          || !validProvenance(entry)) problems.push(`${member.id}.questProgress.${id} shape`);
+      }
+    }
+    if (member.taskStatus !== undefined && member.taskStatus !== null) {
+      if (!plainObject(member.taskStatus)) problems.push(`${member.id}.taskStatus shape`);
+      else for (const [id, entry] of Object.entries(member.taskStatus)) {
+        if (!plainObject(entry)
+          || (entry.backlogged !== undefined && typeof entry.backlogged !== 'boolean')
+          || (entry.challengeCompleted !== undefined && typeof entry.challengeCompleted !== 'boolean')) {
+          problems.push(`${member.id}.taskStatus.${id} shape`);
+        }
+      }
+    }
     // deriveAutomaticTransport reads every member's progress and backlog through
     // its own baselines and renewable facts: not compiled.
     if (state.rules?.['access.transport'] === true && state.rules?.['travel.automatic'] === true && hasPersonalProgress(member)) problems.push(`${member.id} personal progress with automatic transport`);
@@ -172,7 +204,7 @@ export function createPersonalBinder(roots, names) {
         || progressBelongsToMember(member.questProgress[task.id], member)))
       .flatMap(task => [task.record.BaseQuest, plainLabel(task.rawLabel).replace(/ Complete the quest$/, '')].filter(Boolean));
     const personal = new Uint8Array(T).fill(1);
-    for (const [id, status] of Object.entries(member.taskStatus ?? {})) if (status?.backlogged) for (const task of tasksById.get(id) ?? []) personal[task.order] = 0;
+    for (const [id, status] of Object.entries(member.taskStatus ?? {})) if (status?.backlogged === true) for (const task of tasksById.get(id) ?? []) personal[task.order] = 0;
     for (const task of personalTasks) {
       const record = task.record;
       const blocked = Object.hasOwn(record, 'PersonalQuestProgress') && personalQuestProgressBlocker(record.PersonalQuestProgress, quests)
@@ -220,7 +252,9 @@ export function createPersonalBinder(roots, names) {
     if (!problems.length) scoped = { state, memberId, f2p, bound };
     return problems;
   }
-  return { bind, scopeProblems };
+  return { bind, scopeProblems,
+    retentionRoots: () => [gearCatalogue, recordedTask, personalTasks, tasksById, scoped],
+    release: () => { scoped = null; } };
 }
 
 export function bindState(pack, names, state, memberId, personalBinder) {
