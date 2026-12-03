@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { serialize, deserialize } from 'node:v8';
 import { compilePack } from './pack-compiler.mjs';
-import { LK } from './pack-format.mjs';
+import { MAGIC, VERSION, I32, SECTIONS, SECTION_INDEX, DIMS, DIM, LK } from './pack-format.mjs';
 import { stateScopeProblems, bindState } from './state-bind.mjs';
 
 export const WASM_URL = new URL('./cold-solver.wasm', import.meta.url);
@@ -187,8 +187,34 @@ export function decodePackEntry(key, value) {
     return { bytes, taskIds, bindNames: names, binding, gates, packMs: 0 };
   } catch { /* Malformed bytes are a cache miss. */ }
 }
-/** Validates that a decoded pack's binary bytes load cleanly into WASM and match taskCount. */
+function packBindingMatchesBinary(entry) {
+  const { bytes, taskIds, binding } = entry;
+  const headerEnd = 16 + SECTIONS.length * 16;
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < headerEnd) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0, true) !== MAGIC || view.getUint32(4, true) !== VERSION
+    || view.getUint32(8, true) !== SECTIONS.length) return false;
+  const sectionI32 = index => {
+    const at = 16 + index * 16;
+    const dtype = view.getUint32(at, true), count = view.getUint32(at + 4, true), offset = view.getUint32(at + 8, true);
+    if (dtype !== I32 || offset + count * 4 > bytes.byteLength) return null;
+    return { count, offset };
+  };
+  const dims = sectionI32(SECTION_INDEX.dims);
+  if (!dims || dims.count < DIMS.length) return false;
+  if (view.getInt32(dims.offset + DIM.tasks * 4, true) !== taskIds.length
+    || view.getInt32(dims.offset + DIM.items * 4, true) !== binding.dim.items
+    || view.getInt32(dims.offset + DIM.lits * 4, true) !== binding.dim.lits) return false;
+  for (const [secIndex, array] of [[SECTION_INDEX.litKind, binding.litKind], [SECTION_INDEX.litArg, binding.litArg]]) {
+    const sec = sectionI32(secIndex);
+    if (!sec || sec.count !== array.length) return false;
+    for (let i = 0; i < sec.count; i++) if (view.getInt32(sec.offset + i * 4, true) !== array[i]) return false;
+  }
+  return true;
+}
+/** Validates that a decoded pack's binary bytes and binding metadata match and load cleanly into WASM. */
 export function validatePackBinary(entry, taskCount, { module = solverModule() } = {}) {
+  if (!packBindingMatchesBinary(entry)) return false;
   let instance;
   try {
     instance = instantiateSolver(module, entry.bytes);
@@ -213,6 +239,9 @@ export function openColdSolver(entry, roots, { module = solverModule(), source =
   const { bytes, bindNames, binding, taskIds } = entry;
   if (taskIds.length !== roots.compiled.length || roots.compiled.some((task, t) => task.id !== taskIds[t])) {
     throw new Error('cold solver: pack tasks differ from the engine catalogue');
+  }
+  if (!packBindingMatchesBinary(entry)) {
+    throw new Error('cold solver: pack binding metadata differs from the binary pack');
   }
   const started = performance.now();
   let instance = instantiateSolver(module, bytes);

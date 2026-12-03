@@ -209,6 +209,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         interactiveTurns = (selected.priority ?? 0) === 0 ? interactiveTurns + 1 : 0;
         waiting.delete(endpoint); clock.clearTimeout(slot.timer);
         slot.owner = endpoint; slot.pickerId = selected.pickerId; endpoint.slot = slot;
+        if (!endpoint.maintenance) slot.createdForMaintenance = false;
         endpoint.startedCalculator = slot.cold; slot.cold = false;
         request.run();
       }
@@ -253,6 +254,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         || sessions && (sessions.memoryBytes === 0 || reserved() > sessions.memoryBytes)) return false;
       clock.clearTimeout(slot.timer);
       slot.owner = this; slot.pickerId = pickerId; this.slot = slot;
+      if (!this.maintenance) slot.createdForMaintenance = false;
       this.startedCalculator = false;
       run(); return true;
     }

@@ -575,6 +575,43 @@ test('pack publication runs once, after its delay, in a calculator of its own, a
   assert.equal(warmAdv.terminated, 0, 'pre-existing warm advisory calculator stays alive after maintenance');
   await twoSlotPool.close();
 
+  // If a maintenance-allocated advisory slot serves regular interactive work
+  // while starting, maintenance clears createdForMaintenance and keeps it alive.
+  const raceWorkers = [];
+  let releaseReady;
+  const racePool = createCalculatorPool({
+    limit: 2,
+    workerFactory: () => {
+      const w = new EventEmitter();
+      w.terminated = 0;
+      w.postMessage = msg => {
+        setImmediate(() => w.emit('message', { id: msg.id, result: { ok: true, published: true, reason: 'compiled' } }));
+      };
+      w.terminate = () => { w.terminated++; w.emit('exit', 0); return Promise.resolve(0); };
+      raceWorkers.push(w);
+      if (raceWorkers.length === 1) setImmediate(() => w.emit('message', { type: 'ready', datasetDigest: 'd' }));
+      else releaseReady = () => w.emit('message', { type: 'ready', datasetDigest: 'd' });
+      return w;
+    },
+    workerData: () => ({}),
+  });
+  const fgRace = racePool.createEndpoint(true);
+  await once(fgRace, 'message');
+  const mRace = racePool.runMaintenance({ type: 'cold-solver-pack' }, { deadlineMs: 5000 });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(raceWorkers.length, 2, 'maintenance allocated an advisory slot');
+  const advRace = racePool.createEndpoint(false);
+  await once(advRace, 'message');
+  const advRaceDone = once(advRace, 'message');
+  advRace.schedule(() => ({ interactive: true, pickerId: 'p1', priority: 0 }), () => advRace.postMessage({ id: 1, type: 'predict', pickerId: 'p1' }));
+  releaseReady();
+  await advRaceDone;
+  assert.deepEqual(await mRace.promise, { ok: true, published: true, reason: 'compiled' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(raceWorkers[1].terminated, 0, 'slot that served interactive work is preserved after maintenance');
+  await racePool.close();
+
   // Datasets without cacheWalking never report a missing pack or attempt publication.
   const noCacheEngine = createTaskEngine(native?.definitions ?? { chunks: {}, challenges: {}, items: {}, shops: {}, npcs: {}, monsters: {}, objects: {}, transport: {} }, {
     dataset: selectedDataset, cacheWalking: false,
@@ -616,7 +653,7 @@ test('compiled packs persist in the warm store and load in cached mode without c
   const directory = mkdtempSync(path.join(tmpdir(), 'rs3-cold-solver-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   // Production limits, except room for the extra namespaces this test files.
-  const store = createWarmStore(path.join(directory, 'cold-solver'), { ...WARM_COLD_SOLVER_LIMITS, entries: 8, bytes: 4 * WARM_COLD_SOLVER_LIMITS.bytes });
+  const store = createWarmStore(path.join(directory, 'cold-solver'), { ...WARM_COLD_SOLVER_LIMITS, entries: 10, bytes: 5 * WARM_COLD_SOLVER_LIMITS.bytes });
   const cacheFor = namespace => ({ namespace, has: key => !!store.reference(key), get: key => store.get(key), put: (key, bytes) => store.put(key, bytes) });
   const namespace = 'c'.repeat(64), key = packCacheKey(namespace, 'false:false:false:false');
   const js = createTaskEngine(native.definitions, { dataset: selectedDataset });
@@ -722,6 +759,15 @@ test('compiled packs persist in the warm store and load in cached mode without c
   const repairedInner = withMode(undefined, () => badInner.publishColdSolverPack());
   assert.deepEqual([repairedInner.published, repairedInner.reason], [true, 'compiled']);
   assert.equal(withMode(undefined, () => badInner.coldSolverPackMissing()), false);
+
+  // Tampered binding.dim.items against a valid inner pack is also rejected as missing.
+  const badItemsNamespace = '8'.repeat(64), badItemsKey = packCacheKey(badItemsNamespace, 'false:false:false:false');
+  store.put(badItemsKey, encodePackEntry(badItemsKey, { ...entry, binding: { ...entry.binding, dim: { ...entry.binding.dim, items: entry.binding.dim.items + 1 } } }));
+  const badItems = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(badItemsNamespace) });
+  assert.equal(withMode(undefined, () => badItems.coldSolverPackMissing()), true, 'binding/pack items count mismatch advertises missing');
+  const repairedItems = withMode(undefined, () => badItems.publishColdSolverPack());
+  assert.deepEqual([repairedItems.published, repairedItems.reason], [true, 'compiled']);
+  assert.equal(withMode(undefined, () => badItems.coldSolverPackMissing()), false);
 
   // A cached pack that does not fit the variant byte cap is refused.
   withMode('0', () => js.prepare({}));
