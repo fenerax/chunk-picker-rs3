@@ -928,11 +928,25 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     // The optional static delta must never push an otherwise admissible full input over the cap.
     const baseCost = bytes.byteLength + (shared?.byteLength ?? 0) + [entry.key, entry.originalKey, entry.input, entry.admissionSlot]
       .reduce((sum, value) => sum + (typeof value === 'string' ? Buffer.byteLength(value) : 0), 0);
-    if (queuedInputBytes + baseCost > maxQueuedInputBytes) return false;
+    if (queuedInputBytes + baseCost > maxQueuedInputBytes) {
+      let reclaimable = 0;
+      for (const waiting of [...queue, ...warmQueue]) reclaimable += waiting.queuedInput?.deltaCost ?? 0;
+      if (queuedInputBytes - reclaimable + baseCost > maxQueuedInputBytes) return false;
+      for (const waiting of [...queue, ...warmQueue]) {
+        const delta = waiting.queuedInput?.deltaCost ?? 0;
+        if (!delta) continue;
+        waiting.queuedInput.stateStatic = undefined;
+        waiting.queuedInput.deltaCost = 0;
+        waiting.queuedInput.cost -= delta;
+        queuedInputBytes -= delta;
+        if (queuedInputBytes + baseCost <= maxQueuedInputBytes) break;
+      }
+    }
     const deltaCost = stateStatic?.delta?.byteLength ?? 0;
     const keptStatic = deltaCost && queuedInputBytes + baseCost + deltaCost <= maxQueuedInputBytes ? stateStatic : undefined;
-    const cost = baseCost + (keptStatic ? deltaCost : 0);
-    entry.queuedInput = { bytes, cost, shared, stateStatic: keptStatic, installation: owned?.installation };
+    const keptDeltaCost = keptStatic ? deltaCost : 0;
+    const cost = baseCost + keptDeltaCost;
+    entry.queuedInput = { bytes, cost, deltaCost: keptDeltaCost, shared, stateStatic: keptStatic, installation: owned?.installation };
     queuedInputBytes += cost;
     if (!deferred) { entry.state = undefined; entry.stateInput = undefined; }
     entry.chunkId = undefined; entry.chunkIds = undefined;

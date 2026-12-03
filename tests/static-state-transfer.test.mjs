@@ -229,3 +229,50 @@ test('scheduler drops optional stateStatic delta when full input fits maxQueuedI
   job2.worker.emit('message', { id: job2.message.id, result: { eligible: [] }, evaluationMs: 0 });
   assert.deepEqual((await second).result, { eligible: [] });
 });
+
+test('scheduler reclaims earlier queued optional deltas before refusing a later job under maxQueuedInputBytes', async t => {
+  const work = [], waiting = [];
+  const nextJob = () => work.length ? Promise.resolve(work.shift()) : new Promise(resolve => waiting.push(resolve));
+  const st = syntheticState(1), fullJSON = JSON.stringify(st), fullShared = shared(fullJSON);
+  const transfer = staticStateTransfer(st, encoder());
+  const deltaBytes = transfer.delta.byteLength;
+  // Cap fits two full queued inputs, plus one optional delta, but NOT two full inputs + delta.
+  const singleBaseEstimate = fullShared.byteLength + 170;
+  const maxQueuedInputBytes = singleBaseEstimate * 2 + Math.floor(deltaBytes / 2);
+  const scheduler = await createTaskScheduler({
+    idleMs: 1000000, maxRestarts: 0, maxQueuedInputBytes,
+    workerFactory() {
+      const worker = new EventEmitter();
+      worker.terminate = async () => { worker.emit('exit', 0); };
+      worker.postMessage = message => {
+        if (!message.id || ['cancel', 'supersede'].includes(message.type)) return;
+        const job = { worker, message };
+        if (waiting.length) waiting.shift()(job); else work.push(job);
+      };
+      queueMicrotask(() => worker.emit('message', { type: 'ready', supports: ['evaluate', 'roll-pool'], catalogue: [] }));
+      return worker;
+    },
+  });
+  t.after(() => scheduler.close());
+  const picker1 = scheduler.forPicker('p_' + '2'.repeat(32));
+  const picker2 = scheduler.forPicker('p_' + '3'.repeat(32));
+  const activeJob = picker1.evaluate({ revision: 1, members: [{ id: 'player1' }] }, 'player1', 'evaluate', undefined, 'a1', 'in1', undefined, [], 'play-v1',
+    { stateJSON: fullShared, stateStatic: transfer, inputKey: 'in1' });
+  const job1 = await nextJob();
+  // First queued job keeps its optional delta (plenty of room under cap).
+  const queued1 = picker1.evaluate({ revision: 1, members: [{ id: 'player1' }] }, 'player1', 'roll-pool', undefined, 'q1', 'in2', undefined, [], 'full',
+    { stateJSON: fullShared, stateStatic: transfer, inputKey: 'in2' });
+  // Second queued job requires reclaiming queued1's optional delta to fit without 429.
+  const queued2 = picker2.evaluate({ revision: 1, members: [{ id: 'player1' }] }, 'player1', 'roll-pool', undefined, 'q2', 'in3', undefined, [], 'full',
+    { stateJSON: fullShared, stateStatic: transfer, inputKey: 'in3' });
+  job1.worker.emit('message', { id: job1.message.id, result: { tasks: [] }, evaluationMs: 0 });
+  assert.deepEqual((await activeJob).result, { tasks: [] });
+  const job2 = await nextJob();
+  assert.equal(job2.message.stateStatic, undefined, 'first queued job shed its optional delta so second job was not refused');
+  job2.worker.emit('message', { id: job2.message.id, result: { eligible: ['a'] }, evaluationMs: 0 });
+  assert.deepEqual((await queued1).result, { eligible: ['a'] });
+  const job3 = await nextJob();
+  assert.equal(job3.message.stateStatic, undefined);
+  job3.worker.emit('message', { id: job3.message.id, result: { eligible: ['b'] }, evaluationMs: 0 });
+  assert.deepEqual((await queued2).result, { eligible: ['b'] });
+});
