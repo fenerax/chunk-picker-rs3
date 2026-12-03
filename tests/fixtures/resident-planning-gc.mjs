@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { registerHooks } from 'node:module';
-import { setImmediate as turn } from 'node:timers/promises';
+import { setImmediate as turn, setTimeout as delay } from 'node:timers/promises';
 import { createGroupState } from '../../app/core/state.mjs';
 import { genericWorkerData } from '../helpers/worker-dataset.mjs';
 
@@ -33,7 +33,7 @@ registerHooks({ load(url, context, next) {
   // early heap-limit guard too, rather than replacing the import in place.
   source = 'const { parentPort, workerData } = globalThis.__planningGC;\n' + source;
   replace('const snapshots = completeCache.entries;', `const snapshots = completeCache.entries;
-      globalThis.__planningGC.read = () => ({ transfers: stateSnapshots.size,
+      globalThis.__planningGC.read = () => ({ transfers: stateSnapshots.size, snapshots: snapshots.size,
         indexes: [...snapshots.keys()].filter(key => snapshots.get(key).planningIndex).length });`);
   replace('const isCurrent = () => !abandoned()', 'globalThis.__planningGC.state = new WeakRef(state);\n  const isCurrent = () => !abandoned()');
   // Capture the same baseline before admission, even when lazy map locations
@@ -86,6 +86,10 @@ assert.equal(await collect(), true, 'no retained index or ledger callback may ke
 assert.ok(probe.baseline.deref(), 'one honestly charged hot baseline intentionally remains decoded');
 await send({ type: 'evaluate', state: createGroupState([{ id: 'one', name: 'Synthetic replacement', unlocked: ['12850'] }]),
   input: 'demote-hot-baseline', resultTransport: 'json-shared-v1', resultView: 'play-v1' });
+// Let the worker's deferred admission grace timer fire naturally so the
+// replacement snapshot is admitted and demotes the prior hot baseline.
+for (let attempt = 0; attempt < 50 && probe.read().snapshots < 2; attempt++) await delay(10);
+assert.equal(probe.read().snapshots, 2, 'deferred replacement admission must run after its grace period');
 await collect();
 assert.equal(probe.baseline.deref(), undefined, 'demotion releases the decoded baseline and its heap-meter metadata');
 assert.equal(probe.read().indexes, 1, 'the completed index remains resident throughout GC');
