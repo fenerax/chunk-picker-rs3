@@ -224,9 +224,9 @@ export function createTaskEngine(definitions, options = {}) {
       return false;
     },
   };
-  // The closure pack is compiled from the default catalogue and the built-in
-  // transport tables only.
-  const coldSolverCapable = !!dataset && !baseOptions.transportRoutes && !baseOptions.lodestones && !baseOptions.transportFactsByMember;
+  // The closure pack is compiled from the default catalogue with a cache-surface
+  // retained index and the built-in transport tables only.
+  const coldSolverCapable = !!dataset && baseOptions.cacheWalking === true && !baseOptions.transportRoutes && !baseOptions.lodestones && !baseOptions.transportFactsByMember;
   let engine, baselineProvider;
   const configureProviders = () => {
     if (!baselineProvider) return;
@@ -312,11 +312,15 @@ export function createTaskEngine(definitions, options = {}) {
       return { open: coldSolverAdmission.open, compiles: coldSolverAdmission.compiles,
         variants: Object.fromEntries([...variants].map(([key, value]) => [key, value.coldSolverState()])) };
     },
-    /** True when cached mode would use a pack that the configured cache lacks. */
+    /** True when cached mode would use a pack that the configured cache lacks or cannot validate. */
     coldSolverPackMissing() {
       if (wasmSolverMode() !== 'cached' || !coldSolverCache || !coldSolverCapable || !coldSolverAdmission.open) return false;
+      const compiled = variants.get(COLD_SOLVER_VARIANT);
+      if (compiled) return compiled.coldSolverPackMissing();
       const key = packCacheKey(coldSolverCache.namespace, COLD_SOLVER_VARIANT);
-      try { return !!key && !coldSolverCache.has(key); } catch { return false; }
+      if (!key) return false;
+      try { const bytes = coldSolverCache.get(key); return !bytes || !decodePackEntry(key, bytes); }
+      catch { return true; }
     },
     /** Compiles the default variant's pack into the configured cache (scheduler pack publication). */
     publishColdSolverPack() {
@@ -2622,10 +2626,18 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     if (coldSolverStatus === 'idle' || coldSolverStatus === 'missing'
       && (mode === 'force' || performance.now() - coldSolverCheckedAt >= COLD_SOLVER_RECHECK_MS)) loadColdSolver(mode === 'force');
   }
+  const packMatchesCatalogue = entry => entry.taskIds.length === compiled.length && compiled.every((task, t) => task.id === entry.taskIds[t]);
+  function coldSolverPackMissing() {
+    if (!coldSolverAdmission || !coldSolverPack?.key || wasmSolverMode() !== 'cached' || !coldSolverAdmission.open) return false;
+    const cached = cachedColdSolverPack();
+    return !cached || !packMatchesCatalogue(cached.entry);
+  }
   function publishColdSolverPack() {
     if (!coldSolverAdmission || !coldSolverPack?.key) return { published: false, reason: 'unavailable' };
-    try { if (coldSolverPack.cache.has(coldSolverPack.key)) return { published: false, reason: 'cached' }; } catch {}
+    const cached = cachedColdSolverPack();
+    if (cached && packMatchesCatalogue(cached.entry)) return { published: false, reason: 'cached' };
     prepareEvaluation();
+    if (!accessIndex?.world?.cacheWalking || !accessIndex?.retained) return { published: false, reason: 'unsupported-dataset' };
     if (!coldSolverAdmission.admit(0)) return { published: false, reason: 'memory-cap' };
     coldSolverAdmission.compiles++;
     const entry = compileColdSolverPack(coldSolverRoots(), { skillCaps, f2pCap });
@@ -2926,7 +2938,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const mode = wasmSolverMode();
     if (coldSolverAdmission && mode !== 'off' && (mode === 'force' || coldSolverPack)) ensureColdSolver(mode);
   }
-  return Object.freeze({ catalogue, prepare, evaluate, how, publishColdSolverPack,
+  return Object.freeze({ catalogue, prepare, evaluate, how, coldSolverPackMissing, publishColdSolverPack,
     accessIndex: () => accessIndex,
     retentionVersion: () => `${evaluationPrepared}:${!!accessIndex}:${accessRetentionVersion(definitions)}`,
     retentionState: () => {

@@ -151,7 +151,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         for (const [endpoint, request] of waiting) {
           const next = request.peek();
           if (endpoint.stopped || !next) waiting.delete(endpoint);
-          else if (next.interactive || canPrewarm(next.pickerId)) candidates.push({ endpoint, request, ...next });
+          else if (next.interactive || (next.maintenance ? canMaintenance() : canPrewarm(next.pickerId))) candidates.push({ endpoint, request, ...next });
         }
         if (!candidates.length) break;
         const interactive = candidates.some(value => value.interactive);
@@ -287,6 +287,9 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
   function canPrewarm(pickerId) {
     return !sessions || keepWarm() && sessions.remaining(pickerId) > 0 && reserved() <= sessions.memoryBytes;
   }
+  function canMaintenance() {
+    return !sessions || !optimizationsSuspended && sessions.memoryBytes > 0 && reserved() <= sessions.memoryBytes;
+  }
   function enforceMemory() {
     if (closed || !sessions) return;
     const live = [...slots].filter(slot => !slot.stopping);
@@ -331,7 +334,63 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
   }, 100) : undefined;
   let maintenance = memoryTimer;
   maintenance?.unref?.();
-  return { createEndpoint: includeReadyCatalogue => new Endpoint(includeReadyCatalogue), diagnostics, canPrewarm, keepWarm,
+  const maintenanceCancels = new Set();
+  function runMaintenance(message, { deadlineMs = 120000 } = {}) {
+    if (closed) return { promise: Promise.reject(new Error('Calculator pool is closing.')), cancel() {} };
+    if (!canMaintenance()) return { promise: Promise.reject(new Error('Calculator pool has no maintenance capacity.')), cancel() {} };
+    const endpoint = new Endpoint(false);
+    let settled = false, timer, cancel;
+    const promise = new Promise((resolve, reject) => {
+      const cleanup = () => { clearTimeout(timer); timer = undefined; maintenanceCancels.delete(cancel); };
+      const fail = (error, terminate = true) => {
+        if (settled) return;
+        settled = true; cleanup();
+        if (terminate) void Promise.resolve(endpoint.terminate()).catch(() => {});
+        else { endpoint.stopped = true; waiting.delete(endpoint); endpoints.delete(endpoint); }
+        reject(error);
+      };
+      cancel = (reason = 'Calculator maintenance cancelled.') => fail(new Error(reason), true);
+      maintenanceCancels.add(cancel);
+      timer = setTimeout(() => fail(new Error('Calculator maintenance deadline exceeded.'), true), deadlineMs);
+      timer.unref?.();
+      endpoint.on('error', error => fail(error, true));
+      endpoint.on('profile-retired', error => fail(error ?? new Error('Calculator retired during maintenance.'), true));
+      let readyReceived = false;
+      endpoint.on('message', reply => {
+        if (settled) return;
+        if (!readyReceived) {
+          if (reply?.type !== 'ready') return;
+          readyReceived = true;
+          endpoint.schedule(
+            () => ({ interactive: false, maintenance: true, pickerId: '__maintenance__', priority: 1 }),
+            () => {
+              if (settled || endpoint.stopped) { endpoint.releaseUnused(); return; }
+              try { endpoint.postMessage({ ...message, id: 1 }); }
+              catch (error) { fail(error, true); }
+            },
+            () => { fail(new Error('Calculator maintenance yielded to interactive work.'), true); return true; },
+            () => true,
+            () => { fail(new Error('Calculator maintenance stopped by memory pressure.'), true); return true; },
+            () => { fail(new Error('Calculator maintenance yielded during startup.'), true); return true; },
+          );
+          return;
+        }
+        if (reply?.id !== 1 || reply.type) return;
+        settled = true; cleanup();
+        const usedSlot = endpoint.lastSlot?.deref();
+        endpoint.stopped = true; waiting.delete(endpoint); endpoints.delete(endpoint);
+        // Retire a temporary advisory worker after maintenance so its compile
+        // heap is reclaimed; keep the sole foreground worker when limit === 1.
+        if (limit > 1 && usedSlot && !usedSlot.owner && !usedSlot.stopping) {
+          void retire(usedSlot, false, 'maintenance', message?.type ?? 'maintenance');
+        }
+        if (reply.error) reject(Object.assign(new Error(reply.error.message), { name: reply.error.name }));
+        else resolve(reply.result);
+      });
+    });
+    return { promise, cancel };
+  }
+  return { createEndpoint: includeReadyCatalogue => new Endpoint(includeReadyCatalogue), diagnostics, canPrewarm, keepWarm, runMaintenance,
     sessionChanged(pickerId) {
       if (closed) return;
       if (sessions && pickerId) activityObserved = true;
@@ -354,6 +413,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     close(timeoutMs = 10000) {
       if (closePromise) return closePromise;
       closed = true; clock.clearTimeout(maintenance); waiting.clear();
+      for (const cancel of [...maintenanceCancels]) cancel('Calculator pool is closing.');
       for (const endpoint of endpoints) endpoint.stopped = true;
       endpoints.clear();
       // Shutdown cancels all calculator work. Do not queue a graceful IPC

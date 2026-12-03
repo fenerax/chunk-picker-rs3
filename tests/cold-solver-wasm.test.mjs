@@ -13,13 +13,14 @@ import { buildWorld } from '../app/data/world.mjs';
 import { createTaskEngine } from '../app/tasks/engine.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { SKILL_GUIDE_TASKS_RULE } from '../app/data/skill-guide-rules.mjs';
-import { SECTIONS, DIM, writePack } from '../app/tasks/cold-solver/pack-format.mjs';
+import { SECTIONS, DIM, LK, writePack } from '../app/tasks/cold-solver/pack-format.mjs';
 import { solverModule, instantiateSolver, wasmSolverMode, ST, PACK_CACHE_VERSION, packCacheKey, encodePackEntry, decodePackEntry } from '../app/tasks/cold-solver/solver.mjs';
 import { stateScopeProblems, CLOSURE_NEUTRAL_FIELDS, PERSONAL_FIELDS } from '../app/tasks/cold-solver/state-bind.mjs';
 import { createColdSolverPublication } from '../app/tasks/cold-solver/pack-publication.mjs';
+import { createCalculatorPool } from '../app/tasks/calculator-pool.mjs';
 import { createWarmStore, WARM_COLD_SOLVER_LIMITS } from '../app/tasks/warm-store.mjs';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runtimeEnvironment } from '../scripts/linux/runtime.mjs';
@@ -63,14 +64,17 @@ test('the solver module is validated before use; RS3_WASM_SOLVER selects off, fo
   assert.equal(wasmSolverMode({ RS3_WASM_SOLVER: '1' }), 'force');
   assert.equal(wasmSolverMode({ RS3_WASM_SOLVER: '0' }), 'off');
   assert.equal(wasmSolverMode({ RS3_WASM_SOLVER: 'yes' }), 'cached');
-  // Linux service runtimeEnvironment preserves RS3_WASM_SOLVER.
-  const prev = process.env.RS3_WASM_SOLVER;
+  // Linux service runtimeEnvironment preserves RS3_WASM_SOLVER and RS3_COLD_SOLVER_PUBLISH_DELAY_MS.
+  const prev = process.env.RS3_WASM_SOLVER, prevDelay = process.env.RS3_COLD_SOLVER_PUBLISH_DELAY_MS;
   process.env.RS3_WASM_SOLVER = '1';
+  process.env.RS3_COLD_SOLVER_PUBLISH_DELAY_MS = '5000';
   try {
     const env = runtimeEnvironment({ datasetId: 'duo-legacy' }, { probe: true });
     assert.equal(env.RS3_WASM_SOLVER, '1');
+    assert.equal(env.RS3_COLD_SOLVER_PUBLISH_DELAY_MS, '5000');
   } finally {
     if (prev === undefined) delete process.env.RS3_WASM_SOLVER; else process.env.RS3_WASM_SOLVER = prev;
+    if (prevDelay === undefined) delete process.env.RS3_COLD_SOLVER_PUBLISH_DELAY_MS; else process.env.RS3_COLD_SOLVER_PUBLISH_DELAY_MS = prevDelay;
   }
 });
 
@@ -347,7 +351,7 @@ test('full worker evaluations (engine, collection, equipment, presentation, play
 
 const fakeEntry = (overrides = {}) => ({ bytes: Uint8Array.of(1, 2, 3), taskIds: ['a', 'b'], gates: 2, packMs: 1,
   bindNames: { bases: ['12850'], rules: [['Boosting', false]], rawRules: [['RDT', false, true]], probs: [NaN, 0.5], transportAtoms: [[6, 'membership']], maxMembers: 5 },
-  binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(0), litArg: Int32Array.of(0) }, ...overrides });
+  binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.RULE), litArg: Int32Array.of(0) }, ...overrides });
 
 test('pack-cache entries are bound to their key, version and module, and malformed bytes are misses', () => {
   const namespace = 'a'.repeat(64);
@@ -371,9 +375,17 @@ test('pack-cache entries are bound to their key, version and module, and malform
   for (const [label, overrides] of [
     ['empty pack', { bytes: new Uint8Array(0) }],
     ['task ids', { taskIds: ['a', 7] }],
-    ['literal tables', { binding: { dim: { lits: 2, items: 0 }, litKind: Int32Array.of(0), litArg: Int32Array.of(0) } }],
-    ['literal type', { binding: { dim: { lits: 1, items: 0 }, litKind: [0], litArg: Int32Array.of(0) } }],
+    ['literal tables', { binding: { dim: { lits: 2, items: 0 }, litKind: Int32Array.of(LK.RULE), litArg: Int32Array.of(0) } }],
+    ['literal type', { binding: { dim: { lits: 1, items: 0 }, litKind: [LK.RULE], litArg: Int32Array.of(0) } }],
     ['member slots', { bindNames: { ...fakeEntry().bindNames, maxMembers: 0 } }],
+    ['empty rule tuple', { bindNames: { ...fakeEntry().bindNames, rules: [[]] } }],
+    ['invalid rawRule tuple', { bindNames: { ...fakeEntry().bindNames, rawRules: [['RDT', {}, false]] } }],
+    ['invalid transport atom field', { bindNames: { ...fakeEntry().bindNames, transportAtoms: [[99, 'x']] } }],
+    ['non-numeric base', { bindNames: { ...fakeEntry().bindNames, bases: ['lumbridge'] } }],
+    ['unknown literal kind', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(999), litArg: Int32Array.of(0) } }],
+    ['out-of-range rule literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.RULE), litArg: Int32Array.of(5) } }],
+    ['out-of-range claim literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.CLAIM), litArg: Int32Array.of(5) } }],
+    ['out-of-range mode literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.MODE), litArg: Int32Array.of(4) } }],
   ]) assert.equal(decodePackEntry(key, encodePackEntry(key, fakeEntry(overrides))), undefined, label);
   assert.equal(PACK_CACHE_VERSION, 1);
 });
@@ -403,7 +415,11 @@ class FakeCalculator extends EventEmitter {
   terminate() { this.terminated++; this.emit('exit', 0); return Promise.resolve(0); }
 }
 
-test('pack publication runs once, after its delay, in a calculator of its own, and honours the kill switch', async () => {
+test('pack publication runs once, after its delay, in a calculator of its own, and honours the kill switch', async t => {
+  // Publication timers are unref'd so they never hold a server open; keep the
+  // test's event loop alive while awaiting them.
+  const keepAlive = setInterval(() => {}, 50);
+  t.after(() => clearInterval(keepAlive));
   const started = [];
   const directory = path.resolve('warm-store');
   const publication = (options = {}) => createColdSolverPublication({ semantic: true }, { persistentDirectory: directory, delayMs: 5,
@@ -456,10 +472,83 @@ test('pack publication runs once, after its delay, in a calculator of its own, a
   const closing = publication({ delayMs: 50 });
   const before = started.length;
   withMode(undefined, () => closing.accept({ type: 'ready', coldSolverPack: 'missing' }));
+  closing.cancel();
   await closing.clear();
   await new Promise(resolve => setTimeout(resolve, 80));
   assert.equal(started.length, before);
   assert.equal(closing.status, 'closed');
+
+  // A stalled publisher hits its deadline, terminates the worker, and disables publication.
+  const warn2 = console.warn; console.warn = () => {};
+  try {
+    let timedOut;
+    const stalledDone = new Promise(resolve => { timedOut = resolve; });
+    let stalledWorker;
+    const stalled = createColdSolverPublication({ semantic: true }, {
+      persistentDirectory: directory, delayMs: 1, deadlineMs: 40, onSettled: timedOut,
+      start: () => {
+        stalledWorker = new EventEmitter();
+        stalledWorker.terminated = 0;
+        stalledWorker.postMessage = () => {};
+        stalledWorker.terminate = () => { stalledWorker.terminated++; stalledWorker.emit('exit', 0); return Promise.resolve(0); };
+        setImmediate(() => stalledWorker.emit('message', { type: 'ready' }));
+        return stalledWorker;
+      },
+    });
+    withMode(undefined, () => stalled.accept({ type: 'ready', coldSolverPack: 'missing' }));
+    await stalledDone;
+    assert.equal(stalled.status, 'disabled');
+    assert(stalledWorker.terminated >= 1, 'stalled publisher worker is terminated');
+  } finally { console.warn = warn2; }
+
+  // Pool-admitted publication honours maxCalculators: 1 (never launches a 2nd calculator
+  // while foreground occupies the sole slot) and runs once the slot is idle.
+  let poolWorkers = 0, releaseForeground;
+  const pool = createCalculatorPool({
+    limit: 1,
+    workerFactory: () => {
+      poolWorkers++;
+      const w = new EventEmitter();
+      w.postMessage = msg => {
+        if (msg.type === 'evaluate') { releaseForeground = () => w.emit('message', { id: msg.id, result: { ok: true } }); return; }
+        setImmediate(() => w.emit('message', { id: msg.id, result: { published: true, reason: 'compiled' } }));
+      };
+      w.terminate = () => { w.emit('exit', 0); return Promise.resolve(0); };
+      setImmediate(() => w.emit('message', { type: 'ready', datasetDigest: 'd' }));
+      return w;
+    },
+    workerData: () => ({}),
+  });
+  const fg = pool.createEndpoint(true);
+  await once(fg, 'message');
+  const fgDone = once(fg, 'message');
+  fg.schedule(() => ({ interactive: true, pickerId: 'p1', priority: 0 }), () => fg.postMessage({ id: 1, type: 'evaluate', pickerId: 'p1' }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(poolWorkers, 1);
+  let poolPublished;
+  const poolSettled = new Promise(resolve => { poolPublished = resolve; });
+  const pooled = createColdSolverPublication({ semantic: true }, {
+    persistentDirectory: directory, delayMs: 1, deadlineMs: 5000, onSettled: poolPublished,
+    run: (msg, opts) => pool.runMaintenance(msg, opts),
+  });
+  withMode(undefined, () => pooled.accept({ type: 'ready', coldSolverPack: 'missing' }));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(poolWorkers, 1, 'pool limit 1 prevents a second calculator while foreground is busy');
+  releaseForeground();
+  await fgDone;
+  assert.deepEqual(await poolSettled, { published: true, reason: 'compiled' });
+  assert.equal(poolWorkers, 1, 'publication reused the single pool slot');
+  assert.equal(pooled.status, 'done');
+  await pooled.clear();
+  await pool.close();
+
+  // Datasets without cacheWalking never report a missing pack or attempt publication.
+  const noCacheEngine = createTaskEngine(native?.definitions ?? { chunks: {}, challenges: {}, items: {}, shops: {}, npcs: {}, monsters: {}, objects: {}, transport: {} }, {
+    dataset: selectedDataset, cacheWalking: false,
+    coldSolverCache: { namespace: 'a'.repeat(64), get: () => undefined, put: () => true },
+  });
+  assert.equal(withMode(undefined, () => noCacheEngine.coldSolverPackMissing()), false);
+  assert.equal(withMode(undefined, () => noCacheEngine.publishColdSolverPack()).published, false);
 });
 
 // ---- pack cache on the native dataset -------------------------------------
@@ -593,13 +682,20 @@ test('compiled packs persist in the warm store and load in cached mode without c
   assert.deepEqual(comparable(cappedResult), comparable(otherResult));
   assert(capped.retentionLedger().parsedBytes <= limit);
 
-  // Corruption: a flipped body byte fails the store checksum and is a miss.
+  // Corruption: a flipped body byte fails the store checksum, is reported as
+  // missing, and publishColdSolverPack replaces it rather than returning cached.
   const file = path.join(directory, 'cold-solver', `${key}.warm`);
   const corrupted = readFileSync(file); corrupted[corrupted.length - 1] ^= 0xff; writeFileSync(file, corrupted);
   assert.equal(store.get(key), undefined);
   const afterCorruption = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(namespace) });
   withMode(undefined, () => afterCorruption.prepare({}));
   assert.deepEqual([counts(afterCorruption).status, afterCorruption.coldSolverState().compiles], ['missing', 0]);
+  assert.equal(withMode(undefined, () => afterCorruption.coldSolverPackMissing()), true, 'corrupt pack still advertises missing');
+  const repaired = withMode(undefined, () => afterCorruption.publishColdSolverPack());
+  assert.deepEqual([repaired.published, repaired.reason], [true, 'compiled']);
+  const afterRepair = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(namespace) });
+  withMode(undefined, () => afterRepair.prepare({}));
+  assert.deepEqual([counts(afterRepair).status, afterRepair.coldSolverState().compiles], ['ready', 0]);
   assert(readdirSync(path.join(directory, 'cold-solver')).includes(`${key}.warm`));
 });
 
@@ -614,8 +710,12 @@ test('a cached-mode worker reports a missing pack; a calculator publishes it and
   assert.equal(published.result.published, true, JSON.stringify(published.result));
   assert.equal(published.result.state.variants['false:false:false:false'].status, 'idle', 'the publishing calculator does not load the pack');
 
-  const [off, cached] = await Promise.all([startWorker(false), startWorker(undefined, { warmStoreDirectory: directory })]);
+  const offDir = mkdtempSync(path.join(tmpdir(), 'rs3-cold-solver-off-'));
+  t.after(() => rmSync(offDir, { recursive: true, force: true }));
+  const [off, cached] = await Promise.all([startWorker(false, { warmStoreDirectory: offDir }), startWorker(undefined, { warmStoreDirectory: directory })]);
   workers.push(off, cached);
+  assert.equal(off.ready.coldSolverPack, undefined, 'off mode never advertises a missing pack');
+  assert.equal(existsSync(path.join(offDir, 'cold-solver')), false, 'off mode never creates a cold-solver store');
   assert.equal(cached.ready.coldSolverPack, undefined, 'a cached pack is not reported missing');
   const state = neutralProgress(duo(25));
   state.members[0].taskRules = { 'Multi Step Processing': true };

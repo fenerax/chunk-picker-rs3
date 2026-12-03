@@ -13,14 +13,34 @@ import { once } from 'node:events';
 import { wasmSolverMode } from './solver.mjs';
 
 export const COLD_SOLVER_PUBLISH_DELAY_MS = 30000;
+export const COLD_SOLVER_PUBLISH_DEADLINE_MS = 120000;
 
-export function createColdSolverPublication(workerData, { persistentDirectory, enabled = true, start,
-  delayMs = Number(process.env.RS3_COLD_SOLVER_PUBLISH_DELAY_MS ?? COLD_SOLVER_PUBLISH_DELAY_MS), onSettled } = {}) {
-  let status = enabled && typeof persistentDirectory === 'string' && typeof start === 'function' ? 'idle' : 'disabled';
-  let timer, worker, pending, result;
+export function createColdSolverPublication(workerData, { persistentDirectory, enabled = true, start, run: runTask,
+  delayMs = Number(process.env.RS3_COLD_SOLVER_PUBLISH_DELAY_MS ?? COLD_SOLVER_PUBLISH_DELAY_MS),
+  deadlineMs = COLD_SOLVER_PUBLISH_DEADLINE_MS, onSettled } = {}) {
+  let status = enabled && typeof persistentDirectory === 'string' && (typeof runTask === 'function' || typeof start === 'function') ? 'idle' : 'disabled';
+  let timer, worker, pending, result, cancelCurrent;
   if (!Number.isSafeInteger(delayMs) || delayMs < 0) delayMs = COLD_SOLVER_PUBLISH_DELAY_MS;
+  if (!Number.isSafeInteger(deadlineMs) || deadlineMs <= 0) deadlineMs = COLD_SOLVER_PUBLISH_DEADLINE_MS;
   async function publish() {
+    if (typeof runTask === 'function') {
+      const handle = runTask({ type: 'cold-solver-pack' }, { deadlineMs });
+      cancelCurrent = () => handle?.cancel?.();
+      try { return await (handle?.promise ?? handle); }
+      finally { cancelCurrent = undefined; }
+    }
     worker = start(workerData);
+    let deadlineTimer, rejectDeadline;
+    const timedOut = new Promise((_, reject) => {
+      rejectDeadline = reject;
+      deadlineTimer = setTimeout(() => reject(new Error('Pack publication deadline exceeded.')), deadlineMs);
+      deadlineTimer.unref?.();
+    });
+    timedOut.catch(() => {});
+    cancelCurrent = () => {
+      rejectDeadline?.(new Error('Pack publication cancelled.'));
+      try { void Promise.resolve(worker?.terminate()).catch(() => {}); } catch {}
+    };
     const exited = once(worker, 'exit').then(([code]) => { throw new Error(`Pack calculator exited (${code}).`); });
     const errored = once(worker, 'error').then(([error]) => { throw error; });
     exited.catch(() => {}); errored.catch(() => {});
@@ -31,12 +51,17 @@ export function createColdSolverPublication(workerData, { persistentDirectory, e
       };
       worker.on('message', listener);
     });
-    await Promise.race([reply(), exited, errored]);
-    if (status !== 'running') return;
-    worker.postMessage({ id: 1, type: 'cold-solver-pack' });
-    const message = await Promise.race([reply(1), exited, errored]);
-    if (message.error) throw Object.assign(new Error(message.error.message), { name: message.error.name });
-    return message.result;
+    try {
+      await Promise.race([reply(), exited, errored, timedOut]);
+      if (status !== 'running') return;
+      worker.postMessage({ id: 1, type: 'cold-solver-pack' });
+      const message = await Promise.race([reply(1), exited, errored, timedOut]);
+      if (message.error) throw Object.assign(new Error(message.error.message), { name: message.error.name });
+      return message.result;
+    } finally {
+      clearTimeout(deadlineTimer);
+      cancelCurrent = undefined;
+    }
   }
   function run() {
     timer = undefined;
@@ -55,6 +80,11 @@ export function createColdSolverPublication(workerData, { persistentDirectory, e
         onSettled?.(result);
       });
   }
+  function cancel() {
+    if (status === 'idle' || status === 'scheduled' || status === 'running') status = 'closed';
+    clearTimeout(timer); timer = undefined;
+    cancelCurrent?.();
+  }
   return {
     get status() { return status; },
     get result() { return result; },
@@ -66,9 +96,9 @@ export function createColdSolverPublication(workerData, { persistentDirectory, e
       timer = setTimeout(run, delayMs); timer.unref?.();
     },
     settled() { return pending ?? Promise.resolve(); },
+    cancel,
     async clear() {
-      if (status === 'scheduled' || status === 'running') status = 'closed';
-      clearTimeout(timer); timer = undefined;
+      cancel();
       try { await worker?.terminate(); } catch { /* Already exited. */ }
       await pending;
     },

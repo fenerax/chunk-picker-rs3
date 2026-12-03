@@ -49,6 +49,7 @@ const nativeWorker = data => process.env.RS3_TASK_WORKER_MODE === 'thread'
 const withColdSolverPublication = (preparation, publication) => Object.assign(Object.create(preparation), {
   persistent: preparation.persistent,
   accept(message) { publication.accept(message); return preparation.accept(message); },
+  cancelPublication() { publication.cancel(); },
   async clear() { await publication.clear(); return preparation.clear(); },
 });
 // Built-in advisory lanes never read the ready catalogue, so their workers skip
@@ -228,10 +229,6 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
     taskCatalogue = Object.freeze({ datasetDigest: message.datasetDigest, catalogueDigest: message.catalogueDigest, bytes: Buffer.from(new Uint8Array(message.bytes)) });
     for (const done of [...taskCatalogueWaiters]) done();
   };
-  options.workerPreparation = withColdSolverPublication(createWorkerPreparation(options.workerData, { persistentDirectory: options.warmStoreDirectory }),
-    createColdSolverPublication(options.workerData, { persistentDirectory: options.warmStoreDirectory,
-      // A strict service memory budget has no share for a temporary extra calculator.
-      enabled: !options.workerFactory && !memoryBudget.enforced, start: data => nativeWorker(nativeWorkerInput(data, false)) }));
   if (maxCalculators !== undefined) {
     positive(maxCalculators, 'maxCalculators');
     // RSS accounting and emergency retirement need an owned process. Thread
@@ -246,6 +243,14 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
       onReady: native ? message => options.workerPreparation.accept(message) : undefined, onTaskCatalogue: options.onTaskCatalogue,
       idleMs: options.idleMs ?? Number(process.env.RS3_WORKER_IDLE_MS ?? 600000), startupDeadlineMs: options.startupDeadlineMs });
   }
+  // When a calculator pool enforces count and RSS limits, admit background
+  // pack publication through the pool instead of starting an uncounted worker.
+  options.workerPreparation = withColdSolverPublication(createWorkerPreparation(options.workerData, { persistentDirectory: options.warmStoreDirectory }),
+    createColdSolverPublication(options.workerData, { persistentDirectory: options.warmStoreDirectory,
+      // A strict service memory budget has no share for a temporary extra calculator.
+      enabled: !options.workerFactory && !memoryBudget.enforced,
+      run: options.calculatorPool ? (message, runOptions) => options.calculatorPool.runMaintenance(message, runOptions) : undefined,
+      start: !options.calculatorPool ? data => nativeWorker(nativeWorkerInput(data, false)) : undefined }));
   let foreground;
   try { foreground = await createWorkerLane({ ...options, includeReadyCatalogue: true, maxPrewarmQueue, signal }); }
   catch (error) { await options.calculatorPool?.close(); await options.workerPreparation.clear(); throw error; }
@@ -682,7 +687,8 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
     } }),
     close(timeoutMs = 10000) {
       if (!closePromise) {
-        closed = true; sessions?.clear(); listeners.clear(); residencyListeners.clear(); predictionListeners.clear(); preparationListeners.clear(); clearUnlockResults();
+        closed = true; options.workerPreparation.cancelPublication?.();
+        sessions?.clear(); listeners.clear(); residencyListeners.clear(); predictionListeners.clear(); preparationListeners.clear(); clearUnlockResults();
         closePromise = Promise.all([foreground.close(timeoutMs), death?.close(timeoutMs), prediction?.close(timeoutMs), duo?.close(timeoutMs),
           options.calculatorPool?.close(timeoutMs)]).finally(() => options.workerPreparation.clear());
       }

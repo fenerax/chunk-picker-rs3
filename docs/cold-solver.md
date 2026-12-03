@@ -54,14 +54,17 @@ dataset.
 
 Publication (`app/tasks/cold-solver/pack-publication.mjs`) is non-blocking. On
 the first `missing` ready message in cached mode, the scheduler waits
-`RS3_COLD_SOLVER_PUBLISH_DELAY_MS` (default 30 s), then starts one temporary
-calculator of its own with the same worker input. It asks that calculator to
-compile and store the pack (`cold-solver-pack`, never routed from HTTP), then
-retires it. Lanes pick the pack up on a later evaluation without a restart.
-Publication runs at most once per scheduler, is skipped under an enforced
-service memory budget or a custom worker factory, and is disabled for the
+`RS3_COLD_SOLVER_PUBLISH_DELAY_MS` (default 30 s, also forwarded by
+`scripts/linux/runtime.mjs`), then runs `cold-solver-pack` (never routed from
+HTTP) through the calculator pool (`calculatorPool.runMaintenance`) when
+pooled — respecting `maxCalculators`, pool RSS accounting, interactive yielding
+and a publication deadline — or in one temporary calculator when unpooled, then
+retires temporary advisory workers. Lanes pick the pack up on a later
+evaluation without a restart. Publication runs at most once per scheduler, is
+skipped under an enforced service memory budget or a custom worker factory, is
+cancelled immediately when `scheduler.close()` begins, and is disabled for the
 scheduler's lifetime after any failure, including the calculator's memory
-ceiling. Calculations are unaffected either way.
+ceiling or deadline. Calculations are unaffected either way.
 
 ## Scope and fallback
 

@@ -45,6 +45,7 @@ import { analyzeAreaCheck, normalizeAreaCheckRequest } from './area-check.mjs';
 import { serialize } from 'node:v8';
 import { createWarmResults, warmResultNamespace } from './warm-results.mjs';
 import { createWarmStore, WARM_COLD_SOLVER_LIMITS, COLD_SOLVER_STORE } from './warm-store.mjs';
+import { wasmSolverMode } from './cold-solver/solver.mjs';
 import path from 'node:path';
 import { eligibilityTransferList, releaseEligibilityChunk } from './eligibility-transfer.mjs';
 import { preparedCollectionKey, decodePreparedCollection, encodePreparedCollection, readPreparedCollectionFile } from './prepared-collection.mjs';
@@ -64,9 +65,9 @@ const warmLockWarnings = { warned: false };
 const warmResults = createWarmResults(workerData, { namespace: proofNamespace, lockWarnings: warmLockWarnings });
 // Compiled closure-solver packs share the warm store and its namespace: a pack
 // is reused only for identical semantic worker inputs, sources and runtime.
-const coldSolverStore = typeof workerData.warmStoreDirectory === 'string' && proofNamespace
+const coldSolverStore = wasmSolverMode() !== 'off' && typeof workerData.warmStoreDirectory === 'string' && proofNamespace
   ? createWarmStore(path.join(workerData.warmStoreDirectory, COLD_SOLVER_STORE), WARM_COLD_SOLVER_LIMITS, { lockWarnings: warmLockWarnings }) : undefined;
-const coldSolverCache = coldSolverStore && { namespace: proofNamespace, has: key => !!coldSolverStore.reference(key),
+const coldSolverCache = coldSolverStore && { namespace: proofNamespace,
   get: key => coldSolverStore.get(key), put: (key, bytes) => coldSolverStore.put(key, bytes) };
 const collectPreparedCollection = workerData.collectPreparedCollection || !!workerData.preparedCollectionFile;
 const preparationKey = collectPreparedCollection || workerData.preparedCollection ? preparedCollectionKey(workerData) : undefined;

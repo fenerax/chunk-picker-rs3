@@ -20,6 +20,7 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { serialize, deserialize } from 'node:v8';
 import { compilePack } from './pack-compiler.mjs';
+import { LK } from './pack-format.mjs';
 import { stateScopeProblems, bindState } from './state-bind.mjs';
 
 export const WASM_URL = new URL('./cold-solver.wasm', import.meta.url);
@@ -130,7 +131,32 @@ export function compileColdSolverPack(roots, { skillCaps, f2pCap } = {}) {
 }
 
 const stringArray = value => Array.isArray(value) && value.every(item => typeof item === 'string');
-const tupleArray = value => Array.isArray(value) && value.every(Array.isArray);
+const validBases = value => Array.isArray(value) && value.every(item => typeof item === 'string' && BASE.test(item));
+const validRules = value => Array.isArray(value) && value.every(t => Array.isArray(t) && t.length === 2
+  && typeof t[0] === 'string' && t[0].length > 0 && (t[1] === null || typeof t[1] === 'boolean'));
+const validRawRules = value => Array.isArray(value) && value.every(t => Array.isArray(t) && t.length === 3
+  && typeof t[0] === 'string' && t[0].length > 0
+  && (t[1] === null || typeof t[1] === 'string' || typeof t[1] === 'number' || typeof t[1] === 'boolean')
+  && typeof t[2] === 'boolean');
+const validTransportAtoms = value => Array.isArray(value) && value.every(t => Array.isArray(t) && t.length === 2
+  && Number.isSafeInteger(t[0]) && t[0] >= 0 && t[0] <= 6 && typeof t[1] === 'string' && t[1].length > 0);
+function validBindingLiterals(litKind, litArg, names, taskCount) {
+  const claimLimit = names.maxMembers * names.bases.length;
+  for (let k = 0; k < litKind.length; k++) {
+    const arg = litArg[k];
+    switch (litKind[k]) {
+      case LK.CLAIM: if (arg < 0 || arg >= claimLimit) return false; break;
+      case LK.SHARED: case LK.TRANSPORT: if (arg !== 0 && arg !== 1) return false; break;
+      case LK.RULE: case LK.NOT_RULE: if (arg < 0 || arg >= names.rules.length) return false; break;
+      case LK.RAWRULE: if (arg < 0 || arg >= names.rawRules.length) return false; break;
+      case LK.MODE: if (arg < 0 || arg > 3) return false; break;
+      case LK.RARE_CUT: case LK.PRIM_CUT: if (arg < 0 || arg >= names.probs.length) return false; break;
+      case LK.ADMITTED: case LK.MULTI_ADMITTED: if (arg < 0 || arg >= taskCount) return false; break;
+      default: return false;
+    }
+  }
+  return true;
+}
 /** Pack-cache bytes for an entry, bound to its cache key. */
 export function encodePackEntry(key, entry) {
   const { bytes, taskIds, bindNames, binding, gates } = entry;
@@ -144,11 +170,12 @@ export function decodePackEntry(key, value) {
     const { bytes, taskIds, bindNames: names, binding, gates } = entry ?? {};
     if (entry?.version !== PACK_CACHE_VERSION || entry.key !== key || !(bytes instanceof Uint8Array) || !bytes.length
       || !stringArray(taskIds) || !Number.isSafeInteger(gates) || gates < 0
-      || !names || !stringArray(names.bases) || !tupleArray(names.rules) || !tupleArray(names.rawRules) || !tupleArray(names.transportAtoms)
+      || !names || !validBases(names.bases) || !validRules(names.rules) || !validRawRules(names.rawRules) || !validTransportAtoms(names.transportAtoms)
       || !Array.isArray(names.probs) || !names.probs.every(p => typeof p === 'number') || !Number.isSafeInteger(names.maxMembers) || names.maxMembers < 1
       || !(binding?.litKind instanceof Int32Array) || !(binding.litArg instanceof Int32Array)
       || !Number.isSafeInteger(binding.dim?.lits) || binding.litKind.length !== binding.dim.lits || binding.litArg.length !== binding.dim.lits
-      || !Number.isSafeInteger(binding.dim.items) || binding.dim.items < 0) return;
+      || !Number.isSafeInteger(binding.dim.items) || binding.dim.items < 0
+      || !validBindingLiterals(binding.litKind, binding.litArg, names, taskIds.length)) return;
     return { bytes, taskIds, bindNames: names, binding, gates, packMs: 0 };
   } catch { /* Malformed bytes are a cache miss. */ }
 }
