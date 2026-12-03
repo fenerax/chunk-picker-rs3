@@ -8,6 +8,7 @@ import { eligibilityInputKey } from './eligibility-cache.mjs';
 import { serialize, deserialize } from 'node:v8';
 import { createDependencyMemo } from './dependency-memo.mjs';
 import { retainedDataBytes } from './retained-data.mjs';
+import { createColdSolver, wasmSolverEnabled } from './cold-solver/solver.mjs';
 import { boundedMemoryOption, serviceMemoryBudget } from '../service-memory-budget.mjs';
 import { accessRetentionRoots, accessRetentionState, accessRetentionVersion, releaseAccessRetention } from './access.mjs';
 import { hasResidentIdentities } from '../core/resident-copy.mjs';
@@ -201,7 +202,25 @@ export function createTaskEngine(definitions, options = {}) {
   const trimVariants = () => {
     if (!fixedRoots) return;
     retainedBytes = measureVariants();
+    // Optional closure solvers go first: dropping one only returns that
+    // variant to JS discovery, while evicting a variant discards its graphs.
+    if (variantByteLimit !== null && retainedBytes > variantByteLimit) {
+      coldSolverAdmission.open = false;
+      for (const value of variants.values()) if (value.releaseColdSolver('memory-cap')) retainedBytes = measureVariants();
+    }
     while (variantByteLimit !== null && variants.size && retainedBytes > variantByteLimit) { forgetVariant(variants.keys().next().value); retainedBytes = measureVariants(); }
+  };
+  // A solver is admitted only if the variants still fit their cap with it.
+  // The first time the cap binds, admission closes for this engine: variants
+  // recreated after an eviction keep JS discovery instead of compiling the
+  // pack again only to be refused or released.
+  const coldSolverAdmission = {
+    open: true, compiles: 0,
+    admit(bytes) {
+      if (this.open && (variantByteLimit === null || !fixedRoots || measureVariants() + bytes <= variantByteLimit)) return true;
+      this.open = false;
+      return false;
+    },
   };
   let engine, baselineProvider;
   const configureProviders = () => {
@@ -221,7 +240,11 @@ export function createTaskEngine(definitions, options = {}) {
         data = applyMetadataCorrections(data, { corrections: catalogue.metadataCorrections ?? [] });
       }
       if (tasks) data = applySkillGuideTasks(data, { catalogue, includeInformationalMilestones: milestones });
-      variants.set(key, createCompiledTaskEngine(data, { ...baseOptions, metadataCorrections: false, equipmentCorrections: false, eligibilityBudget, earlyTravelUnlocks: early }, accessIndexes, configureProviders));
+      // The closure pack is compiled from the default catalogue and the
+      // built-in transport tables only.
+      const defaultTransport = !baseOptions.transportRoutes && !baseOptions.lodestones && !baseOptions.transportFactsByMember;
+      const coldSolver = dataset && defaultTransport && !tasks && !corrections && !milestones && !early ? coldSolverAdmission : null;
+      variants.set(key, createCompiledTaskEngine(data, { ...baseOptions, metadataCorrections: false, equipmentCorrections: false, eligibilityBudget, earlyTravelUnlocks: early, coldSolver }, accessIndexes, configureProviders));
       configureProviders();
     }
     const value = variants.get(key);
@@ -281,6 +304,11 @@ export function createTaskEngine(definitions, options = {}) {
         keys: [...variants.keys()].sort(),
         accounting: 'Conservative explicit graph roots, deduplicated across variants and shared access indexes. Immutable source/catalogue charge is fixed at construction; parsed graphs and lazy indexes share an evictable cap. Eligibility backing is charged only by the worker cache.' };
     },
+    /** Closure-solver status per resident variant (diagnostics and tests). */
+    coldSolverState() {
+      return { open: coldSolverAdmission.open, compiles: coldSolverAdmission.compiles,
+        variants: Object.fromEntries([...variants].map(([key, value]) => [key, value.coldSolverState()])) };
+    },
     how(state, memberId, taskId, options) { return use(variantForMember(state, memberId), compiled => compiled.how(state, memberId, taskId, options)); },
     evaluate(state, memberId, evaluateOptions) {
       return use(variantForMember(state, memberId), compiled => compiled.evaluate(state, memberId, evaluateOptions));
@@ -314,7 +342,7 @@ export function createTaskEngine(definitions, options = {}) {
 function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, cacheResources = false, resourceCatalogue, resourceSelectors,
   cacheArchaeology = false, archaeologyCatalogue, metadataCorrections = false, equipmentCorrections = false, cacheShops = false, shopCatalogue,
   lodestones, transportRoutes, transportFactsByMember, eligibilityBudget, earlyTravelUnlocks = false,
-  projectionFast = true, ownedCatalogueSemantics = false, incrementalUnlocks = process.env.RS3_INCREMENTAL_UNLOCKS === '1', deferBookkeeping } = {}, accessIndexes = [], configureProviders = () => {}) {
+  projectionFast = true, ownedCatalogueSemantics = false, incrementalUnlocks = process.env.RS3_INCREMENTAL_UNLOCKS === '1', deferBookkeeping, coldSolver: coldSolverAdmission = null } = {}, accessIndexes = [], configureProviders = () => {}) {
   // On by default (IE1 phase 4: cold Preview + first repeat -1.7 s); RS3_FINAL_PROJECTION=0 always forces reference.
   projectionFast = projectionFast === true && process.env.RS3_FINAL_PROJECTION !== '0';
   if (!definitions || typeof definitions.challenges !== 'object') throw new TypeError('Task definitions need challenges.');
@@ -2518,6 +2546,54 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     target.push({ bytes, unlocked, signature });
     closureSeeds.set(key, target);
   }
+  // WASM closure solver (app/tasks/cold-solver). Compiled on the first
+  // in-scope evaluation and memoized for this variant. It only proposes the
+  // admitted and Multi Step recipe sets; computeEligibility accepts them when
+  // the ordinary final pass reproduces them, otherwise JS discovery runs.
+  let coldSolver = null, coldSolverStatus = coldSolverAdmission ? 'idle' : 'unavailable';
+  const coldSolverCounts = { proposed: 0, accepted: 0, rejected: 0, outOfScope: 0, failed: 0 };
+  function releaseColdSolver(reason) {
+    if (!coldSolver) return false;
+    coldSolver.release(); coldSolver = null; coldSolverStatus = `refused:${reason}`;
+    return true;
+  }
+  function loadColdSolver() {
+    prepareEvaluation();
+    // A variant set already over its cap is refused before the compile.
+    if (!coldSolverAdmission.admit(0)) { coldSolverStatus = 'refused:memory-cap'; return; }
+    coldSolverStatus = 'compiling'; coldSolverAdmission.compiles++;
+    try {
+      const solver = createColdSolver({ definitions, accessIndex, compiled, byKey, byId, usefulGates, nexusDestinations, slayerGates, slayerEntranceTasks,
+        outputGates, processingTasks, processingRowsForDiscovery, primarySkillTasks, pointTasks, unsupportedTasks, producers }, { skillCaps, f2pCap });
+      if (!coldSolverAdmission.admit(retainedDataBytes(solver.retentionRoots()))) { solver.release(); coldSolverStatus = 'refused:memory-cap'; return; }
+      coldSolver = solver; coldSolverStatus = 'ready';
+    } catch (error) {
+      // Compilation is deterministic for these definitions: do not retry it.
+      coldSolver = null; coldSolverStatus = `failed:${String(error?.message ?? error).slice(0, 200)}`; coldSolverAdmission.open = false;
+    }
+  }
+  function proposeClosure(state, memberId, options) {
+    if (!coldSolverAdmission || options?.howRequest || options?.[TRANSPORT_BASELINE] || !recipeIds.size || !wasmSolverEnabled()) return null;
+    if (coldSolverStatus === 'idle') loadColdSolver();
+    if (!coldSolver) return null;
+    if (coldSolver.scopeProblems(state, memberId).length) { coldSolverCounts.outOfScope++; return null; }
+    const started = performance.now();
+    let solved;
+    try { solved = coldSolver.solve(state, memberId); }
+    catch (error) {
+      coldSolverCounts.failed++; coldSolverAdmission.open = false;
+      releaseColdSolver(`trap:${String(error?.message ?? error).slice(0, 200)}`);
+      return null;
+    }
+    // Cycle, bounded-pass and full-discovery restarts publish JS-specific
+    // diagnostics and metrics; those inputs keep the JS discovery.
+    const { stats } = solved;
+    if (stats.cycle || stats.limit || stats.restarts) { coldSolverCounts.rejected++; return null; }
+    coldSolverCounts.proposed++;
+    return { admitted: new Set([...solved.admitted].filter(id => recipeIds.has(id))), multiAdmitted: new Set([...solved.multiAdmitted].filter(id => recipeIds.has(id))),
+      stats, solveMs: performance.now() - started };
+  }
+  const sameIds = (left, right) => left.size === right.size && [...left].every(id => right.has(id));
   function computeEligibility(state, memberId, options) {
     const started = performance.now();
     prepareEvaluation();
@@ -2602,6 +2678,25 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const seedKey = canSeedClosure ? eligibilityInputKey({ ...state, members: state.members.map(owner => ({ ...owner, unlocked: [] })) }, memberId, undefined, ownedCatalogueSemantics) : undefined;
     const seen = new Map();
     let evaluation, processing, retainedClosure = false;
+    const proposal = proposeClosure(state, memberId, options);
+    if (proposal) {
+      // The same fresh final pass the JS discovery ends with.
+      const proposed = evaluatePass(state, memberId, options, proposal.admitted, proposal.multiAdmitted, replay, true).next().value;
+      const finalAdmitted = new Set(proposed.processing.eligibleTaskIds.filter(id => recipeIds.has(id)));
+      const finalMulti = new Set(proposed.processing.multiTaskIds.filter(id => recipeIds.has(id)));
+      if (sameIds(finalAdmitted, proposal.admitted) && sameIds(finalMulti, proposal.multiAdmitted)) {
+        coldSolverCounts.accepted++;
+        Object.defineProperty(proposed.metrics, 'processingPasses', { value: 1, configurable: true });
+        Object.defineProperty(proposed.metrics, 'coldSolver', { value: { solveMs: proposal.solveMs, ...proposal.stats } });
+        proposed.metrics.elapsedMs = performance.now() - started;
+        proposed.diagnostics.push(...proposed.processing.diagnostics);
+        if (canSeedClosure) storeClosureSeed(seedKey, state, finalAdmitted, finalMulti, resultClosureMeta.get(proposed));
+        return finish(proposed);
+      }
+      // Not a fixpoint of this engine: discard it and discover in JS. Replay
+      // caches hold only immutable per-evaluation facts.
+      coldSolverCounts.rejected++;
+    }
     if (canSeedClosure) {
       const closureSeed = findClosureSeed(seedKey, state);
       if (closureSeed) {
@@ -2742,18 +2837,27 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     try { return computeEligibility(state, memberId, { reuseEligibility: false, howRequest }).howProof; }
     catch (error) { if (error.proof) return error.proof; throw error; }
   }
-  return Object.freeze({ catalogue, prepare: prepareEvaluation, evaluate, how,
+  // Startup preparation also compiles the closure pack, so the first roll
+  // does not pay for it.
+  function prepare() {
+    prepareEvaluation();
+    if (coldSolverStatus === 'idle' && wasmSolverEnabled()) loadColdSolver();
+  }
+  return Object.freeze({ catalogue, prepare, evaluate, how,
     accessIndex: () => accessIndex,
     retentionVersion: () => `${evaluationPrepared}:${!!accessIndex}:${accessRetentionVersion(definitions)}`,
     retentionState: () => {
       const access = accessRetentionState(definitions);
-      return { structural: `${evaluationPrepared}:${!!accessIndex}:${access.ready}`, parsedRatesBytes: access.parsedRatesBytes };
+      return { structural: `${evaluationPrepared}:${!!accessIndex}:${access.ready}:${coldSolverStatus}:${coldSolver?.memoryBytes() ?? 0}`, parsedRatesBytes: access.parsedRatesBytes };
     },
+    coldSolverState: () => ({ status: coldSolverStatus, ...coldSolverCounts, timings: coldSolver?.timings ?? null }),
+    releaseColdSolver,
     retentionRoots: () => [definitions, accessBranches, accessIndex, entrances, compiled, byKey, byId, compileDiagnostics,
       usefulGates, nexusDestinations, slayerGates, slayerEntranceTasks, catalogue, processingSetFields, emptyProcessingAccess,
       outputGates, producers, declaredOutputRoots, processingTasks, recipeIds, processingBoostFields,
-      processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, accessRetentionRoots(definitions)],
-    release() { pendingDependencyBases.length = 0; eligibilityCache.clear(); clearClosureSeeds(); for (const key of dependencyBases.keys()) forgetDependencyBase(key); releaseAccessRetention(definitions); },
+      processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, accessRetentionRoots(definitions),
+      ...(coldSolver ? coldSolver.retentionRoots() : [])],
+    release() { pendingDependencyBases.length = 0; eligibilityCache.clear(); clearClosureSeeds(); for (const key of dependencyBases.keys()) forgetDependencyBase(key); releaseAccessRetention(definitions); releaseColdSolver('released'); },
     eligibilityProofKey: (state, memberId, options) => eligibilityInputKey(projectedState(state), memberId, options, ownedCatalogueSemantics),
     exportEligibilityProof: (key, maxBytes) => eligibilityCache.exportProof(key, maxBytes),
     exportEligibilityProofChunk: (key, maxBytes, offset, proofId) => eligibilityCache.exportProofChunk(key, maxBytes, offset, proofId),

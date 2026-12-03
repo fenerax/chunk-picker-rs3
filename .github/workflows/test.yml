@@ -336,8 +336,51 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  # The Rust closure solver: crate tests on the pinned compiler, a byte-for-byte
+  # rebuild of the committed module, then WASM/JS parity on the native packs.
+  cold-solver:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      # Keep in step with RUSTC_VERSION in scripts/build-cold-solver-wasm.mjs.
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --target wasm32-unknown-unknown
+          rustup default 1.99.0
+      - name: Crate tests
+        working-directory: rust/cold-solver
+        run: cargo test --locked
+      - name: Rebuild and compare the committed module
+        run: node scripts/build-cold-solver-wasm.mjs --check
+      - name: Restore packs
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/packs
+          key: packs-${{ hashFiles('.github/packs/pack-pin.json') }}
+      - name: Fetch and place packs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/packs/fetch-packs.mjs . "${{ runner.temp }}/packs"
+      - name: Restore Wiki pages
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .local/gh-coverage/wiki-open-f2p
+          key: wiki-open-f2p-${{ hashFiles('app/datasets/open-f2p/authored/batch.json') }}
+      - name: Configure public test inputs
+        run: node scripts/ci/coverage-inputs.mjs . "${{ runner.temp }}/packs/tree"
+      - name: WASM and JS parity
+        run: node --test --test-concurrency=1 tests/cold-solver-wasm.test.mjs
+
   coverage:
-    needs: [gate, inputs, test, windows, differential]
+    needs: [gate, inputs, test, windows, differential, cold-solver]
     if: always() && needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -349,13 +392,15 @@ jobs:
           TEST_RESULT: ${{ needs.test.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           DIFFERENTIAL_RESULT: ${{ needs.differential.result }}
+          COLD_SOLVER_RESULT: ${{ needs.cold-solver.result }}
         run: |
-          echo "gate=$GATE_RESULT test=$TEST_RESULT windows=$WINDOWS_RESULT differential=$DIFFERENTIAL_RESULT"
+          echo "gate=$GATE_RESULT test=$TEST_RESULT windows=$WINDOWS_RESULT differential=$DIFFERENTIAL_RESULT cold-solver=$COLD_SOLVER_RESULT"
           test "$INPUTS_RESULT" = success
           test "$GATE_RESULT" = success
           test "$TEST_RESULT" = success
           test "$WINDOWS_RESULT" = success
           test "$DIFFERENTIAL_RESULT" = success
+          test "$COLD_SOLVER_RESULT" = success
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false

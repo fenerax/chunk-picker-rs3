@@ -51,3 +51,4 @@ tests/picker-helpers.test.ps1 -text
 tests/private-frontdoor-equivalence.test.mjs -text
 tests/private-frontdoor-http.test.mjs -text
 tests/private-frontdoor-lanes.test.mjs -text
+*.wasm binary

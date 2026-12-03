@@ -1,0 +1,154 @@
+// Raw-state binder: (pack names, synthetic group state, member) -> solver
+// input blob. Reads only the raw state (member claims, group/member rules); no
+// engine evaluation, no access oracle and no base-source oracle. Every access,
+// territory, resource, base-source, obligation, Boosting and Multi Step fact is
+// a gate inside the pack.
+//
+// Blob = Int32 header[8] | Int32 fire[0] | Uint8 litTrue[lits] | Uint8 baseHas[items] (all 0)
+//        | pad to 8 | transport payload (header[7] = byte offset, 0 = none):
+//          Int32 [mode, members, baselines, A, NB, 0] | Float64 facts[members * A] (NaN unknown)
+//          | Uint8 owned[members * NB] | pad to 8 | per baseline: Int32 byteLength, pad to 8, blob
+//        mode bits: 1 access.transport, 2 travel.automatic, 4 f2p, 8 roll.consumableTeleports, 16 access.shared rule,
+//          32 shared access (partner connections evaluated: rule on and a partner owns chunks)
+// Automatic transport appends one transport-off baseline blob per member (that
+// member as focus): deriveAutomaticTransport's engine.evaluate(baselineState).
+import { taskRuleEnabled, resolveTaskRules } from '../../tasks/rule-defaults.mjs';
+import { compileRateCutoff } from '../../tasks/rates.mjs';
+import { SKILL_GUIDE_TASKS_RULE, SKILL_GUIDE_MILESTONES_RULE, SKILL_GUIDE_CORRECTIONS_RULE } from '../../data/skill-guide-rules.mjs';
+import { EARLY_TRAVEL_UNLOCKS_RULE, taskRuleCutoffDefaults, taskRuleDiagnostics } from '../../data/settings.mjs';
+import { LK, HEADER_INTS } from './pack-format.mjs';
+
+/** Same rule resolution as evaluatePass for non-migrated states. */
+export function resolveRules(state, memberId) {
+  const member = state.members.find(m => m.id === memberId);
+  const rules = resolveTaskRules({}, state.taskRules, member.taskRules);
+  for (const { ruleId } of taskRuleDiagnostics(rules, { memberId })) {
+    if (Object.hasOwn(taskRuleCutoffDefaults, ruleId)) rules[ruleId] = taskRuleCutoffDefaults[ruleId];
+    else delete rules[ruleId];
+  }
+  const f2p = state.rules?.['content.f2p'] ?? true;
+  rules.F2P = f2p;
+  return { rules, f2p };
+}
+
+// Group rules that select another compiled catalogue variant (engine.mjs
+// variantForRules). The pack is compiled from the default variant only.
+export const VARIANT_GROUP_RULES = [SKILL_GUIDE_TASKS_RULE, SKILL_GUIDE_CORRECTIONS_RULE, SKILL_GUIDE_MILESTONES_RULE];
+
+const processingEnabled = (rules, name, fallback = false) => rules[name] === undefined ? fallback : ![false, 'false', 0].includes(rules[name]);
+const nonEmpty = value => Array.isArray(value) ? value.length > 0 : value && typeof value === 'object' ? Object.keys(value).length > 0 : value != null && value !== false;
+
+// Member fields the pack compiles as their empty/default value.
+// transportFacts are bound for the catalogue's atoms; other keys cannot change any route.
+const PERSONAL_FIELDS = ['completedTasks', 'obtainedEquipment', 'teleports', 'teleportOverrides', 'sectionOverrides', 'sourceBacklogs',
+  'areaOverrides', 'primaryOverrides', 'passiveLevels', 'maxLevels', 'slayerLock', 'skillProgress', 'questProgress', 'achievementProgress', 'itemProgress',
+  'xpChoices', 'bossUnlocks', 'taskAlternatives', 'runeMetricsSync', 'originalPickerSync'];
+
+// Member fields the pack reads (claims, rules) or checks above. Any other
+// non-empty member field is out of scope, so a new member input falls back to
+// the JS engine instead of being silently ignored.
+const COMPILED_MEMBER_FIELDS = new Set(['id', 'name', 'sourceMapId', 'unlocked', 'selected', 'pendingRoll', 'blacklisted', 'taskRules', 'taskStatus',
+  'transportFacts', ...PERSONAL_FIELDS,
+  // Display-only fields the task engine never reads.
+  'notes', 'journal', 'preferences', 'stickers', 'chunkColours', 'chunkColourNames', 'runescapeName', 'f2pMap']);
+
+/** Out-of-scope inputs of the raw state; an empty list means the pack can solve it. */
+export function stateScopeProblems(state, memberId, { maxMembers }) {
+  const problems = [];
+  if (!state.members.some(member => member.id === memberId)) problems.push(`unknown member ${memberId}`);
+  if (state.members.length > maxMembers) problems.push(`${state.members.length} members > ${maxMembers} compiled slots`);
+  if (nonEmpty(state.legacy?.maps)) problems.push('legacy map migration');
+  // Catalogue variants (engine.mjs variantForRules / variantForMember): skill
+  // guide tasks, corrections and milestones, and the focused member's resolved
+  // Early Travel Unlocks rule.
+  for (const rule of VARIANT_GROUP_RULES) if (state.rules?.[rule] === true) problems.push(`rules.${rule} (catalogue variant is not compiled)`);
+  if (state.members.some(member => member.id === memberId) && !state.legacy?.maps?.[state.members.find(member => member.id === memberId).sourceMapId]) {
+    const { rules } = resolveRules(state, memberId);
+    if (rules[EARLY_TRAVEL_UNLOCKS_RULE] === true && taskRuleEnabled(rules, EARLY_TRAVEL_UNLOCKS_RULE)) problems.push(`taskRules.${EARLY_TRAVEL_UNLOCKS_RULE} (catalogue variant is not compiled)`);
+  }
+  if (state.provenance?.ownedCatalogue?.retiredIds?.length) problems.push('retired owned-catalogue ids');
+  for (const member of state.members) {
+    for (const [field, value] of Object.entries(member)) if (!COMPILED_MEMBER_FIELDS.has(field) && nonEmpty(value)) problems.push(`${member.id}.${field} (not compiled)`);
+    for (const field of PERSONAL_FIELDS) if (nonEmpty(member[field])) problems.push(`${member.id}.${field}`);
+    if (Object.values(member.taskStatus ?? {}).some(status => status?.backlogged || status?.challengeCompleted)) problems.push(`${member.id}.taskStatus backlog/completion`);
+    if (member.sourceMapId && state.legacy?.maps?.[member.sourceMapId]) problems.push(`${member.id}.sourceMapId`);
+    const facts = member.transportFacts;
+    if (facts !== undefined && (facts === null || typeof facts !== 'object' || Array.isArray(facts))) problems.push(`${member.id}.transportFacts shape`);
+    else for (const [field, values] of Object.entries(facts ?? {})) {
+      if (!TRANSPORT_FIELDS.includes(field) || !values || typeof values !== 'object' || Array.isArray(values)) { problems.push(`${member.id}.transportFacts.${field}`); continue; }
+      for (const [key, value] of Object.entries(values)) if (typeof value !== 'boolean' && !(typeof value === 'number' && Number.isFinite(value))) problems.push(`${member.id}.transportFacts.${field}.${key}`);
+    }
+  }
+  return problems;
+}
+
+const TRANSPORT_FIELDS = ['levels', 'quests', 'items', 'currencies', 'conditions', 'confirmations'];
+const MEMBERSHIP_FIELD = 6;
+
+/** Members in compiled slot order: focused member first. */
+const slotMembers = (state, memberId) => [state.members.find(m => m.id === memberId), ...state.members.filter(m => m.id !== memberId)];
+
+export function bindState(pack, names, state, memberId) {
+  const D = pack.dim, NB = names.bases.length;
+  const { rules, f2p } = resolveRules(state, memberId);
+  const members = slotMembers(state, memberId), claims = members.map(member => new Set(member.unlocked ?? []));
+  const shared = state.rules?.['access.shared'] !== false && state.members.some(owner => owner.id !== memberId && owner.unlocked?.length);
+  const rare = compileRateCutoff(rules, 'rare'), primary = compileRateCutoff(rules, 'primary');
+  const ruleValues = names.rules.map(([name, fallback]) => fallback === null ? taskRuleEnabled(rules, name) : taskRuleEnabled(rules, name, fallback));
+  const rawValues = names.rawRules.map(([name, value, negate]) => (rules[name] === value) !== negate);
+  const transport = state.rules?.['access.transport'] === true, automatic = transport && state.rules?.['travel.automatic'] === true;
+  const litTrue = new Uint8Array(D.lits);
+  for (let k = 0; k < D.lits; k++) {
+    const arg = pack.litArg[k];
+    let v;
+    switch (pack.litKind[k]) {
+      case LK.CLAIM: { const m = Math.floor(arg / NB); v = m < claims.length && claims[m].has(names.bases[arg - m * NB]); break; }
+      case LK.SHARED: v = arg === 0 ? shared : !shared; break;
+      case LK.RULE: v = ruleValues[arg]; break;
+      case LK.NOT_RULE: v = !ruleValues[arg]; break;
+      case LK.RAWRULE: v = rawValues[arg]; break;
+      case LK.MODE: v = (arg & (f2p ? 1 : 2)) !== 0; break;
+      case LK.RARE_CUT: v = rare(names.probs[arg] ?? NaN); break;
+      case LK.PRIM_CUT: v = primary(names.probs[arg] ?? NaN); break;
+      case LK.ADMITTED: case LK.MULTI_ADMITTED: v = false; break;
+      case LK.TRANSPORT: v = arg === 0 ? !transport : transport; break;
+      default: throw new Error(`bindState: literal kind ${pack.litKind[k]} is not a raw-state literal`);
+    }
+    litTrue[k] = v ? 1 : 0;
+  }
+  // Transport payload.
+  const align = n => (n + 7) & ~7;
+  const core = HEADER_INTS * 4 + D.lits + D.items;
+  let payload = null;
+  if (transport) {
+    const atoms = names.transportAtoms, A = atoms.length, M = members.length;
+    const facts = new Float64Array(M * A).fill(NaN), owned = new Uint8Array(M * NB), baseIndex = new Map(names.bases.map((b, i) => [b, i]));
+    members.forEach((member, m) => {
+      atoms.forEach(([field, key], a) => {
+        if (field === MEMBERSHIP_FIELD) return;
+        const x = member.transportFacts?.[TRANSPORT_FIELDS[field]]?.[key];
+        if (x !== undefined) facts[m * A + a] = x === true ? 1 : x === false ? 0 : x;
+      });
+      for (const base of member.unlocked ?? []) { const b = baseIndex.get(base); if (b !== undefined) owned[m * NB + b] = 1; }
+    });
+    const baselines = automatic ? members.map(member => bindState(pack, names,
+      { ...state, rules: { ...state.rules, 'travel.automatic': false, 'access.transport': false } }, member.id)) : [];
+    const mode = 1 | (automatic ? 2 : 0) | (state.rules?.['content.f2p'] !== false ? 4 : 0) | (state.rules?.['roll.consumableTeleports'] === true ? 8 : 0)
+      | (state.rules?.['access.shared'] !== false ? 16 : 0) | (shared ? 32 : 0);
+    const head = 24, factsAt = head, ownedAt = factsAt + facts.byteLength;
+    let size = align(ownedAt + owned.byteLength);
+    const at = baselines.map(b => { const start = size; size = align(start + 8 + b.length); return start; });
+    payload = new Uint8Array(size);
+    new Int32Array(payload.buffer, 0, 6).set([mode, M, baselines.length, A, NB, 0]);
+    new Float64Array(payload.buffer, factsAt, facts.length).set(facts);
+    payload.set(owned, ownedAt);
+    baselines.forEach((b, k) => { new Int32Array(payload.buffer, at[k], 1)[0] = b.length; payload.set(b, at[k] + 8); });
+  }
+  const blob = new ArrayBuffer(payload ? align(core) + payload.length : core + 8);
+  new Int32Array(blob, 0, HEADER_INTS).set([f2p ? 1 : 0, processingEnabled(rules, 'Highest Level') ? 1 : 0, processingEnabled(rules, 'Multi Step Processing') ? 1 : 0,
+    processingEnabled(rules, 'Farming Primary') ? 1 : 0, 0, D.lits, D.items, payload ? align(core) : 0]);
+  const bytes = new Uint8Array(blob);
+  bytes.set(litTrue, HEADER_INTS * 4);
+  if (payload) bytes.set(payload, align(core));
+  return bytes;
+}

@@ -25,3 +25,4 @@ release-corpus-keys.*
 *.tmp
 *.swp
 *~
+/rust/*/target/

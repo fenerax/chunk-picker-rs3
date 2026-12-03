@@ -1,0 +1,21 @@
+[package]
+name = "cold-solver"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Processing-closure solver for the chunk picker task engine (wasm32-unknown-unknown, no wasm-bindgen)."
+license = "MIT"
+
+# Zero external crates by design.
+[dependencies]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
