@@ -60,11 +60,12 @@ HTTP) through the calculator pool (`calculatorPool.runMaintenance`) when
 pooled — respecting `maxCalculators`, pool RSS accounting, interactive yielding
 and a publication deadline — or in one temporary calculator when unpooled, then
 retires temporary advisory workers. Lanes pick the pack up on a later
-evaluation without a restart. Publication runs at most once per scheduler, is
+evaluation without a restart. A successful publication can re-arm after a short
+cooldown if the cached entry later expires or is invalidated; publication is
 skipped under an enforced service memory budget or a custom worker factory, is
 cancelled immediately when `scheduler.close()` begins, and is disabled for the
-scheduler's lifetime after any failure, including the calculator's memory
-ceiling or deadline. Calculations are unaffected either way.
+scheduler's lifetime after any failure or refusal, including the calculator's
+memory ceiling or deadline. Calculations are unaffected either way.
 
 ## Scope and fallback
 

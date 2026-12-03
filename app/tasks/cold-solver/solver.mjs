@@ -21,6 +21,7 @@ import { createHash } from 'node:crypto';
 import { serialize, deserialize } from 'node:v8';
 import { compilePack } from './pack-compiler.mjs';
 import { MAGIC, VERSION, I32, U8, SECTIONS, SECTION_INDEX, DIMS, DIM, LK } from './pack-format.mjs';
+import { TK_MAGIC } from './transport-pack.mjs';
 import { stateScopeProblems, bindState } from './state-bind.mjs';
 
 export const WASM_URL = new URL('./cold-solver.wasm', import.meta.url);
@@ -235,17 +236,14 @@ function packBindingMatchesBinary(entry) {
     for (let i = 0; i < sec.count; i++) if (view.getInt32(sec.offset + i * 4, true) !== array[i]) return false;
   }
   const tkI = section(SECTION_INDEX.tkI, I32, 4);
-  if (!tkI) return false;
-  if (tkI.count > 0) {
-    if (tkI.count < 10) return false;
-    const m = view.getInt32(tkI.offset + 4, true);
-    const nb = view.getInt32(tkI.offset + 8, true);
-    const atoms = view.getInt32(tkI.offset + 16, true);
-    if (m !== bindNames.maxMembers || nb !== bindNames.bases.length || atoms !== bindNames.transportAtoms.length
-      || tkI.count < 10 + atoms) return false;
-    for (let a = 0; a < atoms; a++) {
-      if (view.getInt32(tkI.offset + (10 + a) * 4, true) !== bindNames.transportAtoms[a][0]) return false;
-    }
+  if (!tkI || tkI.count < 10 || view.getInt32(tkI.offset, true) !== TK_MAGIC) return false;
+  const m = view.getInt32(tkI.offset + 4, true);
+  const nb = view.getInt32(tkI.offset + 8, true);
+  const atoms = view.getInt32(tkI.offset + 16, true);
+  if (m !== bindNames.maxMembers || nb !== bindNames.bases.length || atoms !== bindNames.transportAtoms.length
+    || tkI.count < 10 + atoms) return false;
+  for (let a = 0; a < atoms; a++) {
+    if (view.getInt32(tkI.offset + (10 + a) * 4, true) !== bindNames.transportAtoms[a][0]) return false;
   }
   const namesSec = section(SECTION_INDEX.names, U8, 1);
   if (!namesSec || !namesSec.count) return false;

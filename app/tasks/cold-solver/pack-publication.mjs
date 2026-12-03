@@ -14,14 +14,17 @@ import { wasmSolverMode } from './solver.mjs';
 
 export const COLD_SOLVER_PUBLISH_DELAY_MS = 30000;
 export const COLD_SOLVER_PUBLISH_DEADLINE_MS = 120000;
+export const COLD_SOLVER_REARM_COOLDOWN_MS = 60000;
 
 export function createColdSolverPublication(workerData, { persistentDirectory, enabled = true, start, run: runTask,
   delayMs = Number(process.env.RS3_COLD_SOLVER_PUBLISH_DELAY_MS ?? COLD_SOLVER_PUBLISH_DELAY_MS),
-  deadlineMs = COLD_SOLVER_PUBLISH_DEADLINE_MS, onSettled } = {}) {
+  deadlineMs = COLD_SOLVER_PUBLISH_DEADLINE_MS, rearmCooldownMs = COLD_SOLVER_REARM_COOLDOWN_MS,
+  now = () => Date.now(), onSettled } = {}) {
   let status = enabled && typeof persistentDirectory === 'string' && (typeof runTask === 'function' || typeof start === 'function') ? 'idle' : 'disabled';
-  let timer, worker, pending, result, cancelCurrent;
+  let timer, worker, pending, result, cancelCurrent, lastPublishedAt = -Infinity;
   if (!Number.isSafeInteger(delayMs) || delayMs < 0) delayMs = COLD_SOLVER_PUBLISH_DELAY_MS;
   if (!Number.isSafeInteger(deadlineMs) || deadlineMs <= 0) deadlineMs = COLD_SOLVER_PUBLISH_DEADLINE_MS;
+  if (!Number.isSafeInteger(rearmCooldownMs) || rearmCooldownMs < 0) rearmCooldownMs = COLD_SOLVER_REARM_COOLDOWN_MS;
   async function publish() {
     if (typeof runTask === 'function') {
       const handle = runTask({ type: 'cold-solver-pack' }, { deadlineMs });
@@ -67,7 +70,12 @@ export function createColdSolverPublication(workerData, { persistentDirectory, e
     timer = undefined;
     if (status !== 'scheduled') return;
     status = 'running';
-    pending = publish().then(value => { result = value; if (status === 'running') status = 'done'; })
+    pending = publish().then(value => {
+      result = value;
+      if (status !== 'running') return;
+      if (value?.published || value?.reason === 'cached') { status = 'done'; lastPublishedAt = now(); }
+      else status = 'disabled';
+    })
       .catch(error => {
         if (status !== 'running') return;
         status = 'disabled';
@@ -91,7 +99,8 @@ export function createColdSolverPublication(workerData, { persistentDirectory, e
     accept(message) {
       const missing = message?.coldSolverPack === 'missing';
       if (message) delete message.coldSolverPack;
-      if (!missing || status !== 'idle' || wasmSolverMode() !== 'cached') return;
+      const canSchedule = status === 'idle' || (status === 'done' && now() - lastPublishedAt >= rearmCooldownMs);
+      if (!missing || !canSchedule || wasmSolverMode() !== 'cached') return;
       status = 'scheduled';
       timer = setTimeout(run, delayMs); timer.unref?.();
     },

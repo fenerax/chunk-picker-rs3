@@ -13,7 +13,7 @@ import { buildWorld } from '../app/data/world.mjs';
 import { createTaskEngine } from '../app/tasks/engine.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { SKILL_GUIDE_TASKS_RULE } from '../app/data/skill-guide-rules.mjs';
-import { SECTIONS, DIM, LK, writePack } from '../app/tasks/cold-solver/pack-format.mjs';
+import { SECTIONS, DIM, LK, writePack, readPack } from '../app/tasks/cold-solver/pack-format.mjs';
 import { solverModule, instantiateSolver, wasmSolverMode, ST, PACK_CACHE_VERSION, packCacheKey, encodePackEntry, decodePackEntry } from '../app/tasks/cold-solver/solver.mjs';
 import { stateScopeProblems, CLOSURE_NEUTRAL_FIELDS, PERSONAL_FIELDS } from '../app/tasks/cold-solver/state-bind.mjs';
 import { createColdSolverPublication } from '../app/tasks/cold-solver/pack-publication.mjs';
@@ -438,9 +438,9 @@ test('pack publication runs once, after its delay, in a calculator of its own, a
   assert.equal(disabled.status, 'disabled');
   assert.equal(publication({ persistentDirectory: undefined }).status, 'disabled', 'no warm store, no publication');
 
-  let done;
-  const finished = new Promise(resolve => { done = resolve; });
-  const once1 = publication({ onSettled: done });
+  let done, clock = 1000;
+  let finished = new Promise(resolve => { done = resolve; });
+  const once1 = publication({ now: () => clock, rearmCooldownMs: 60000, onSettled: value => done(value) });
   const message = { type: 'ready', coldSolverPack: 'missing' };
   withMode(undefined, () => { once1.accept(message); once1.accept({ type: 'ready', coldSolverPack: 'missing' }); });
   assert.equal(message.coldSolverPack, undefined, 'the flag is consumed');
@@ -452,9 +452,18 @@ test('pack publication runs once, after its delay, in a calculator of its own, a
   assert.deepEqual(started[0][0], { semantic: true }, 'the lane input is reused unchanged');
   assert.deepEqual(started[0][1].posted, [{ id: 1, type: 'cold-solver-pack' }]);
   assert.equal(started[0][1].terminated, 1, 'the calculator is retired');
+  // Immediate duplicate missing signals within the cooldown do not republish.
   withMode(undefined, () => once1.accept({ type: 'ready', coldSolverPack: 'missing' }));
   assert.equal(once1.status, 'done');
-  assert.equal(started.length, 1, 'no second publication');
+  assert.equal(started.length, 1, 'no immediate second publication');
+  // After cooldown (e.g. normal 7-day warm-store expiry), a fresh missing signal re-arms.
+  clock += 60000;
+  finished = new Promise(resolve => { done = resolve; });
+  withMode(undefined, () => once1.accept({ type: 'ready', coldSolverPack: 'missing' }));
+  assert.equal(once1.status, 'scheduled');
+  assert.deepEqual(await finished, { published: true, reason: 'compiled' });
+  assert.equal(once1.status, 'done');
+  assert.equal(started.length, 2, 'republished after expiry cooldown');
 
   // A failed publication (here a reported memory error) disables it for the
   // scheduler's lifetime.
@@ -777,6 +786,17 @@ test('compiled packs persist in the warm store and load in cached mode without c
   const repairedAtoms = withMode(undefined, () => badAtoms.publishColdSolverPack());
   assert.deepEqual([repairedAtoms.published, repairedAtoms.reason], [true, 'compiled']);
   assert.equal(withMode(undefined, () => badAtoms.coldSolverPackMissing()), false);
+
+  // A pack with empty tkI/tkF sections is rejected as missing and replaced cleanly.
+  const emptyTkNamespace = '6'.repeat(64), emptyTkKey = packCacheKey(emptyTkNamespace, 'false:false:false:false');
+  const aligned = new Uint8Array(entry.bytes.length); aligned.set(entry.bytes);
+  const stripped = writePack({ ...readPack(aligned), tkI: new Int32Array(0), tkF: new Float64Array(0) }).bytes;
+  store.put(emptyTkKey, encodePackEntry(emptyTkKey, { ...entry, bytes: stripped }));
+  const emptyTk = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(emptyTkNamespace) });
+  assert.equal(withMode(undefined, () => emptyTk.coldSolverPackMissing()), true, 'empty tkI transport section advertises missing');
+  const repairedTk = withMode(undefined, () => emptyTk.publishColdSolverPack());
+  assert.deepEqual([repairedTk.published, repairedTk.reason], [true, 'compiled']);
+  assert.equal(withMode(undefined, () => emptyTk.coldSolverPackMissing()), false);
 
   // A cached pack that does not fit the variant byte cap is refused.
   withMode('0', () => js.prepare({}));
