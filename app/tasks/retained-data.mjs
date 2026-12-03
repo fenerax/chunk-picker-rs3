@@ -121,7 +121,7 @@ function plainDataRoot(value) {
 // walked again. Each child is charged as if no other child shared its
 // objects: equal to one fresh walk when children are disjoint (JSON-derived
 // inputs), and an over-charge, never an under-charge, when they overlap.
-function memoizedRootBytes(state, children) {
+function memoizedRootBytes(state, children, isImmutableChild) {
   const descriptors = plainDataRoot(state);
   if (!descriptors) return retainedDataBytes([state]);
   let bytes = 64;
@@ -130,18 +130,23 @@ function memoizedRootBytes(state, children) {
     bytes += 64 + 2 * key.length;
     if (type === 'string') bytes += 32 + 2 * child.length;
     else if (child !== null && (type === 'object' || type === 'function')) {
-      let cost = children.get(child);
-      if (cost === undefined) { cost = rawRetainedDataBytes([child]); children.set(child, cost); }
-      bytes += cost;
+      if (isImmutableChild?.(child)) {
+        let cost = children.get(child);
+        if (cost === undefined) { cost = rawRetainedDataBytes([child]); children.set(child, cost); }
+        bytes += cost;
+      } else {
+        bytes += rawRetainedDataBytes([child]);
+      }
     }
   }
   return Math.ceil(bytes / 8) * 8;
 }
 
-export function createStateSnapshotCache({ maxEntries = 2, maxBytes = null, onEvict = () => {} } = {}) {
+export function createStateSnapshotCache({ maxEntries = 2, maxBytes = null, onEvict = () => {}, isImmutableChild } = {}) {
   if (![maxEntries, maxBytes].every(n => n === null || Number.isSafeInteger(n) && n >= 0)) throw new TypeError('Invalid state input cap.');
   const byteCeiling = maxBytes ?? Infinity, entryCeiling = maxEntries ?? Infinity;
-  // Admitted inputs are immutable: both memo tables key by object identity.
+  // Cross-root child memoization applies only to children the caller establishes
+  // are immutable; arbitrary mutable children are walked fresh on each new root.
   const rows = new Map(), sizes = new WeakMap(), children = new WeakMap();
   let bytes = 0;
   function remove(key, notify = true) {
@@ -153,7 +158,7 @@ export function createStateSnapshotCache({ maxEntries = 2, maxBytes = null, onEv
     set(key, state) {
       remove(key, false);
       let cost = sizes.get(state);
-      if (cost === undefined) { cost = memoizedRootBytes(state, children); sizes.set(state, cost); }
+      if (cost === undefined) { cost = isImmutableChild ? memoizedRootBytes(state, children, isImmutableChild) : retainedDataBytes([state]); sizes.set(state, cost); }
       cost += retainedDataBytes([key]) + 256;
       if (!entryCeiling || cost > byteCeiling) { onEvict(key); return; }
       while (rows.size >= entryCeiling || bytes + cost > byteCeiling) remove(rows.keys().next().value);

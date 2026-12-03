@@ -149,10 +149,8 @@ export async function jsonBytes(request, response, status, bytes, headers = {}, 
     // Error bodies also negotiate encoding. An unacceptable encoding inside
     // the outer request catch must not become an unhandled handler rejection.
     const compactTasks = fastGzip || (request.url ?? '').split('?')[0] === '/api/tasks' && isPlayTaskView(new URL(request.url, 'http://localhost').searchParams.get('view'));
-    const transport = compactTasks && acceptsFastGzip(request) ? { method: request.method,
-      headers: { ...request.headers, 'accept-encoding': 'gzip, identity;q=0' } } : request;
-    return await sendRepresentation(transport, response, createRepresentation(bytes, { cacheControl: PRIVATE_NO_STORE, identityETag }),
-      { status, headers, conditional: false });
+    return await sendRepresentation(request, response, createRepresentation(bytes, { cacheControl: PRIVATE_NO_STORE, identityETag }),
+      { status, headers, conditional: false, preferGzip: compactTasks && acceptsFastGzip(request) });
   } catch (error) {
     if (error.status !== 406 || response.headersSent) throw error;
     unacceptable();

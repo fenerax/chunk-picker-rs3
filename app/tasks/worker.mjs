@@ -101,13 +101,20 @@ const inputByteCeiling = memoryBudget.stateBytes === null ? null : Math.floor(me
 // its limit, and every cache reader still drains it synchronously first.
 const BOOKKEEPING_GRACE_MS = 25, BOOKKEEPING_MAX_DELAY_MS = 750;
 let bookkeepingRun, bookkeepingTimer, bookkeepingDeadline = 0;
-function armBookkeeping() {
+function runBookkeepingNow() {
   clearTimeout(bookkeepingTimer);
-  bookkeepingTimer = setTimeout(() => {
-    const run = bookkeepingRun;
-    bookkeepingRun = bookkeepingTimer = undefined;
-    run?.();
-  }, Math.max(0, Math.min(BOOKKEEPING_GRACE_MS, bookkeepingDeadline - performance.now())));
+  const run = bookkeepingRun;
+  bookkeepingRun = bookkeepingTimer = undefined;
+  bookkeepingDeadline = 0;
+  run?.();
+}
+function armBookkeeping() {
+  if (!bookkeepingRun) return;
+  const remaining = bookkeepingDeadline - performance.now();
+  if (remaining <= 0) { runBookkeepingNow(); return; }
+  clearTimeout(bookkeepingTimer);
+  bookkeepingTimer = setTimeout(runBookkeepingNow, Math.min(BOOKKEEPING_GRACE_MS, remaining));
+  bookkeepingTimer.unref?.();
 }
 const bookkeeping = createDeferredBookkeeping({ limit: 8, schedule: run => setImmediate(() => {
   bookkeepingRun = run; bookkeepingDeadline = performance.now() + BOOKKEEPING_MAX_DELAY_MS;
@@ -430,9 +437,11 @@ const completeCache = createSerializedSnapshotCache(snapshotBudget, snapshotOpti
 const snapshots = completeCache.entries;
 const evictedStateInputs = new Set();
 const evictedOwnedBases = new Set();
+const staticStates = createStaticStateResolver();
 const stateSnapshots = createStateSnapshotCache({ maxEntries: STATE_SNAPSHOT_LIMIT,
   maxBytes: boundedMemoryOption(process.env.RS3_STATE_SNAPSHOT_BYTES, inputByteCeiling),
-  onEvict: key => evictedStateInputs.add(key) });
+  onEvict: key => evictedStateInputs.add(key),
+  isImmutableChild: value => staticStates.has(value) });
 // Optional in-process observer, never sent through the calculator wire.
 if (globalThis[Symbol.for('rs3.acceptance.probe')]) globalThis[Symbol.for('rs3.acceptance.probe')].ownerLedgers = () => {
   // Report settled residency: queued admissions are charged before reading.
@@ -691,7 +700,6 @@ const receiveOwnedState = createOwnedCalculatorReceiver(selectedDataset.digest, 
   maxEntries: memoryBudget.enforced ? 2 : null,
   maxBytes: boundedMemoryOption(process.env.RS3_STATE_SNAPSHOT_BYTES, inputByteCeiling),
   onEvict: key => evictedOwnedBases.add(key) });
-const staticStates = createStaticStateResolver();
 // Resident inputs of one picker that may hold this revision's static fields.
 function pickerStates(pickerId) {
   const prefix = `${JSON.stringify([pickerId]).slice(0, -1)},`;
@@ -1005,8 +1013,8 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
       ...(error.code === 'OWNED_CALCULATOR_BASE_REFUSED' ? { code: error.code } : {}) }, evaluationMs: timingMs.totalMs, timingMs });
   } finally {
     completeCache.releaseTransient(); sandboxCache.releaseTransient(); requests.delete(id);
-    // Admissions still waiting yield to the next queued roll-pool job.
-    if (bookkeepingTimer && (type === 'roll-pool' || type === 'prepare-rules')) armBookkeeping();
+    // Admissions still waiting yield to the next queued roll-pool job, up to the cap.
+    if (bookkeepingRun && (type === 'roll-pool' || type === 'prepare-rules')) armBookkeeping();
   }
 };
 if (PROFILE_ENABLED) profile.installWorker(parentPort, handleMessage);

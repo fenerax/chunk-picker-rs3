@@ -51,6 +51,19 @@ test('static delta rebuilds the exact document from resident values and fails cl
   for (const delta of [text.replace('"tasks":0', '"tasks":1'), text.replace('"tasks":0', '"tazks":0'), `${text.slice(0, -1)}x`]) {
     assert.equal(resolver.resolve({ delta: shared(delta), fields: transfer.fields }, [parsed]), undefined);
   }
+  // A rejected delta (bad placeholder, mismatched field bytes, or mismatched non-static field)
+  // must never register its bindings on fallback parse.
+  const freshResolver = createStaticStateResolver();
+  const badPlaceholder = { delta: shared(text.replace('"tasks":0', '"tasks":1')), fields: firstTransfer.fields };
+  const wrongTasksSameBytes = { ...first, tasks: [{ id: 'different-id!!', label: 'Different ✓ task' }] };
+  assert.equal(Buffer.byteLength(JSON.stringify(wrongTasksSameBytes.tasks)), Buffer.byteLength(JSON.stringify(first.tasks)));
+  assert.equal(freshResolver.remember(wrongTasksSameBytes, badPlaceholder), false);
+  assert.equal(freshResolver.has(wrongTasksSameBytes.tasks), false);
+  assert.equal(freshResolver.resolve(transfer, [wrongTasksSameBytes]), undefined, 'rejected delta must never poison later reuse');
+  const mismatchedFieldBytes = { delta: firstTransfer.delta, fields: firstTransfer.fields.map(([key, token, bytes], i) => [key, token, i === 0 ? bytes + 1 : bytes]) };
+  assert.equal(freshResolver.remember(JSON.parse(JSON.stringify(first)), mismatchedFieldBytes), false);
+  const mismatchedNonStatic = { ...first, revision: 999 };
+  assert.equal(freshResolver.remember(mismatchedNonStatic, firstTransfer), false);
   for (const invalid of [null, [], { delta: transfer.delta }, { delta: new ArrayBuffer(4), fields: transfer.fields },
     { delta: transfer.delta, fields: [] }, { delta: transfer.delta, fields: [['history', transfer.fields[0][1], 2]] },
     { delta: transfer.delta, fields: [['tasks', 'not-a-token', 2]] }, { delta: transfer.delta, fields: [transfer.fields[0], transfer.fields[0]] },
@@ -106,20 +119,30 @@ test('real worker rebuilds shared-JSON state from resident static fields and fal
   assert.equal((await send({ pickerId, ...message(next, 'input-6', { delta: transfer.delta }) })).error?.name, 'TypeError');
 });
 
-test('state snapshot charges reuse unchanged field walks and stay exact for disjoint inputs', () => {
+test('state snapshot charges reuse only caller-established immutable children and never undercharge mutable ones', () => {
   const identity = createIdentityDictionary(Object.freeze({ synthetic: Object.freeze({ id: 'synthetic', label: 'payload'.repeat(40) }) }));
   const first = { ...syntheticState(1), identity }, next = { ...syntheticState(2), tasks: first.tasks, identity };
   const cost = state => retainedDataBytes([state]) + retainedDataBytes(['k']) + 256;
-  const cache = createStateSnapshotCache({ maxEntries: 4 });
+  const immutable = new WeakSet([first.tasks, identity]);
+  const cache = createStateSnapshotCache({ maxEntries: 4, isImmutableChild: value => immutable.has(value) });
   cache.set('k', first); assert.equal(cache.bytes, cost(first));
-  cache.clear(); cache.set('k', next); assert.equal(cache.bytes, cost(next), 'memoized fields charge exactly one fresh walk');
-  // Overlapping fields are charged once per field, never less than a fresh walk.
+  cache.clear(); cache.set('k', next); assert.equal(cache.bytes, cost(next), 'memoized immutable fields charge exactly one fresh walk');
+  // Overlapping immutable fields are charged once per field, never less than a fresh walk.
   const overlap = { revision: 3, a: first.tasks, b: first.tasks };
   cache.clear(); cache.set('k', overlap); assert(cache.bytes >= cost(overlap));
   // Accessors, symbols and non-plain roots keep the complete reference walk.
   const accessor = Object.defineProperty({ revision: 4 }, 'tasks', { get: () => first.tasks, enumerable: true });
   cache.clear(); cache.set('k', accessor); assert.equal(cache.bytes, cost(accessor));
   assert.deepEqual(cache.entries().map(([key]) => key), ['k']);
+  // Without caller-established immutability, mutating a shared child must never undercharge.
+  const mutableTasks = [];
+  const defaultCache = createStateSnapshotCache({ maxEntries: 4 });
+  defaultCache.set('k', { revision: 1, tasks: mutableTasks });
+  defaultCache.clear();
+  for (let i = 0; i < 100; i++) mutableTasks.push({ id: `task-${i}`, label: 'grown-payload' });
+  const grown = { revision: 2, tasks: mutableTasks };
+  defaultCache.set('k', grown);
+  assert.equal(defaultCache.bytes, cost(grown), 'mutable child is walked fresh and charged accurately');
 });
 
 test('warm keys digest static fields once per immutable value without losing any input', () => {
@@ -135,4 +158,34 @@ test('warm keys digest static fields once per immutable value without losing any
   }
   // A static key moved into the remaining state cannot alias its digest form.
   assert.notEqual(warmResultKey(namespace, { ...request, state: { ...state, tasks: undefined, other: state.tasks } }), key);
+  // Key order (moving a static field across a non-static field) changes the warm key.
+  const reordered = { schemaVersion: state.schemaVersion, revision: state.revision, tasks: state.tasks, rules: state.rules,
+    members: state.members, identityRegistry: state.identityRegistry, history: state.history, legacy: state.legacy };
+  assert.notEqual(warmResultKey(namespace, { ...request, state: reordered }), key, 'field ordering must change warm key');
+  // An own __proto__ property on a JSON-parsed state must not be dropped.
+  const withProto = JSON.parse(JSON.stringify(state).replace('{', '{"__proto__":{"marker":1},'));
+  assert.notEqual(warmResultKey(namespace, { ...request, state: withProto }), key, 'own __proto__ property must change warm key');
+});
+
+test('preferGzip preserves original Accept-Encoding identity fallback under compression budget pressure', async () => {
+  const { createRepresentation, sendRepresentation } = await import('../app/http-response.mjs');
+  const { createResponseCacheBudget } = await import('../app/response-cache-budget.mjs');
+  const payload = Buffer.from(JSON.stringify({ state: { revision: 1 }, tasks: { format: 'play-v2' } }));
+  const sendWith = async acceptEncoding => {
+    const rep = createRepresentation(payload, { cacheControl: 'private, no-store' });
+    rep.encodingBudget = createResponseCacheBudget({ maxBytes: 1024, maxEncodingBytes: 0 });
+    let status, headers, body;
+    const response = {
+      destroyed: false,
+      writeHead(code, hdrs) { status = code; headers = hdrs; },
+      end(buf) { body = buf; },
+    };
+    await sendRepresentation({ method: 'POST', aborted: false, headers: { 'accept-encoding': acceptEncoding } }, response, rep, { conditional: false, preferGzip: true });
+    return { status, headers, body };
+  };
+  const fallback = await sendWith('br, gzip');
+  assert.equal(fallback.status, 200);
+  assert.equal(fallback.headers['Content-Encoding'], undefined, 'falls back to identity instead of failing with 503');
+  assert.deepEqual(JSON.parse(fallback.body.toString('utf8')), { state: { revision: 1 }, tasks: { format: 'play-v2' } });
+  await assert.rejects(() => sendWith('gzip, identity;q=0'), error => error.code === 'RESPONSE_ENCODING_BUSY');
 });

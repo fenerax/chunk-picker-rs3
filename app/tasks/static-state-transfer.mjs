@@ -81,10 +81,28 @@ export function createStaticStateResolver() {
     return state;
   }
   function remember(state, transfer) {
+    let deltaState;
+    try { deltaState = JSON.parse(decoder.decode(transfer.delta)); } catch { return false; }
+    if (!deltaState || typeof deltaState !== 'object' || Array.isArray(deltaState)) return false;
+    const stateKeys = Object.keys(state), deltaKeys = Object.keys(deltaState);
+    if (stateKeys.length !== deltaKeys.length || stateKeys.some((key, index) => key !== deltaKeys[index])) return false;
+    const bindings = new Map();
     for (const [key, token, bytes] of transfer.fields) {
+      if (!Object.hasOwn(deltaState, key) || deltaState[key] !== 0) return false;
       const value = Object.hasOwn(state, key) ? state[key] : undefined;
-      if (value !== null && typeof value === 'object' && !registered.has(value)) registered.set(value, Object.freeze({ token, bytes }));
+      if (value === null || typeof value !== 'object') return false;
+      if (Buffer.byteLength(JSON.stringify(value)) !== bytes) return false;
+      bindings.set(key, { value, token, bytes });
     }
+    for (const key of stateKeys) {
+      if (bindings.has(key)) continue;
+      if (JSON.stringify(deltaState[key]) !== JSON.stringify(state[key])) return false;
+    }
+    for (const { value, token, bytes } of bindings.values()) {
+      if (!registered.has(value)) registered.set(value, Object.freeze({ token, bytes }));
+    }
+    return true;
   }
-  return Object.freeze({ validate, resolve, remember });
+  const has = value => value !== null && typeof value === 'object' && registered.has(value);
+  return Object.freeze({ validate, resolve, remember, has });
 }

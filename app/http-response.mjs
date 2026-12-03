@@ -198,8 +198,8 @@ export function createResponseLeases({ maxBytes = 48 * 1024 * 1024 } = {}) {
   };
 }
 
-export async function sendRepresentation(request, response, representation, { status = 200, headers = {}, conditional = true } = {}) {
-  let encoding = negotiateEncoding(request.headers['accept-encoding'], representation.compress), encoded;
+export async function sendRepresentation(request, response, representation, { status = 200, headers = {}, conditional = true, preferGzip = false } = {}) {
+  let encoding = preferGzip && representation.compress ? 'gzip' : negotiateEncoding(request.headers['accept-encoding'], representation.compress), encoded;
   const budget = representation.encodingBudget ?? serviceResponseCacheBudget;
   if (budget.enforced && (response.destroyed || request.aborted)) return;
   try {

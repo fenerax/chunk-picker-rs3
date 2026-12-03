@@ -71,14 +71,18 @@ export function warmResultKey(namespace, request, digests = new WeakMap()) {
   try {
     if (!/^[a-f0-9]{64}$/.test(namespace) || !['evaluate', 'predict', 'roll-pool'].includes(request.type)
       || !Number.isSafeInteger(request.state?.revision) || request.state.revision < 0) return;
-    const resident = hasResidentIdentities(request.state), state = {}, statics = [];
+    const resident = hasResidentIdentities(request.state), stateEntries = [];
     for (const [key, value] of Object.entries(request.state)) {
-      if (!staticKeys.has(key) || value === null || typeof value !== 'object') { state[key] = value; continue; }
-      let digest = digests.get(value);
-      if (digest === undefined) digests.set(value, digest = contentDigest(value, resident));
-      statics.push([key, digest]);
+      if (staticKeys.has(key) && value !== null && typeof value === 'object') {
+        let digest = digests.get(value);
+        if (digest === undefined) digests.set(value, digest = contentDigest(value, resident));
+        stateEntries.push([key, 'd', digest]);
+      } else if (value !== undefined) {
+        stateEntries.push([key, 'v', value]);
+      }
     }
-    return contentDigest([2, namespace, { ...request, state }, statics], resident);
+    const { state: _ignored, ...rest } = request;
+    return contentDigest([3, namespace, rest, stateEntries], resident);
   } catch { /* Optional miss. */ }
 }
 export function createWarmResults(data, options = {}) {
