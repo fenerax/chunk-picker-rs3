@@ -15,7 +15,7 @@ import { createGroupState } from '../app/core/state.mjs';
 import { SKILL_GUIDE_TASKS_RULE } from '../app/data/skill-guide-rules.mjs';
 import { SECTIONS, DIM, LK, writePack, readPack } from '../app/tasks/cold-solver/pack-format.mjs';
 import { solverModule, instantiateSolver, wasmSolverMode, ST, PACK_CACHE_VERSION, packCacheKey, encodePackEntry, decodePackEntry } from '../app/tasks/cold-solver/solver.mjs';
-import { stateScopeProblems, CLOSURE_NEUTRAL_FIELDS, PERSONAL_FIELDS } from '../app/tasks/cold-solver/state-bind.mjs';
+import { stateScopeProblems, CLOSURE_NEUTRAL_FIELDS, PERSONAL_FIELDS, BOUND_PERSONAL_FIELDS } from '../app/tasks/cold-solver/state-bind.mjs';
 import { createColdSolverPublication } from '../app/tasks/cold-solver/pack-publication.mjs';
 import { createCalculatorPool } from '../app/tasks/calculator-pool.mjs';
 import { createWarmStore, WARM_COLD_SOLVER_LIMITS } from '../app/tasks/warm-store.mjs';
@@ -35,7 +35,7 @@ function minimalSections(overrides = {}) {
   dims[DIM.tasks] = 1; dims[DIM.gates] = 2; dims[DIM.skills] = 1; dims[DIM.vars] = 7; dims[DIM.categories] = 1; dims[DIM.catMagic] = -1;
   Object.assign(sections, {
     dims, gNeed8: Uint8Array.of(1, 0), parCount8: Uint8Array.of(0, 0), thrOff: new Int32Array(8),
-    taskReady: Int32Array.of(1), taskValid: Int32Array.of(1), taskFlags: Uint32Array.of(0), taskCat: Int32Array.of(0), taskLevel: Int32Array.of(0),
+    taskReady: Int32Array.of(1), taskValid: Int32Array.of(1), taskAvail: Int32Array.of(1), taskFlags: Uint32Array.of(0), taskCat: Int32Array.of(0), taskLevel: Int32Array.of(0),
     taskQP: Float64Array.of(0), taskKudos: Float64Array.of(0), taskCS: Float64Array.of(0), taskSetPrio: Float64Array.of(0),
     xpOff: Int32Array.of(0, 0), taskSet: Int32Array.of(-1), taskPrimSel: Int32Array.of(-1),
     capF2P: Int32Array.of(99), capMem: Int32Array.of(99), initF2P: Int32Array.of(99), initMem: Int32Array.of(99),
@@ -45,13 +45,15 @@ function minimalSections(overrides = {}) {
   }, overrides);
   return sections;
 }
+// Int32 header[9] then the tail bytes (fire list, passive levels, literals, items).
 const blob = (header, tail = []) => {
-  const bytes = new Uint8Array(32 + tail.length);
-  new DataView(bytes.buffer).setInt32(0, 0, true);
+  assert.equal(header.length, 9);
+  const bytes = new Uint8Array(36 + tail.length);
   header.forEach((value, k) => new DataView(bytes.buffer).setInt32(4 * k, value, true));
-  bytes.set(tail, 32);
+  bytes.set(tail, 36);
   return bytes;
 };
+const le32 = value => [...new Uint8Array(Int32Array.of(value).buffer)];
 
 test('the solver module is validated before use; RS3_WASM_SOLVER selects off, force or cached mode', () => {
   assert.throws(() => solverModule(Buffer.from('not a module')));
@@ -121,21 +123,27 @@ test('malformed packs are refused and malformed inputs never reach the solve', (
   const good = writePack(minimalSections()).bytes;
   const solver = instantiateSolver(module, good);
   assert.equal(solver.tasks, 1);
-  const { status, stats } = solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0]));
+  const { status, stats } = solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0, 0]));
   assert.equal(status.length, 1);
   assert.equal(status[0] & (ST.READY | ST.VALID), ST.READY | ST.VALID);
   assert.equal(typeof stats.rounds, 'number');
   for (const [label, input] of [
     ['short header', new Uint8Array(12)],
-    ['negative fire count', blob([0, 0, 0, 0, -1, 0, 0, 0])],
-    ['literal count differs from the pack', blob([0, 0, 0, 0, 0, 3, 0, 0], [0, 0, 0])],
-    ['truncated fire list', blob([0, 0, 0, 0, 2, 0, 0, 0], [0, 0, 0, 0])],
-    ['fired gate outside the graph', blob([0, 0, 0, 0, 1, 0, 0, 0], [9, 0, 0, 0])],
-    ['transport payload for a pack without tables', blob([0, 0, 0, 0, 0, 0, 0, 64])],
+    ['negative fire count', blob([0, 0, 0, 0, -1, 0, 0, 0, 0])],
+    ['literal count differs from the pack', blob([0, 0, 0, 0, 0, 3, 0, 0, 0], [0, 0, 0])],
+    ['truncated fire list', blob([0, 0, 0, 0, 2, 0, 0, 0, 0], [0, 0, 0, 0])],
+    ['fired gate outside the graph', blob([0, 0, 0, 0, 1, 0, 0, 0, 0], [9, 0, 0, 0])],
+    ['transport payload for a pack without tables', blob([0, 0, 0, 0, 0, 0, 0, 64, 0])],
+    ['passive count is not the skill count', blob([0, 0, 0, 0, 0, 0, 0, 0, 2], [...le32(5), ...le32(5)])],
+    ['negative passive count', blob([0, 0, 0, 0, 0, 0, 0, 0, -1])],
+    ['truncated passive block', blob([0, 0, 0, 0, 0, 0, 0, 0, 1])],
+    ['passive level below 1', blob([0, 0, 0, 0, 0, 0, 0, 0, 1], le32(0))],
+    ['passive level above the bound', blob([0, 0, 0, 0, 0, 0, 0, 0, 1], le32(1001))],
   ]) assert.throws(() => solver.solve(input), /input rejected/, label);
-  assert.equal(solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0])).status[0] & ST.VALID, ST.VALID, 'a rejected input leaves the instance usable');
+  assert.equal(solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0, 0])).status[0] & ST.VALID, ST.VALID, 'a rejected input leaves the instance usable');
+  assert.equal(solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0, 1], le32(40))).status[0] & ST.AVAILABLE, ST.AVAILABLE, 'a bound passive block is accepted');
   solver.drop();
-  assert.throws(() => solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0])), /released/);
+  assert.throws(() => solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0, 0])), /released/);
 
   const corrupt = (edit) => { const bytes = good.slice(); edit(new DataView(bytes.buffer), bytes); return bytes; };
   for (const [label, bytes] of [
@@ -146,6 +154,8 @@ test('malformed packs are refused and malformed inputs never reach the solve', (
     ['truncated', good.slice(0, good.length - 8)],
     ['section type', corrupt(view => view.setUint32(16, 2, true))],
     ['gate index', writePack(minimalSections({ taskReady: Int32Array.of(7) })).bytes],
+    ['final availability gate index', writePack(minimalSections({ taskAvail: Int32Array.of(7) })).bytes],
+    ['final availability length', writePack(minimalSections({ taskAvail: new Int32Array(0) })).bytes],
     ['CSR', writePack(minimalSections({ xpOff: Int32Array.of(0, 1) })).bytes],
     ['dims', writePack(minimalSections({ dims: Object.assign(new Int32Array(25), { [DIM.tasks]: 1, [DIM.gates]: 2, [DIM.skills]: 1, [DIM.vars]: 8, [DIM.categories]: 1 }) })).bytes],
   ]) assert.throws(() => instantiateSolver(module, bytes), /pack rejected \(error -\d+\)/, label);
@@ -202,6 +212,7 @@ test('the WASM closure matches JS discovery on raw-state, transport, Boosting an
     'transport and automatic travel': Object.assign(duo(), { rules: { ...duo().rules, 'access.transport': true, 'travel.automatic': true } }),
     'members content': Object.assign(duo(), { rules: { ...duo().rules, 'content.f2p': false } }),
     'Boosting and Multi Step Processing': (() => { const state = duo(); state.members[0].taskRules = { 'Multi Step Processing': true, Boosting: true }; return state; })(),
+    'a challenge-completed task': (() => { const state = duo(12); state.members[0].taskStatus = { [wasm.catalogue[0].id]: { challengeCompleted: true } }; return state; })(),
   };
   for (const [label, state] of Object.entries(scenarios)) {
     const before = counts(wasm);
@@ -226,7 +237,6 @@ test('the WASM closure matches JS discovery on raw-state, transport, Boosting an
       state.members.forEach((member, k) => { member.unlocked = region(['12850', '12854', '12342', '12853', '12851', '12597'][k], 4); });
       return state;
     })(),
-    'a completed (forced) task': (() => { const state = duo(12); state.members[0].taskStatus = { [wasm.catalogue[0].id]: { challengeCompleted: true } }; return state; })(),
     'a primary override': (() => { const state = duo(12); state.members[0].primaryOverrides = { Mining: true }; return state; })(),
     'a skill guide catalogue variant': (() => { const state = duo(12); state.rules = { ...state.rules, [SKILL_GUIDE_TASKS_RULE]: true }; return state; })(),
     'a base outside the compiled universe': (() => { const state = duo(12); state.members[1].unlocked = [...state.members[1].unlocked, '99999999']; return state; })(),
@@ -266,6 +276,85 @@ test('the WASM closure matches JS discovery on raw-state, transport, Boosting an
   const toggled = withSolver(false, () => wasm.evaluate(duo(21), 'p1'));
   assert.equal(toggled.metrics.coldSolver, undefined);
   assert.equal(counts(wasm).proposed, before.proposed + 1);
+});
+
+test('personal progress binds into the pack with exact parity; unsupported progress stays fail-closed', { skip }, () => {
+  const js = createTaskEngine(native.definitions, { dataset: selectedDataset });
+  const wasm = createTaskEngine(native.definitions, { dataset: selectedDataset });
+  withSolver(true, () => wasm.prepare({}));
+  const pick = (predicate, n, offset = 0) => js.catalogue.filter(predicate).slice(offset, offset + n).map(task => task.id);
+  const observed = (memberId, level) => ({ level, xp: 1000, source: 'game-plugin', memberId });
+  const plain = withSolver(false, () => js.evaluate(duo(25), 'p1')).tasks;
+  const blocked = plain.filter(task => task.status === 'blocked').map(task => task.id);
+  const available = plain.filter(task => task.status === 'available').map(task => task.id);
+  assert(blocked.length >= 160 && available.length >= 140, 'the fixture has blocked and available rows to record');
+  const members = state => { state.rules = { ...state.rules, 'content.f2p': false }; return state; };
+  const scenarios = {
+    // Completion scopes: recorded rows that would otherwise be blocked (F2P and
+    // members), quests, skills and processing recipes.
+    'completed quests and skill tasks': state => { state.members[0].completedTasks = [...pick(task => task.category === 'Quest', 4), ...pick(task => task.category === 'Mining', 3), ...pick(task => task.category === 'Smithing', 3)]; },
+    'completed blocked rows (F2P)': state => { state.members[0].completedTasks = blocked.slice(0, 60); },
+    'completed blocked rows (members)': state => { members(state); state.members[0].completedTasks = blocked.slice(60, 160); },
+    'completed processing recipes with Boosting and Multi Step': state => {
+      state.members[0].taskRules = { 'Multi Step Processing': true, Boosting: true };
+      state.members[0].completedTasks = pick(task => ['Smithing', 'Cooking', 'Crafting', 'Fletching', 'Herblore'].includes(task.category), 40, 10);
+    },
+    'observed skill levels (F2P)': state => { state.members[0].skillProgress = { Mining: observed('p1', 45), Smithing: observed('p1', 30), Slayer: observed('p1', 20), Attack: observed('p1', 40), Strength: observed('p1', 40) }; },
+    'observed skill levels (members)': state => { members(state); state.members[0].skillProgress = { Cooking: observed('p1', 50), Herblore: observed('p1', 25), Slayer: observed('p1', 35) }; },
+    'skill progress observed for another member': state => { state.members[0].skillProgress = { Mining: observed('p2', 60) }; },
+    'quest progress': state => {
+      const quests = pick(task => task.category === 'Quest', 3);
+      state.members[0].completedTasks = quests;
+      state.members[0].questProgress = { [quests[0]]: { status: 'completed', source: 'game-plugin', memberId: 'p1' }, [quests[1]]: { status: 'started', source: 'game-plugin', memberId: 'p2' } };
+    },
+    'obtained equipment': state => { state.members[0].obtainedEquipment = ['Bronze pickaxe', 'Iron pickaxe', 'Steel pickaxe', 'Rune pickaxe', 'Bronze hatchet', 'Mithril full helm', 'Bronze 2h sword']; },
+    'backlogs and challenge completions': state => { state.members[0].taskStatus = Object.fromEntries(available.slice(0, 140).map((id, k) => [id, k % 3 ? { backlogged: true } : { challengeCompleted: true }])); },
+    'explicit transport with personal facts': state => {
+      state.rules = { ...state.rules, 'access.transport': true };
+      state.members[0].skillProgress = { Magic: observed('p1', 40), Agility: observed('p1', 30) };
+      state.members[0].completedTasks = pick(task => task.category === 'Quest', 5);
+    },
+    'realistic two-member save': state => {
+      neutralProgress(state);
+      state.members[0].taskRules = { 'Multi Step Processing': true, Boosting: true };
+      state.members[0].completedTasks = [...pick(task => task.category === 'Quest', 3), ...blocked.slice(0, 30)];
+      state.members[0].skillProgress = { Mining: observed('p1', 30), Fishing: observed('p1', 25) };
+      state.members[0].obtainedEquipment = ['Bronze pickaxe'];
+      state.members[0].taskStatus = Object.fromEntries(available.slice(0, 10).map(id => [id, { backlogged: true }]));
+      state.members[1].completedTasks = blocked.slice(30, 50);
+    },
+  };
+  for (const [label, mutate] of Object.entries(scenarios)) {
+    const state = duo(25); mutate(state);
+    const before = counts(wasm);
+    const expected = withSolver(false, () => js.evaluate(state, 'p1'));
+    const actual = withSolver(true, () => wasm.evaluate(state, 'p1'));
+    assert.equal(counts(wasm).accepted, before.accepted + 1, `${label}: proposal accepted`);
+    assert.deepEqual(comparable(actual), comparable(expected), label);
+  }
+  // A completion the closure depends on is honoured: recorded blocked rows turn available.
+  {
+    const state = duo(25); state.members[0].completedTasks = blocked.slice(0, 60);
+    const rows = withSolver(true, () => wasm.evaluate(state, 'p1')).tasks;
+    assert(rows.filter(task => blocked.slice(0, 60).includes(task.id) && task.status === 'available').length > 0, 'recorded completions change the closure');
+  }
+
+  const outOfScope = {
+    'automatic transport with personal progress': state => { state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': true }; state.members[0].completedTasks = pick(task => task.category === 'Quest', 2); },
+    'automatic transport with a backlog': state => { state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': true }; state.members[1].taskStatus = { [available[0]]: { backlogged: true } }; },
+    'passive levels': state => { state.members[0].passiveLevels = { Mining: 20 }; },
+    'skill levels that open a boss gate': state => {
+      state.members[0].skillProgress = Object.fromEntries(['Attack', 'Strength', 'Defence', 'Constitution', 'Ranged', 'Magic', 'Prayer'].map(skill => [skill, observed('p1', 99)]));
+    },
+  };
+  for (const [label, mutate] of Object.entries(outOfScope)) {
+    const state = duo(20); mutate(state);
+    const before = counts(wasm);
+    const expected = withSolver(false, () => js.evaluate(state, 'p1'));
+    const actual = withSolver(true, () => wasm.evaluate(state, 'p1'));
+    assert.deepEqual([counts(wasm).proposed, counts(wasm).outOfScope], [before.proposed, before.outOfScope + 1], `${label}: no proposal`);
+    assert.deepEqual(comparable(actual), comparable(expected), label);
+  }
 });
 
 test('a solver that does not fit the variant byte cap is refused and JS discovery answers', { skip }, () => {
@@ -350,7 +439,8 @@ test('full worker evaluations (engine, collection, equipment, presentation, play
 // ---- pack cache and publication (no dataset) ------------------------------
 
 const fakeEntry = (overrides = {}) => ({ bytes: Uint8Array.of(1, 2, 3), taskIds: ['a', 'b'], gates: 2, packMs: 1,
-  bindNames: { bases: ['12850'], rules: [['Boosting', false]], rawRules: [['RDT', false, true]], probs: [NaN, 0.5], transportAtoms: [[6, 'membership']], maxMembers: 5 },
+  bindNames: { bases: ['12850'], rules: [['Boosting', false]], rawRules: [['RDT', false, true]], probs: [NaN, 0.5], transportAtoms: [[6, 'membership']], maxMembers: 5,
+    skills: ['Attack'], recorded: ['Bronze pickaxe'] },
   binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.RULE), litArg: Int32Array.of(0) }, ...overrides });
 
 test('pack-cache entries are bound to their key, version and module, and malformed bytes are misses', () => {
@@ -388,8 +478,18 @@ test('pack-cache entries are bound to their key, version and module, and malform
     ['out-of-range mode literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.MODE), litArg: Int32Array.of(4) } }],
     ['sparse rule table', { bindNames: { ...fakeEntry().bindNames, rules: Object.assign(new Array(2), { 1: ['Boosting', false] }) } }],
     ['sparse taskIds', { taskIds: Object.assign(new Array(2), { 1: 'b' }) }],
+    ['missing skill names', { bindNames: { ...fakeEntry().bindNames, skills: undefined } }],
+    ['missing recorded names', { bindNames: { ...fakeEntry().bindNames, recorded: undefined } }],
+    ['non-string recorded name', { bindNames: { ...fakeEntry().bindNames, recorded: [7] } }],
+    ['out-of-range completed literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.COMPLETED), litArg: Int32Array.of(2) } }],
+    ['out-of-range personal literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.PERSONAL), litArg: Int32Array.of(-1) } }],
+    ['out-of-range recorded literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.RECORDED), litArg: Int32Array.of(1) } }],
   ]) assert.equal(decodePackEntry(key, encodePackEntry(key, fakeEntry(overrides))), undefined, label);
-  assert.equal(PACK_CACHE_VERSION, 1);
+  for (const [kind, arg] of [[LK.COMPLETED, 1], [LK.PERSONAL, 0], [LK.RECORDED, 0]]) {
+    const literal = { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(kind), litArg: Int32Array.of(arg) } };
+    assert(decodePackEntry(key, encodePackEntry(key, fakeEntry(literal))), `personal literal kind ${kind}`);
+  }
+  assert.equal(PACK_CACHE_VERSION, 2);
 });
 
 test('the scope admits closure-neutral personal fields and keeps closure inputs fail-closed', () => {
@@ -402,9 +502,33 @@ test('the scope admits closure-neutral personal fields and keeps closure inputs 
   assert.deepEqual([...CLOSURE_NEUTRAL_FIELDS].sort(), Object.keys(neutral).sort());
   for (const field of PERSONAL_FIELDS) {
     const scoped = structuredClone(state);
-    scoped.members[1][field] = field === 'completedTasks' || field === 'obtainedEquipment' ? ['x'] : field === 'slayerLock' ? { level: 50 } : { x: 1 };
+    scoped.members[1][field] = field === 'slayerLock' ? { level: 50 } : { x: 1 };
     assert(stateScopeProblems(scoped, 'p1', { maxMembers: 5 }).includes(`p2.${field}`), field);
   }
+  // Bound personal progress is in scope unless malformed or combined with
+  // automatic transport (deriveAutomaticTransport is not compiled).
+  const bound = structuredClone(state);
+  Object.assign(bound.members[1], { completedTasks: ['x'], obtainedEquipment: ['Bronze pickaxe'], skillProgress: { Mining: { level: 30 } },
+    questProgress: { x: { status: 'started' } }, taskStatus: { x: { backlogged: true }, y: { challengeCompleted: true } } });
+  assert.deepEqual(stateScopeProblems(bound, 'p1', { maxMembers: 5 }), []);
+  assert.deepEqual(BOUND_PERSONAL_FIELDS.toSorted(), ['completedTasks', 'obtainedEquipment', 'questProgress', 'skillProgress']);
+  for (const [field, value] of [['completedTasks', 'x'], ['completedTasks', [7]], ['obtainedEquipment', { x: 1 }], ['skillProgress', ['x']], ['questProgress', 'x'], ['taskStatus', []]]) {
+    const malformed = structuredClone(state);
+    malformed.members[1][field] = value;
+    assert(stateScopeProblems(malformed, 'p1', { maxMembers: 5 }).includes(`p2.${field} shape`), `${field} ${JSON.stringify(value)}`);
+  }
+  for (const member of [{ completedTasks: ['x'] }, { taskStatus: { x: { backlogged: true } } }]) {
+    const automatic = structuredClone(state);
+    automatic.rules = { ...automatic.rules, 'access.transport': true, 'travel.automatic': true };
+    Object.assign(automatic.members[1], member);
+    assert(stateScopeProblems(automatic, 'p1', { maxMembers: 5 }).includes('p2 personal progress with automatic transport'), JSON.stringify(member));
+    automatic.rules['travel.automatic'] = false;
+    assert.deepEqual(stateScopeProblems(automatic, 'p1', { maxMembers: 5 }), [], 'explicit transport binds personal facts');
+  }
+  const challenge = structuredClone(state);
+  challenge.rules = { ...challenge.rules, 'access.transport': true, 'travel.automatic': true };
+  challenge.members[1].taskStatus = { x: { challengeCompleted: true } };
+  assert.deepEqual(stateScopeProblems(challenge, 'p1', { maxMembers: 5 }), [], 'a challenge completion never reaches the closure');
 });
 
 class FakeCalculator extends EventEmitter {
@@ -641,12 +765,12 @@ function neutralProgress(state) {
   return state;
 }
 // A realistic synthetic two-member save with personal progress: completed
-// tasks, skill and quest progress, obtained equipment, transport and automatic
-// travel, Boosting and Multi Step. These inputs change the closure, so they
-// stay outside the compiled scope and keep the exact JS answer.
-function personalProgress(catalogue, size = 25) {
+// tasks, skill and quest progress, obtained equipment, a backlog, transport,
+// Boosting and Multi Step. The pack binds them; with automatic travel the
+// same progress stays outside the compiled scope and keeps the JS answer.
+function personalProgress(catalogue, size = 25, automatic = false) {
   const state = neutralProgress(duo(size));
-  state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': true };
+  state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': automatic };
   const quests = catalogue.filter(task => task.category === 'Quest').slice(0, 3).map(task => task.id);
   const skills = catalogue.filter(task => task.category === 'Skill').slice(0, 4).map(task => task.id);
   state.members[0].taskRules = { 'Multi Step Processing': true, Boosting: true };
@@ -655,6 +779,7 @@ function personalProgress(catalogue, size = 25) {
   state.members[0].questProgress = Object.fromEntries(quests.slice(1).map(id => [id, { status: 'started' }]));
   state.members[0].obtainedEquipment = ['Bronze pickaxe'];
   state.members[1].completedTasks = skills.slice(2);
+  state.members[1].taskStatus = { [skills[3]]: { backlogged: true }, [quests[2]]: { challengeCompleted: true } };
   return state;
 }
 
@@ -701,14 +826,22 @@ test('compiled packs persist in the warm store and load in cached mode without c
     assert.equal(counts(cached).accepted, before.accepted + 1, `${label}: proposal accepted`);
     assert.deepEqual(comparable(actual), comparable(expected), label);
   }
-  // Realistic personal progress is out of scope: no proposal, exact JS answer.
+  // Realistic personal progress binds into the cached pack.
   {
     const state = personalProgress(js.catalogue), before = counts(cached);
     const expected = withMode('0', () => js.evaluate(state, 'p1'));
     const actual = withMode(undefined, () => cached.evaluate(state, 'p1'));
-    assert.equal(counts(cached).proposed, before.proposed, 'personal progress: no proposal');
-    assert.equal(counts(cached).outOfScope, before.outOfScope + 1);
+    assert.equal(counts(cached).accepted, before.accepted + 1, 'personal progress: proposal accepted');
     assert.deepEqual(comparable(actual), comparable(expected), 'personal progress');
+  }
+  // With automatic travel it is out of scope: no proposal, exact JS answer.
+  {
+    const state = personalProgress(js.catalogue, 25, true), before = counts(cached);
+    const expected = withMode('0', () => js.evaluate(state, 'p1'));
+    const actual = withMode(undefined, () => cached.evaluate(state, 'p1'));
+    assert.equal(counts(cached).proposed, before.proposed, 'automatic personal progress: no proposal');
+    assert.equal(counts(cached).outOfScope, before.outOfScope + 1);
+    assert.deepEqual(comparable(actual), comparable(expected), 'automatic personal progress');
   }
 
   // Force mode reuses the cached pack too.
@@ -842,22 +975,28 @@ test('a cached-mode worker reports a missing pack; a calculator publishes it and
   assert.equal(off.ready.coldSolverPack, undefined, 'off mode never advertises a missing pack');
   assert.equal(existsSync(path.join(offDir, 'cold-solver')), false, 'off mode never creates a cold-solver store');
   assert.equal(cached.ready.coldSolverPack, undefined, 'a cached pack is not reported missing');
-  const state = neutralProgress(duo(25));
-  state.members[0].taskRules = { 'Multi Step Processing': true };
-  await Promise.all([off, cached].map(worker => request(worker, { type: 'prepare-rules', state: { revision: 0, rules: state.rules }, revision: 0 })));
-  let available;
-  for (const view of ['play-v1', 'full']) {
-    const message = { type: 'evaluate', state, memberId: 'p1', input: `cold-solver-cache-${view}`, resultTransport: 'json-shared-v1', resultView: view, duoProjection: true };
-    const [expected, actual] = await Promise.all([request(off, message), request(cached, message)]);
-    const keys = Object.keys(expected).filter(key => /JSON$/.test(key) && !/V2/.test(key));
-    assert(keys.includes('playJSON'), view);
-    for (const key of keys) assert.deepEqual(withoutTimings(JSON.parse(decoded(actual[key]))), withoutTimings(JSON.parse(decoded(expected[key]))), `${view} ${key}`);
-    available ??= JSON.parse(decoded(expected.playJSON)).tasks.find(task => task.status === 'available' && !task.hidden && task.category !== 'Collection');
-    // Why and How read the snapshot this evaluation left behind.
-    for (const type of ['why-task', 'how-task']) {
-      const ask = { type, state, memberId: 'p1', input: `cold-solver-cache-${view}`, chunkId: available.id };
-      const [left, right] = await Promise.all([request(off, ask), request(cached, ask)]);
-      assert.deepEqual(withoutTimings(right.result), withoutTimings(left.result), `${view} ${type}`);
+  const neutral = neutralProgress(duo(25));
+  neutral.members[0].taskRules = { 'Multi Step Processing': true };
+  const catalogue = createTaskEngine(native.definitions, { dataset: selectedDataset }).catalogue;
+  let revision = 0;
+  for (const [label, state] of [['neutral', neutral], ['personal progress', personalProgress(catalogue)]]) {
+    await Promise.all([off, cached].map(worker => request(worker, { type: 'prepare-rules', state: { revision, rules: state.rules }, revision })));
+    revision++;
+    let available;
+    // play-v1 first, then Why/How on its snapshot, then full and Why/How again.
+    for (const view of ['play-v1', 'full']) {
+      const message = { type: 'evaluate', state, memberId: 'p1', input: `cold-solver-cache-${label}-${view}`, resultTransport: 'json-shared-v1', resultView: view, duoProjection: true };
+      const [expected, actual] = await Promise.all([request(off, message), request(cached, message)]);
+      const keys = Object.keys(expected).filter(key => /JSON$/.test(key) && !/V2/.test(key));
+      assert(keys.includes('playJSON'), view);
+      for (const key of keys) assert.deepEqual(withoutTimings(JSON.parse(decoded(actual[key]))), withoutTimings(JSON.parse(decoded(expected[key]))), `${label} ${view} ${key}`);
+      available ??= JSON.parse(decoded(expected.playJSON)).tasks.find(task => task.status === 'available' && !task.hidden && task.category !== 'Collection');
+      // Why and How read the snapshot this evaluation left behind.
+      for (const type of ['why-task', 'how-task']) {
+        const ask = { type, state, memberId: 'p1', input: `cold-solver-cache-${label}-${view}`, chunkId: available.id };
+        const [left, right] = await Promise.all([request(off, ask), request(cached, ask)]);
+        assert.deepEqual(withoutTimings(right.result), withoutTimings(left.result), `${label} ${view} ${type}`);
+      }
     }
   }
   const status = (await request(cached, { type: 'cold-solver-pack' })).result;
@@ -865,6 +1004,7 @@ test('a cached-mode worker reports a missing pack; a calculator publishes it and
   const solver = status.state.variants['false:false:false:false'];
   assert.equal(solver.status, 'ready');
   assert.equal(solver.timings.source, 'cache');
-  assert(solver.accepted >= 1, JSON.stringify(solver));
+  assert(solver.accepted >= 2, JSON.stringify(solver));
+  assert.equal(solver.outOfScope, 0, 'the personal save binds');
   assert.equal(status.state.compiles, 0, 'the lane never compiled');
 });

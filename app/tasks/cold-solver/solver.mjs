@@ -22,7 +22,7 @@ import { serialize, deserialize } from 'node:v8';
 import { compilePack } from './pack-compiler.mjs';
 import { MAGIC, VERSION, I32, U8, SECTIONS, SECTION_INDEX, DIMS, DIM, LK } from './pack-format.mjs';
 import { TK_MAGIC } from './transport-pack.mjs';
-import { stateScopeProblems, bindState } from './state-bind.mjs';
+import { stateScopeProblems, bindState, createPersonalBinder } from './state-bind.mjs';
 
 export const WASM_URL = new URL('./cold-solver.wasm', import.meta.url);
 export const ST = Object.freeze({ READY: 1, VALID: 2, AVAILABLE: 4, ADMITTED: 8, MULTI: 16 });
@@ -31,7 +31,8 @@ const STAT_NAMES = ['rounds', 'resets', 'resumes', 'fired', 'cycle', 'restarts',
 const EXPORTS = ['memory', 'cs_alloc', 'cs_free', 'cs_load', 'cs_tasks', 'cs_input', 'cs_solve', 'cs_error', 'cs_stats', 'cs_drop'];
 const BASE = /^\d+$/;
 
-export const PACK_CACHE_VERSION = 1;
+// 2: personal-progress literals, passive blob block and recorded/skills bind names.
+export const PACK_CACHE_VERSION = 2;
 
 /** 'off' (RS3_WASM_SOLVER=0), 'force' (=1) or 'cached' (unset or any other value). */
 export const wasmSolverMode = (env = process.env) => env.RS3_WASM_SOLVER === '0' ? 'off' : env.RS3_WASM_SOLVER === '1' ? 'force' : 'cached';
@@ -127,7 +128,7 @@ export function compileColdSolverPack(roots, { skillCaps, f2pCap } = {}) {
   const { bytes, names, binding, census } = compilePack(roots, { skillCaps, f2pCap });
   return { bytes, taskIds: names.tasks,
     bindNames: { bases: names.bases, rules: names.rules, rawRules: names.rawRules, probs: names.probs,
-      transportAtoms: names.transportAtoms, maxMembers: names.maxMembers },
+      transportAtoms: names.transportAtoms, maxMembers: names.maxMembers, skills: names.skills, recorded: names.recorded },
     binding, gates: census.dims.gates, packMs: performance.now() - started };
 }
 
@@ -160,7 +161,8 @@ function validBindingLiterals(litKind, litArg, names, taskCount) {
       case LK.RAWRULE: if (arg < 0 || arg >= names.rawRules.length) return false; break;
       case LK.MODE: if (arg < 0 || arg > 3) return false; break;
       case LK.RARE_CUT: case LK.PRIM_CUT: if (arg < 0 || arg >= names.probs.length) return false; break;
-      case LK.ADMITTED: case LK.MULTI_ADMITTED: if (arg < 0 || arg >= taskCount) return false; break;
+      case LK.ADMITTED: case LK.MULTI_ADMITTED: case LK.COMPLETED: case LK.PERSONAL: if (arg < 0 || arg >= taskCount) return false; break;
+      case LK.RECORDED: if (arg < 0 || arg >= names.recorded.length) return false; break;
       default: return false;
     }
   }
@@ -181,6 +183,7 @@ export function decodePackEntry(key, value) {
       || !stringArray(taskIds) || !Number.isSafeInteger(gates) || gates < 0
       || !names || !validBases(names.bases) || !validRules(names.rules) || !validRawRules(names.rawRules) || !validTransportAtoms(names.transportAtoms)
       || !denseEvery(names.probs, p => typeof p === 'number') || !Number.isSafeInteger(names.maxMembers) || names.maxMembers < 1
+      || !stringArray(names.skills) || !stringArray(names.recorded)
       || !(binding?.litKind instanceof Int32Array) || !(binding.litArg instanceof Int32Array)
       || !Number.isSafeInteger(binding.dim?.lits) || binding.litKind.length !== binding.dim.lits || binding.litArg.length !== binding.dim.lits
       || !Number.isSafeInteger(binding.dim.items) || binding.dim.items < 0
@@ -229,7 +232,8 @@ function packBindingMatchesBinary(entry) {
     || view.getInt32(dims.offset + DIM.items * 4, true) !== binding.dim.items
     || view.getInt32(dims.offset + DIM.lits * 4, true) !== binding.dim.lits
     || view.getInt32(dims.offset + DIM.rules * 4, true) !== bindNames.rules.length
-    || view.getInt32(dims.offset + DIM.probs * 4, true) !== bindNames.probs.length) return false;
+    || view.getInt32(dims.offset + DIM.probs * 4, true) !== bindNames.probs.length
+    || view.getInt32(dims.offset + DIM.skills * 4, true) !== bindNames.skills?.length) return false;
   for (const [secIndex, array] of [[SECTION_INDEX.litKind, binding.litKind], [SECTION_INDEX.litArg, binding.litArg]]) {
     const sec = section(secIndex, I32, 4);
     if (!sec || sec.count !== array.length) return false;
@@ -257,7 +261,9 @@ function packBindingMatchesBinary(entry) {
     && sameTupleList(packNames.rules, bindNames.rules)
     && sameTupleList(packNames.rawRules, bindNames.rawRules)
     && sameTupleList(packNames.transportAtoms, bindNames.transportAtoms)
-    && sameProbList(packNames.probs, bindNames.probs);
+    && sameProbList(packNames.probs, bindNames.probs)
+    && sameStringList(packNames.skills, bindNames.skills)
+    && sameStringList(packNames.recorded, bindNames.recorded);
 }
 /** Validates that a decoded pack's binary bytes and binding metadata match and load cleanly into WASM. */
 export function validatePackBinary(entry, taskCount, { module = solverModule() } = {}) {
@@ -274,7 +280,7 @@ export function validatePackBinary(entry, taskCount, { module = solverModule() }
  * Compiles the pack for one engine variant and loads it (see openColdSolver).
  */
 export function createColdSolver(roots, { skillCaps, f2pCap, module } = {}) {
-  return openColdSolver(compileColdSolverPack(roots, { skillCaps, f2pCap }), roots, { module });
+  return openColdSolver(compileColdSolverPack(roots, { skillCaps, f2pCap }), { skillCaps, f2pCap, ...roots }, { module });
 }
 
 /**
@@ -299,6 +305,9 @@ export function openColdSolver(entry, roots, { module = solverModule(), source =
   }
   // Only what binding and status decoding need stays resident.
   const baseSet = new Set(bindNames.bases);
+  let personal;
+  try { personal = createPersonalBinder(roots, bindNames); }
+  catch (error) { instance.drop(); throw error; }
   const timings = { source, packMs: entry.packMs, cacheMs, loadMs: loaded - started, packBytes: bytes.length, gates: entry.gates };
   const scopeProblems = (state, memberId) => {
     const problems = stateScopeProblems(state, memberId, { maxMembers: bindNames.maxMembers });
@@ -306,6 +315,7 @@ export function openColdSolver(entry, roots, { module = solverModule(), source =
       if (!Array.isArray(member.unlocked)) { problems.push(`${member.id}.unlocked shape`); continue; }
       if (member.unlocked.some(base => typeof base !== 'string' || !BASE.test(base) || !baseSet.has(base))) problems.push(`${member.id}.unlocked outside the compiled universe`);
     }
+    if (!problems.length) problems.push(...personal.scopeProblems(state, memberId));
     return problems;
   };
   return {
@@ -314,7 +324,7 @@ export function openColdSolver(entry, roots, { module = solverModule(), source =
     /** { admitted, multiAdmitted, stats } from the pack, or throws; the caller checks scope first. */
     solve(state, memberId) {
       if (!instance) throw new Error('cold solver: released');
-      const blob = bindState(binding, bindNames, state, memberId);
+      const blob = bindState(binding, bindNames, state, memberId, personal);
       let solved;
       try { solved = instance.solve(blob); }
       catch (error) { instance = null; throw error; }   // A trapped instance is never reused.

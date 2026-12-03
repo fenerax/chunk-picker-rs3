@@ -145,7 +145,7 @@ export function compactGraph(graph, roots, sources = []) {
   live[FALSE] = live[TRUE] = 1;
   for (const g of roots) if (g >= 0) mark(g);
   for (let g = 0; g < G0; g++) if (effect[g] >= 0 && rep[g] === g) mark(g);
-  for (let k = 0; k < graph.litGate.length; k++) if (graph.litKind[k] === LK.ADMITTED || graph.litKind[k] === LK.MULTI_ADMITTED) mark(graph.litGate[k]);
+  for (let k = 0; k < graph.litGate.length; k++) if (graph.litKind[k] === LK.ADMITTED || graph.litKind[k] === LK.MULTI_ADMITTED || graph.litKind[k] === LK.COMPLETED) mark(graph.litGate[k]);
   for (const g of sources) mark(g);
   while (stack.length) { const g = stack.pop(); for (const c of kids[g]) mark(c); }
   const newId = new Int32Array(G0).fill(-1);

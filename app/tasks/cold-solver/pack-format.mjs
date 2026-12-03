@@ -6,7 +6,7 @@
 //   table:  per section u32 dtype, u32 count, u32 byteOffset, u32 reserved
 // dtype: 1 = i32, 2 = u8, 3 = f64, 4 = u32
 export const MAGIC = 0x4b505343; // 'CSPK'
-export const VERSION = 2;   // 2: compact gate-graph encoding
+export const VERSION = 3;   // 2: compact gate-graph encoding; 3: personal-progress literals
 export const I32 = 1, U8 = 2, F64 = 3, U32 = 4;
 
 // Order is the ABI. Append only; Rust indexes by position.
@@ -54,11 +54,16 @@ export const SECTIONS = [
   ['bigCount', I32],        // (gate, count) pairs for parCount8 == 255
   // Transport (sections 66-67): transport-pack.mjs stream (kernel tables + gate bindings).
   ['tkI', I32], ['tkF', F64],
+  // Personal progress (section 68).
+  ['taskAvail', I32],       // per task: final-status availability before outclassing (ready OR completed and membership-allowed)
 ];
 // Decoded (in-memory) graph sections; writePack accepts these and encodes them.
 export const GRAPH_SECTIONS = ['gNeed', 'gEffect', 'parOff', 'par'];
-// Solver input blob header (state-bind.mjs writes, solvers read).
-export const HEADER_INTS = 8;
+// Solver input blob header (state-bind.mjs writes, solvers read): f2p,
+// Highest Level, Multi Step, Farming Primary, fire count, lits, items,
+// transport payload offset, passive count (0 or skills). The fire list and
+// then the bound initial passive levels (Int32, skill order) follow it.
+export const HEADER_INTS = 9;
 export const SECTION_INDEX = Object.fromEntries(SECTIONS.map(([name], i) => [name, i]));
 
 export const DIMS = ['tasks', 'items', 'gates', 'skills', 'locations', 'entities', 'clues', 'triples', 'rules', 'probs',
@@ -81,7 +86,13 @@ export const LK = { FALSE: 0, TRUE: 1, SECTION: 2, BASE: 3, AREA: 4, POSSIBLE_AR
   // [name, value, negate] = (rules[name] === value) XOR negate.
   CLAIM: 21, SHARED: 22, RAWRULE: 23,
   // TRANSPORT arg 0 = access.transport off, 1 = on.
-  TRANSPORT: 24 };
+  TRANSPORT: 24,
+  // Focused member's personal progress (state-bind.mjs personalBinder):
+  // COMPLETED arg = task order: completedTask(task) (recorded, supported).
+  // PERSONAL arg = task order: not backlogged, and no personal quest-progress,
+  // personal-alternative or completed-dependency blocker.
+  // RECORDED arg -> names.recorded: a membership-allowed personal obtain record.
+  COMPLETED: 25, PERSONAL: 26, RECORDED: 27 };
 // Solver-owned literal kinds (never bound): the processing round loop fires them.
 export const solverOwned = kind => kind === LK.ADMITTED || kind === LK.MULTI_ADMITTED;
 

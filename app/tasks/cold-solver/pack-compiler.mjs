@@ -18,8 +18,6 @@ import { isProcessingRecipe, isProcessingSourceTask, processingSkills } from '..
 import { parseDropRate, composeDropRates } from '../../tasks/rates.mjs';
 import { itemMembershipBlocker } from '../../tasks/membership.mjs';
 import { sourceMembershipBlocker } from '../../data/source-membership.mjs';
-import { personalQuestProgressBlocker } from '../../tasks/personal-quest-progress.mjs';
-import { personalAlternativesBlocker } from '../../tasks/reviewed-supplies.mjs';
 import { FUTURE_SLAYER_UNLOCKS_RULE } from '../../data/slayer-unlock-gates.mjs';
 import { portSkills } from '../../data/port-skills.mjs';
 import { combatLevelFromSkills } from '../../core/combat-level.mjs';
@@ -86,6 +84,8 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
   for (let t = 0; t < T; t++) { taskReady[t] = placeholder(); }
   for (let t = 0; t < T; t++) { taskValid[t] = raw(1, [], (1 << 24) | t); }
   const validOfKey = key => { const target = byKey.get(key); return target ? taskValid[target.order] : FALSE; };
+  // completedTask(task): a recorded personal completion of a supported task.
+  const completedOf = task => unsupportedTasks.has(task) ? FALSE : lit(LK.COMPLETED, task.order);
 
   // ---- state layer: access, territory, resources -----------------------------
   const stageGates = {}, stageRanges = [['pre', 0, need.length]];   // [name, firstGate, endGate): profiling attribution
@@ -285,7 +285,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
   const primaryEligible = task => {
     if (primElig[task.order] >= 0) return primElig[task.order];
     const sel = primarySelection(task);
-    return primElig[task.order] = processingTasks.has(task) ? and([sel, lit(LK.ADMITTED, task.order)]) : sel;
+    return primElig[task.order] = processingTasks.has(task) ? and([sel, or([lit(LK.ADMITTED, task.order), completedOf(task)])]) : sel;
   };
   const cannonSetup = compiled.find(task => task.category === 'Ranged' && unlockLabel(task.rawLabel) === 'Setup a dwarf multicannon');
   let cannonGate;
@@ -298,6 +298,19 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
   const census = { requirementClauses: 0, requirementAtoms: 0, itemAtoms: 0, dependencyClauses: 0, dependencyAtoms: 0, needs: 0, staticFalse: 0 };
 
   const staticFalse = new Set();
+  // sourceLocationBlocker over the shared access (check and materialize).
+  const sourceLocationGates = new Map();
+  const sourceLocationGate = task => {
+    let g = sourceLocationGates.get(task);
+    if (g === undefined) {
+      g = and(task.sourceLocations.map(selector => {
+        const kind = { Objects: 'Object', NPCs: 'NPC', Shops: 'Shop', Monsters: 'Monster' }[selector.field];
+        return and([S_.entity(kind, selector.name), or(selector.locations.map(location => S_.triple(kind, selector.name, location)))]);
+      }));
+      sourceLocationGates.set(task, g);
+    }
+    return g;
+  };
   function readyConditions(task) {
     const { record, category } = task, c = [];
     if (task.unknown.length || task.manualChecks.length || record.Categories || record.OutputVar || task.invalidRequirements.length
@@ -321,14 +334,11 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
     }
     const useful = usefulGates.get(task);
     if (useful) c.push(usefulGate(useful));
-    if (Object.hasOwn(record, 'PersonalQuestProgress') && personalQuestProgressBlocker(record.PersonalQuestProgress, [])) c.push(FALSE);
-    if (personalAlternativesBlocker(task.personalAlternatives, [], new Set())) c.push(FALSE);
+    // Backlog (staticBlocked), PersonalQuestProgress, personal alternatives and
+    // completedDependencies are bound per task from the focused member.
+    c.push(lit(LK.PERSONAL, task.order));
     if (task.dialogueSupply) c.push(or(task.dialogueSupply.paymentAlternatives.map(clause => and(Object.keys(clause).map(name => itemAtom(name, record, category))))));
-    for (const selector of task.sourceLocations) {
-      const kind = { Objects: 'Object', NPCs: 'NPC', Shops: 'Shop', Monsters: 'Monster' }[selector.field];
-      c.push(and([S_.entity(kind, selector.name), or(selector.locations.map(location => S_.triple(kind, selector.name, location)))]));
-    }
-    for (const id of task.completedDependencies) if (byId.get(id)) c.push(FALSE);   // no personal completions
+    c.push(sourceLocationGate(task));
     if (record.UnlocksArea) c.push(or([shared.area(task.rawLabel), shared.base(task.rawLabel), shared.possible(task.rawLabel)]));
     if (record.ConnectsSections) {
       const sections = array(record.Sections);
@@ -366,7 +376,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
         census.dependencyAtoms++;
         const always = dependency.relaxedAlways.has(entry.raw), any = dependency.relaxedAny.has(entry.raw);
         const relaxed = always && any ? TRUE : any ? rule('Show Diary Tasks Any', false) : always ? notRule('Show Diary Tasks Any', false) : FALSE;
-        const hit = or([relaxed, slayerQuest ? FALSE : entry.target ? taskValid[entry.target.order] : FALSE]);
+        const hit = or([relaxed, !entry.target ? FALSE : slayerQuest ? completedOf(entry.target) : taskValid[entry.target.order]]);
         byTarget.set(entry.targetKey, [...(byTarget.get(entry.targetKey) ?? []), hit]);
       }
       const hits = dependency.count <= 1 ? [or([...byTarget.values()].flat())] : [...byTarget.values()].map(or);
@@ -412,7 +422,17 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
     }
     renewTasks.push({ task: task.order, flags: record.Items?.length ? REN.RECORD_ITEMS : 0, spatial: and(spatial), inputs });
   }
-  for (const task of compiled) setAnd(taskValid[task.order], [taskReady[task.order], processingTasks.has(task) ? lit(LK.ADMITTED, task.order) : TRUE]);
+  // A recorded completion seeds validity (evaluatePass valid seeds).
+  for (const task of compiled) setOr(taskValid[task.order], [and([taskReady[task.order], processingTasks.has(task) ? lit(LK.ADMITTED, task.order) : TRUE]), completedOf(task)]);
+  // Final row status before outclassing: a valid task only reports its
+  // membership blockers; otherwise check(task). Valid without readiness is
+  // only a recorded completion, so availability = ready OR (completed AND
+  // membership-allowed).
+  const taskAvail = new Int32Array(T);
+  for (const task of compiled) {
+    const memberOk = !(task.record['Not F2P'] || task.membershipBlockers.length);
+    taskAvail[task.order] = or([taskReady[task.order], and([completedOf(task), mode((memberOk ? 1 : 0) | 2)])]);
+  }
   for (const task of processingRowsForDiscovery) primarySelection(task);
   for (const task of compiled) if (task.record.Primary) primarySelection(task);
 
@@ -458,7 +478,10 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
     if (pubTask[task.order] >= 0) return pubTask[task.order];
     const over = task.needs.some(([skill, level]) => typeof level === 'number' && level > f2pCap(skill));
     const f2pOk = !(task.record['Not F2P'] || task.membershipBlockers.length || over);
-    return pubTask[task.order] = and([taskValid[task.order], unsupportedTasks.has(task) ? FALSE : TRUE, mode((f2pOk ? 1 : 0) | 2)]);
+    // materialize: a completed task (valid without readiness) still needs a
+    // payable dialogue supply and its source locations.
+    return pubTask[task.order] = and([taskValid[task.order], unsupportedTasks.has(task) ? FALSE : TRUE, mode((f2pOk ? 1 : 0) | 2),
+      task.dialogueSupply ? taskReady[task.order] : TRUE, sourceLocationGate(task)]);
   };
   const processingCategory = task => PROCESSING.has(task.category);
   const allowedMatch = (allowed, name) => allowed.includes(name);
@@ -570,6 +593,14 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
   // ---- base item sources (collectBaseItemSources over the shared access) ------
   const base = compileBaseSources({ B: builder, definitions, layer: { shared, own, NOT_SHARED: layer.NOT_SHARED }, MEM: mode(2), rule, rawRule, cond,
     task: validOfKey, rareCut: p => lit(LK.RARE_CUT, probIndex(p)), primCut: p => lit(LK.PRIM_CUT, probIndex(p)), monster: monsterOk });
+  // Personal obtain records (recordedEquipment): a primary own non-shop source.
+  const recorded = [];
+  for (const name of Object.keys(equipment)) {
+    if (items.get(name) === undefined) continue;
+    const g = lit(LK.RECORDED, recorded.length);
+    recorded.push(name);
+    base.sources.push({ item: name, gate: g, prim: g, own: g, kind: 'recorded', source: 'Personal obtain record' });
+  }
   const itemBaseKids = new Map();
   for (const src of base.sources) {
     const i = items.get(src.item);
@@ -781,10 +812,10 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
   };
   const thrGates = thresholds.flatMap(m => [...m.values()]);
   const compact = compactGraph({ need, kids, effect, litGate, litKind, litArg },
-    [...taskReady, ...taskValid, ...primSel, ...trainedGate, ...itemGate, ...edges.flatMap(e => [e.pub, e.multiPub]), ...tokOrd,
+    [...taskReady, ...taskValid, ...taskAvail, ...primSel, ...trainedGate, ...itemGate, ...edges.flatMap(e => [e.pub, e.multiPub]), ...tokOrd,
       ...itemBaseGate.values(), ...obl, ...rowBoost.filter((_, k) => k % 2 === 0), ...transportReads()], [...thrGates, ...layer.transport.sources]);
   const remap = array => { for (let k = 0; k < array.length; k++) array[k] = compact.map(array[k]); };
-  for (const array of [taskReady, taskValid, primSel, trainedGate, itemGate, tokOrd, obl]) remap(array);
+  for (const array of [taskReady, taskValid, taskAvail, primSel, trainedGate, itemGate, tokOrd, obl]) remap(array);
   for (const e of edges) { e.pub = compact.map(e.pub); e.multiPub = compact.map(e.multiPub); }
   for (const [i, g] of itemBaseGate) itemBaseGate.set(i, compact.map(g));
   for (let k = 0; k < rowBoost.length; k += 2) rowBoost[k] = compact.map(rowBoost[k]);
@@ -836,7 +867,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
     watchers: [...watchers.values()].map(w => ({ item: w.item, kind: w.kind, arg: w.arg, ord: w.ord, nc: w.nc })),
     pointNames: POINTS, rowsTaskIds: rows.map(t => t.id),
     rawRules: rawRules.names.map(r => JSON.parse(r)), bases: L.bases, maxMembers, stages: stageRanges,
-    transportAtoms: TK.atoms.map(([field, key]) => [field, key]), transportRoutes: TK.R,
+    transportAtoms: TK.atoms.map(([field, key]) => [field, key]), transportRoutes: TK.R, recorded,
   };
   const nameBytes = new TextEncoder().encode(JSON.stringify(names));
   const dims = new Int32Array(DIMS.length);
@@ -864,7 +895,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
     names: nameBytes,
     itemTool: new Uint8Array(items.names.map(name => (code.tools?.[name] ? 1 : 0) | (code.magicTools?.[name] ? 2 : 0))),
     itemBase: Int32Array.from({ length: I2 }, (_, i) => itemBaseGate.get(i) ?? -1), taskObl: obl, rowBoostOff, rowBoost: new Int32Array(rowBoost),
-    tkI, tkF,
+    tkI, tkF, taskAvail,
   };
   const { bytes, layout } = writePack(sections);
   if (need.length !== G0) throw new Error('gates allocated after compaction');

@@ -14,8 +14,8 @@ use transport::{Session, Tk};
 
 // ---- pack ABI (pack-format.mjs SECTIONS / DIMS order) -------------------
 const MAGIC: u32 = 0x4b50_5343;
-const VERSION: u32 = 2;
-const SECTION_COUNT: usize = 68;
+const VERSION: u32 = 3;
+const SECTION_COUNT: usize = 69;
 mod sec {
     pub const DIMS: usize = 0; pub const G_NEED8: usize = 1; pub const EFF_PAIRS: usize = 2; pub const PAR_COUNT8: usize = 3; pub const PAR_VARINT: usize = 4;
     pub const LIT_GATE: usize = 5; pub const LIT_KIND: usize = 6; pub const LIT_ARG: usize = 7;
@@ -33,19 +33,23 @@ mod sec {
     pub const PROD_IN_OFF: usize = 50; pub const PROD_IN: usize = 51; pub const ITEM_TOOL: usize = 58;
     pub const ITEM_BASE: usize = 59; pub const TASK_OBL: usize = 60; pub const ROW_BOOST_OFF: usize = 61; pub const ROW_BOOST: usize = 62;
     pub const EDGE_MULTI_PUB: usize = 63; pub const BIG_NEED: usize = 64; pub const BIG_COUNT: usize = 65;
-    pub const TK_I: usize = 66; pub const TK_F: usize = 67;
+    pub const TK_I: usize = 66; pub const TK_F: usize = 67; pub const TASK_AVAIL: usize = 68;
 }
 mod dim {
     pub const TASKS: usize = 0; pub const ITEMS: usize = 1; pub const GATES: usize = 2; pub const SKILLS: usize = 3; pub const ROWS: usize = 10;
     pub const VARS: usize = 13; pub const CATEGORIES: usize = 14; pub const SKILL_COMBAT: usize = 20; pub const CAT_MAGIC: usize = 24;
 }
 const LK_ADMITTED: i32 = 17; const LK_MULTI_ADMITTED: i32 = 20;
+// Personal progress literals (state-bind.mjs createPersonalBinder): COMPLETED/PERSONAL arg = task, RECORDED arg = recorded name.
+const LK_COMPLETED: i32 = 25; const LK_PERSONAL: i32 = 26; const LK_RECORDED: i32 = 27;
+/// Highest bound initial passive level the blob may carry (Combat included).
+const MAX_PASSIVE: i32 = 1000;
 const TF_RECIPE: u32 = 1; const TF_EXTRA_SET: u32 = 2; const TF_PROC_ROW: u32 = 4;
 const RF_RECIPE: i32 = 1; const RF_SOURCE: i32 = 2; const RF_NOXP: i32 = 4; const RF_DASH: i32 = 8; const RF_NEVERSHOW: i32 = 16;
 const RF_MILESTONE: i32 = 32; const RF_NOTPROC: i32 = 64; const RF_PRIMARY: i32 = 128; const RF_PROCSKILL: i32 = 256;
 const EF_REWARD: i32 = 1; const EF_EXPNS: i32 = 2; const EF_FARM_NOTOKEN: i32 = 4; const EF_PROCSKILL: i32 = 8; const EF_NONSKILL: i32 = 16;
 pub const ST_READY: u8 = 1; pub const ST_VALID: u8 = 2; pub const ST_AVAILABLE: u8 = 4; pub const ST_ADMITTED: u8 = 8; pub const ST_MULTI: u8 = 16;
-pub const HEADER_INTS: usize = 8;
+pub const HEADER_INTS: usize = 9;
 
 /// Load/solve failures are codes, never panics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +121,7 @@ pub struct Pack {
     g_need: Vec<i32>, g_effect: Vec<i32>, par_off: Vec<i32>, par: Vec<i32>,
     lit_gate: Vec<i32>, lit_kind: Vec<i32>, lit_arg: Vec<i32>,
     thr_off: Vec<i32>, thr_val: Vec<f64>, thr_gate: Vec<i32>,
-    task_ready: Vec<i32>, task_valid: Vec<i32>, task_flags: Vec<u32>, task_cat: Vec<i32>, task_level: Vec<i32>,
+    task_ready: Vec<i32>, task_valid: Vec<i32>, task_avail: Vec<i32>, task_flags: Vec<u32>, task_cat: Vec<i32>, task_level: Vec<i32>,
     task_qp: Vec<f64>, task_kudos: Vec<f64>, task_cs: Vec<f64>, xp_off: Vec<i32>, xp_skill: Vec<i32>, xp_amt: Vec<f64>,
     task_set: Vec<i32>, task_set_prio: Vec<f64>, task_prim_sel: Vec<i32>,
     cap_f2p: Vec<i32>, cap_mem: Vec<i32>, init_f2p: Vec<i32>, init_mem: Vec<i32>, trained_gate: Vec<i32>, exp_table: Vec<f64>,
@@ -147,7 +151,7 @@ impl Pack {
             g_need, g_effect, par_off, par,
             lit_gate: tb.i32s(sec::LIT_GATE)?, lit_kind: tb.i32s(sec::LIT_KIND)?, lit_arg: tb.i32s(sec::LIT_ARG)?,
             thr_off: tb.i32s(sec::THR_OFF)?, thr_val: tb.f64s(sec::THR_VAL)?, thr_gate: tb.i32s(sec::THR_GATE)?,
-            task_ready: tb.i32s(sec::TASK_READY)?, task_valid: tb.i32s(sec::TASK_VALID)?, task_flags: tb.u32s(sec::TASK_FLAGS)?, task_cat: tb.i32s(sec::TASK_CAT)?, task_level: tb.i32s(sec::TASK_LEVEL)?,
+            task_ready: tb.i32s(sec::TASK_READY)?, task_valid: tb.i32s(sec::TASK_VALID)?, task_avail: tb.i32s(sec::TASK_AVAIL)?, task_flags: tb.u32s(sec::TASK_FLAGS)?, task_cat: tb.i32s(sec::TASK_CAT)?, task_level: tb.i32s(sec::TASK_LEVEL)?,
             task_qp: tb.f64s(sec::TASK_QP)?, task_kudos: tb.f64s(sec::TASK_KUDOS)?, task_cs: tb.f64s(sec::TASK_CS)?,
             xp_off: tb.i32s(sec::XP_OFF)?, xp_skill: tb.i32s(sec::XP_SKILL)?, xp_amt: tb.f64s(sec::XP_AMT)?,
             task_set: tb.i32s(sec::TASK_SET)?, task_set_prio: tb.f64s(sec::TASK_SET_PRIO)?, task_prim_sel: tb.i32s(sec::TASK_PRIM_SEL)?,
@@ -174,10 +178,14 @@ impl Pack {
         len_is(&self.g_need, g)?; len_is(&self.g_effect, g)?;
         csr(&self.par_off, g, self.par.len())?; idx(&self.par, 0, g)?;
         len_is(&self.lit_kind, lits)?; len_is(&self.lit_arg, lits)?; idx(&self.lit_gate, 0, g)?;
-        for k in 0..lits { if (self.lit_kind[k] == LK_ADMITTED || self.lit_kind[k] == LK_MULTI_ADMITTED) && (self.lit_arg[k] < 0 || self.lit_arg[k] as usize >= t) { return Err(Error::Index); } }
+        for k in 0..lits {
+            let (kind, arg) = (self.lit_kind[k], self.lit_arg[k]);
+            if matches!(kind, LK_ADMITTED | LK_MULTI_ADMITTED | LK_COMPLETED | LK_PERSONAL) && (arg < 0 || arg as usize >= t) { return Err(Error::Index); }
+            if kind == LK_RECORDED && arg < 0 { return Err(Error::Index); }
+        }
         for &fx in &self.g_effect { if fx >= 0 { let (kind, arg) = ((fx as u32) >> 24, (fx & 0xff_ffff) as usize); if (kind == 1 && arg >= t) || (kind == 2 && arg >= s) || kind > 2 { return Err(Error::Index); } } }
         csr(&self.thr_off, vars, self.thr_val.len())?; len_is(&self.thr_gate, self.thr_val.len())?; idx(&self.thr_gate, 0, g)?;
-        for v in [&self.task_ready, &self.task_valid] { len_is(v, t)?; idx(v, 0, g)?; }
+        for v in [&self.task_ready, &self.task_valid, &self.task_avail] { len_is(v, t)?; idx(v, 0, g)?; }
         len_is(&self.task_prim_sel, t)?; idx(&self.task_prim_sel, -1, g)?;
         len_is(&self.task_flags, t)?; len_is(&self.task_cat, t)?; idx(&self.task_cat, 0, cats)?; len_is(&self.task_level, t)?;
         len_is(&self.task_qp, t)?; len_is(&self.task_kudos, t)?; len_is(&self.task_cs, t)?;
@@ -209,18 +217,24 @@ impl Pack {
     }
 }
 
-pub struct Input<'a> { f2p: bool, highest: bool, multi: bool, farming: bool, fire: Vec<i32>, lit_true: &'a [u8], base_has: &'a [u8] }
+/// passive: the focused member's bound initial passive levels (empty = the pack's init_f2p / init_mem).
+pub struct Input<'a> { f2p: bool, highest: bool, multi: bool, farming: bool, fire: Vec<i32>, passive: Vec<i32>, lit_true: &'a [u8], base_has: &'a [u8] }
 
 impl<'a> Input<'a> {
     pub fn decode(b: &'a [u8], p: &Pack) -> Result<Input<'a>, Error> {
         let h: Vec<i32> = (0..HEADER_INTS).map(|k| rd_u32(b, 4 * k).map(|v| v as i32)).collect::<Option<_>>().ok_or(Error::BlobHeader)?;
         if h[4] < 0 || h[5] < 0 || h[6] < 0 || h[5] as usize != p.lit_gate.len() || h[6] as usize != p.items { return Err(Error::BlobHeader); }
-        let n_fire = h[4] as usize; let lits = h[5] as usize; let items = h[6] as usize;
-        let lit_start = n_fire.checked_mul(4).and_then(|n| n.checked_add(HEADER_INTS * 4)).ok_or(Error::BlobBounds)?;
+        if h[8] != 0 && (h[8] < 0 || h[8] as usize != p.s) { return Err(Error::BlobHeader); }
+        let n_fire = h[4] as usize; let lits = h[5] as usize; let items = h[6] as usize; let n_passive = h[8] as usize;
+        let fire_end = n_fire.checked_mul(4).and_then(|n| n.checked_add(HEADER_INTS * 4)).ok_or(Error::BlobBounds)?;
+        let lit_start = fire_end.checked_add(n_passive * 4).ok_or(Error::BlobBounds)?;
         if lit_start.checked_add(lits + items).map_or(true, |end| end > b.len()) { return Err(Error::BlobBounds); }
-        let fire: Vec<i32> = b[HEADER_INTS * 4..lit_start].chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let words = |from: usize, to: usize| -> Vec<i32> { b[from..to].chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+        let fire = words(HEADER_INTS * 4, fire_end);
         idx(&fire, 0, p.g).map_err(|_| Error::BlobIndex)?;
-        Ok(Input { f2p: h[0] != 0, highest: h[1] != 0, multi: h[2] != 0, farming: h[3] != 0, fire,
+        let passive = words(fire_end, lit_start);
+        if passive.iter().any(|&v| !(1..=MAX_PASSIVE).contains(&v)) { return Err(Error::BlobIndex); }
+        Ok(Input { f2p: h[0] != 0, highest: h[1] != 0, multi: h[2] != 0, farming: h[3] != 0, fire, passive,
             lit_true: &b[lit_start..lit_start + lits], base_has: &b[lit_start + lits..lit_start + lits + items] })
     }
 }
@@ -243,7 +257,7 @@ struct Frame { item: usize, k: usize, m: usize, mend: usize }
 
 pub struct Solver {
     pub p: Pack,
-    zero_gates: Vec<i32>, admitted_gate: Vec<i32>, multi_gate: Vec<i32>, row_of_task: Vec<i32>, recipe_count: usize,
+    zero_gates: Vec<i32>, admitted_gate: Vec<i32>, multi_gate: Vec<i32>, completed_lit: Vec<i32>, row_of_task: Vec<i32>, recipe_count: usize,
     cnt: Vec<i32>, fired: Vec<u8>, queue: Vec<i32>, q_head: usize, q_tail: usize,
     xp: Vec<f64>, passive: Vec<i32>, levels: Vec<i32>, trained: Vec<u8>, var_val: Vec<f64>, thr_ptr: Vec<i32>,
     f2p: bool, total_level: f64, total_virtual: f64,
@@ -263,17 +277,18 @@ impl Solver {
     pub fn new(p: Pack) -> Solver {
         let (t, g, s, items, rows, cats) = (p.t, p.g, p.s, p.items, p.rows, p.cats);
         let zero_gates = (0..g as i32).filter(|&k| p.g_need[k as usize] == 0).collect();
-        let mut admitted_gate = vec![-1; t]; let mut multi_gate = vec![-1; t];
+        let mut admitted_gate = vec![-1; t]; let mut multi_gate = vec![-1; t]; let mut completed_lit = vec![-1; t];
         for k in 0..p.lit_gate.len() {
             if p.lit_kind[k] == LK_ADMITTED { admitted_gate[p.lit_arg[k] as usize] = p.lit_gate[k]; }
             if p.lit_kind[k] == LK_MULTI_ADMITTED { multi_gate[p.lit_arg[k] as usize] = p.lit_gate[k]; }
+            if p.lit_kind[k] == LK_COMPLETED { completed_lit[p.lit_arg[k] as usize] = k as i32; }
         }
         let mut row_of_task = vec![-1; t];
         for r in 0..rows { row_of_task[p.row_task[r] as usize] = r as i32; }
         let sets = p.task_set.iter().map(|&x| (x + 1) as usize).max().unwrap_or(0).max(1);
         let recipe_count = p.task_flags.iter().filter(|&&f| f & TF_RECIPE != 0).count();
         Solver {
-            zero_gates, admitted_gate, multi_gate, row_of_task, recipe_count,
+            zero_gates, admitted_gate, multi_gate, completed_lit, row_of_task, recipe_count,
             cnt: vec![0; g], fired: vec![0; g], queue: vec![0; g], q_head: 0, q_tail: 0,
             xp: vec![0.0; s], passive: vec![0; s], levels: vec![0; s], trained: vec![0; s], var_val: vec![0.0; p.vars], thr_ptr: vec![0; p.vars],
             f2p: false, total_level: 0.0, total_virtual: 0.0,
@@ -353,7 +368,7 @@ impl Solver {
         self.cnt.copy_from_slice(&self.p.g_need); self.fired.fill(0); self.q_head = 0; self.q_tail = 0;
         self.xp.fill(0.0); self.trained.fill(0);
         let ss = self.p.s;
-        for s in 0..ss { let v = if self.f2p { self.p.init_f2p[s] } else { self.p.init_mem[s] }; self.passive[s] = v; self.levels[s] = v; }
+        for s in 0..ss { let v = if !input.passive.is_empty() { input.passive[s] } else if self.f2p { self.p.init_f2p[s] } else { self.p.init_mem[s] }; self.passive[s] = v; self.levels[s] = v; }
         self.var_val.fill(0.0); self.total_level = 0.0; self.total_virtual = 0.0;
         for s in 0..ss { self.var_val[s] = self.levels[s] as f64; self.var_val[ss + s] = self.passive[s] as f64; if s != self.p.combat { self.total_level += self.levels[s] as f64; self.total_virtual += self.vcontrib(s); } }
         self.var_val[2 * ss + 3] = self.total_level; self.var_val[2 * ss + 4] = self.total_virtual;
@@ -465,6 +480,10 @@ impl Solver {
         self.stamp += 1; self.group_count = 0;
         for r in 0..rows { self.row_avail[r] = self.fired[self.p.task_ready[self.p.row_task[r] as usize] as usize]; }
         for r in 0..rows {
+            // selectProcessingSources: a recorded personal completion is eligible
+            // before availability, duplicate-output or ingredient checks.
+            let cl = self.completed_lit[self.p.row_task[r] as usize];
+            if cl >= 0 && input.lit_true[cl as usize] != 0 { self.row_elig[r] = 1; continue; }
             if self.row_avail[r] == 0 { continue; }
             let t = self.p.row_task[r] as usize; let flags = self.p.row_flags[r];
             if flags & RF_NOXP != 0 {
@@ -638,9 +657,12 @@ impl Solver {
         }
         for t in 0..self.p.t {
             let ready = self.fired[self.p.task_ready[t] as usize] != 0; let valid = self.fired[self.p.task_valid[t] as usize] != 0;
+            // Final rows: a valid task reports only membership blockers (task_avail
+            // adds completed, membership-allowed tasks to the ready ones).
+            let avail = self.fired[self.p.task_avail[t] as usize] != 0;
             let w = if self.p.task_flags[t] & TF_EXTRA_SET != 0 { self.set_winner[self.p.task_set[t] as usize] } else { -1 };
             let outclassed = valid && w >= 0 && w != t as i32; // no winner outclasses nothing
-            self.status[t] = (if ready { ST_READY } else { 0 }) | (if valid { ST_VALID } else { 0 }) | (if ready && !outclassed { ST_AVAILABLE } else { 0 }) | (if self.admitted[t] != 0 { ST_ADMITTED } else { 0 }) | (if self.multi_adm[t] != 0 { ST_MULTI } else { 0 });
+            self.status[t] = (if ready { ST_READY } else { 0 }) | (if valid { ST_VALID } else { 0 }) | (if avail && !outclassed { ST_AVAILABLE } else { 0 }) | (if self.admitted[t] != 0 { ST_ADMITTED } else { 0 }) | (if self.multi_adm[t] != 0 { ST_MULTI } else { 0 });
         }
         self.session = None;
         Ok(())
@@ -704,7 +726,7 @@ mod tests {
     const DTYPES: [u32; SECTION_COUNT] = [
         I, B, I, B, B, I, I, I, I, F, I, I, I, U, I, I, F, F, F, I, I, F, I, F, I,
         I, I, I, I, I, F, I, I, I, I, I, I, I, I, F, I, I, I, I, B, I, I, I, I, I, I, I,
-        B, I, I, B, B, B, B, I, I, I, I, I, I, I, I, F,
+        B, I, I, B, B, B, B, I, I, I, I, I, I, I, I, F, I,
     ];
     enum Data { I(Vec<i32>), U(Vec<u32>), F(Vec<f64>), B(Vec<u8>) }
     impl Data {
@@ -727,7 +749,7 @@ mod tests {
         out[sec::DIMS] = Data::I(dims);
         out[sec::G_NEED8] = Data::B(vec![1, 0]); out[sec::PAR_COUNT8] = Data::B(vec![0, 0]);
         out[sec::THR_OFF] = Data::I(vec![0; 8]);
-        out[sec::TASK_READY] = Data::I(vec![1]); out[sec::TASK_VALID] = Data::I(vec![1]); out[sec::TASK_FLAGS] = Data::U(vec![0]);
+        out[sec::TASK_READY] = Data::I(vec![1]); out[sec::TASK_VALID] = Data::I(vec![1]); out[sec::TASK_AVAIL] = Data::I(vec![1]); out[sec::TASK_FLAGS] = Data::U(vec![0]);
         out[sec::TASK_CAT] = Data::I(vec![0]); out[sec::TASK_LEVEL] = Data::I(vec![0]);
         for k in [sec::TASK_QP, sec::TASK_KUDOS, sec::TASK_CS, sec::TASK_SET_PRIO] { out[k] = Data::F(vec![0.0]); }
         out[sec::XP_OFF] = Data::I(vec![0, 0]); out[sec::TASK_SET] = Data::I(vec![-1]); out[sec::TASK_PRIM_SEL] = Data::I(vec![-1]);
@@ -795,12 +817,62 @@ mod tests {
     fn malformed_blobs_are_rejected_with_codes() {
         let mut solver = Solver::new(Pack::parse(&write(&sections())).unwrap());
         assert_eq!(err(solver.solve(&[0; 12])), Error::BlobHeader);
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, -1, 0, 0, 0], &[]))), Error::BlobHeader);
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 3, 0, 0], &[0; 3]))), Error::BlobHeader);   // literal count differs
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 2, 0, 0, 0], &[0; 4]))), Error::BlobBounds);  // fire list truncated
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 1, 0, 0, 0], &9i32.to_le_bytes()))), Error::BlobIndex);
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 64], &[]))), Error::Payload);         // transport payload, pack has no tables
+        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, -1, 0, 0, 0, 0], &[]))), Error::BlobHeader);
+        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 3, 0, 0, 0], &[0; 3]))), Error::BlobHeader);   // literal count differs
+        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 2, 0, 0, 0, 0], &[0; 4]))), Error::BlobBounds);  // fire list truncated
+        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 1, 0, 0, 0, 0], &9i32.to_le_bytes()))), Error::BlobIndex);
+        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 64, 0], &[]))), Error::Payload);         // transport payload, pack has no tables
+        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 0, 2], &[0; 8]))), Error::BlobHeader);   // passive count is not the skill count
+        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 0, -1], &[]))), Error::BlobHeader);
+        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 0, 1], &[]))), Error::BlobBounds);       // passive block truncated
+        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 0, 1], &0i32.to_le_bytes()))), Error::BlobIndex);   // level below 1
+        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 0, 1], &1001i32.to_le_bytes()))), Error::BlobIndex);
         // The solver stays usable after a rejected input.
         assert!(solver.solve(&blob([0; HEADER_INTS], &[])).is_ok());
+    }
+
+    #[test]
+    fn bound_passive_levels_replace_the_pack_initial_levels() {
+        let mut solver = Solver::new(Pack::parse(&write(&sections())).unwrap());
+        solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 0, 1], &42i32.to_le_bytes())).unwrap();
+        assert_eq!(solver.levels().1, &[42]);
+        // No passive block: the pack's initial level (and a fresh snapshot).
+        solver.solve(&blob([0; HEADER_INTS], &[])).unwrap();
+        assert_eq!(solver.levels().1, &[99]);
+    }
+
+    /// One processing recipe row whose task is never ready; gate 2 is its
+    /// COMPLETED literal and its final availability.
+    fn completed_row_sections(kind: i32, arg: i32) -> Vec<Data> {
+        let mut s = sections();
+        if let Data::I(d) = &mut s[sec::DIMS] { d[dim::GATES] = 3; d[dim::ROWS] = 1; }
+        s[sec::G_NEED8] = Data::B(vec![1, 0, 1]); s[sec::PAR_COUNT8] = Data::B(vec![0, 0, 0]);
+        s[sec::LIT_GATE] = Data::I(vec![2]); s[sec::LIT_KIND] = Data::I(vec![kind]); s[sec::LIT_ARG] = Data::I(vec![arg]);
+        s[sec::TASK_READY] = Data::I(vec![0]); s[sec::TASK_VALID] = Data::I(vec![2]); s[sec::TASK_AVAIL] = Data::I(vec![2]);
+        s[sec::TASK_FLAGS] = Data::U(vec![TF_RECIPE | TF_PROC_ROW]);
+        s[sec::ROW_TASK] = Data::I(vec![0]); s[sec::ROW_FLAGS] = Data::I(vec![RF_RECIPE]); s[sec::ROW_PRIO] = Data::F(vec![0.0]);
+        for k in [sec::ROW_TOK_OFF, sec::ROW_OUT_OFF, sec::ROW_DEP_OFF, sec::ROW_BOOST_OFF] { s[k] = Data::I(vec![0, 0]); }
+        s
+    }
+
+    #[test]
+    fn a_completed_row_is_admitted_and_available_without_readiness() {
+        let mut solver = Solver::new(Pack::parse(&write(&completed_row_sections(LK_COMPLETED, 0))).unwrap());
+        let header = [0, 0, 0, 0, 0, 1, 0, 0, 0];
+        let done = solver.solve(&blob(header, &[1])).unwrap().to_vec();
+        assert_eq!(done[0] & (ST_READY | ST_VALID | ST_AVAILABLE | ST_ADMITTED), ST_VALID | ST_AVAILABLE | ST_ADMITTED);
+        let open = solver.solve(&blob(header, &[0])).unwrap().to_vec();
+        assert_eq!(open[0] & (ST_VALID | ST_AVAILABLE | ST_ADMITTED), 0);
+    }
+
+    #[test]
+    fn personal_literal_arguments_are_validated() {
+        for (kind, arg) in [(LK_COMPLETED, 1), (LK_COMPLETED, -1), (LK_PERSONAL, 1), (LK_RECORDED, -1)] {
+            assert_eq!(err(Pack::parse(&write(&completed_row_sections(kind, arg)))), Error::Index, "kind {kind} arg {arg}");
+        }
+        assert!(Pack::parse(&write(&completed_row_sections(LK_PERSONAL, 0))).is_ok());
+        assert!(Pack::parse(&write(&completed_row_sections(LK_RECORDED, 5))).is_ok());
+        let mut s = sections(); s[sec::TASK_AVAIL] = Data::I(vec![7]);   // gate out of range
+        assert_eq!(err(Pack::parse(&write(&s))), Error::Index);
     }
 }

@@ -99,7 +99,7 @@ export function resolveTransportStation(world, station) {
   return { location: locations[0], evidence: evidence ?? 'unsplit-retained-section' };
 }
 
-function personalFacts(state, member, injected) {
+export function personalFacts(state, member, injected) {
   const explicit = validateTransportFacts(injected ?? member.transportFacts ?? {});
   const levels = { ...(member.passiveLevels ?? {}) }, quests = {};
   for (const [skill, observation] of Object.entries(member.skillProgress ?? {})) if (progressBelongsToMember(observation, member)) levels[skill] = observation.level;

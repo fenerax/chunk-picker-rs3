@@ -2577,7 +2577,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   let coldSolver = null, coldSolverStatus = coldSolverAdmission ? 'idle' : 'unavailable', coldSolverCheckedAt = -Infinity;
   const coldSolverCounts = { proposed: 0, accepted: 0, rejected: 0, outOfScope: 0, failed: 0 };
   const coldSolverRoots = () => ({ definitions, accessIndex, compiled, byKey, byId, usefulGates, nexusDestinations, slayerGates, slayerEntranceTasks,
-    outputGates, processingTasks, processingRowsForDiscovery, primarySkillTasks, pointTasks, unsupportedTasks, producers });
+    outputGates, processingTasks, processingRowsForDiscovery, primarySkillTasks, pointTasks, unsupportedTasks, producers, skillCaps, f2pCap, plainLabel });
   function releaseColdSolver(reason) {
     if (!coldSolver) return false;
     coldSolver.release(); coldSolver = null; coldSolverStatus = `refused:${reason}`;
