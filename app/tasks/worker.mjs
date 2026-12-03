@@ -745,7 +745,7 @@ function serializedState({ stateJSON, stateJSONBytes, stateRevision, stateMember
   return state;
 }
 const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate', state, memberId, chunkId, draft, chunkIds = [], revision, input, snapshotKey, resultTransport, resultView = 'full', cancellation, predictionProgress = false, previewProgress = false,
-  stateTransport, stateJSON, stateStatic, stateJSONBytes, stateRevision, stateMemberIds, duoProjection = false, duoSidebarProjection = false, stateSnapshotInput, reportProgress = false, residentOnly = false, seedEligibility = false, proof, ownedDocument, ownedBase, playV2Deadline }) => {
+  stateTransport, stateJSON, stateJSONBytes, stateRevision, stateMemberIds, duoProjection = false, duoSidebarProjection = false, stateSnapshotInput, reportProgress = false, residentOnly = false, seedEligibility = false, proof, ownedDocument, ownedBase, playV2Deadline, stateStatic }) => {
   if (type === 'eligibility-seed') {
     const reply = requests.get(id)?.pickerId === pickerId ? requests.get(id).seedReply : undefined;
     if (reply) reply(proof); else releaseEligibilityChunk({ type, proof });
