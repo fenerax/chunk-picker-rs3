@@ -99,7 +99,7 @@ export function selectCollectionGoals(presentation, state, memberId, { adopt = f
     };
     setOwn(alternatives, chosen.id, peers.filter(row => row !== chosen).map(row => row.id));
     for (const row of peers) if (row !== chosen) {
-      const existing = Object.hasOwn(suppressed, row.id) ? suppressed[row.id] : [];
+      const existing = Object.hasOwn(suppressed, row.id) ? (suppressed[row.id] ?? []) : [];
       if (adopt && !Object.hasOwn(suppressed, row.id)) suppressedCount++;
       setOwn(suppressed, row.id, [...existing, 'An alternative source for the same Every Drop item.']);
     }

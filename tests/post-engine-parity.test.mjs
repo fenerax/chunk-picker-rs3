@@ -224,4 +224,14 @@ test('direct presentation selector handles Object.prototype keys (__proto__, con
   assert.deepEqual(presented.suppressed['__proto__'], ['Task is not available.']);
   assert.equal(presented.metrics.suppressedCount, Object.keys(presented.suppressed).length);
   assert.deepEqual(presented.tasks.map(row => row.id), ['constructor', 'toString']);
+
+  // Nullish own suppression entries in selectCollectionGoals append cleanly without throwing.
+  const peers = [
+    { id: 'source-a', rawLabel: 'Every Drop A', item: 'Token', category: 'Extra', record: { Label: 'Every Drop' } },
+    { id: 'source-b', rawLabel: 'Every Drop B', item: 'Token', category: 'Extra', record: { Label: 'Every Drop' } },
+  ];
+  for (const nullish of [null, undefined]) {
+    const selected = selectCollectionGoals({ tasks: peers, alternatives: {}, suppressed: { 'source-b': nullish }, diagnostics: [], metrics: { suppressedCount: 1 } }, state, 'a');
+    assert.deepEqual(selected.suppressed['source-b'], ['An alternative source for the same Every Drop item.']);
+  }
 });
