@@ -4,17 +4,18 @@ import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createGroupState } from '../app/core/state.mjs';
 import { buildWorld } from '../app/data/world.mjs';
-import { createStaticStateResolver, staticStateTransfer } from '../app/tasks/static-state-transfer.mjs';
+import { createStaticStateResolver, staticFieldDigest, staticStateTransfer } from '../app/tasks/static-state-transfer.mjs';
 import { createStateSnapshotCache, retainedDataBytes } from '../app/tasks/retained-data.mjs';
 import { createIdentityDictionary } from '../app/tasks/identity-dictionary.mjs';
 import { warmResultKey } from '../app/tasks/warm-results.mjs';
+import { createTaskScheduler } from '../app/tasks/scheduler.mjs';
+import { EventEmitter } from 'node:events';
 
 // Synthetic in-memory fixtures only; no store, server, or captured save.
-const nonce = 'a'.repeat(32);
 function encoder() {
-  const tokens = new WeakMap(); let count = 0;
+  const tokens = new WeakMap();
   return { fieldJSON: (key, value) => JSON.stringify(value),
-    tokenFor: value => { if (!tokens.has(value)) tokens.set(value, `${nonce}:${++count}`); return tokens.get(value); },
+    tokenFor: (value, json) => { if (!tokens.has(value)) tokens.set(value, staticFieldDigest(json)); return tokens.get(value); },
     bytesFor: (value, json) => Buffer.byteLength(json) };
 }
 function shared(text) {
@@ -51,13 +52,14 @@ test('static delta rebuilds the exact document from resident values and fails cl
   for (const delta of [text.replace('"tasks":0', '"tasks":1'), text.replace('"tasks":0', '"tazks":0'), `${text.slice(0, -1)}x`]) {
     assert.equal(resolver.resolve({ delta: shared(delta), fields: transfer.fields }, [parsed]), undefined);
   }
-  // A rejected delta (bad placeholder, mismatched field bytes, or mismatched non-static field)
+  // A rejected delta (bad placeholder, same-length content mismatch, mismatched field bytes, or mismatched non-static field)
   // must never register its bindings on fallback parse.
   const freshResolver = createStaticStateResolver();
   const badPlaceholder = { delta: shared(text.replace('"tasks":0', '"tasks":1')), fields: firstTransfer.fields };
   const wrongTasksSameBytes = { ...first, tasks: [{ id: 'different-id!!', label: 'Different ✓ task' }] };
   assert.equal(Buffer.byteLength(JSON.stringify(wrongTasksSameBytes.tasks)), Buffer.byteLength(JSON.stringify(first.tasks)));
   assert.equal(freshResolver.remember(wrongTasksSameBytes, badPlaceholder), false);
+  assert.equal(freshResolver.remember(wrongTasksSameBytes, firstTransfer), false, 'valid-looking delta with same-length different content must not register');
   assert.equal(freshResolver.has(wrongTasksSameBytes.tasks), false);
   assert.equal(freshResolver.resolve(transfer, [wrongTasksSameBytes]), undefined, 'rejected delta must never poison later reuse');
   const mismatchedFieldBytes = { delta: firstTransfer.delta, fields: firstTransfer.fields.map(([key, token, bytes], i) => [key, token, i === 0 ? bytes + 1 : bytes]) };
@@ -107,8 +109,8 @@ test('real worker rebuilds shared-JSON state from resident static fields and fal
   // Another picker never resolves this picker's resident values.
   const foreign = await send({ pickerId: otherPicker, ...message({ ...next, revision: 2 }, 'input-3', staticStateTransfer({ ...next, revision: 2 }, encode), unparseable) });
   assert.equal(foreign.error?.name, 'TypeError'); assert.match(foreign.error.message, /state JSON is invalid/);
-  // An unknown token falls back to the full bytes.
-  const replaced = { ...next, revision: 3, tasks: [] }, miss = staticStateTransfer(replaced, encode);
+  // An unknown digest (changed static content) falls back to the full bytes.
+  const replaced = { ...next, revision: 3, tasks: [{ id: 'added-task', label: 'Added' }] }, miss = staticStateTransfer(replaced, encode);
   const fallback = await send({ pickerId, ...message(replaced, 'input-4', miss, 'x'.repeat(Buffer.byteLength(JSON.stringify(replaced)))) });
   assert.equal(fallback.error?.name, 'TypeError'); assert.match(fallback.error.message, /state JSON is invalid/);
   const full = await send({ pickerId, ...message(replaced, 'input-4', miss) });
@@ -188,4 +190,42 @@ test('preferGzip preserves original Accept-Encoding identity fallback under comp
   assert.equal(fallback.headers['Content-Encoding'], undefined, 'falls back to identity instead of failing with 503');
   assert.deepEqual(JSON.parse(fallback.body.toString('utf8')), { state: { revision: 1 }, tasks: { format: 'play-v2' } });
   await assert.rejects(() => sendWith('gzip, identity;q=0'), error => error.code === 'RESPONSE_ENCODING_BUSY');
+});
+
+test('scheduler drops optional stateStatic delta when full input fits maxQueuedInputBytes on its own', async t => {
+  const work = [], waiting = [];
+  const nextJob = () => work.length ? Promise.resolve(work.shift()) : new Promise(resolve => waiting.push(resolve));
+  const st = syntheticState(1), fullJSON = JSON.stringify(st), fullShared = shared(fullJSON);
+  const transfer = staticStateTransfer(st, encoder());
+  const deltaBytes = transfer.delta.byteLength;
+  assert(deltaBytes > 50);
+  // Set cap so the full snapshot + metadata fits without deltaBytes, but exceeds with deltaBytes.
+  const maxQueuedInputBytes = fullShared.byteLength + 160 + Math.floor(deltaBytes / 2);
+  const scheduler = await createTaskScheduler({
+    idleMs: 1000000, maxRestarts: 0, maxQueuedInputBytes,
+    workerFactory() {
+      const worker = new EventEmitter();
+      worker.terminate = async () => { worker.emit('exit', 0); };
+      worker.postMessage = message => {
+        if (!message.id || ['cancel', 'supersede'].includes(message.type)) return;
+        const job = { worker, message };
+        if (waiting.length) waiting.shift()(job); else work.push(job);
+      };
+      queueMicrotask(() => worker.emit('message', { type: 'ready', supports: ['evaluate', 'roll-pool'], catalogue: [] }));
+      return worker;
+    },
+  });
+  t.after(() => scheduler.close());
+  const picker = scheduler.forPicker('p_' + '1'.repeat(32));
+  const first = picker.evaluate({ revision: 1, members: [{ id: 'player1' }] }, 'player1', 'evaluate', undefined, 'k1', 'in1', undefined, [], 'play-v1',
+    { stateJSON: fullShared, stateStatic: transfer, inputKey: 'in1' });
+  const job1 = await nextJob();
+  const second = picker.evaluate({ revision: 1, members: [{ id: 'player1' }] }, 'player1', 'roll-pool', undefined, 'k2', 'in2', undefined, [], 'full',
+    { stateJSON: fullShared, stateStatic: transfer, inputKey: 'in2' });
+  job1.worker.emit('message', { id: job1.message.id, result: { tasks: [] }, evaluationMs: 0 });
+  assert.deepEqual((await first).result, { tasks: [] });
+  const job2 = await nextJob();
+  assert.equal(job2.message.stateStatic, undefined, 'optional delta dropped under tight queue cap instead of 429');
+  job2.worker.emit('message', { id: job2.message.id, result: { eligible: [] }, evaluationMs: 0 });
+  assert.deepEqual((await second).result, { eligible: [] });
 });

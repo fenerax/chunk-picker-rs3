@@ -2,25 +2,23 @@
 //
 // Registries, task catalogues and migration archives dominate a save, but a
 // command rarely replaces them. The store gives each immutable static field
-// value an opaque token (a per-store random nonce plus a counter) and sends a
-// small delta document whose static keys hold the placeholder 0, next to the
-// complete stateJSON bytes. A calculator that still holds a value registered
-// under every token, for the same picker, rebuilds the state from the delta and
-// its own resident values; key order and content match the full document.
-// Any miss, malformed delta or size mismatch parses the full stateJSON instead.
-//
-// Trust boundary: tokens, delta and stateJSON come from one captured store input
-// on the trusted main thread. The byte identity check below guards transport
-// and bookkeeping errors, not a hostile sender.
+// value its SHA-256 content digest and sends a small delta document whose
+// static keys hold the placeholder 0, next to the complete stateJSON bytes. A
+// calculator that still holds a value registered under every digest, for the
+// same picker, rebuilds the state from the delta and its own resident values;
+// key order and content match the full document. Any miss, malformed delta or
+// content mismatch parses the full stateJSON instead.
+import { createHash } from 'node:crypto';
 export const STATIC_STATE_FIELDS = Object.freeze(['tasks', 'identityRegistry', 'legacy', 'provenance']);
 const staticKeys = new Set(STATIC_STATE_FIELDS);
-const TOKEN = /^[a-f0-9]{32}:[1-9][0-9]{0,15}$/;
+const TOKEN = /^[a-f0-9]{64}$/;
 // Each placeholder is the single byte "0".
 const PLACEHOLDER_BYTES = 1;
+export const staticFieldDigest = json => createHash('sha256').update(json).digest('hex');
 
 // Store side: build the delta from the same field encoder as stateJSON.
 // `fieldJSON(key, value)` returns the exact field text (or undefined to omit);
-// `tokenFor(value)` and `bytesFor(value, json)` are memoized by value identity.
+// `tokenFor(value, json)` and `bytesFor(value, json)` are memoized by value identity.
 export function staticStateTransfer(state, { fieldJSON, tokenFor, bytesFor }) {
   const parts = ['{'], fields = [];
   let first = true;
@@ -31,7 +29,7 @@ export function staticStateTransfer(state, { fieldJSON, tokenFor, bytesFor }) {
     first = false;
     parts.push(JSON.stringify(key), ':');
     if (staticKeys.has(key) && value !== null && typeof value === 'object') {
-      fields.push(Object.freeze([key, tokenFor(value), bytesFor(value, json)]));
+      fields.push(Object.freeze([key, tokenFor(value, json), bytesFor(value, json)]));
       parts.push('0');
     } else parts.push(json);
   }
@@ -91,7 +89,8 @@ export function createStaticStateResolver() {
       if (!Object.hasOwn(deltaState, key) || deltaState[key] !== 0) return false;
       const value = Object.hasOwn(state, key) ? state[key] : undefined;
       if (value === null || typeof value !== 'object') return false;
-      if (Buffer.byteLength(JSON.stringify(value)) !== bytes) return false;
+      const text = JSON.stringify(value);
+      if (Buffer.byteLength(text) !== bytes || staticFieldDigest(text) !== token) return false;
       bindings.set(key, { value, token, bytes });
     }
     for (const key of stateKeys) {

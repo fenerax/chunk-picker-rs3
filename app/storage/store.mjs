@@ -33,7 +33,7 @@ import { cloneResidentState, isResidentState, shareResidentCatalogue, reconcileR
 import { applyResidentCommand, materializeResidentState, validateResidentState } from '../core/state.mjs';
 import { identityValue, identityJSONParts } from '../tasks/identity-dictionary.mjs';
 import { ownedCalculatorInput } from '../tasks/owned-transport.mjs';
-import { STATIC_STATE_FIELDS, staticStateTransfer } from '../tasks/static-state-transfer.mjs';
+import { STATIC_STATE_FIELDS, staticFieldDigest, staticStateTransfer } from '../tasks/static-state-transfer.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { generateToken } from '../security/tokens.mjs';
 import { gzip, gunzip, constants } from 'node:zlib';
@@ -764,14 +764,12 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     return value;
   }
   const reusableFields = new Set(STATIC_STATE_FIELDS);
-  // Calculator static-field tokens: opaque, per store, keyed by immutable value.
-  const staticTransferNonce = randomBytes(16).toString('hex');
+  // Calculator static-field tokens: content SHA-256 digests, memoized by immutable value.
   const staticTransferTokens = new WeakMap(), staticFieldByteLengths = new WeakMap();
-  let staticTransferCount = 0;
   const staticTransferFields = { fieldJSON: (key, value) => flatFieldJSON(key, value),
-    tokenFor(value) {
+    tokenFor(value, json) {
       let token = staticTransferTokens.get(value);
-      if (!token) staticTransferTokens.set(value, token = `${staticTransferNonce}:${++staticTransferCount}`);
+      if (!token) staticTransferTokens.set(value, token = staticFieldDigest(json));
       return token;
     },
     bytesFor(value, json) {

@@ -925,10 +925,14 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     const bytes = serialize({ ...captured, chunkId: entry.chunkId, chunkIds: entry.chunkIds });
     // Draft arguments and opaque response keys can also be large. Charge them
     // even when the state itself is deferred; queue metadata is not a loophole.
-    const cost = bytes.byteLength + (shared?.byteLength ?? 0) + (stateStatic?.delta?.byteLength ?? 0) + [entry.key, entry.originalKey, entry.input, entry.admissionSlot]
+    // The optional static delta must never push an otherwise admissible full input over the cap.
+    const baseCost = bytes.byteLength + (shared?.byteLength ?? 0) + [entry.key, entry.originalKey, entry.input, entry.admissionSlot]
       .reduce((sum, value) => sum + (typeof value === 'string' ? Buffer.byteLength(value) : 0), 0);
-    if (queuedInputBytes + cost > maxQueuedInputBytes) return false;
-    entry.queuedInput = { bytes, cost, shared, stateStatic, installation: owned?.installation };
+    if (queuedInputBytes + baseCost > maxQueuedInputBytes) return false;
+    const deltaCost = stateStatic?.delta?.byteLength ?? 0;
+    const keptStatic = deltaCost && queuedInputBytes + baseCost + deltaCost <= maxQueuedInputBytes ? stateStatic : undefined;
+    const cost = baseCost + (keptStatic ? deltaCost : 0);
+    entry.queuedInput = { bytes, cost, shared, stateStatic: keptStatic, installation: owned?.installation };
     queuedInputBytes += cost;
     if (!deferred) { entry.state = undefined; entry.stateInput = undefined; }
     entry.chunkId = undefined; entry.chunkIds = undefined;
