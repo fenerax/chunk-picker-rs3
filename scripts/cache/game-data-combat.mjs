@@ -4,14 +4,14 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openGameCache, loadTable, writeDataset, finishManifest, cliOptions } from './game-data-common.mjs';
-import { decodeGuideScript } from './game-data-skill-guides.mjs';
+import { decodeGuideScript, decodeGuideScriptWithProfile, detectOpcodeProfile } from './clientscript-opcodes.mjs';
 import { sha256, sha256RepositoryText } from '../lib/provenance-hash.mjs';
 
 const arrayEntries = definition => definition?.intArrayValue1 ?? definition?.intArrayValue2?.values ?? definition?.stringArrayValue1 ?? definition?.stringArrayValue2?.values ?? [];
 const clean = value => String(value ?? '').replace(/<nbsp>/g, ' ').toLowerCase();
 export const COMBAT_PARAMS = Object.freeze({ name: 2794, description: 2795, cooldown: 2796, skill: 2806, level: 2807, icon: 2802, unlockText: 4650 });
-export function deriveRuneParameters(script) {
-  const decoded = decodeGuideScript(script), switchIndex = decoded.ops.findIndex(op=>op.name==='switch');
+export function deriveRuneParameters(script, options = {}) {
+  const decoded = script?.ops ? script : decodeGuideScript(script, options), switchIndex = decoded.ops.findIndex(op=>op.name==='switch');
   if (switchIndex < 0 || decoded.switches.length !== 1) throw new Error('Unexpected rune helper switch shape');
   return decoded.switches[0].map(({value:itemId,jump})=>{
     const block=decoded.ops.slice(switchIndex+1+jump,switchIndex+1+jump+5);
@@ -118,15 +118,22 @@ export function compareCombat(actions, reference) {
     membershipFlags:{present:comparisons.filter(c=>c.retainedMembership.flagPresent).length,aliasPresent:comparisons.filter(c=>c.retainedMembership.aliasPresent).length,conflicts:comparisons.filter(c=>c.retainedMembership.conflict).length},
     runeNameStatuses:Object.fromEntries(['plain-names-agree','plain-name-difference','substitution-unresolved','not-applicable','unknown','ambiguous'].map(s=>[s,comparisons.filter(c=>c.runeNameComparison.status===s).length])),comparisons };
 }
-export async function exportCombat({ cache, context, output, reference }) {
+export async function exportCombat({ cache, context, output, reference, opcodeProfile = 'auto', snapshot = null }) {
   const tables = {};
   context.combatExtractor = { sha256:sha256RepositoryText(readFileSync(import.meta.filename)),
-    helperDecoderSha256:sha256RepositoryText(readFileSync(resolve(import.meta.dirname,'game-data-skill-guides.mjs'))),hashScope:'repository text CRLF normalized to LF' };
+    helperDecoderSha256:sha256RepositoryText(readFileSync(resolve(import.meta.dirname,'clientscript-opcodes.mjs'))),hashScope:'repository text CRLF normalized to LF' };
   for (const [name, options] of Object.entries({ structs: { major: 22, kind: 'struct', groupSize: 32 }, enums: { major: 17, kind: 'enum' }, params: { major: 2, minor: 11, kind: 'param' }, items:{major:19,kind:'item'} })) tables[name] = loadTable(cache, options);
+  const helperIds = [3108, 18436, 18435, 18411, 2553, 734];
+  const rawHelpers = new Map();
+  for (const id of helperIds) {
+    const bytes = cache.archive(12, id)?.get(0);
+    if (bytes) rawHelpers.set(id, { bytes, def: cache.decoders.decode('clientscriptdata', bytes) });
+  }
+  const profile = detectOpcodeProfile(new Map([...rawHelpers].map(([id, h]) => [id, h.def])), { profile: opcodeProfile });
   const tracedScripts = new Map(), traceErrors=[];
-  for(const id of [3108,18436,18435,18411,2553,734])try{const bytes=cache.archive(12,id)?.get(0);const decoded=decodeGuideScript(cache.decoders.decode('clientscriptdata',bytes));tracedScripts.set(id,{...decoded,source:{major:12,minor:id,subid:0},sha256:sha256(bytes)});}catch(error){traceErrors.push({id,error:error.message});}
+  for(const id of helperIds)try{const entry=rawHelpers.get(id);if(!entry)throw Error('Missing helper script');const decoded=decodeGuideScriptWithProfile(entry.def,profile);tracedScripts.set(id,{...decoded,source:{major:12,minor:id,subid:0},sha256:sha256(entry.bytes)});}catch(error){traceErrors.push({id,error:error.message});}
   if(!tracedScripts.has(18436)||!tracedScripts.has(3108)||!tracedScripts.has(734))throw Error('Required combat semantic helper could not be completely decoded');
-  const runeParameters=deriveRuneParameters(tracedScripts.get(18436));
+  const runeParameters=deriveRuneParameters(tracedScripts.get(18436), { profile });
   const result = extractCombat({...Object.fromEntries(Object.entries(tables).map(([n,t]) => [n,t.definitions])),runeParameters}), comparison = compareCombat(result.actions, reference);
   for(const action of result.actions)action.guideReferences=result.guides.filter(g=>g.actionPointer===action.id).map(({id,source,requirementText,levelUpText})=>({id,source,requirementText,levelUpText}));
   const interfaceTables = [1422, 1460, 1461, 1502].map(minor => ({ minor, ...loadTable(cache, { major: 3, minor, kind: 'interface' }) }));
@@ -136,8 +143,9 @@ export async function exportCombat({ cache, context, output, reference }) {
   for (const minor of scriptIds) try { for (const [subid, bytes] of cache.archive(12, minor) ?? []) { const { opcodedata, ...header } = cache.decoders.decode('clientscriptdata', bytes); headers.push({ minor, subid, ...header, opcodeBytes: opcodedata.length }); } } catch(error) { scriptErrors.push({ minor, message: error.message }); }
   let scriptProbe;
   try { cache.decoders.decode('clientscript', cache.archive(12, scriptIds[0])?.get(0)); scriptProbe = { status: 'decoded' }; } catch(error) { scriptProbe = { status: 'unavailable', reason: error.message }; }
-  const provenance = { decoder: context.decoder, reference: context.reference, manifest: 'combat-manifest.v1.json' };
-  const summary = { actions: result.actions.length, families: Object.fromEntries(Object.entries(Object.groupBy(result.actions,a=>a.family)).map(([k,v])=>[k,v.length])),
+  const snapshotTag = snapshot ?? profile.id;
+  const provenance = { decoder: context.decoder, reference: context.reference, opcodeProfile: profile.id, manifest: 'combat-manifest.v1.json' };
+  const summary = { opcodeProfile: profile.id, actions: result.actions.length, families: Object.fromEntries(Object.entries(Object.groupBy(result.actions,a=>a.family)).map(([k,v])=>[k,v.length])),
     perSkill: Object.fromEntries(Object.entries(Object.groupBy(result.actions,a=>a.skill)).map(([k,v])=>[k,v.length])), guides: result.guides.length,
     fieldCounts:{knownMembership:result.actions.filter(a=>a.members!==null).length,membersMarked:result.actions.filter(a=>a.members===true).length,
       runePayload:result.actions.filter(a=>a.runeCosts.length).length,runeCostRows:result.actions.reduce((n,a)=>n+a.runeCosts.length,0),
@@ -146,17 +154,17 @@ export async function exportCombat({ cache, context, output, reference }) {
     comparison: { taskCount: comparison.taskCount, statuses: comparison.statuses,membershipStatuses:comparison.membershipStatuses,membershipFlags:comparison.membershipFlags,runeNameStatuses:comparison.runeNameStatuses } };
   const dataset = { schemaVersion: 1, kind: 'advisory-combat-action-definitions', provenance, ...result, summary,
     inspection: { tables: Object.fromEntries(Object.entries(tables).map(([n,t])=>[n,{decoded:t.definitions.size,errors:t.errors}])), interfaces, interfaceErrors: interfaceTables.flatMap(t=>t.errors),
-      clientscripts: { declared: cache.table(12).entries.size, associatedHeaders: headers, errors: scriptErrors, probe: scriptProbe,
+      clientscripts: { declared: cache.table(12).entries.size, associatedHeaders: headers, errors: scriptErrors, probe: scriptProbe, opcodeProfile: profile.id,
         boundedTraces:[...tracedScripts].map(([id,d])=>({id,source:d.source,sha256:d.sha256,instructioncount:d.instructioncount,ops:d.ops,switches:d.switches})),traceErrors,
         limit: 'Six targeted helper instruction bodies fully decoded/count-validated. Remaining obfuscated instruction semantics unavailable. Rune runtime helper18411 reads player varbit14067200; runtime cost gate stays unknown.' } } };
-  const files = [writeDataset(output, 'combat.cache-2026-10-08.v1.json', dataset), writeDataset(output, 'combat-retained-comparison.2026-10-08.v1.json', { schemaVersion: 1, provenance, ...comparison })];
+  const files = [writeDataset(output, `combat.cache-${snapshotTag}.v1.json`, dataset), writeDataset(output, `combat-retained-comparison.${snapshotTag}.v1.json`, { schemaVersion: 1, provenance, ...comparison })];
   context.outputs.push(...files);
   return { dataset, comparison, files };
 }
 async function main() {
   const args = cliOptions(); if (!args.output) throw new Error('Required --output NEW-directory');
   const { cache, context } = await openGameCache({ workspace: args.workspace, build: args.build ? Number(args.build) : 950 });
-  try { const result = await exportCombat({ cache, context, output: args.output, reference: JSON.parse(readFileSync(context.reference.path,'utf8')) });
+  try { const result = await exportCombat({ cache, context, output: args.output, reference: JSON.parse(readFileSync(context.reference.path,'utf8')), opcodeProfile: args['opcode-profile'] ?? 'auto', snapshot: args.snapshot ?? null });
     const manifest = await finishManifest(cache, context, args.output, { name: 'combat-manifest.v1.json', summary: result.dataset.summary });
     console.log(JSON.stringify({ files: [...result.files, manifest.file], summary: result.dataset.summary }, null, 2));
   } finally { cache.close(); }
