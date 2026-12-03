@@ -79,7 +79,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     slot.timer?.unref?.();
   }
   function allocate(pendingOwner, cold = true) {
-    const slot = { worker: workerFactory(workerData(!ready, pendingOwner?.group)), ready: false, idleAt: clock.now(), cold: cold && !!pendingOwner, pendingOwner, group: pendingOwner?.group, snapshots: new Map(), ownedBases: new Set() };
+    const slot = { worker: workerFactory(workerData(!ready, pendingOwner?.group)), ready: false, idleAt: clock.now(), cold: cold && !!pendingOwner, pendingOwner, group: pendingOwner?.group, createdForMaintenance: !!pendingOwner?.maintenance, snapshots: new Map(), ownedBases: new Set() };
     if (onCalculatorLifecycle && pendingOwner) slot.lastLane = new WeakRef(pendingOwner);
     slot.exit = new Promise(resolve => { slot.resolveExit = resolve; });
     onWorker?.(slot.worker);
@@ -339,6 +339,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     if (closed) return { promise: Promise.reject(new Error('Calculator pool is closing.')), cancel() {} };
     if (!canMaintenance()) return { promise: Promise.reject(new Error('Calculator pool has no maintenance capacity.')), cancel() {} };
     const endpoint = new Endpoint(false);
+    endpoint.maintenance = true;
     let settled = false, timer, cancel;
     const promise = new Promise((resolve, reject) => {
       const cleanup = () => { clearTimeout(timer); timer = undefined; maintenanceCancels.delete(cancel); };
@@ -379,9 +380,10 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         settled = true; cleanup();
         const usedSlot = endpoint.lastSlot?.deref();
         endpoint.stopped = true; waiting.delete(endpoint); endpoints.delete(endpoint);
-        // Retire a temporary advisory worker after maintenance so its compile
-        // heap is reclaimed; keep the sole foreground worker when limit === 1.
-        if (limit > 1 && usedSlot && !usedSlot.owner && !usedSlot.stopping) {
+        // Retire only a temporary advisory worker allocated specifically for
+        // maintenance so its compile heap is reclaimed without discarding
+        // pre-existing warm advisory calculators or a sole limit===1 worker.
+        if (limit > 1 && usedSlot?.createdForMaintenance && !usedSlot.owner && !usedSlot.stopping) {
           void retire(usedSlot, false, 'maintenance', message?.type ?? 'maintenance');
         }
         if (reply.error) reject(Object.assign(new Error(reply.error.message), { name: reply.error.name }));

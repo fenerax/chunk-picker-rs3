@@ -10,7 +10,7 @@ import { eligibilityInputKey } from './eligibility-cache.mjs';
 import { serialize, deserialize } from 'node:v8';
 import { createDependencyMemo } from './dependency-memo.mjs';
 import { retainedDataBytes } from './retained-data.mjs';
-import { compileColdSolverPack, openColdSolver, encodePackEntry, decodePackEntry, packCacheKey, precompileScopeProblems, ST, wasmSolverMode } from './cold-solver/solver.mjs';
+import { compileColdSolverPack, openColdSolver, encodePackEntry, decodePackEntry, validatePackBinary, solverModule, packCacheKey, precompileScopeProblems, ST, wasmSolverMode } from './cold-solver/solver.mjs';
 import { boundedMemoryOption, serviceMemoryBudget } from '../service-memory-budget.mjs';
 import { accessRetentionRoots, accessRetentionState, accessRetentionVersion, releaseAccessRetention } from './access.mjs';
 import { hasResidentIdentities } from '../core/resident-copy.mjs';
@@ -319,8 +319,13 @@ export function createTaskEngine(definitions, options = {}) {
       if (compiled) return compiled.coldSolverPackMissing();
       const key = packCacheKey(coldSolverCache.namespace, COLD_SOLVER_VARIANT);
       if (!key) return false;
-      try { const bytes = coldSolverCache.get(key); return !bytes || !decodePackEntry(key, bytes); }
-      catch { return true; }
+      let module;
+      try { module = solverModule(); } catch { return false; }
+      try {
+        const bytes = coldSolverCache.get(key);
+        const entry = bytes ? decodePackEntry(key, bytes) : undefined;
+        return !entry || !validatePackBinary(entry, entry.taskIds.length, { module });
+      } catch { return true; }
     },
     /** Compiles the default variant's pack into the configured cache (scheduler pack publication). */
     publishColdSolverPack() {
@@ -2604,17 +2609,24 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     // A variant set already over its cap is refused before the compile or load.
     if (!coldSolverAdmission.admit(0)) { coldSolverStatus = 'refused:memory-cap'; return; }
     const roots = coldSolverRoots();
+    let module;
+    try { module = solverModule(); } catch (error) { coldSolverFailed(error); return; }
     let solver;
     if (cached) {
-      try { solver = openColdSolver(cached.entry, roots, { source: 'cache', cacheMs: cached.cacheMs }); }
-      catch (error) { if (!compile) { coldSolverFailed(error); return; } }
+      try { solver = openColdSolver(cached.entry, roots, { module, source: 'cache', cacheMs: cached.cacheMs }); }
+      catch {
+        // A rejected cached entry (corrupt inner pack or catalogue mismatch)
+        // is a retryable miss in cached mode so background publication can
+        // replace it and this worker can pick it up on a later recheck.
+        if (!compile) { coldSolverStatus = 'missing'; coldSolverCheckedAt = performance.now(); return; }
+      }
     }
     if (!solver) {
       coldSolverStatus = 'compiling'; coldSolverAdmission.compiles++;
       try {
         const entry = compileColdSolverPack(roots, { skillCaps, f2pCap });
         storeColdSolverPack(entry);
-        solver = openColdSolver(entry, roots);
+        solver = openColdSolver(entry, roots, { module });
       } catch (error) { coldSolverFailed(error); return; }
     }
     if (!coldSolverAdmission.admit(retainedDataBytes(solver.retentionRoots()))) { solver.release(); coldSolverStatus = 'refused:memory-cap'; return; }
@@ -2627,15 +2639,22 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       && (mode === 'force' || performance.now() - coldSolverCheckedAt >= COLD_SOLVER_RECHECK_MS)) loadColdSolver(mode === 'force');
   }
   const packMatchesCatalogue = entry => entry.taskIds.length === compiled.length && compiled.every((task, t) => task.id === entry.taskIds[t]);
+  function validCachedPack(module) {
+    const cached = cachedColdSolverPack();
+    return cached && packMatchesCatalogue(cached.entry) && validatePackBinary(cached.entry, compiled.length, { module }) ? cached : undefined;
+  }
   function coldSolverPackMissing() {
     if (!coldSolverAdmission || !coldSolverPack?.key || wasmSolverMode() !== 'cached' || !coldSolverAdmission.open) return false;
-    const cached = cachedColdSolverPack();
-    return !cached || !packMatchesCatalogue(cached.entry);
+    if (coldSolver) return false;
+    let module;
+    try { module = solverModule(); } catch { return false; }
+    return !validCachedPack(module);
   }
   function publishColdSolverPack() {
     if (!coldSolverAdmission || !coldSolverPack?.key) return { published: false, reason: 'unavailable' };
-    const cached = cachedColdSolverPack();
-    if (cached && packMatchesCatalogue(cached.entry)) return { published: false, reason: 'cached' };
+    let module;
+    try { module = solverModule(); } catch { return { published: false, reason: 'unavailable' }; }
+    if (validCachedPack(module)) return { published: false, reason: 'cached' };
     prepareEvaluation();
     if (!accessIndex?.world?.cacheWalking || !accessIndex?.retained) return { published: false, reason: 'unsupported-dataset' };
     if (!coldSolverAdmission.admit(0)) return { published: false, reason: 'memory-cap' };

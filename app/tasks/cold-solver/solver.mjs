@@ -130,15 +130,23 @@ export function compileColdSolverPack(roots, { skillCaps, f2pCap } = {}) {
     binding, gates: census.dims.gates, packMs: performance.now() - started };
 }
 
-const stringArray = value => Array.isArray(value) && value.every(item => typeof item === 'string');
-const validBases = value => Array.isArray(value) && value.every(item => typeof item === 'string' && BASE.test(item));
-const validRules = value => Array.isArray(value) && value.every(t => Array.isArray(t) && t.length === 2
+function denseEvery(value, predicate) {
+  if (!Array.isArray(value)) return false;
+  for (let i = 0; i < value.length; i++) if (!Object.hasOwn(value, i) || !predicate(value[i])) return false;
+  return true;
+}
+const stringArray = value => denseEvery(value, item => typeof item === 'string');
+const validBases = value => denseEvery(value, item => typeof item === 'string' && BASE.test(item));
+const validRules = value => denseEvery(value, t => Array.isArray(t) && t.length === 2
+  && Object.hasOwn(t, 0) && Object.hasOwn(t, 1)
   && typeof t[0] === 'string' && t[0].length > 0 && (t[1] === null || typeof t[1] === 'boolean'));
-const validRawRules = value => Array.isArray(value) && value.every(t => Array.isArray(t) && t.length === 3
+const validRawRules = value => denseEvery(value, t => Array.isArray(t) && t.length === 3
+  && Object.hasOwn(t, 0) && Object.hasOwn(t, 1) && Object.hasOwn(t, 2)
   && typeof t[0] === 'string' && t[0].length > 0
   && (t[1] === null || typeof t[1] === 'string' || typeof t[1] === 'number' || typeof t[1] === 'boolean')
   && typeof t[2] === 'boolean');
-const validTransportAtoms = value => Array.isArray(value) && value.every(t => Array.isArray(t) && t.length === 2
+const validTransportAtoms = value => denseEvery(value, t => Array.isArray(t) && t.length === 2
+  && Object.hasOwn(t, 0) && Object.hasOwn(t, 1)
   && Number.isSafeInteger(t[0]) && t[0] >= 0 && t[0] <= 6 && typeof t[1] === 'string' && t[1].length > 0);
 function validBindingLiterals(litKind, litArg, names, taskCount) {
   const claimLimit = names.maxMembers * names.bases.length;
@@ -171,13 +179,22 @@ export function decodePackEntry(key, value) {
     if (entry?.version !== PACK_CACHE_VERSION || entry.key !== key || !(bytes instanceof Uint8Array) || !bytes.length
       || !stringArray(taskIds) || !Number.isSafeInteger(gates) || gates < 0
       || !names || !validBases(names.bases) || !validRules(names.rules) || !validRawRules(names.rawRules) || !validTransportAtoms(names.transportAtoms)
-      || !Array.isArray(names.probs) || !names.probs.every(p => typeof p === 'number') || !Number.isSafeInteger(names.maxMembers) || names.maxMembers < 1
+      || !denseEvery(names.probs, p => typeof p === 'number') || !Number.isSafeInteger(names.maxMembers) || names.maxMembers < 1
       || !(binding?.litKind instanceof Int32Array) || !(binding.litArg instanceof Int32Array)
       || !Number.isSafeInteger(binding.dim?.lits) || binding.litKind.length !== binding.dim.lits || binding.litArg.length !== binding.dim.lits
       || !Number.isSafeInteger(binding.dim.items) || binding.dim.items < 0
       || !validBindingLiterals(binding.litKind, binding.litArg, names, taskIds.length)) return;
     return { bytes, taskIds, bindNames: names, binding, gates, packMs: 0 };
   } catch { /* Malformed bytes are a cache miss. */ }
+}
+/** Validates that a decoded pack's binary bytes load cleanly into WASM and match taskCount. */
+export function validatePackBinary(entry, taskCount, { module = solverModule() } = {}) {
+  let instance;
+  try {
+    instance = instantiateSolver(module, entry.bytes);
+    return instance.tasks === taskCount;
+  } catch { return false; }
+  finally { instance?.drop(); }
 }
 
 /**

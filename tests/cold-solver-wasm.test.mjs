@@ -386,6 +386,8 @@ test('pack-cache entries are bound to their key, version and module, and malform
     ['out-of-range rule literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.RULE), litArg: Int32Array.of(5) } }],
     ['out-of-range claim literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.CLAIM), litArg: Int32Array.of(5) } }],
     ['out-of-range mode literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.MODE), litArg: Int32Array.of(4) } }],
+    ['sparse rule table', { bindNames: { ...fakeEntry().bindNames, rules: Object.assign(new Array(2), { 1: ['Boosting', false] }) } }],
+    ['sparse taskIds', { taskIds: Object.assign(new Array(2), { 1: 'b' }) }],
   ]) assert.equal(decodePackEntry(key, encodePackEntry(key, fakeEntry(overrides))), undefined, label);
   assert.equal(PACK_CACHE_VERSION, 1);
 });
@@ -542,6 +544,37 @@ test('pack publication runs once, after its delay, in a calculator of its own, a
   await pooled.clear();
   await pool.close();
 
+  // In a two-slot pool, maintenance preserves a pre-existing warm advisory
+  // calculator instead of retiring it, and retires only a slot created for maintenance.
+  const twoSlotWorkers = [];
+  const twoSlotPool = createCalculatorPool({
+    limit: 2,
+    workerFactory: (_data) => {
+      const w = new EventEmitter();
+      w.terminated = 0;
+      w.postMessage = msg => {
+        setImmediate(() => w.emit('message', { id: msg.id, result: { ok: true, published: true, reason: 'compiled' } }));
+      };
+      w.terminate = () => { w.terminated++; w.emit('exit', 0); return Promise.resolve(0); };
+      setImmediate(() => w.emit('message', { type: 'ready', datasetDigest: 'd' }));
+      twoSlotWorkers.push(w);
+      return w;
+    },
+    workerData: () => ({}),
+  });
+  const adv = twoSlotPool.createEndpoint(false);
+  await once(adv, 'message');
+  const advDone = once(adv, 'message');
+  adv.schedule(() => ({ interactive: true, pickerId: 'p1', priority: 0 }), () => adv.postMessage({ id: 1, type: 'predict', pickerId: 'p1' }));
+  await advDone;
+  assert.equal(twoSlotWorkers.length, 1);
+  const warmAdv = twoSlotWorkers[0];
+  const m1 = twoSlotPool.runMaintenance({ type: 'cold-solver-pack' }, { deadlineMs: 5000 });
+  assert.deepEqual(await m1.promise, { ok: true, published: true, reason: 'compiled' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(warmAdv.terminated, 0, 'pre-existing warm advisory calculator stays alive after maintenance');
+  await twoSlotPool.close();
+
   // Datasets without cacheWalking never report a missing pack or attempt publication.
   const noCacheEngine = createTaskEngine(native?.definitions ?? { chunks: {}, challenges: {}, items: {}, shops: {}, npcs: {}, monsters: {}, objects: {}, transport: {} }, {
     dataset: selectedDataset, cacheWalking: false,
@@ -663,15 +696,32 @@ test('compiled packs persist in the warm store and load in cached mode without c
   withMode(undefined, () => misfiled.prepare({}));
   assert.equal(counts(misfiled).status, 'missing');
 
-  // A pack for another catalogue order fails closed and closes admission.
+  // A pack for another catalogue order fails closed as a retryable miss so
+  // background publication can replace it and the running engine picks it up.
   const entry = decodePackEntry(key, store.get(key));
   const foreignNamespace = 'f'.repeat(64), foreignKey = packCacheKey(foreignNamespace, 'false:false:false:false');
   store.put(foreignKey, encodePackEntry(foreignKey, { ...entry, taskIds: [...entry.taskIds].reverse() }));
   const mismatched = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(foreignNamespace) });
   const mismatchedResult = withMode(undefined, () => { mismatched.prepare({}); return mismatched.evaluate(state, 'p1'); });
-  assert.match(counts(mismatched).status, /^failed:cold solver: pack tasks differ/);
-  assert.deepEqual([mismatched.coldSolverState().open, counts(mismatched).proposed], [false, 0]);
+  assert.deepEqual([counts(mismatched).status, mismatched.coldSolverState().open, counts(mismatched).proposed], ['missing', true, 0]);
+  assert.equal(withMode(undefined, () => mismatched.coldSolverPackMissing()), true, 'catalogue mismatch advertises missing');
   assert.deepEqual(comparable(mismatchedResult), comparable(otherResult));
+  // Replacing the mismatched entry lets the already-running engine pick it up on recheck.
+  const replaced = withMode(undefined, () => mismatched.publishColdSolverPack());
+  assert.deepEqual([replaced.published, replaced.reason], [true, 'compiled']);
+  await new Promise(resolve => setTimeout(resolve, 2100));
+  withMode(undefined, () => mismatched.evaluate(duo(20), 'p1'));
+  assert.deepEqual([counts(mismatched).status, counts(mismatched).accepted], ['ready', 1]);
+
+  // A checksum-valid entry with matching taskIds but corrupt inner WASM pack
+  // bytes is also detected as missing and replaced rather than returning cached.
+  const badPackNamespace = '9'.repeat(64), badPackKey = packCacheKey(badPackNamespace, 'false:false:false:false');
+  store.put(badPackKey, encodePackEntry(badPackKey, { ...entry, bytes: Uint8Array.of(0, 1, 2, 3) }));
+  const badInner = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(badPackNamespace) });
+  assert.equal(withMode(undefined, () => badInner.coldSolverPackMissing()), true, 'invalid inner pack bytes advertise missing');
+  const repairedInner = withMode(undefined, () => badInner.publishColdSolverPack());
+  assert.deepEqual([repairedInner.published, repairedInner.reason], [true, 'compiled']);
+  assert.equal(withMode(undefined, () => badInner.coldSolverPackMissing()), false);
 
   // A cached pack that does not fit the variant byte cap is refused.
   withMode('0', () => js.prepare({}));
