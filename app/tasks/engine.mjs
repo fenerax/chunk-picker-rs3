@@ -2604,18 +2604,6 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     }
     return true;
   }
-  function hasSeededSourceExclusion(proposed, seededAdmitted) {
-    const exclusions = Object.values(proposed.processing.sourceExclusions ?? {});
-    if (!exclusions.length) return false;
-    const itemsByName = new Map(proposed.items.map(item => [item.name, item.sources]));
-    for (const exclusion of exclusions) {
-      for (const itemName of exclusion.items ?? []) {
-        const sources = itemsByName.get(itemName) ?? [];
-        if (!sources.some(source => !seededAdmitted.has(source.taskId))) return true;
-      }
-    }
-    return false;
-  }
   function computeEligibility(state, memberId, options) {
     const started = performance.now();
     prepareEvaluation();
@@ -2638,13 +2626,13 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       } else reason = 'not-an-unlock';
     }
     const dependencyMemo = reuse ? createDependencyMemo(seed) : undefined;
-    const finish = result => {
+    const finish = (result, memo = dependencyMemo) => {
       Object.defineProperty(result.metrics, 'unlockCalculation', { value: {
-        path: seed ? 'incremental' : 'full', reason, reusedChecks: dependencyMemo?.hits ?? 0, calculatedChecks: dependencyMemo?.misses ?? 0,
+        path: seed ? 'incremental' : 'full', reason, reusedChecks: memo?.hits ?? 0, calculatedChecks: memo?.misses ?? 0,
       } });
-      if (dependencyMemo) {
+      if (memo) {
         // Capture the finished inputs now; only serialization and admission wait.
-        const unlocked = state.members.map(owner => [...owner.unlocked]), entries = dependencyMemo.export();
+        const unlocked = state.members.map(owner => [...owner.unlocked]), entries = memo.export();
         if (deferBookkeeping) {
           pendingDependencyBases.push({ baseKey, unlocked, entries, queuedAt: eligibilityBudget.reserveSequence?.() });
           deferBookkeeping(settleDeferredDependencyBases);
@@ -2702,23 +2690,28 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     let evaluation, processing, retainedClosure = false;
     const proposal = proposeClosure(state, memberId, options);
     if (proposal) {
-      // Run the speculative final pass with isolated replay counters so a
-      // rejected proposal cannot contaminate JS fallback metrics.
-      const specReplay = { dependencyMemo, access: [], rawAccess: new Map(), transportMemo: {}, surfaceEligibility: new WeakMap(), spatialFailures: new WeakMap(), base: new Map(), baseOwnership: new WeakMap(), expansions: new Map(), entitySources: new Map(), accessEvaluations: 0, rawAccessEvaluations: 0, baseCollections: 0,
+      // Run the speculative final pass with isolated replay counters and an
+      // isolated dependency memo so a rejected proposal cannot contaminate
+      // JS fallback metrics or incremental unlock counts.
+      const specDependencyMemo = reuse ? createDependencyMemo(seed) : undefined;
+      const specReplay = { dependencyMemo: specDependencyMemo, access: [], rawAccess: new Map(), transportMemo: {}, surfaceEligibility: new WeakMap(), spatialFailures: new WeakMap(), base: new Map(), baseOwnership: new WeakMap(), expansions: new Map(), entitySources: new Map(), accessEvaluations: 0, rawAccessEvaluations: 0, baseCollections: 0,
         incrementalPasses: 0, finalizations: 0, membership: replay.membership };
       const proposed = evaluatePass(state, memberId, options, proposal.admitted, proposal.multiAdmitted, specReplay, true).next().value;
       const finalAdmitted = new Set(proposed.processing.eligibleTaskIds.filter(id => recipeIds.has(id)));
       const finalMulti = new Set(proposed.processing.multiTaskIds.filter(id => recipeIds.has(id)));
+      // Reject any proposal where a NoXp duplicate-output exclusion fired: a
+      // non-monotone exclusion can mask a cyclic/different empty-start closure
+      // even when the duplicate source is produced transitively by another task.
       if (sameIds(finalAdmitted, proposal.admitted) && sameIds(finalMulti, proposal.multiAdmitted)
         && proposalTasksMatch(proposed.tasks, proposal.status, proposal.taskIds)
-        && !hasSeededSourceExclusion(proposed, proposal.admitted)) {
+        && Object.keys(proposed.processing.sourceExclusions ?? {}).length === 0) {
         coldSolverCounts.accepted++;
         Object.defineProperty(proposed.metrics, 'processingPasses', { value: 1, configurable: true });
         Object.defineProperty(proposed.metrics, 'coldSolver', { value: { solveMs: proposal.solveMs, ...proposal.stats }, configurable: true });
         proposed.metrics.elapsedMs = performance.now() - started;
         proposed.diagnostics.push(...proposed.processing.diagnostics);
         if (canSeedClosure) storeClosureSeed(seedKey, state, finalAdmitted, finalMulti, resultClosureMeta.get(proposed));
-        return finish(proposed);
+        return finish(proposed, specDependencyMemo);
       }
       // Not a verified fixpoint matching empty-start discovery: discard it and discover in JS.
       coldSolverCounts.rejected++;

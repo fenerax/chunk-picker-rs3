@@ -228,12 +228,19 @@ test('the WASM closure matches JS discovery on raw-state, transport, Boosting an
     assert.equal(actual.metrics.coldSolver, undefined, label);
   }
 
-  // An out-of-scope first evaluation must not compile or load the solver pack.
+  // An out-of-scope first evaluation (unknown base or migrated gameplay sources
+  // with no legacy.maps) must not compile or load the solver pack.
   const cold = createTaskEngine(native.definitions, { dataset: selectedDataset });
   const unknownBaseState = duo(10);
   unknownBaseState.members[0].unlocked = [...unknownBaseState.members[0].unlocked, '99999999'];
   withSolver(true, () => cold.evaluate(unknownBaseState, 'p1'));
-  assert.equal(cold.coldSolverState().compiles, 0, 'out-of-scope state must not trigger pack compilation');
+  const migratedState = duo(10);
+  migratedState.members[0].sourceMapId = 'map1';
+  migratedState.legacy = { gameplayMigration: { randomLootSources: { map1: { Items: { 'Bronze bar': true } } } } };
+  const migratedActual = withSolver(true, () => cold.evaluate(migratedState, 'p1'));
+  const migratedExpected = withSolver(false, () => js.evaluate(migratedState, 'p1'));
+  assert.deepEqual(comparable(migratedActual), comparable(migratedExpected), 'migrated gameplay sources preserve exact JS output on dataset-backed engine');
+  assert.equal(cold.coldSolverState().compiles, 0, 'out-of-scope states must not trigger pack compilation');
   assert.equal(counts(cold).status, 'idle');
 
   // How proofs and disabling RS3_WASM_SOLVER never consult the solver or leak cached coldSolver metrics.
