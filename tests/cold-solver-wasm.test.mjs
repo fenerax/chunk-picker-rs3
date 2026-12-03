@@ -14,8 +14,14 @@ import { createTaskEngine } from '../app/tasks/engine.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { SKILL_GUIDE_TASKS_RULE } from '../app/data/skill-guide-rules.mjs';
 import { SECTIONS, DIM, writePack } from '../app/tasks/cold-solver/pack-format.mjs';
-import { solverModule, instantiateSolver, wasmSolverEnabled, ST } from '../app/tasks/cold-solver/solver.mjs';
-import { stateScopeProblems } from '../app/tasks/cold-solver/state-bind.mjs';
+import { solverModule, instantiateSolver, wasmSolverMode, ST, PACK_CACHE_VERSION, packCacheKey, encodePackEntry, decodePackEntry } from '../app/tasks/cold-solver/solver.mjs';
+import { stateScopeProblems, CLOSURE_NEUTRAL_FIELDS, PERSONAL_FIELDS } from '../app/tasks/cold-solver/state-bind.mjs';
+import { createColdSolverPublication } from '../app/tasks/cold-solver/pack-publication.mjs';
+import { createWarmStore, WARM_COLD_SOLVER_LIMITS } from '../app/tasks/warm-store.mjs';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { runtimeEnvironment } from '../scripts/linux/runtime.mjs';
 
 // ---- module and pack validation (no dataset) -------------------------------
@@ -46,17 +52,18 @@ const blob = (header, tail = []) => {
   return bytes;
 };
 
-test('the solver module is validated before use and requires opt-in RS3_WASM_SOLVER=1', () => {
+test('the solver module is validated before use; RS3_WASM_SOLVER selects off, force or cached mode', () => {
   assert.throws(() => solverModule(Buffer.from('not a module')));
   // A well-formed module without the solver ABI.
   assert.throws(() => solverModule(Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0)), /lacks memory, cs_alloc/);
   const module = solverModule();
   assert.equal(solverModule(), module, 'the prebuilt module compiles once per process');
   assert.deepEqual(WebAssembly.Module.imports(module), []);
-  assert.equal(wasmSolverEnabled({}), false);
-  assert.equal(wasmSolverEnabled({ RS3_WASM_SOLVER: '1' }), true);
-  assert.equal(wasmSolverEnabled({ RS3_WASM_SOLVER: '0' }), false);
-  // Linux service runtimeEnvironment preserves opt-in RS3_WASM_SOLVER.
+  assert.equal(wasmSolverMode({}), 'cached');
+  assert.equal(wasmSolverMode({ RS3_WASM_SOLVER: '1' }), 'force');
+  assert.equal(wasmSolverMode({ RS3_WASM_SOLVER: '0' }), 'off');
+  assert.equal(wasmSolverMode({ RS3_WASM_SOLVER: 'yes' }), 'cached');
+  // Linux service runtimeEnvironment preserves RS3_WASM_SOLVER.
   const prev = process.env.RS3_WASM_SOLVER;
   process.env.RS3_WASM_SOLVER = '1';
   try {
@@ -67,11 +74,13 @@ test('the solver module is validated before use and requires opt-in RS3_WASM_SOL
   }
 });
 
-const withSolver = (enabled, run) => {
+// value: '0', '1' or undefined (unset: cached mode).
+const withMode = (value, run) => {
   const before = process.env.RS3_WASM_SOLVER;
-  process.env.RS3_WASM_SOLVER = enabled ? '1' : '0';
+  if (value === undefined) delete process.env.RS3_WASM_SOLVER; else process.env.RS3_WASM_SOLVER = value;
   try { return run(); } finally { if (before === undefined) delete process.env.RS3_WASM_SOLVER; else process.env.RS3_WASM_SOLVER = before; }
 };
+const withSolver = (enabled, run) => withMode(enabled ? '1' : '0', run);
 // Enumerable result fields; elapsed time is the only expected difference.
 const comparable = result => JSON.parse(JSON.stringify({ ...result, metrics: { ...result.metrics, elapsedMs: 0 } }));
 
@@ -279,15 +288,19 @@ test('a solver that does not fit the variant byte cap is refused and JS discover
 
 // ---- worker full evaluation parity ----------------------------------------
 
-async function startWorker(enabled) {
+// enabled: true ('1'), false ('0') or undefined (cached mode).
+async function startWorker(enabled, extra = {}) {
   const { definitions, world } = native;
+  const env = { ...process.env };
+  delete env.RS3_WASM_SOLVER;
+  if (enabled !== undefined) env.RS3_WASM_SOLVER = enabled ? '1' : '0';
   const worker = new Worker(new URL('../app/tasks/worker.mjs', import.meta.url), {
-    env: { ...process.env, RS3_WASM_SOLVER: enabled ? '1' : '0' },
+    env,
     workerData: { definitions, datasetSelection: selectedDataset.workerSelection(), datasetDigest: selectedDataset.digest,
       playV2: true, datasetOptions: { reviewedOverlays: true }, preparedDatasetStages: preparedDefinitionStages(definitions),
-      world: { chunks: world.chunks, areas: world.areas, surface: world.surface }, extraRules: [] },
+      world: { chunks: world.chunks, areas: world.areas, surface: world.surface }, extraRules: [], ...extra },
   });
-  for (;;) { const [message] = await once(worker, 'message'); if (message.type === 'ready') break; }
+  for (;;) { const [message] = await once(worker, 'message'); if (message.type === 'ready') { worker.ready = message; break; } }
   return worker;
 }
 let sequence = 0;
@@ -328,4 +341,305 @@ test('full worker evaluations (engine, collection, equipment, presentation, play
     }
   }
   assert(compact > 0, 'a play-v2 reply was compared');
+});
+
+// ---- pack cache and publication (no dataset) ------------------------------
+
+const fakeEntry = (overrides = {}) => ({ bytes: Uint8Array.of(1, 2, 3), taskIds: ['a', 'b'], gates: 2, packMs: 1,
+  bindNames: { bases: ['12850'], rules: [['Boosting', false]], rawRules: [['RDT', false, true]], probs: [NaN, 0.5], transportAtoms: [[6, 'membership']], maxMembers: 5 },
+  binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(0), litArg: Int32Array.of(0) }, ...overrides });
+
+test('pack-cache entries are bound to their key, version and module, and malformed bytes are misses', () => {
+  const namespace = 'a'.repeat(64);
+  const key = packCacheKey(namespace, 'false:false:false:false');
+  assert.match(key, /^[a-f0-9]{64}$/);
+  assert.equal(packCacheKey(namespace, 'false:false:false:false'), key, 'deterministic');
+  assert.notEqual(packCacheKey(namespace, 'true:false:false:false'), key, 'variant-bound');
+  assert.notEqual(packCacheKey('b'.repeat(64), 'false:false:false:false'), key, 'namespace-bound');
+  assert.equal(packCacheKey(undefined, 'false:false:false:false'), undefined, 'no namespace, no cache');
+  assert.equal(packCacheKey('not-a-digest', 'false:false:false:false'), undefined);
+
+  const bytes = encodePackEntry(key, fakeEntry());
+  const entry = decodePackEntry(key, bytes);
+  assert.deepEqual([...entry.bytes], [1, 2, 3]);
+  assert.deepEqual(entry.taskIds, ['a', 'b']);
+  assert(Number.isNaN(entry.bindNames.probs[0]), 'NaN probability names survive');
+  assert.equal(entry.packMs, 0, 'a cached entry reports no compile time');
+  assert.equal(decodePackEntry(packCacheKey('b'.repeat(64), 'false:false:false:false'), bytes), undefined, 'an entry stored under another key is refused');
+  assert.equal(decodePackEntry(key, bytes.subarray(0, bytes.length - 9)), undefined, 'truncated');
+  assert.equal(decodePackEntry(key, Buffer.from('not v8')), undefined, 'garbage');
+  for (const [label, overrides] of [
+    ['empty pack', { bytes: new Uint8Array(0) }],
+    ['task ids', { taskIds: ['a', 7] }],
+    ['literal tables', { binding: { dim: { lits: 2, items: 0 }, litKind: Int32Array.of(0), litArg: Int32Array.of(0) } }],
+    ['literal type', { binding: { dim: { lits: 1, items: 0 }, litKind: [0], litArg: Int32Array.of(0) } }],
+    ['member slots', { bindNames: { ...fakeEntry().bindNames, maxMembers: 0 } }],
+  ]) assert.equal(decodePackEntry(key, encodePackEntry(key, fakeEntry(overrides))), undefined, label);
+  assert.equal(PACK_CACHE_VERSION, 1);
+});
+
+test('the scope admits closure-neutral personal fields and keeps closure inputs fail-closed', () => {
+  const state = createGroupState([{ id: 'p1', name: 'P1' }, { id: 'p2', name: 'P2' }]);
+  const neutral = { achievementProgress: { 'some-achievement': { completed: true } }, itemProgress: { 'some-item': { obtained: true } },
+    runeMetricsSync: { fetchedAt: '2026-01-01T00:00:00.000Z' }, originalPickerSync: { importedAt: '2026-01-01T00:00:00.000Z' },
+    taskAlternatives: { Quest: { 1: 'some-task' } } };
+  Object.assign(state.members[0], neutral); Object.assign(state.members[1], neutral);
+  assert.deepEqual(stateScopeProblems(state, 'p1', { maxMembers: 5 }), []);
+  assert.deepEqual([...CLOSURE_NEUTRAL_FIELDS].sort(), Object.keys(neutral).sort());
+  for (const field of PERSONAL_FIELDS) {
+    const scoped = structuredClone(state);
+    scoped.members[1][field] = field === 'completedTasks' || field === 'obtainedEquipment' ? ['x'] : field === 'slayerLock' ? { level: 50 } : { x: 1 };
+    assert(stateScopeProblems(scoped, 'p1', { maxMembers: 5 }).includes(`p2.${field}`), field);
+  }
+});
+
+class FakeCalculator extends EventEmitter {
+  constructor(reply) {
+    super();
+    this.posted = []; this.terminated = 0; this.reply = reply;
+    setImmediate(() => this.emit('message', { type: 'ready', coldSolverPack: 'missing' }));
+  }
+  postMessage(message) { this.posted.push(message); setImmediate(() => this.emit('message', { id: message.id, ...this.reply })); }
+  terminate() { this.terminated++; this.emit('exit', 0); return Promise.resolve(0); }
+}
+
+test('pack publication runs once, after its delay, in a calculator of its own, and honours the kill switch', async () => {
+  const started = [];
+  const directory = path.resolve('warm-store');
+  const publication = (options = {}) => createColdSolverPublication({ semantic: true }, { persistentDirectory: directory, delayMs: 5,
+    start: data => { const calculator = new FakeCalculator(options.reply ?? { result: { published: true, reason: 'compiled' } }); started.push([data, calculator]); return calculator; }, ...options });
+
+  // Ready messages without a missing pack, or outside cached mode, never publish.
+  const quiet = publication();
+  withMode(undefined, () => quiet.accept({ type: 'ready' }));
+  withMode('0', () => quiet.accept({ type: 'ready', coldSolverPack: 'missing' }));
+  withMode('1', () => quiet.accept({ type: 'ready', coldSolverPack: 'missing' }));
+  assert.equal(quiet.status, 'idle');
+  const disabled = publication({ enabled: false });
+  withMode(undefined, () => disabled.accept({ type: 'ready', coldSolverPack: 'missing' }));
+  assert.equal(disabled.status, 'disabled');
+  assert.equal(publication({ persistentDirectory: undefined }).status, 'disabled', 'no warm store, no publication');
+
+  let done;
+  const finished = new Promise(resolve => { done = resolve; });
+  const once1 = publication({ onSettled: done });
+  const message = { type: 'ready', coldSolverPack: 'missing' };
+  withMode(undefined, () => { once1.accept(message); once1.accept({ type: 'ready', coldSolverPack: 'missing' }); });
+  assert.equal(message.coldSolverPack, undefined, 'the flag is consumed');
+  assert.equal(once1.status, 'scheduled');
+  assert.equal(started.length, 0, 'nothing starts before the delay');
+  assert.deepEqual(await finished, { published: true, reason: 'compiled' });
+  assert.equal(once1.status, 'done');
+  assert.equal(started.length, 1, 'one calculator');
+  assert.deepEqual(started[0][0], { semantic: true }, 'the lane input is reused unchanged');
+  assert.deepEqual(started[0][1].posted, [{ id: 1, type: 'cold-solver-pack' }]);
+  assert.equal(started[0][1].terminated, 1, 'the calculator is retired');
+  withMode(undefined, () => once1.accept({ type: 'ready', coldSolverPack: 'missing' }));
+  assert.equal(once1.status, 'done');
+  assert.equal(started.length, 1, 'no second publication');
+
+  // A failed publication (here a reported memory error) disables it for the
+  // scheduler's lifetime.
+  const warn = console.warn; console.warn = () => {};
+  try {
+    let failed;
+    const settledFailure = new Promise(resolve => { failed = resolve; });
+    const failing = publication({ reply: { error: { name: 'RangeError', message: 'out of memory' } }, onSettled: failed });
+    withMode(undefined, () => failing.accept({ type: 'ready', coldSolverPack: 'missing' }));
+    await settledFailure;
+    assert.equal(failing.status, 'disabled');
+    withMode(undefined, () => failing.accept({ type: 'ready', coldSolverPack: 'missing' }));
+    assert.equal(failing.status, 'disabled');
+  } finally { console.warn = warn; }
+
+  // Closing before the delay starts nothing.
+  const closing = publication({ delayMs: 50 });
+  const before = started.length;
+  withMode(undefined, () => closing.accept({ type: 'ready', coldSolverPack: 'missing' }));
+  await closing.clear();
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(started.length, before);
+  assert.equal(closing.status, 'closed');
+});
+
+// ---- pack cache on the native dataset -------------------------------------
+
+function neutralProgress(state) {
+  // Personal records the closure never reads (CLOSURE_NEUTRAL_FIELDS).
+  for (const member of state.members) Object.assign(member, {
+    achievementProgress: { [`${member.id}-achievement`]: { completed: true } }, itemProgress: { [`${member.id}-item`]: { obtained: true } },
+    runeMetricsSync: { fetchedAt: '2026-01-01T00:00:00.000Z', runescapeName: 'Synthetic' }, originalPickerSync: { importedAt: '2026-01-01T00:00:00.000Z' },
+  });
+  return state;
+}
+// A realistic synthetic two-member save with personal progress: completed
+// tasks, skill and quest progress, obtained equipment, transport and automatic
+// travel, Boosting and Multi Step. These inputs change the closure, so they
+// stay outside the compiled scope and keep the exact JS answer.
+function personalProgress(catalogue, size = 25) {
+  const state = neutralProgress(duo(size));
+  state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': true };
+  const quests = catalogue.filter(task => task.category === 'Quest').slice(0, 3).map(task => task.id);
+  const skills = catalogue.filter(task => task.category === 'Skill').slice(0, 4).map(task => task.id);
+  state.members[0].taskRules = { 'Multi Step Processing': true, Boosting: true };
+  state.members[0].completedTasks = [...quests.slice(0, 1), ...skills.slice(0, 2)];
+  state.members[0].skillProgress = { Mining: { level: 30, xp: 13363, source: 'manual' } };
+  state.members[0].questProgress = Object.fromEntries(quests.slice(1).map(id => [id, { status: 'started' }]));
+  state.members[0].obtainedEquipment = ['Bronze pickaxe'];
+  state.members[1].completedTasks = skills.slice(2);
+  return state;
+}
+
+test('compiled packs persist in the warm store and load in cached mode without compiling', { skip }, async t => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'rs3-cold-solver-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  // Production limits, except room for the extra namespaces this test files.
+  const store = createWarmStore(path.join(directory, 'cold-solver'), { ...WARM_COLD_SOLVER_LIMITS, entries: 8, bytes: 4 * WARM_COLD_SOLVER_LIMITS.bytes });
+  const cacheFor = namespace => ({ namespace, has: key => !!store.reference(key), get: key => store.get(key), put: (key, bytes) => store.put(key, bytes) });
+  const namespace = 'c'.repeat(64), key = packCacheKey(namespace, 'false:false:false:false');
+  const js = createTaskEngine(native.definitions, { dataset: selectedDataset });
+
+  // Publication: the kill switch and force mode report nothing missing.
+  let publisher = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(namespace) });
+  assert.equal(withMode('0', () => publisher.coldSolverPackMissing()), false, 'kill switch');
+  assert.equal(withMode('1', () => publisher.coldSolverPackMissing()), false, 'force mode compiles for itself');
+  assert.equal(withMode(undefined, () => publisher.coldSolverPackMissing()), true);
+  assert.equal(withMode('0', () => publisher.publishColdSolverPack()).published, false, 'kill switch');
+  const published = withMode(undefined, () => publisher.publishColdSolverPack());
+  assert.equal(published.published, true, JSON.stringify(published));
+  assert(published.packBytes > 0 && published.gates > 0);
+  assert(store.reference(key).bytes <= WARM_COLD_SOLVER_LIMITS.entryBytes);
+  assert.equal(withMode(undefined, () => publisher.coldSolverPackMissing()), false);
+  assert.equal(withMode(undefined, () => publisher.publishColdSolverPack()).reason, 'cached');
+  assert.equal(counts(publisher).status, 'idle', 'publishing never loads the pack into the publisher');
+  publisher = undefined;
+
+  // A fresh engine loads the cached pack at preparation and never compiles.
+  const cached = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(namespace) });
+  withMode(undefined, () => cached.prepare({}));
+  const ready = counts(cached);
+  assert.equal(ready.status, 'ready', ready.status);
+  assert.equal(ready.timings.source, 'cache');
+  assert.equal(cached.coldSolverState().compiles, 0);
+  const scenarios = {
+    'raw-state access': duo(20),
+    'closure-neutral personal records': (() => { const state = neutralProgress(duo(21)); state.members[0].taskAlternatives = { [js.catalogue[0].category]: { 1: js.catalogue[0].id } }; return state; })(),
+    'transport, Boosting and Multi Step': (() => { const state = duo(22); state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': true }; state.members[0].taskRules = { 'Multi Step Processing': true, Boosting: true }; return state; })(),
+  };
+  for (const [label, state] of Object.entries(scenarios)) {
+    const before = counts(cached);
+    const expected = withMode('0', () => js.evaluate(state, 'p1'));
+    const actual = withMode(undefined, () => cached.evaluate(state, 'p1'));
+    assert.equal(counts(cached).accepted, before.accepted + 1, `${label}: proposal accepted`);
+    assert.deepEqual(comparable(actual), comparable(expected), label);
+  }
+  // Realistic personal progress is out of scope: no proposal, exact JS answer.
+  {
+    const state = personalProgress(js.catalogue), before = counts(cached);
+    const expected = withMode('0', () => js.evaluate(state, 'p1'));
+    const actual = withMode(undefined, () => cached.evaluate(state, 'p1'));
+    assert.equal(counts(cached).proposed, before.proposed, 'personal progress: no proposal');
+    assert.equal(counts(cached).outOfScope, before.outOfScope + 1);
+    assert.deepEqual(comparable(actual), comparable(expected), 'personal progress');
+  }
+
+  // Force mode reuses the cached pack too.
+  const forced = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(namespace) });
+  withMode('1', () => forced.prepare({}));
+  assert.deepEqual([counts(forced).status, counts(forced).timings.source, forced.coldSolverState().compiles], ['ready', 'cache', 0]);
+
+  // Kill switch: a cached pack is never loaded or proposed.
+  const off = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(namespace) });
+  withMode('0', () => { off.prepare({}); off.evaluate(duo(20), 'p1'); });
+  assert.deepEqual([counts(off).status, counts(off).proposed, off.coldSolverState().compiles], ['idle', 0, 0]);
+
+  // Another namespace (dataset, sources, runtime or worker input) misses, and
+  // cached mode keeps JS discovery without compiling.
+  const otherNamespace = 'd'.repeat(64), otherKey = packCacheKey(otherNamespace, 'false:false:false:false');
+  const other = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(otherNamespace) });
+  const state = duo(18);
+  const otherResult = withMode(undefined, () => { other.prepare({}); return other.evaluate(state, 'p1'); });
+  assert.deepEqual([counts(other).status, counts(other).proposed, other.coldSolverState().compiles], ['missing', 0, 0]);
+  assert.deepEqual(comparable(otherResult), comparable(withMode('0', () => js.evaluate(state, 'p1'))));
+  // A pack published later is picked up by a later evaluation, without a restart.
+  store.put(otherKey, encodePackEntry(otherKey, decodePackEntry(key, store.get(key))));
+  await new Promise(resolve => setTimeout(resolve, 2100));
+  withMode(undefined, () => other.evaluate(duo(19), 'p1'));
+  assert.deepEqual([counts(other).status, counts(other).accepted, other.coldSolverState().compiles], ['ready', 1, 0]);
+
+  // An entry stored under a key it is not bound to is refused.
+  const movedNamespace = 'e'.repeat(64);
+  store.put(packCacheKey(movedNamespace, 'false:false:false:false'), store.get(key));
+  const misfiled = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(movedNamespace) });
+  withMode(undefined, () => misfiled.prepare({}));
+  assert.equal(counts(misfiled).status, 'missing');
+
+  // A pack for another catalogue order fails closed and closes admission.
+  const entry = decodePackEntry(key, store.get(key));
+  const foreignNamespace = 'f'.repeat(64), foreignKey = packCacheKey(foreignNamespace, 'false:false:false:false');
+  store.put(foreignKey, encodePackEntry(foreignKey, { ...entry, taskIds: [...entry.taskIds].reverse() }));
+  const mismatched = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(foreignNamespace) });
+  const mismatchedResult = withMode(undefined, () => { mismatched.prepare({}); return mismatched.evaluate(state, 'p1'); });
+  assert.match(counts(mismatched).status, /^failed:cold solver: pack tasks differ/);
+  assert.deepEqual([mismatched.coldSolverState().open, counts(mismatched).proposed], [false, 0]);
+  assert.deepEqual(comparable(mismatchedResult), comparable(otherResult));
+
+  // A cached pack that does not fit the variant byte cap is refused.
+  withMode('0', () => js.prepare({}));
+  const limit = js.retentionLedger().parsedBytes + 8 * 1024 * 1024;
+  const capped = createTaskEngine(native.definitions, { dataset: selectedDataset, variantByteLimit: limit, coldSolverCache: cacheFor(namespace) });
+  const cappedResult = withMode(undefined, () => capped.evaluate(state, 'p1'));
+  assert.deepEqual([counts(capped).status, counts(capped).proposed, capped.coldSolverState().compiles], ['refused:memory-cap', 0, 0]);
+  assert.deepEqual(comparable(cappedResult), comparable(otherResult));
+  assert(capped.retentionLedger().parsedBytes <= limit);
+
+  // Corruption: a flipped body byte fails the store checksum and is a miss.
+  const file = path.join(directory, 'cold-solver', `${key}.warm`);
+  const corrupted = readFileSync(file); corrupted[corrupted.length - 1] ^= 0xff; writeFileSync(file, corrupted);
+  assert.equal(store.get(key), undefined);
+  const afterCorruption = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(namespace) });
+  withMode(undefined, () => afterCorruption.prepare({}));
+  assert.deepEqual([counts(afterCorruption).status, afterCorruption.coldSolverState().compiles], ['missing', 0]);
+  assert(readdirSync(path.join(directory, 'cold-solver')).includes(`${key}.warm`));
+});
+
+test('a cached-mode worker reports a missing pack; a calculator publishes it and later workers load it with exact play, Why and How replies', { skip }, async t => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'rs3-cold-solver-worker-'));
+  const workers = [];
+  t.after(async () => { await Promise.all(workers.map(worker => worker.terminate())); rmSync(directory, { recursive: true, force: true }); });
+  const publisher = await startWorker(undefined, { warmStoreDirectory: directory });
+  workers.push(publisher);
+  assert.equal(publisher.ready.coldSolverPack, 'missing');
+  const published = await request(publisher, { type: 'cold-solver-pack' });
+  assert.equal(published.result.published, true, JSON.stringify(published.result));
+  assert.equal(published.result.state.variants['false:false:false:false'].status, 'idle', 'the publishing calculator does not load the pack');
+
+  const [off, cached] = await Promise.all([startWorker(false), startWorker(undefined, { warmStoreDirectory: directory })]);
+  workers.push(off, cached);
+  assert.equal(cached.ready.coldSolverPack, undefined, 'a cached pack is not reported missing');
+  const state = neutralProgress(duo(25));
+  state.members[0].taskRules = { 'Multi Step Processing': true };
+  await Promise.all([off, cached].map(worker => request(worker, { type: 'prepare-rules', state: { revision: 0, rules: state.rules }, revision: 0 })));
+  let available;
+  for (const view of ['play-v1', 'full']) {
+    const message = { type: 'evaluate', state, memberId: 'p1', input: `cold-solver-cache-${view}`, resultTransport: 'json-shared-v1', resultView: view, duoProjection: true };
+    const [expected, actual] = await Promise.all([request(off, message), request(cached, message)]);
+    const keys = Object.keys(expected).filter(key => /JSON$/.test(key) && !/V2/.test(key));
+    assert(keys.includes('playJSON'), view);
+    for (const key of keys) assert.deepEqual(withoutTimings(JSON.parse(decoded(actual[key]))), withoutTimings(JSON.parse(decoded(expected[key]))), `${view} ${key}`);
+    available ??= JSON.parse(decoded(expected.playJSON)).tasks.find(task => task.status === 'available' && !task.hidden && task.category !== 'Collection');
+    // Why and How read the snapshot this evaluation left behind.
+    for (const type of ['why-task', 'how-task']) {
+      const ask = { type, state, memberId: 'p1', input: `cold-solver-cache-${view}`, chunkId: available.id };
+      const [left, right] = await Promise.all([request(off, ask), request(cached, ask)]);
+      assert.deepEqual(withoutTimings(right.result), withoutTimings(left.result), `${view} ${type}`);
+    }
+  }
+  const status = (await request(cached, { type: 'cold-solver-pack' })).result;
+  assert.equal(status.reason, 'cached');
+  const solver = status.state.variants['false:false:false:false'];
+  assert.equal(solver.status, 'ready');
+  assert.equal(solver.timings.source, 'cache');
+  assert(solver.accepted >= 1, JSON.stringify(solver));
+  assert.equal(status.state.compiles, 0, 'the lane never compiled');
 });

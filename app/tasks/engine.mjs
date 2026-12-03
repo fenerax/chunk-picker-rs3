@@ -1,5 +1,7 @@
 const PROFILE_ENABLED = process.env.RS3_PROFILE === '1';
 const TRANSPORT_BASELINE = Symbol.for('rs3.transportBaseline');
+// The default catalogue variant is the only one that carries the closure solver.
+const COLD_SOLVER_VARIANT = 'false:false:false:false', COLD_SOLVER_RECHECK_MS = 2000;
 const profile = PROFILE_ENABLED ? await import('../profile-spans.mjs') : undefined;
 import { unknownDropContext, addUnknownDropWarnings } from './unknown-drop-warnings.mjs';
 import { EARLY_TRAVEL_UNLOCKS_RULE, travelRewardKind, usefulTravelRecord, furnitureWorkbenches, nexusDestinationClauses, unlockLabel } from '../data/travel-reward-gates.mjs';
@@ -8,7 +10,7 @@ import { eligibilityInputKey } from './eligibility-cache.mjs';
 import { serialize, deserialize } from 'node:v8';
 import { createDependencyMemo } from './dependency-memo.mjs';
 import { retainedDataBytes } from './retained-data.mjs';
-import { createColdSolver, precompileScopeProblems, ST, wasmSolverEnabled } from './cold-solver/solver.mjs';
+import { compileColdSolverPack, openColdSolver, encodePackEntry, decodePackEntry, packCacheKey, precompileScopeProblems, ST, wasmSolverMode } from './cold-solver/solver.mjs';
 import { boundedMemoryOption, serviceMemoryBudget } from '../service-memory-budget.mjs';
 import { accessRetentionRoots, accessRetentionState, accessRetentionVersion, releaseAccessRetention } from './access.mjs';
 import { hasResidentIdentities } from '../core/resident-copy.mjs';
@@ -171,7 +173,7 @@ function experienceLevel(xp, ceiling = 120) {
 export function createTaskEngine(definitions, options = {}) {
   const { dataset, reviewedOverlays = Boolean(dataset), skillGuideTasks, skillGuideMilestones, skillGuideCorrections, retainedTaskCorrections, retainedUnsupportedCorrections, divinationTraining, skillGuideCatalogue: catalogue = skillGuideCatalogue,
     skillGuideCorrectionOverlay = applySkillguideCombatCorrections,
-    variantByteLimit = boundedMemoryOption(process.env.RS3_ENGINE_VARIANT_BYTES, serviceMemoryBudget().engineBytes), ...baseOptions } = options;
+    variantByteLimit = boundedMemoryOption(process.env.RS3_ENGINE_VARIANT_BYTES, serviceMemoryBudget().engineBytes), coldSolverCache, ...baseOptions } = options;
   if (variantByteLimit !== null && (!Number.isSafeInteger(variantByteLimit) || variantByteLimit < 0)) throw new TypeError('Invalid engine variant byte cap.');
   for (const [name, value] of Object.entries({ skillGuideTasks, skillGuideMilestones, skillGuideCorrections })) {
     if (value !== undefined && typeof value !== 'boolean') throw new TypeError(`${name} must be a boolean.`);
@@ -222,6 +224,9 @@ export function createTaskEngine(definitions, options = {}) {
       return false;
     },
   };
+  // The closure pack is compiled from the default catalogue and the built-in
+  // transport tables only.
+  const coldSolverCapable = !!dataset && !baseOptions.transportRoutes && !baseOptions.lodestones && !baseOptions.transportFactsByMember;
   let engine, baselineProvider;
   const configureProviders = () => {
     if (!baselineProvider) return;
@@ -240,11 +245,9 @@ export function createTaskEngine(definitions, options = {}) {
         data = applyMetadataCorrections(data, { corrections: catalogue.metadataCorrections ?? [] });
       }
       if (tasks) data = applySkillGuideTasks(data, { catalogue, includeInformationalMilestones: milestones });
-      // The closure pack is compiled from the default catalogue and the
-      // built-in transport tables only.
-      const defaultTransport = !baseOptions.transportRoutes && !baseOptions.lodestones && !baseOptions.transportFactsByMember;
-      const coldSolver = dataset && defaultTransport && !tasks && !corrections && !milestones && !early ? coldSolverAdmission : null;
-      variants.set(key, createCompiledTaskEngine(data, { ...baseOptions, metadataCorrections: false, equipmentCorrections: false, eligibilityBudget, earlyTravelUnlocks: early, coldSolver }, accessIndexes, configureProviders));
+      const coldSolver = key === COLD_SOLVER_VARIANT && coldSolverCapable ? coldSolverAdmission : null;
+      const coldSolverPack = coldSolver && coldSolverCache ? { cache: coldSolverCache, key: packCacheKey(coldSolverCache.namespace, key) } : null;
+      variants.set(key, createCompiledTaskEngine(data, { ...baseOptions, metadataCorrections: false, equipmentCorrections: false, eligibilityBudget, earlyTravelUnlocks: early, coldSolver, coldSolverPack }, accessIndexes, configureProviders));
       configureProviders();
     }
     const value = variants.get(key);
@@ -309,6 +312,17 @@ export function createTaskEngine(definitions, options = {}) {
       return { open: coldSolverAdmission.open, compiles: coldSolverAdmission.compiles,
         variants: Object.fromEntries([...variants].map(([key, value]) => [key, value.coldSolverState()])) };
     },
+    /** True when cached mode would use a pack that the configured cache lacks. */
+    coldSolverPackMissing() {
+      if (wasmSolverMode() !== 'cached' || !coldSolverCache || !coldSolverCapable || !coldSolverAdmission.open) return false;
+      const key = packCacheKey(coldSolverCache.namespace, COLD_SOLVER_VARIANT);
+      try { return !!key && !coldSolverCache.has(key); } catch { return false; }
+    },
+    /** Compiles the default variant's pack into the configured cache (scheduler pack publication). */
+    publishColdSolverPack() {
+      if (!coldSolverCapable || !coldSolverCache || wasmSolverMode() === 'off') return { published: false, reason: 'unavailable' };
+      return use(variant(false, false, false), compiled => compiled.publishColdSolverPack());
+    },
     how(state, memberId, taskId, options) { return use(variantForMember(state, memberId), compiled => compiled.how(state, memberId, taskId, options)); },
     evaluate(state, memberId, evaluateOptions) {
       return use(variantForMember(state, memberId), compiled => compiled.evaluate(state, memberId, evaluateOptions));
@@ -342,7 +356,7 @@ export function createTaskEngine(definitions, options = {}) {
 function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, cacheResources = false, resourceCatalogue, resourceSelectors,
   cacheArchaeology = false, archaeologyCatalogue, metadataCorrections = false, equipmentCorrections = false, cacheShops = false, shopCatalogue,
   lodestones, transportRoutes, transportFactsByMember, eligibilityBudget, earlyTravelUnlocks = false,
-  projectionFast = true, ownedCatalogueSemantics = false, incrementalUnlocks = process.env.RS3_INCREMENTAL_UNLOCKS === '1', deferBookkeeping, coldSolver: coldSolverAdmission = null } = {}, accessIndexes = [], configureProviders = () => {}) {
+  projectionFast = true, ownedCatalogueSemantics = false, incrementalUnlocks = process.env.RS3_INCREMENTAL_UNLOCKS === '1', deferBookkeeping, coldSolver: coldSolverAdmission = null, coldSolverPack = null } = {}, accessIndexes = [], configureProviders = () => {}) {
   // On by default (IE1 phase 4: cold Preview + first repeat -1.7 s); RS3_FINAL_PROJECTION=0 always forces reference.
   projectionFast = projectionFast === true && process.env.RS3_FINAL_PROJECTION !== '0';
   if (!definitions || typeof definitions.challenges !== 'object') throw new TypeError('Task definitions need challenges.');
@@ -2546,37 +2560,85 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     target.push({ bytes, unlocked, signature });
     closureSeeds.set(key, target);
   }
-  // WASM closure solver (app/tasks/cold-solver). Compiled on the first
-  // in-scope evaluation and memoized for this variant. It only proposes the
+  // WASM closure solver (app/tasks/cold-solver). Loaded from the pack cache,
+  // or compiled when RS3_WASM_SOLVER=1, on worker preparation or the first
+  // in-scope evaluation, and memoized for this variant. It only proposes the
   // admitted and Multi Step recipe sets; computeEligibility accepts them when
   // the ordinary final pass reproduces them, otherwise JS discovery runs.
-  let coldSolver = null, coldSolverStatus = coldSolverAdmission ? 'idle' : 'unavailable';
+  let coldSolver = null, coldSolverStatus = coldSolverAdmission ? 'idle' : 'unavailable', coldSolverCheckedAt = -Infinity;
   const coldSolverCounts = { proposed: 0, accepted: 0, rejected: 0, outOfScope: 0, failed: 0 };
+  const coldSolverRoots = () => ({ definitions, accessIndex, compiled, byKey, byId, usefulGates, nexusDestinations, slayerGates, slayerEntranceTasks,
+    outputGates, processingTasks, processingRowsForDiscovery, primarySkillTasks, pointTasks, unsupportedTasks, producers });
   function releaseColdSolver(reason) {
     if (!coldSolver) return false;
     coldSolver.release(); coldSolver = null; coldSolverStatus = `refused:${reason}`;
     return true;
   }
-  function loadColdSolver() {
+  const coldSolverFailed = error => {
+    // Compilation and cached packs are deterministic for these inputs: do not retry them.
+    coldSolver = null; coldSolverStatus = `failed:${String(error?.message ?? error).slice(0, 200)}`; coldSolverAdmission.open = false;
+  };
+  function cachedColdSolverPack() {
+    if (!coldSolverPack?.key) return;
+    const started = performance.now();
+    let entry;
+    try { const bytes = coldSolverPack.cache.get(coldSolverPack.key); if (bytes) entry = decodePackEntry(coldSolverPack.key, bytes); }
+    catch { /* An unavailable or corrupt cache entry is a miss. */ }
+    return entry ? { entry, cacheMs: performance.now() - started } : undefined;
+  }
+  function storeColdSolverPack(entry) {
+    if (!coldSolverPack?.key) return;
+    try { return coldSolverPack.cache.put(coldSolverPack.key, encodePackEntry(coldSolverPack.key, entry)); }
+    catch { /* Optional persistence. */ }
+  }
+  // compile: RS3_WASM_SOLVER=1 compiles a missing pack here; cached mode only
+  // loads one and otherwise reports 'missing' (rechecked below).
+  function loadColdSolver(compile) {
+    const cached = cachedColdSolverPack();
+    if (!cached && !compile) { coldSolverStatus = 'missing'; coldSolverCheckedAt = performance.now(); return; }
     prepareEvaluation();
-    // A variant set already over its cap is refused before the compile.
+    // A variant set already over its cap is refused before the compile or load.
     if (!coldSolverAdmission.admit(0)) { coldSolverStatus = 'refused:memory-cap'; return; }
-    coldSolverStatus = 'compiling'; coldSolverAdmission.compiles++;
-    try {
-      const solver = createColdSolver({ definitions, accessIndex, compiled, byKey, byId, usefulGates, nexusDestinations, slayerGates, slayerEntranceTasks,
-        outputGates, processingTasks, processingRowsForDiscovery, primarySkillTasks, pointTasks, unsupportedTasks, producers }, { skillCaps, f2pCap });
-      if (!coldSolverAdmission.admit(retainedDataBytes(solver.retentionRoots()))) { solver.release(); coldSolverStatus = 'refused:memory-cap'; return; }
-      coldSolver = solver; coldSolverStatus = 'ready';
-    } catch (error) {
-      // Compilation is deterministic for these definitions: do not retry it.
-      coldSolver = null; coldSolverStatus = `failed:${String(error?.message ?? error).slice(0, 200)}`; coldSolverAdmission.open = false;
+    const roots = coldSolverRoots();
+    let solver;
+    if (cached) {
+      try { solver = openColdSolver(cached.entry, roots, { source: 'cache', cacheMs: cached.cacheMs }); }
+      catch (error) { if (!compile) { coldSolverFailed(error); return; } }
     }
+    if (!solver) {
+      coldSolverStatus = 'compiling'; coldSolverAdmission.compiles++;
+      try {
+        const entry = compileColdSolverPack(roots, { skillCaps, f2pCap });
+        storeColdSolverPack(entry);
+        solver = openColdSolver(entry, roots);
+      } catch (error) { coldSolverFailed(error); return; }
+    }
+    if (!coldSolverAdmission.admit(retainedDataBytes(solver.retentionRoots()))) { solver.release(); coldSolverStatus = 'refused:memory-cap'; return; }
+    coldSolver = solver; coldSolverStatus = 'ready';
+  }
+  // A cached-mode miss is rechecked at most every COLD_SOLVER_RECHECK_MS, so a
+  // pack the scheduler publishes later is picked up without a restart.
+  function ensureColdSolver(mode) {
+    if (coldSolverStatus === 'idle' || coldSolverStatus === 'missing'
+      && (mode === 'force' || performance.now() - coldSolverCheckedAt >= COLD_SOLVER_RECHECK_MS)) loadColdSolver(mode === 'force');
+  }
+  function publishColdSolverPack() {
+    if (!coldSolverAdmission || !coldSolverPack?.key) return { published: false, reason: 'unavailable' };
+    try { if (coldSolverPack.cache.has(coldSolverPack.key)) return { published: false, reason: 'cached' }; } catch {}
+    prepareEvaluation();
+    if (!coldSolverAdmission.admit(0)) return { published: false, reason: 'memory-cap' };
+    coldSolverAdmission.compiles++;
+    const entry = compileColdSolverPack(coldSolverRoots(), { skillCaps, f2pCap });
+    const stored = storeColdSolverPack(entry);
+    return { published: !!stored, reason: stored ? 'compiled' : 'store-refused', packMs: entry.packMs, packBytes: entry.bytes.length, gates: entry.gates };
   }
   function proposeClosure(state, memberId, options) {
-    if (!coldSolverAdmission || options?.howRequest || options?.[TRANSPORT_BASELINE] || !recipeIds.size || !wasmSolverEnabled()) return null;
+    const mode = wasmSolverMode();
+    if (!coldSolverAdmission || options?.howRequest || options?.[TRANSPORT_BASELINE] || !recipeIds.size || mode === 'off'
+      || mode === 'cached' && !coldSolverPack && !coldSolver) return null;
     prepareEvaluation();
     if (precompileScopeProblems(definitions, accessIndex, state, memberId).length) { coldSolverCounts.outOfScope++; return null; }
-    if (coldSolverStatus === 'idle') loadColdSolver();
+    ensureColdSolver(mode);
     if (!coldSolver) return null;
     if (coldSolver.scopeProblems(state, memberId).length) { coldSolverCounts.outOfScope++; return null; }
     const started = performance.now();
@@ -2845,7 +2907,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   function evaluate(state, memberId, options) {
     state = projectedState(state);
     const result = eligibilityCache.evaluate(state, memberId, options, () => computeProfiledEligibility(state, memberId, options));
-    if (!wasmSolverEnabled() && Object.hasOwn(result.metrics, 'coldSolver')) delete result.metrics.coldSolver;
+    if (wasmSolverMode() === 'off' && Object.hasOwn(result.metrics, 'coldSolver')) delete result.metrics.coldSolver;
     if (result.metrics.processingFallbacks === 0) howInputs.set(result.processing, eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics));
     return result;
   }
@@ -2857,13 +2919,14 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     try { return computeEligibility(state, memberId, { reuseEligibility: false, howRequest }).howProof; }
     catch (error) { if (error.proof) return error.proof; throw error; }
   }
-  // Startup preparation also compiles the closure pack, so the first roll
-  // does not pay for it.
+  // Startup preparation also loads (or, with RS3_WASM_SOLVER=1, compiles) the
+  // closure pack, so the first roll does not pay for it.
   function prepare() {
     prepareEvaluation();
-    if (coldSolverStatus === 'idle' && wasmSolverEnabled()) loadColdSolver();
+    const mode = wasmSolverMode();
+    if (coldSolverAdmission && mode !== 'off' && (mode === 'force' || coldSolverPack)) ensureColdSolver(mode);
   }
-  return Object.freeze({ catalogue, prepare, evaluate, how,
+  return Object.freeze({ catalogue, prepare, evaluate, how, publishColdSolverPack,
     accessIndex: () => accessIndex,
     retentionVersion: () => `${evaluationPrepared}:${!!accessIndex}:${accessRetentionVersion(definitions)}`,
     retentionState: () => {

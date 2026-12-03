@@ -24,6 +24,11 @@ export const warmHash = bytes => createHash('sha256').update(bytes).digest('hex'
 // collection graphs. Together: 512 MiB and 256 files, not per player.
 export const WARM_COLLECTION_LIMITS = Object.freeze({ ...WARM_STORE_LIMITS, bytes: 256 * 1024 * 1024, entries: 2 });
 export const WARM_RESULT_LIMITS = Object.freeze({ ...WARM_STORE_LIMITS, bytes: 256 * 1024 * 1024, entries: 254 });
+// Compiled closure-solver packs (cold-solver/solver.mjs): about 11 MB each on
+// the native dataset, one per dataset, source and runtime. A separate budget,
+// so result churn never evicts the pack.
+export const WARM_COLD_SOLVER_LIMITS = Object.freeze({ ...WARM_STORE_LIMITS, bytes: 96 * 1024 * 1024, entries: 2, entryBytes: 48 * 1024 * 1024 });
+export const COLD_SOLVER_STORE = 'cold-solver';
 const magic = Buffer.from('RS3WARM1'), headerBytes = 76, digest = /^[a-f0-9]{64}$/;
 const ownerName = name => name === 'owner' || /^owner-[a-f0-9-]{36}$/.test(name);
 const instanceId = workerData?.warmStoreOwnerId ?? randomUUID();
@@ -89,17 +94,19 @@ function header(file, key, limit, body = false) {
 }
 export const readWarmFile = (file, key, limit = WARM_STORE_LIMITS.entryBytes) => header(file, key, limit, true);
 
-export function createWarmStore(directory, limits = {}) {
+// Stores sharing one root may share lockWarnings ({ warned }), so a
+// persistent lock failure is logged once for all of them.
+export function createWarmStore(directory, limits = {}, { lockWarnings = { warned: false } } = {}) {
   if (!warmStoreAllowed()) return;
   const caps = { ...WARM_STORE_LIMITS, ...limits };
   if (typeof directory !== 'string' || !path.isAbsolute(directory)
     || Object.values(caps).some(value => !Number.isSafeInteger(value) || value <= 0)
     || caps.entryBytes + headerBytes > caps.bytes || caps.entryBytes > 0xffffffff) return;
   const lock = path.join(directory, '.write-lock');
-  let available = true, warnedLock = false;
+  let available = true;
   function lockFailure(reason) {
-    if (!warnedLock) {
-      warnedLock = true;
+    if (!lockWarnings.warned) {
+      lockWarnings.warned = true;
       console.warn(`[warm-store] Write lock unavailable (${reason}); optional publication/pruning skipped.`);
     }
     return false;

@@ -1,6 +1,8 @@
 const PROFILE_ENABLED = process.env.RS3_PROFILE === '1';
 const profile = PROFILE_ENABLED ? await import('../profile-spans.mjs') : undefined;
 import { WarmStoreWorker } from './warm-store-worker.mjs';
+import { COLD_SOLVER_STORE } from './warm-store.mjs';
+import { createColdSolverPublication } from './cold-solver/pack-publication.mjs';
 import path from 'node:path';
 import { ProcessWorker } from './process-worker.mjs';
 import { createCalculatorPool } from './calculator-pool.mjs';
@@ -41,7 +43,14 @@ const residentPlanningUnavailable = () => Object.assign(new Error('Resident plan
 // thread mode is retained for diagnostics; production uses owned processes.
 const nativeWorker = data => process.env.RS3_TASK_WORKER_MODE === 'thread'
   ? new WarmStoreWorker(new URL('./worker.mjs', import.meta.url), { workerData: { ...data, enforceMemoryLimit: true }, resourceLimits: TASK_WORKER_RESOURCE_LIMITS },
-    typeof data?.warmStoreDirectory === 'string' ? [path.join(data.warmStoreDirectory, 'results')] : []) : new ProcessWorker(data);
+    typeof data?.warmStoreDirectory === 'string' ? [path.join(data.warmStoreDirectory, 'results'), path.join(data.warmStoreDirectory, COLD_SOLVER_STORE)] : []) : new ProcessWorker(data);
+// Native ready messages feed both the collection preparation and the
+// closure-solver pack publication; the remaining preparation API is unchanged.
+const withColdSolverPublication = (preparation, publication) => Object.assign(Object.create(preparation), {
+  persistent: preparation.persistent,
+  accept(message) { publication.accept(message); return preparation.accept(message); },
+  async clear() { await publication.clear(); return preparation.clear(); },
+});
 // Built-in advisory lanes never read the ready catalogue, so their workers skip
 // sending it. The flag is always overwritten: callers cannot strip foreground's.
 export const nativeWorkerInput = (workerData, includeReadyCatalogue) => ({ ...workerData, omitReadyCatalogue: !includeReadyCatalogue });
@@ -219,7 +228,10 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
     taskCatalogue = Object.freeze({ datasetDigest: message.datasetDigest, catalogueDigest: message.catalogueDigest, bytes: Buffer.from(new Uint8Array(message.bytes)) });
     for (const done of [...taskCatalogueWaiters]) done();
   };
-  options.workerPreparation = createWorkerPreparation(options.workerData, { persistentDirectory: options.warmStoreDirectory });
+  options.workerPreparation = withColdSolverPublication(createWorkerPreparation(options.workerData, { persistentDirectory: options.warmStoreDirectory }),
+    createColdSolverPublication(options.workerData, { persistentDirectory: options.warmStoreDirectory,
+      // A strict service memory budget has no share for a temporary extra calculator.
+      enabled: !options.workerFactory && !memoryBudget.enforced, start: data => nativeWorker(nativeWorkerInput(data, false)) }));
   if (maxCalculators !== undefined) {
     positive(maxCalculators, 'maxCalculators');
     // RSS accounting and emergency retirement need an owned process. Thread

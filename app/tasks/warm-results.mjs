@@ -88,7 +88,7 @@ export function warmResultKey(namespace, request, digests = new WeakMap()) {
 export function createWarmResults(data, options = {}) {
   if (!warmStoreAllowed() || typeof data.warmStoreDirectory !== 'string') return;
   const namespace = Object.hasOwn(options, 'namespace') ? options.namespace : warmResultNamespace(data);
-  const store = createWarmStore(path.join(data.warmStoreDirectory, 'results'), WARM_RESULT_LIMITS);
+  const store = createWarmStore(path.join(data.warmStoreDirectory, 'results'), WARM_RESULT_LIMITS, { lockWarnings: options.lockWarnings });
   if (!namespace || !store) return;
   // Calculator inputs are immutable once admitted; their static field values
   // are shared across revisions, so each is digested once.

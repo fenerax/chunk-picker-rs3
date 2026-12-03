@@ -7,9 +7,18 @@
 //
 // Everything here fails closed: a missing or malformed module, a pack the
 // module rejects, an out-of-scope state or a trap returns null and the engine
-// keeps its JS discovery. Opt-in via RS3_WASM_SOLVER=1 until direct WASM
-// projection and pack caching eliminate the startup compile overhead.
+// keeps its JS discovery.
+//
+// Compiling a pack takes seconds, so compiled packs are cached (pack-cache
+// entries below, stored by the worker in the persistent warm store) and
+// RS3_WASM_SOLVER selects the mode:
+//   '0'    off: never compile, load or propose;
+//   '1'    force: load a cached pack or compile it synchronously (tests, CI);
+//   other  cached: load a cached pack only. A worker that misses reports it
+//          and the scheduler publishes the pack from a separate calculator.
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { serialize, deserialize } from 'node:v8';
 import { compilePack } from './pack-compiler.mjs';
 import { stateScopeProblems, bindState } from './state-bind.mjs';
 
@@ -20,7 +29,10 @@ const STAT_NAMES = ['rounds', 'resets', 'resumes', 'fired', 'cycle', 'restarts',
 const EXPORTS = ['memory', 'cs_alloc', 'cs_free', 'cs_load', 'cs_tasks', 'cs_input', 'cs_solve', 'cs_error', 'cs_stats', 'cs_drop'];
 const BASE = /^\d+$/;
 
-export const wasmSolverEnabled = (env = process.env) => env.RS3_WASM_SOLVER === '1';
+export const PACK_CACHE_VERSION = 1;
+
+/** 'off' (RS3_WASM_SOLVER=0), 'force' (=1) or 'cached' (unset or any other value). */
+export const wasmSolverMode = (env = process.env) => env.RS3_WASM_SOLVER === '0' ? 'off' : env.RS3_WASM_SOLVER === '1' ? 'force' : 'cached';
 
 /** Fast pre-compile scope check using prepared accessIndex (avoids compiling the pack on out-of-scope states). */
 export function precompileScopeProblems(definitions, accessIndex, state, memberId, maxMembers = MAX_COMPILED_MEMBERS) {
@@ -90,26 +102,84 @@ export function instantiateSolver(module, packBytes) {
   };
 }
 
+let moduleDigest;
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 /**
- * Compiles the pack for one engine variant and loads it.
- * roots: the variant's prepared tables (createCompiledTaskEngine coldSolverRoots()).
- * Returns { solve(state, memberId), scopeProblems(state, memberId), retentionRoots(), timings, release() }.
+ * Cache key of one variant's pack. namespace must bind every semantic worker
+ * input, the application sources and the runtime (warmResultNamespace); the
+ * key adds the format version, the variant and the solver module bytes.
  */
-export function createColdSolver(roots, { skillCaps, f2pCap, module = solverModule() } = {}) {
+export function packCacheKey(namespace, variant) {
+  if (typeof namespace !== 'string' || !/^[a-f0-9]{64}$/.test(namespace) || typeof variant !== 'string') return;
+  try { moduleDigest ??= sha256(readFileSync(WASM_URL)); } catch { return; }
+  return sha256(serialize([PACK_CACHE_VERSION, namespace, variant, moduleDigest, process.versions.node, process.versions.v8]));
+}
+
+/**
+ * Compiles the pack for one engine variant. The entry holds only what loading,
+ * state binding and status decoding need; it is what the pack cache stores.
+ * roots: the variant's prepared tables (see engine.mjs loadColdSolver).
+ */
+export function compileColdSolverPack(roots, { skillCaps, f2pCap } = {}) {
   const started = performance.now();
   const { bytes, names, binding, census } = compilePack(roots, { skillCaps, f2pCap });
-  const packed = performance.now();
+  return { bytes, taskIds: names.tasks,
+    bindNames: { bases: names.bases, rules: names.rules, rawRules: names.rawRules, probs: names.probs,
+      transportAtoms: names.transportAtoms, maxMembers: names.maxMembers },
+    binding, gates: census.dims.gates, packMs: performance.now() - started };
+}
+
+const stringArray = value => Array.isArray(value) && value.every(item => typeof item === 'string');
+const tupleArray = value => Array.isArray(value) && value.every(Array.isArray);
+/** Pack-cache bytes for an entry, bound to its cache key. */
+export function encodePackEntry(key, entry) {
+  const { bytes, taskIds, bindNames, binding, gates } = entry;
+  return serialize({ version: PACK_CACHE_VERSION, key, bytes, taskIds, bindNames,
+    binding: { dim: { lits: binding.dim.lits, items: binding.dim.items }, litKind: binding.litKind, litArg: binding.litArg }, gates });
+}
+/** Entry from pack-cache bytes, or undefined unless it is well formed and bound to key. */
+export function decodePackEntry(key, value) {
+  try {
+    const entry = deserialize(value);
+    const { bytes, taskIds, bindNames: names, binding, gates } = entry ?? {};
+    if (entry?.version !== PACK_CACHE_VERSION || entry.key !== key || !(bytes instanceof Uint8Array) || !bytes.length
+      || !stringArray(taskIds) || !Number.isSafeInteger(gates) || gates < 0
+      || !names || !stringArray(names.bases) || !tupleArray(names.rules) || !tupleArray(names.rawRules) || !tupleArray(names.transportAtoms)
+      || !Array.isArray(names.probs) || !names.probs.every(p => typeof p === 'number') || !Number.isSafeInteger(names.maxMembers) || names.maxMembers < 1
+      || !(binding?.litKind instanceof Int32Array) || !(binding.litArg instanceof Int32Array)
+      || !Number.isSafeInteger(binding.dim?.lits) || binding.litKind.length !== binding.dim.lits || binding.litArg.length !== binding.dim.lits
+      || !Number.isSafeInteger(binding.dim.items) || binding.dim.items < 0) return;
+    return { bytes, taskIds, bindNames: names, binding, gates, packMs: 0 };
+  } catch { /* Malformed bytes are a cache miss. */ }
+}
+
+/**
+ * Compiles the pack for one engine variant and loads it (see openColdSolver).
+ */
+export function createColdSolver(roots, { skillCaps, f2pCap, module } = {}) {
+  return openColdSolver(compileColdSolverPack(roots, { skillCaps, f2pCap }), roots, { module });
+}
+
+/**
+ * Loads a compiled or cached pack entry for the variant whose prepared tables
+ * are roots. A pack for another catalogue (task count or order) is refused.
+ * Returns { solve(state, memberId), scopeProblems(state, memberId), retentionRoots(), timings, release() }.
+ */
+export function openColdSolver(entry, roots, { module = solverModule(), source = 'compiled', cacheMs = 0 } = {}) {
+  const { bytes, bindNames, binding, taskIds } = entry;
+  if (taskIds.length !== roots.compiled.length || roots.compiled.some((task, t) => task.id !== taskIds[t])) {
+    throw new Error('cold solver: pack tasks differ from the engine catalogue');
+  }
+  const started = performance.now();
   let instance = instantiateSolver(module, bytes);
   const loaded = performance.now();
-  if (instance.tasks !== roots.compiled.length || names.tasks.length !== roots.compiled.length) {
+  if (instance.tasks !== roots.compiled.length) {
     instance.drop();
     throw new Error('cold solver: pack task count differs from the engine catalogue');
   }
   // Only what binding and status decoding need stays resident.
-  const bindNames = { bases: names.bases, rules: names.rules, rawRules: names.rawRules, probs: names.probs,
-    transportAtoms: names.transportAtoms, maxMembers: names.maxMembers };
-  const baseSet = new Set(names.bases), taskIds = names.tasks;
-  const timings = { packMs: packed - started, loadMs: loaded - packed, packBytes: bytes.length, gates: census.dims.gates };
+  const baseSet = new Set(bindNames.bases);
+  const timings = { source, packMs: entry.packMs, cacheMs, loadMs: loaded - started, packBytes: bytes.length, gates: entry.gates };
   const scopeProblems = (state, memberId) => {
     const problems = stateScopeProblems(state, memberId, { maxMembers: bindNames.maxMembers });
     for (const member of state.members) {

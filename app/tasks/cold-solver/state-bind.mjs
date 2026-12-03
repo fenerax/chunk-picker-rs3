@@ -38,17 +38,25 @@ export const VARIANT_GROUP_RULES = [SKILL_GUIDE_TASKS_RULE, SKILL_GUIDE_CORRECTI
 const processingEnabled = (rules, name, fallback = false) => rules[name] === undefined ? fallback : ![false, 'false', 0].includes(rules[name]);
 const nonEmpty = value => Array.isArray(value) ? value.length > 0 : value && typeof value === 'object' ? Object.keys(value).length > 0 : value != null && value !== false;
 
-// Member fields the pack compiles as their empty/default value.
-// transportFacts are bound for the catalogue's atoms; other keys cannot change any route.
-const PERSONAL_FIELDS = ['completedTasks', 'obtainedEquipment', 'teleports', 'teleportOverrides', 'sectionOverrides', 'sourceBacklogs',
-  'areaOverrides', 'primaryOverrides', 'passiveLevels', 'maxLevels', 'slayerLock', 'skillProgress', 'questProgress', 'achievementProgress', 'itemProgress',
-  'xpChoices', 'bossUnlocks', 'taskAlternatives', 'runeMetricsSync', 'originalPickerSync'];
+// Member fields the pack compiles as their empty/default value: a non-empty
+// value is out of scope. transportFacts are bound for the catalogue's atoms;
+// other keys cannot change any route.
+export const PERSONAL_FIELDS = ['completedTasks', 'obtainedEquipment', 'teleports', 'teleportOverrides', 'sectionOverrides', 'sourceBacklogs',
+  'areaOverrides', 'primaryOverrides', 'passiveLevels', 'maxLevels', 'slayerLock', 'skillProgress', 'questProgress', 'xpChoices', 'bossUnlocks'];
+// Personal fields the task engine's closure never reads, so any value leaves
+// the processing closure unchanged. Achievement and item progress, and the
+// RuneMetrics and original-picker sync records, are read only by the browser
+// and import code (app/core/state.mjs, app/web, app/integrations). Saved task
+// alternatives only choose which presented row of a completion group is shown
+// (presentation.mjs); fact-projection.mjs canonicalizes them without touching
+// completedTasks or taskStatus, and evaluatePass never reads them.
+export const CLOSURE_NEUTRAL_FIELDS = ['achievementProgress', 'itemProgress', 'runeMetricsSync', 'originalPickerSync', 'taskAlternatives'];
 
 // Member fields the pack reads (claims, rules) or checks above. Any other
 // non-empty member field is out of scope, so a new member input falls back to
 // the JS engine instead of being silently ignored.
 const COMPILED_MEMBER_FIELDS = new Set(['id', 'name', 'sourceMapId', 'unlocked', 'selected', 'pendingRoll', 'blacklisted', 'taskRules', 'taskStatus',
-  'transportFacts', ...PERSONAL_FIELDS,
+  'transportFacts', ...PERSONAL_FIELDS, ...CLOSURE_NEUTRAL_FIELDS,
   // Display-only fields the task engine never reads.
   'notes', 'journal', 'preferences', 'stickers', 'chunkColours', 'chunkColourNames', 'runescapeName', 'f2pMap']);
 

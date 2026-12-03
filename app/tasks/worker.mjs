@@ -44,6 +44,8 @@ import { serviceMemoryBudget, boundedMemoryOption } from '../service-memory-budg
 import { analyzeAreaCheck, normalizeAreaCheckRequest } from './area-check.mjs';
 import { serialize } from 'node:v8';
 import { createWarmResults, warmResultNamespace } from './warm-results.mjs';
+import { createWarmStore, WARM_COLD_SOLVER_LIMITS, COLD_SOLVER_STORE } from './warm-store.mjs';
+import path from 'node:path';
 import { eligibilityTransferList, releaseEligibilityChunk } from './eligibility-transfer.mjs';
 import { preparedCollectionKey, decodePreparedCollection, encodePreparedCollection, readPreparedCollectionFile } from './prepared-collection.mjs';
 import { OWNED_CALCULATOR_TRANSPORT, createOwnedCalculatorReceiver } from './owned-transport.mjs';
@@ -57,7 +59,15 @@ if (workerData.datasetDigest && workerData.datasetDigest !== selectedDataset.dig
 // Same conservative namespace as durable calculator results: dataset, complete
 // semantic worker inputs, runtime and all application sources.
 const proofNamespace = warmResultNamespace(workerData);
-const warmResults = createWarmResults(workerData, { namespace: proofNamespace });
+// Both stores share one root, so a persistent lock failure is reported once.
+const warmLockWarnings = { warned: false };
+const warmResults = createWarmResults(workerData, { namespace: proofNamespace, lockWarnings: warmLockWarnings });
+// Compiled closure-solver packs share the warm store and its namespace: a pack
+// is reused only for identical semantic worker inputs, sources and runtime.
+const coldSolverStore = typeof workerData.warmStoreDirectory === 'string' && proofNamespace
+  ? createWarmStore(path.join(workerData.warmStoreDirectory, COLD_SOLVER_STORE), WARM_COLD_SOLVER_LIMITS, { lockWarnings: warmLockWarnings }) : undefined;
+const coldSolverCache = coldSolverStore && { namespace: proofNamespace, has: key => !!coldSolverStore.reference(key),
+  get: key => coldSolverStore.get(key), put: (key, bytes) => coldSolverStore.put(key, bytes) };
 const collectPreparedCollection = workerData.collectPreparedCollection || !!workerData.preparedCollectionFile;
 const preparationKey = collectPreparedCollection || workerData.preparedCollection ? preparedCollectionKey(workerData) : undefined;
 let collectionEntry = workerData.preparedCollection, collectionFile = workerData.preparedCollectionFile;
@@ -123,7 +133,7 @@ const bookkeeping = createDeferredBookkeeping({ limit: 8, schedule: run => setIm
 const engineOptions = { eligibilityBudget: snapshotBudget, dataset: selectedDataset, ...workerData.datasetOptions,
   variantByteLimit: boundedMemoryOption(process.env.RS3_ENGINE_VARIANT_BYTES ?? workerData.datasetOptions?.variantByteLimit, memoryBudget.engineBytes),
   skillGuideCatalogue: workerData.skillGuideCatalogue, ownedCatalogueSemantics: workerData.ownedCatalogueSemantics === true,
-  deferBookkeeping: job => bookkeeping.defer(job) };
+  deferBookkeeping: job => bookkeeping.defer(job), ...(coldSolverCache ? { coldSolverCache } : {}) };
 const engine = createTaskEngine(definitions, engineOptions);
 const howCache = createHowCache();
 // Structured cloning removes the world's non-enumerable definitions/provider.
@@ -752,6 +762,15 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     return;
   }
   if (type === 'cancel') { if (requests.get(id)?.pickerId === pickerId) requests.get(id).cancelled = true; return; }
+  if (type === 'cold-solver-pack') {
+    // Scheduler pack publication (cold-solver/pack-publication.mjs) runs in a
+    // calculator of its own; lanes never receive this request.
+    // The reply also carries the solver status (diagnostics and tests).
+    let result, error;
+    try { result = { ...engine.publishColdSolverPack(), state: engine.coldSolverState() }; }
+    catch (failure) { error = { name: failure.name, message: String(failure.message).slice(0, 200) }; }
+    parentPort.postMessage({ id, ...(error ? { error } : { result }) }); return;
+  }
   if (type === 'supersede') { latestRevisions.set(pickerId, Math.max(pickerRevision(pickerId), revision)); return; }
   if (type === 'eligibility-proof-export') {
     // A resident-only lookup never enters snapshotFor or computes a miss.
@@ -1034,6 +1053,8 @@ setImmediate(() => {
   const preparation = collectionPreparation ? { preparedCollection: encodePreparedCollection(preparationKey, collectionPreparation) } : {};
   collectionPreparation = undefined;
   const compileMs = performance.now() - compileStarted;
+  // Cached-mode lanes without a pack ask the scheduler to publish one.
+  if (engine.coldSolverPackMissing()) preparation.coldSolverPack = 'missing';
   startupPhase('worker:compiled');
   if (PROFILE_ENABLED) profile.startup('calculator.initialize', profileBodyStarted, profile.now());
   // Omission changes only the handshake. Every operation still obtains the

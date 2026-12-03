@@ -8,10 +8,11 @@ proposed sets.
 
 ## How a proposal is used
 
-- `app/tasks/cold-solver/pack-compiler.mjs` compiles the variant's prepared
-  tables into a binary pack (about 10 MB on the native dataset). The pack is
-  compiled once per engine variant, at worker `prepare-rules` or on the first
-  in-scope evaluation, and loaded into its own WASM instance.
+- `app/tasks/cold-solver/pack-compiler.mjs` compiles the default catalogue
+  variant's prepared tables into a binary pack (about 10 MB and 600,000 gates
+  on the native dataset, 5 s to compile). The pack is loaded into its own WASM
+  instance at worker `prepare-rules` or on the first in-scope evaluation.
+  How it is obtained depends on the mode below.
 - `app/tasks/engine.mjs` (`proposeClosure`) binds the state to the pack and
   solves it. The admitted and Multi Step sets it returns are only a proposal.
   The engine runs the final `evaluatePass` with them and accepts the result only
@@ -24,18 +25,59 @@ The result contract is the JS one. `metrics.processingPasses` is 1 and
 `metrics.coldSolver` holds the solve time and solver counters; both are
 non-enumerable, so serialized results match the JS discovery.
 
+## Modes and the pack cache
+
+`RS3_WASM_SOLVER` selects the mode (`wasmSolverMode` in
+`app/tasks/cold-solver/solver.mjs`):
+
+- `0`: kill switch. No pack is loaded, compiled or published, and nothing is
+  proposed.
+- `1`: force. A calculator loads the cached pack, or compiles and stores it
+  synchronously on preparation (the C2a behaviour, plus the cache).
+- unset (any other value): cached. A calculator only loads a pack that is
+  already in the warm store and never compiles. Without one, it keeps JS
+  discovery, reports `coldSolverPack: 'missing'` in its ready message and
+  rechecks the store at most every 2 s on later evaluations.
+
+Packs live in `<warm store>/cold-solver` (`WARM_COLD_SOLVER_LIMITS`: two
+entries, 96 MiB, separate from calculator results so result churn never evicts
+them). An entry holds the pack bytes, the bind-name tables, the literal binding
+and the catalogue task ids. Its key (`packCacheKey`) is the SHA-256 of the
+cache version, the worker's warm-result namespace (dataset digest, all semantic
+worker inputs, application sources and runtime), the variant key, the WASM
+module digest and the Node and V8 versions. The warm store verifies the entry's
+SHA-256; `decodePackEntry` then refuses an entry stored under another key or of
+another version or shape, and opening it refuses task ids that differ from the
+engine catalogue (the solver then fails closed). Loading a cached pack takes
+about 25 ms to read and verify plus 45-60 ms to instantiate on the native
+dataset.
+
+Publication (`app/tasks/cold-solver/pack-publication.mjs`) is non-blocking. On
+the first `missing` ready message in cached mode, the scheduler waits
+`RS3_COLD_SOLVER_PUBLISH_DELAY_MS` (default 30 s), then starts one temporary
+calculator of its own with the same worker input. It asks that calculator to
+compile and store the pack (`cold-solver-pack`, never routed from HTTP), then
+retires it. Lanes pick the pack up on a later evaluation without a restart.
+Publication runs at most once per scheduler, is skipped under an enforced
+service memory budget or a custom worker factory, and is disabled for the
+scheduler's lifetime after any failure, including the calculator's memory
+ceiling. Calculations are unaffected either way.
+
 ## Scope and fallback
 
 The solver proposes nothing, and JS discovery runs, for:
 
-- unless `RS3_WASM_SOLVER=1` is set (opt-in until direct WASM projection and
-  pack caching eliminate the worker-startup compile cost);
+- the kill switch, and cached mode before a pack is published;
 - How requests and transport baselines;
 - catalogue variants (skill guide tasks, corrections, milestones, Early Travel
   Unlocks), custom transport routes, lodestones or transport facts in the
   engine options, and datasets without a retained cache-surface index;
 - more than five members, unknown bases, legacy map migration, and members with
-  personal progress, completions, backlogs or overrides;
+  personal progress, completions, backlogs or overrides (`PERSONAL_FIELDS` in
+  `state-bind.mjs`). Records the closure never reads
+  (`CLOSURE_NEUTRAL_FIELDS`: achievement and item progress, RuneMetrics and
+  original-picker sync records, task alternatives) are admitted; everything
+  else stays fail-closed;
 - a missing, malformed or import-requiring module, a rejected pack or input, or
   a trap (the instance is then released);
 - memory pressure. With `RS3_ENGINE_VARIANT_BYTES` set, a pack is admitted only
@@ -45,6 +87,18 @@ The solver proposes nothing, and JS discovery runs, for:
 `engine.coldSolverState()` reports admission and per-variant status and counts.
 Pack roots and the WASM memory are part of `retentionRoots()`, and the solver
 status is part of `retentionState().structural`.
+
+## Direct projection (not implemented)
+
+The proposal replaces the discovery passes only. Every accepted evaluation still
+runs the JS final pass, which proves the proposal and builds every view, NoXp,
+How, complete-task and Why caches and Show Blocked output. On the native
+dataset, a warm `evaluate` with an accepted proposal takes about 480-570 ms
+against 640-680 ms for JS discovery alone. The final pass's capability loop
+(about 130 ms), row building (about 190 ms), unknown-requirement pruning (about
+55 ms) and access checks (about 40 ms) make up nearly all of it. A play view
+within 100 ms with exact parity needs those stages, with their safety
+invariants, computed in the module; that is the remaining work.
 
 ## Building the module
 
