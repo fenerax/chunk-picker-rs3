@@ -44,14 +44,14 @@ const blob = (header, tail = []) => {
   return bytes;
 };
 
-test('the solver module is validated before use and RS3_WASM_SOLVER=0 disables it', () => {
+test('the solver module is validated before use and requires opt-in RS3_WASM_SOLVER=1', () => {
   assert.throws(() => solverModule(Buffer.from('not a module')));
   // A well-formed module without the solver ABI.
   assert.throws(() => solverModule(Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0)), /lacks memory, cs_alloc/);
   const module = solverModule();
   assert.equal(solverModule(), module, 'the prebuilt module compiles once per process');
   assert.deepEqual(WebAssembly.Module.imports(module), []);
-  assert.equal(wasmSolverEnabled({}), true);
+  assert.equal(wasmSolverEnabled({}), false);
   assert.equal(wasmSolverEnabled({ RS3_WASM_SOLVER: '1' }), true);
   assert.equal(wasmSolverEnabled({ RS3_WASM_SOLVER: '0' }), false);
 });

@@ -7,7 +7,8 @@
 //
 // Everything here fails closed: a missing or malformed module, a pack the
 // module rejects, an out-of-scope state or a trap returns null and the engine
-// keeps its JS discovery. RS3_WASM_SOLVER=0 disables the solver.
+// keeps its JS discovery. Opt-in via RS3_WASM_SOLVER=1 until direct WASM
+// projection and pack caching eliminate the startup compile overhead.
 import { readFileSync } from 'node:fs';
 import { compilePack } from './pack-compiler.mjs';
 import { stateScopeProblems, bindState } from './state-bind.mjs';
@@ -18,7 +19,7 @@ const STAT_NAMES = ['rounds', 'resets', 'resumes', 'fired', 'cycle', 'restarts',
 const EXPORTS = ['memory', 'cs_alloc', 'cs_free', 'cs_load', 'cs_tasks', 'cs_input', 'cs_solve', 'cs_error', 'cs_stats', 'cs_drop'];
 const BASE = /^\d+$/;
 
-export const wasmSolverEnabled = (env = process.env) => env.RS3_WASM_SOLVER !== '0';
+export const wasmSolverEnabled = (env = process.env) => env.RS3_WASM_SOLVER === '1';
 
 // One compiled module per process and byte source; instances are per variant.
 let cachedModule;

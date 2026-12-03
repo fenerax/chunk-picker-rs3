@@ -28,7 +28,8 @@ non-enumerable, so serialized results match the JS discovery.
 
 The solver proposes nothing, and JS discovery runs, for:
 
-- `RS3_WASM_SOLVER=0`;
+- unless `RS3_WASM_SOLVER=1` is set (opt-in until direct WASM projection and
+  pack caching eliminate the worker-startup compile cost);
 - How requests and transport baselines;
 - catalogue variants (skill guide tasks, corrections, milestones, Early Travel
   Unlocks), custom transport routes, lodestones or transport facts in the
