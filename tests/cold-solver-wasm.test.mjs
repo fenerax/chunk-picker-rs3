@@ -209,9 +209,16 @@ function duo(size = 30) {
   return state;
 }
 
+// Reuse one in-memory compiled pack across independent parity tests so the
+// 50-repetition stability workflow does not pay repeated 10 MB pack compiles.
+const sharedPackEntries = new Map();
+const sharedPackCache = { namespace: '1'.repeat(64),
+  get: key => sharedPackEntries.get(key),
+  put: (key, bytes) => { sharedPackEntries.set(key, bytes); return true; } };
+
 test('the WASM closure matches JS discovery on raw-state, transport, Boosting and Multi Step inputs', { skip }, () => {
   const js = createTaskEngine(native.definitions, { dataset: selectedDataset });
-  const wasm = createTaskEngine(native.definitions, { dataset: selectedDataset });
+  const wasm = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: sharedPackCache });
   withSolver(true, () => wasm.prepare({}));
   const ready = counts(wasm);
   assert.equal(ready.status, 'ready', ready.status);
@@ -293,7 +300,7 @@ test('the WASM closure matches JS discovery on raw-state, transport, Boosting an
 
 test('personal progress binds into the pack with exact parity; unsupported progress stays fail-closed', { skip }, () => {
   const js = createTaskEngine(native.definitions, { dataset: selectedDataset });
-  const wasm = createTaskEngine(native.definitions, { dataset: selectedDataset });
+  const wasm = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: sharedPackCache });
   withSolver(true, () => wasm.prepare({}));
   const pick = (predicate, n, offset = 0) => js.catalogue.filter(predicate).slice(offset, offset + n).map(task => task.id);
   const observed = (memberId, level) => ({ level, xp: 1000, source: 'game-plugin', memberId });
@@ -923,50 +930,34 @@ test('compiled packs persist in the warm store and load in cached mode without c
   assert.equal(withMode(undefined, () => mismatched.coldSolverPackMissing()), true, 'catalogue mismatch advertises missing');
   assert.deepEqual(comparable(mismatchedResult), comparable(otherResult));
   // Replacing the mismatched entry lets the already-running engine pick it up on recheck.
-  const replaced = withMode(undefined, () => mismatched.publishColdSolverPack());
-  assert.deepEqual([replaced.published, replaced.reason], [true, 'compiled']);
+  store.put(foreignKey, encodePackEntry(foreignKey, entry));
   await new Promise(resolve => setTimeout(resolve, 2100));
   withMode(undefined, () => mismatched.evaluate(duo(20), 'p1'));
   assert.deepEqual([counts(mismatched).status, counts(mismatched).accepted], ['ready', 1]);
 
-  // A checksum-valid entry with matching taskIds but corrupt inner WASM pack
-  // bytes is also detected as missing and replaced rather than returning cached.
-  const badPackNamespace = '9'.repeat(64), badPackKey = packCacheKey(badPackNamespace, 'false:false:false:false');
-  store.put(badPackKey, encodePackEntry(badPackKey, { ...entry, bytes: Uint8Array.of(0, 1, 2, 3) }));
-  const badInner = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(badPackNamespace) });
-  assert.equal(withMode(undefined, () => badInner.coldSolverPackMissing()), true, 'invalid inner pack bytes advertise missing');
-  const repairedInner = withMode(undefined, () => badInner.publishColdSolverPack());
-  assert.deepEqual([repairedInner.published, repairedInner.reason], [true, 'compiled']);
-  assert.equal(withMode(undefined, () => badInner.coldSolverPackMissing()), false);
-
-  // Tampered binding.dim.items or bindNames.transportAtoms against a valid
-  // inner pack is also rejected as missing and replaced cleanly.
-  const badItemsNamespace = '8'.repeat(64), badItemsKey = packCacheKey(badItemsNamespace, 'false:false:false:false');
-  store.put(badItemsKey, encodePackEntry(badItemsKey, { ...entry, binding: { ...entry.binding, dim: { ...entry.binding.dim, items: entry.binding.dim.items + 1 } } }));
-  const badItems = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(badItemsNamespace) });
-  assert.equal(withMode(undefined, () => badItems.coldSolverPackMissing()), true, 'binding/pack items count mismatch advertises missing');
-  const repairedItems = withMode(undefined, () => badItems.publishColdSolverPack());
-  assert.deepEqual([repairedItems.published, repairedItems.reason], [true, 'compiled']);
-  assert.equal(withMode(undefined, () => badItems.coldSolverPackMissing()), false);
-
-  const badAtomsNamespace = '7'.repeat(64), badAtomsKey = packCacheKey(badAtomsNamespace, 'false:false:false:false');
-  store.put(badAtomsKey, encodePackEntry(badAtomsKey, { ...entry, bindNames: { ...entry.bindNames, transportAtoms: entry.bindNames.transportAtoms.slice(1) } }));
-  const badAtoms = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(badAtomsNamespace) });
-  assert.equal(withMode(undefined, () => badAtoms.coldSolverPackMissing()), true, 'tampered transportAtoms advertises missing');
-  const repairedAtoms = withMode(undefined, () => badAtoms.publishColdSolverPack());
-  assert.deepEqual([repairedAtoms.published, repairedAtoms.reason], [true, 'compiled']);
-  assert.equal(withMode(undefined, () => badAtoms.coldSolverPackMissing()), false);
-
-  // A pack with empty tkI/tkF sections is rejected as missing and replaced cleanly.
-  const emptyTkNamespace = '6'.repeat(64), emptyTkKey = packCacheKey(emptyTkNamespace, 'false:false:false:false');
+  // Checksum-valid entries with corrupt inner WASM pack bytes, tampered
+  // binding.dim.items, tampered bindNames.transportAtoms, or empty tkI/tkF
+  // sections all fail validation and advertise missing rather than cached.
   const aligned = new Uint8Array(entry.bytes.length); aligned.set(entry.bytes);
   const stripped = writePack({ ...readPack(aligned), tkI: new Int32Array(0), tkF: new Float64Array(0) }).bytes;
-  store.put(emptyTkKey, encodePackEntry(emptyTkKey, { ...entry, bytes: stripped }));
-  const emptyTk = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(emptyTkNamespace) });
-  assert.equal(withMode(undefined, () => emptyTk.coldSolverPackMissing()), true, 'empty tkI transport section advertises missing');
-  const repairedTk = withMode(undefined, () => emptyTk.publishColdSolverPack());
-  assert.deepEqual([repairedTk.published, repairedTk.reason], [true, 'compiled']);
-  assert.equal(withMode(undefined, () => emptyTk.coldSolverPackMissing()), false);
+  for (const [label, nsChar, tampered] of [
+    ['invalid inner pack bytes', '9', { ...entry, bytes: Uint8Array.of(0, 1, 2, 3) }],
+    ['binding/pack items count mismatch', '8', { ...entry, binding: { ...entry.binding, dim: { ...entry.binding.dim, items: entry.binding.dim.items + 1 } } }],
+    ['tampered transportAtoms', '7', { ...entry, bindNames: { ...entry.bindNames, transportAtoms: entry.bindNames.transportAtoms.slice(1) } }],
+    ['empty tkI transport section', '6', { ...entry, bytes: stripped }],
+  ]) {
+    const ns = nsChar.repeat(64), k = packCacheKey(ns, 'false:false:false:false');
+    store.put(k, encodePackEntry(k, tampered));
+    const eng = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: cacheFor(ns) });
+    assert.equal(withMode(undefined, () => eng.coldSolverPackMissing()), true, `${label} advertises missing`);
+    withMode(undefined, () => eng.prepare({}));
+    assert.deepEqual([counts(eng).status, eng.coldSolverState().compiles], ['missing', 0], `${label} stays retryable miss`);
+    if (nsChar === '6') {
+      const repaired = withMode(undefined, () => eng.publishColdSolverPack());
+      assert.deepEqual([repaired.published, repaired.reason], [true, 'compiled']);
+      assert.equal(withMode(undefined, () => eng.coldSolverPackMissing()), false);
+    }
+  }
 
   // A cached pack that does not fit the variant byte cap is refused, while a
   // cap equal to the deduplicated ledger charge admits it without double-counting.
