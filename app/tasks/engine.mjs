@@ -2688,10 +2688,11 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     }
     // Cycle, bounded-pass and full-discovery restarts (including on automatic
     // transport baselines) publish JS-specific diagnostics and metrics; keep JS discovery.
-    // A NoXp duplicate-output exclusion in the final selection is always
-    // rejected after the final pass (sourceExclusions); skip that doomed pass.
+    // A NoXp duplicate-output exclusion in the final selection is rejected early
+    // when task IDs are unique; repeated PickerIds defer to the JS final pass
+    // because selectProcessingSources compares canonical task IDs.
     const { stats } = solved;
-    if (stats.cycle || stats.limit || stats.restarts || stats.noxpDup) { coldSolverCounts.rejected++; return null; }
+    if (stats.cycle || stats.limit || stats.restarts || (stats.noxpDup && !coldSolver.hasDuplicateTaskIds)) { coldSolverCounts.rejected++; return null; }
     coldSolverCounts.proposed++;
     return { admitted: new Set([...solved.admitted].filter(id => recipeIds.has(id))), multiAdmitted: new Set([...solved.multiAdmitted].filter(id => recipeIds.has(id))),
       status: solved.status, taskIds: solved.taskIds, stats, solveMs: performance.now() - started };
@@ -2699,12 +2700,13 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   const sameIds = (left, right) => left.size === right.size && [...left].every(id => right.has(id));
   // Availability must match exactly. Obligation is not part of the proposal;
   // its mismatches are only counted (metrics.coldSolver.obligationMismatches).
+  // Compare in catalogue order so rows that share a PickerId are checked pairwise.
   function proposalTasksMatch(rows, status, taskIds) {
-    const byId = new Map(rows.map(row => [row.id, row]));
+    if (rows.length !== taskIds.length) return null;
     let obligationMismatches = 0;
     for (let t = 0; t < taskIds.length; t++) {
-      const row = byId.get(taskIds[t]);
-      if (!row || (row.status === 'available') !== ((status[t] & ST.AVAILABLE) !== 0)) return null;
+      const row = rows[t];
+      if (!row || row.id !== taskIds[t] || (row.status === 'available') !== ((status[t] & ST.AVAILABLE) !== 0)) return null;
       if (row.obligation !== ((status[t] & ST.OBL) !== 0)) obligationMismatches++;
     }
     return { obligationMismatches };

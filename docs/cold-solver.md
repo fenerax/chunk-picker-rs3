@@ -19,9 +19,12 @@ proposed sets.
   if that pass reproduces exactly the same sets. Otherwise the proposal is
   discarded and JS discovery runs as before.
 - Cycle, bounded-pass and full-discovery restart cases are never proposed; they
-  publish JS-specific diagnostics. Neither is a solve whose final selection
-  excluded a NoXp recipe for a duplicate output (`noxpDup`): the final pass
-  would report `sourceExclusions` and be rejected anyway, so the engine skips it.
+  publish JS-specific diagnostics. Neither is a unique-ID solve whose final
+  selection excluded a NoXp recipe for a duplicate output (`noxpDup`, a 0/1
+  flag cleared on cycle or limit exits): the final pass would report
+  `sourceExclusions` and be rejected anyway, so the engine skips it (catalogues
+  with repeated `PickerId` values defer to the JS final pass, which compares
+  canonical task IDs).
 
 The result contract is the JS one. `metrics.processingPasses` is 1 and
 `metrics.coldSolver` holds the solve time and solver counters; both are

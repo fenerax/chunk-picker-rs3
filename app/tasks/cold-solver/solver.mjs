@@ -246,6 +246,7 @@ function packBindingMatchesBinary(entry) {
   const dims = section(SECTION_INDEX.dims, I32, 4);
   if (!dims || dims.count < DIMS.length) return false;
   if (view.getInt32(dims.offset + DIM.tasks * 4, true) !== taskIds.length
+    || view.getInt32(dims.offset + DIM.gates * 4, true) !== entry.gates
     || view.getInt32(dims.offset + DIM.items * 4, true) !== binding.dim.items
     || view.getInt32(dims.offset + DIM.lits * 4, true) !== binding.dim.lits
     || view.getInt32(dims.offset + DIM.rules * 4, true) !== bindNames.rules.length
@@ -326,6 +327,7 @@ export function openColdSolver(entry, roots, { module = solverModule(), source =
   try { personal = createPersonalBinder(roots, bindNames); }
   catch (error) { instance.drop(); throw error; }
   const timings = { source, packMs: entry.packMs, cacheMs, loadMs: loaded - started, packBytes: bytes.length, gates: entry.gates };
+  const hasDuplicateTaskIds = new Set(taskIds).size !== taskIds.length;
   const scopeProblems = (state, memberId) => {
     const problems = stateScopeProblems(state, memberId, { maxMembers: bindNames.maxMembers });
     for (const member of state.members) {
@@ -343,6 +345,7 @@ export function openColdSolver(entry, roots, { module = solverModule(), source =
   };
   return {
     timings,
+    hasDuplicateTaskIds,
     scopeProblems,
     /** { admitted, multiAdmitted, stats } from the pack, or throws; the caller checks scope first. */
     solve(state, memberId) {

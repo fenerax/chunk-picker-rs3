@@ -14,7 +14,7 @@ import { createTaskEngine } from '../app/tasks/engine.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { SKILL_GUIDE_TASKS_RULE } from '../app/data/skill-guide-rules.mjs';
 import { SECTIONS, DIM, LK, writePack, readPack } from '../app/tasks/cold-solver/pack-format.mjs';
-import { solverModule, instantiateSolver, wasmSolverMode, ST, PACK_CACHE_VERSION, packCacheKey, encodePackEntry, decodePackEntry } from '../app/tasks/cold-solver/solver.mjs';
+import { solverModule, instantiateSolver, wasmSolverMode, ST, PACK_CACHE_VERSION, packCacheKey, encodePackEntry, decodePackEntry, validatePackBinary } from '../app/tasks/cold-solver/solver.mjs';
 import { stateScopeProblems, CLOSURE_NEUTRAL_FIELDS, PERSONAL_FIELDS, BOUND_PERSONAL_FIELDS } from '../app/tasks/cold-solver/state-bind.mjs';
 import { createColdSolverPublication } from '../app/tasks/cold-solver/pack-publication.mjs';
 import { createCalculatorPool } from '../app/tasks/calculator-pool.mjs';
@@ -202,6 +202,67 @@ if (process.env.RS3_COLD_SOLVER_REQUIRE_NATIVE === '1' && !native) {
   throw new Error('cold-solver CI requires the native cache-walking dataset; refusing to skip parity tests.');
 }
 const skip = native ? false : 'needs the native cache-walking dataset';
+
+test('duplicate PickerIds defer early NoXp rejection, compare obligations in order, intern raw NoXp outputs and validate cached gate counts', { skip }, () => {
+  const baseDefs = challenges => ({
+    chunks: { '12850': { areas: ['Lumbridge'], spawns: { Flour: 1 } }, '12851': { areas: ['Varrock'] } },
+    sections: { '12850': { '0': [] }, '12851': { '0': [] } },
+    walkableChunks: ['12850', '12851'],
+    walkableChunksF2P: ['12850', '12851'],
+    equipment: { Widget: { slot: 'weapon', stats: {} } },
+    dropTables: { Widget: [{ item: 'Shard', probability: 1 }] },
+    challenges,
+  });
+
+  // 1. Two Cooking recipes sharing a PickerId (one NoXp) + two blocked Extra rows
+  // sharing a PickerId with [true, false] obligations.
+  const dupDefs = baseDefs({
+    Cooking: {
+      'Cook A': { PickerId: 'rs3:task:dup-cook', Level: 1, Items: ['Flour'], Output: ['Bread'], Chunks: ['12850'] },
+      'Cook B': { PickerId: 'rs3:task:dup-cook', Level: 1, NoXp: true, Items: ['Flour'], Output: ['Bread'], Chunks: ['12850'] },
+    },
+    Extra: {
+      'Own Blocked': { PickerId: 'rs3:task:dup-extra', Level: 1, Items: ['MissingItem'], Chunks: ['12850'] },
+      'Partner Blocked': { PickerId: 'rs3:task:dup-extra', Level: 1, Items: ['MissingItem'], Chunks: ['12851'] },
+    },
+  });
+  const engineOpts = { dataset: selectedDataset, cacheWalking: true, reviewedOverlays: false, retainedTaskCorrections: false, retainedUnsupportedCorrections: false, divinationTraining: false };
+  const dupState = createGroupState([{ id: 'p1', name: 'P1', unlocked: ['12850'] }, { id: 'p2', name: 'P2', unlocked: ['12851'] }]);
+  const dupJs = createTaskEngine(dupDefs, engineOpts);
+  const dupWasm = createTaskEngine(dupDefs, engineOpts);
+  const expectedDup = withSolver(false, () => dupJs.evaluate(dupState, 'p1'));
+  const actualDup = withSolver(true, () => dupWasm.evaluate(dupState, 'p1'));
+  assert.deepEqual(comparable(actualDup), comparable(expectedDup));
+  assert.equal(actualDup.metrics.processingPasses, 1, 'duplicate PickerId NoXp proposal is still accepted when JS sourceExclusions is empty');
+  assert.equal(actualDup.metrics.coldSolver.obligationMismatches, 0, 'duplicate PickerId rows compare obligations in catalogue order');
+
+  // 2. Raw NoXp Output name expanding as a drop table still detects recorded equipment.
+  const rawDefs = baseDefs({
+    Cooking: {
+      'Make Widget': { Level: 1, NoXp: true, Output: ['Widget'], Chunks: ['12850'] },
+    },
+  });
+  const rawState = createGroupState([{ id: 'p1', name: 'P1', unlocked: ['12850'], obtainedEquipment: ['Widget'] }]);
+  const rawJs = createTaskEngine(rawDefs, engineOpts);
+  const rawWasm = createTaskEngine(rawDefs, engineOpts);
+  const expectedRaw = withSolver(false, () => rawJs.evaluate(rawState, 'p1'));
+  const actualRaw = withSolver(true, () => rawWasm.evaluate(rawState, 'p1'));
+  assert.deepEqual(comparable(actualRaw), comparable(expectedRaw));
+  assert.equal(rawWasm.coldSolverState().variants['false:false:false:false'].rejected, 1, 'raw NoXp drop-table output recorded as obtained equipment rejects early');
+
+  // 3. Cached v3 pack entry with tampered gates metadata is rejected.
+  const entries = new Map();
+  const cache = { namespace: '2'.repeat(64), get: k => entries.get(k), put: (k, v) => { entries.set(k, v); return true; } };
+  const pubEngine = createTaskEngine(rawDefs, { ...engineOpts, coldSolverCache: cache });
+  withSolver(true, () => pubEngine.publishColdSolverPack());
+  const [[cacheKey, rawEntryBytes]] = [...entries.entries()];
+  const decodedEntry = decodePackEntry(cacheKey, rawEntryBytes);
+  assert(decodedEntry && validatePackBinary(decodedEntry, decodedEntry.taskIds.length), 'unmodified entry validates');
+  const tampered = encodePackEntry(cacheKey, { ...decodedEntry, gates: decodedEntry.gates + 1 });
+  const decodedTampered = decodePackEntry(cacheKey, tampered);
+  assert(decodedTampered, 'tampered entry decodes structurally');
+  assert.equal(validatePackBinary(decodedTampered, decodedTampered.taskIds.length), false, 'mismatched gates metadata is rejected');
+});
 
 // The default catalogue variant carries the solver.
 const counts = engine => ({ ...engine.coldSolverState().variants['false:false:false:false'] });

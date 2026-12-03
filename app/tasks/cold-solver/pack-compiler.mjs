@@ -593,6 +593,11 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
   // ---- base item sources (collectBaseItemSources over the shared access) ------
   const base = compileBaseSources({ B: builder, definitions, layer: { shared, own, NOT_SHARED: layer.NOT_SHARED }, MEM: mode(2), rule, rawRule, cond,
     task: validOfKey, rareCut: p => lit(LK.RARE_CUT, probIndex(p)), primCut: p => lit(LK.PRIM_CUT, probIndex(p)), monster: monsterOk });
+  // Raw NoXp output names may match recorded or base item names even when
+  // Output expands through a drop table; intern them before linking sources.
+  for (const task of processingRowsForDiscovery) if (task.record.NoXp) {
+    for (const name of array(task.record.Output)) if (typeof name === 'string') items.id(name);
+  }
   // Personal obtain records (recordedEquipment): a primary own non-shop source.
   const recorded = [];
   for (const name of Object.keys(equipment)) {

@@ -499,7 +499,7 @@ impl Solver {
     fn select(&mut self, input: &Input) {
         let rows = self.p.rows; let items = self.p.items;
         self.row_elig.fill(0); self.row_cand.fill(0); self.row_cond.fill(0); self.row_multi.fill(0); self.row_grouped.fill(0);
-        self.stamp += 1; self.group_count = 0;
+        self.stamp += 1; self.group_count = 0; self.stats.noxp_dup = 0;
         for r in 0..rows { self.row_avail[r] = self.fired[self.p.task_ready[self.p.row_task[r] as usize] as usize]; }
         for r in 0..rows {
             // selectProcessingSources: a recorded personal completion is eligible
@@ -645,8 +645,6 @@ impl Solver {
             self.select(&input);
             if self.converged() {
                 if !self.full || self.retained { self.reset(&input); }
-                // Only the final selection's exclusions reach the result rows.
-                self.stats.noxp_dup = 0;
                 self.select(&input);
                 if !self.full && !self.converged() { self.restart_full_discovery(&input); pass = 0; continue; }
                 done = true; break;
@@ -656,7 +654,7 @@ impl Solver {
                 if !self.full { self.restart_full_discovery(&input); pass = 0; continue; }
                 for t in 0..self.p.t { let mut keep = self.next[t]; for h in seen_at..self.history.len() { if keep == 0 { break; } keep = self.history[h].0[t]; } self.admitted[t] = keep; }
                 self.multi_adm.fill(0);
-                self.stats.cycle = 1; self.reset(&input); done = true; break;
+                self.stats.cycle = 1; self.stats.noxp_dup = 0; self.reset(&input); done = true; break;
             }
             if pass == bound && !self.full { self.restart_full_discovery(&input); pass = 0; continue; }
             self.history.push((self.next.clone(), self.next_multi.clone()));
@@ -670,7 +668,7 @@ impl Solver {
             } else { self.retained = false; self.reset(&input); }
             pass += 1;
         }
-        if !done { self.stats.limit = 1; self.admitted.fill(0); self.multi_adm.fill(0); self.reset(&input); }
+        if !done { self.stats.limit = 1; self.stats.noxp_dup = 0; self.admitted.fill(0); self.multi_adm.fill(0); self.reset(&input); }
         // Status projection: Extra-set winners need validity and obligation.
         self.set_winner.fill(-1);
         for t in 0..self.p.t {
@@ -945,6 +943,57 @@ mod tests {
         assert_eq!(solver.stats.words()[STAT_WORDS - 1], 1);
         // No other source: nothing is excluded, and the flag resets per solve.
         solver.solve(&blob(header, &[0, 0])).unwrap();
+        assert_eq!(solver.stats.noxp_dup, 0);
+    }
+
+    #[test]
+    fn a_cycle_exit_clears_noxp_dup_after_terminal_reset() {
+        // Two ready NoXp recipes producing item 0 with no base source oscillate
+        // between both admitted and neither admitted, terminating via cycle exit.
+        let mut s = sections();
+        if let Data::I(d) = &mut s[sec::DIMS] {
+            d[dim::TASKS] = 2; d[dim::GATES] = 4; d[dim::ITEMS] = 1; d[dim::ROWS] = 2;
+        }
+        // Gates: 0=FALSE, 1=TRUE, 2=ADMITTED(0), 3=ADMITTED(1)
+        s[sec::G_NEED8] = Data::B(vec![1, 0, 1, 1]);
+        s[sec::PAR_COUNT8] = Data::B(vec![0, 0, 0, 0]);
+        s[sec::LIT_GATE] = Data::I(vec![2, 3]);
+        s[sec::LIT_KIND] = Data::I(vec![LK_ADMITTED, LK_ADMITTED]);
+        s[sec::LIT_ARG] = Data::I(vec![0, 1]);
+        s[sec::TASK_READY] = Data::I(vec![1, 1]);
+        s[sec::TASK_VALID] = Data::I(vec![1, 1]);
+        s[sec::TASK_AVAIL] = Data::I(vec![1, 1]);
+        s[sec::TASK_FLAGS] = Data::U(vec![TF_RECIPE, TF_RECIPE]);
+        s[sec::TASK_CAT] = Data::I(vec![0, 0]);
+        s[sec::TASK_LEVEL] = Data::I(vec![1, 1]);
+        s[sec::TASK_QP] = Data::F(vec![0.0, 0.0]);
+        s[sec::TASK_KUDOS] = Data::F(vec![0.0, 0.0]);
+        s[sec::TASK_CS] = Data::F(vec![0.0, 0.0]);
+        s[sec::TASK_SET_PRIO] = Data::F(vec![0.0, 0.0]);
+        s[sec::TASK_SET] = Data::I(vec![-1, -1]);
+        s[sec::TASK_PRIM_SEL] = Data::I(vec![-1, -1]);
+        s[sec::TASK_OBL] = Data::I(vec![-1, -1]);
+        s[sec::XP_OFF] = Data::I(vec![0, 0, 0]);
+        s[sec::ITEM_TOOL] = Data::B(vec![0]);
+        s[sec::ITEM_BASE] = Data::I(vec![-1]);
+        s[sec::ITEM_EDGE_OFF] = Data::I(vec![0, 2]);
+        s[sec::ITEM_EDGE] = Data::I(vec![0, 1]);
+        s[sec::EDGE_PUB] = Data::I(vec![2, 3]);
+        s[sec::EDGE_MULTI_PUB] = Data::I(vec![-1, -1]);
+        s[sec::EDGE_TASK] = Data::I(vec![0, 1]);
+        s[sec::EDGE_FLAGS] = Data::B(vec![0, 0]);
+        s[sec::ROW_TASK] = Data::I(vec![0, 1]);
+        s[sec::ROW_FLAGS] = Data::I(vec![RF_RECIPE | RF_NOXP | RF_DASH, RF_RECIPE | RF_NOXP | RF_DASH]);
+        s[sec::ROW_PRIO] = Data::F(vec![0.0, 0.0]);
+        s[sec::ROW_TOK_OFF] = Data::I(vec![0, 0, 0]);
+        s[sec::ROW_OUT_OFF] = Data::I(vec![0, 1, 2]);
+        s[sec::ROW_OUT] = Data::I(vec![0, 0]);
+        s[sec::ROW_DEP_OFF] = Data::I(vec![0, 0, 0]);
+        s[sec::ROW_BOOST_OFF] = Data::I(vec![0, 0, 0]);
+        s[sec::PROD_IN_OFF] = Data::I(vec![0, 0, 0]);
+        let mut solver = Solver::new(Pack::parse(&write(&s)).expect("cycle pack"));
+        solver.solve(&blob([0, 0, 0, 0, 0, 2, 1, 0, 0], &[0, 0, 0])).unwrap();
+        assert_eq!(solver.stats.cycle, 1);
         assert_eq!(solver.stats.noxp_dup, 0);
     }
 
