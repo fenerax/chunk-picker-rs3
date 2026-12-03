@@ -126,7 +126,17 @@ test('malformed packs are refused and malformed inputs never reach the solve', (
   const { status, stats } = solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0, 0]));
   assert.equal(status.length, 1);
   assert.equal(status[0] & (ST.READY | ST.VALID), ST.READY | ST.VALID);
+  assert.equal(status[0] & ST.OBL, ST.OBL, 'a task without an obligation gate is obligated');
   assert.equal(typeof stats.rounds, 'number');
+  assert.equal(stats.noxpDup, 0);
+  // Final-state views are O(1) windows over the instance memory.
+  const views = solver.views();
+  assert.deepEqual([...views.fired], [0, 1]);
+  assert.deepEqual([views.levels.length, views.passive.length, views.trained.length, views.xp.length, views.vars.length], [1, 1, 1, 1, 7]);
+  assert.equal(views.fired.buffer, solver.memory.buffer);
+  const unobligated = instantiateSolver(module, writePack(minimalSections({ taskObl: Int32Array.of(0) })).bytes);
+  assert.equal(unobligated.solve(blob([0, 0, 0, 0, 0, 0, 0, 0, 0])).status[0] & ST.OBL, 0, 'a FALSE obligation gate clears the bit');
+  unobligated.drop();
   for (const [label, input] of [
     ['short header', new Uint8Array(12)],
     ['negative fire count', blob([0, 0, 0, 0, -1, 0, 0, 0, 0])],
@@ -144,6 +154,7 @@ test('malformed packs are refused and malformed inputs never reach the solve', (
   assert.equal(solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0, 1], le32(40))).status[0] & ST.AVAILABLE, ST.AVAILABLE, 'a bound passive block is accepted');
   solver.drop();
   assert.throws(() => solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0, 0])), /released/);
+  assert.throws(() => solver.views(), /released/);
 
   // Non-boolean literal input bytes (> 1) are rejected by the solver.
   const litPack = writePack(minimalSections({
@@ -244,6 +255,8 @@ test('the WASM closure matches JS discovery on raw-state, transport, Boosting an
     assert.equal(actual.metrics.processingPasses, 1, label);
     assert.equal(Object.keys(actual.metrics).includes('coldSolver'), false, 'solver metrics stay out of serialized results');
     assert.deepEqual([actual.metrics.coldSolver.cycle, actual.metrics.coldSolver.limit, actual.metrics.coldSolver.restarts], [0, 0, 0]);
+    // Every row's obligation equals the solver's obligation bit.
+    assert.deepEqual([actual.metrics.coldSolver.noxpDup, actual.metrics.coldSolver.obligationMismatches], [0, 0], label);
     if (label === 'raw-state access') {
       assert(actual.tasks.some(task => task.category === 'Extra' && task.status === 'available'), 'Extra rows are part of the compared closure');
     }
@@ -357,6 +370,7 @@ test('personal progress binds into the pack with exact parity; unsupported progr
     const actual = withSolver(true, () => wasm.evaluate(state, 'p1'));
     assert.equal(counts(wasm).accepted, before.accepted + 1, `${label}: proposal accepted`);
     assert.deepEqual(comparable(actual), comparable(expected), label);
+    assert.equal(actual.metrics.coldSolver.obligationMismatches, 0, `${label}: obligation bits`);
   }
   // A completion the closure depends on is honoured: recorded blocked rows turn available.
   {
@@ -515,7 +529,7 @@ test('pack-cache entries are bound to their key, version and module, and malform
     const literal = { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(kind), litArg: Int32Array.of(arg) } };
     assert(decodePackEntry(key, encodePackEntry(key, fakeEntry(literal))), `personal literal kind ${kind}`);
   }
-  assert.equal(PACK_CACHE_VERSION, 2);
+  assert.equal(PACK_CACHE_VERSION, 3);
 });
 
 test('the scope admits closure-neutral personal fields and keeps closure inputs fail-closed', () => {

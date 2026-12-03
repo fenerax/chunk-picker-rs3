@@ -25,14 +25,18 @@ import { TK_MAGIC } from './transport-pack.mjs';
 import { stateScopeProblems, bindState, createPersonalBinder } from './state-bind.mjs';
 
 export const WASM_URL = new URL('./cold-solver.wasm', import.meta.url);
-export const ST = Object.freeze({ READY: 1, VALID: 2, AVAILABLE: 4, ADMITTED: 8, MULTI: 16 });
+// OBL: the task's own-origin obligation gate (computeObligation) fired.
+export const ST = Object.freeze({ READY: 1, VALID: 2, AVAILABLE: 4, ADMITTED: 8, MULTI: 16, OBL: 32 });
 export const MAX_COMPILED_MEMBERS = 5;
-const STAT_NAMES = ['rounds', 'resets', 'resumes', 'fired', 'cycle', 'restarts', 'limit', 'tkSteps', 'tkUntyped', 'baselines'];
-const EXPORTS = ['memory', 'cs_alloc', 'cs_free', 'cs_load', 'cs_tasks', 'cs_input', 'cs_solve', 'cs_error', 'cs_stats', 'cs_drop'];
+// noxpDup: the final selection excluded a NoXp duplicate-output recipe.
+const STAT_NAMES = ['rounds', 'resets', 'resumes', 'fired', 'cycle', 'restarts', 'limit', 'tkSteps', 'tkUntyped', 'baselines', 'noxpDup'];
+const EXPORTS = ['memory', 'cs_alloc', 'cs_free', 'cs_load', 'cs_tasks', 'cs_input', 'cs_solve', 'cs_error', 'cs_stats', 'cs_drop',
+  'cs_gates', 'cs_fired', 'cs_skills', 'cs_levels', 'cs_passive', 'cs_trained', 'cs_xp', 'cs_vars', 'cs_var_val'];
 const BASE = /^\d+$/;
 
 // 2: personal-progress literals, passive blob block and recorded/skills bind names.
-export const PACK_CACHE_VERSION = 2;
+// 3: obligation status bit, NoXp duplicate stat and final-state view exports.
+export const PACK_CACHE_VERSION = 3;
 
 /** 'off' (RS3_WASM_SOLVER=0), 'force' (=1) or 'cached' (unset or any other value). */
 export const wasmSolverMode = (env = process.env) => env.RS3_WASM_SOLVER === '0' ? 'off' : env.RS3_WASM_SOLVER === '1' ? 'force' : 'cached';
@@ -79,7 +83,8 @@ export function solverModule(bytes) {
 /** Loads pack bytes into a fresh instance. Throws when the module rejects the pack. */
 export function instantiateSolver(module, packBytes) {
   const exports = new WebAssembly.Instance(module, {}).exports;
-  const { memory, cs_alloc, cs_free, cs_load, cs_tasks, cs_input, cs_solve, cs_error, cs_stats, cs_drop } = exports;
+  const { memory, cs_alloc, cs_free, cs_load, cs_tasks, cs_input, cs_solve, cs_error, cs_stats, cs_drop,
+    cs_gates, cs_fired, cs_skills, cs_levels, cs_passive, cs_trained, cs_xp, cs_vars, cs_var_val } = exports;
   const packPtr = cs_alloc(packBytes.length), errorPtr = cs_alloc(4);
   new Uint8Array(memory.buffer, packPtr, packBytes.length).set(packBytes);
   new Int32Array(memory.buffer, errorPtr, 1)[0] = 0;
@@ -101,6 +106,17 @@ export function instantiateSolver(module, packBytes) {
       const status = new Uint8Array(memory.buffer, out, tasks).slice();
       const words = new Uint32Array(memory.buffer, cs_stats(handle), STAT_NAMES.length);
       return { status, stats: Object.fromEntries(STAT_NAMES.map((name, i) => [name, words[i]])) };
+    },
+    /** Zero-copy views of the last solve's final state: fired flag per gate,
+     * levels, passive levels, trained flags and XP per pack skill, and every
+     * threshold variable. Valid until the next solve or drop. */
+    views() {
+      if (dropped) throw new Error('cold solver: instance released');
+      const { buffer } = memory, skills = cs_skills(handle);
+      return { fired: new Uint8Array(buffer, cs_fired(handle), cs_gates(handle)),
+        levels: new Int32Array(buffer, cs_levels(handle), skills), passive: new Int32Array(buffer, cs_passive(handle), skills),
+        trained: new Uint8Array(buffer, cs_trained(handle), skills), xp: new Float64Array(buffer, cs_xp(handle), skills),
+        vars: new Float64Array(buffer, cs_var_val(handle), cs_vars(handle)) };
     },
     drop() { if (!dropped) { dropped = true; cs_drop(handle); } },
   };

@@ -49,6 +49,8 @@ const RF_RECIPE: i32 = 1; const RF_SOURCE: i32 = 2; const RF_NOXP: i32 = 4; cons
 const RF_MILESTONE: i32 = 32; const RF_NOTPROC: i32 = 64; const RF_PRIMARY: i32 = 128; const RF_PROCSKILL: i32 = 256;
 const EF_REWARD: i32 = 1; const EF_EXPNS: i32 = 2; const EF_FARM_NOTOKEN: i32 = 4; const EF_PROCSKILL: i32 = 8; const EF_NONSKILL: i32 = 16;
 pub const ST_READY: u8 = 1; pub const ST_VALID: u8 = 2; pub const ST_AVAILABLE: u8 = 4; pub const ST_ADMITTED: u8 = 8; pub const ST_MULTI: u8 = 16;
+/// Own-origin obligation (computeObligation): the task's taskObl gate fired.
+pub const ST_OBL: u8 = 32;
 pub const HEADER_INTS: usize = 9;
 
 /// Load/solve failures are codes, never panics.
@@ -258,9 +260,11 @@ impl<'a> Input<'a> {
 }
 
 #[derive(Default, Clone, Copy)]
-pub struct Stats { pub rounds: u32, pub resets: u32, pub resumes: u32, pub fired: u32, pub cycle: u32, pub restarts: u32, pub limit: u32, pub tk_steps: u32, pub tk_untyped: u32, pub baselines: u32 }
-pub const STAT_WORDS: usize = 10;
-impl Stats { pub fn words(&self) -> [u32; STAT_WORDS] { [self.rounds, self.resets, self.resumes, self.fired, self.cycle, self.restarts, self.limit, self.tk_steps, self.tk_untyped, self.baselines] } }
+/// `noxp_dup`: the final selection excluded a NoXp recipe whose output has an
+/// independent source (selectProcessingSources `sourceExclusions`); the caller fails closed.
+pub struct Stats { pub rounds: u32, pub resets: u32, pub resumes: u32, pub fired: u32, pub cycle: u32, pub restarts: u32, pub limit: u32, pub tk_steps: u32, pub tk_untyped: u32, pub baselines: u32, pub noxp_dup: u32 }
+pub const STAT_WORDS: usize = 11;
+impl Stats { pub fn words(&self) -> [u32; STAT_WORDS] { [self.rounds, self.resets, self.resumes, self.fired, self.cycle, self.restarts, self.limit, self.tk_steps, self.tk_untyped, self.baselines, self.noxp_dup] } }
 
 /// The solver gate state handed to the transport loop.
 struct GateView<'a> { fired: &'a mut [u8], queue: &'a mut [i32], tail: &'a mut usize }
@@ -514,7 +518,7 @@ impl Solver {
                         if self.fired[self.p.edge_pub[edge] as usize] != 0 && self.p.edge_task[edge] as usize != t { duplicate = true; break 'outs; }
                     }
                 }
-                if duplicate { continue; }
+                if duplicate { self.stats.noxp_dup = 1; continue; }
             }
             if flags & RF_SOURCE != 0 {
                 let mut ordinary = true;
@@ -641,6 +645,8 @@ impl Solver {
             self.select(&input);
             if self.converged() {
                 if !self.full || self.retained { self.reset(&input); }
+                // Only the final selection's exclusions reach the result rows.
+                self.stats.noxp_dup = 0;
                 self.select(&input);
                 if !self.full && !self.converged() { self.restart_full_discovery(&input); pass = 0; continue; }
                 done = true; break;
@@ -680,7 +686,8 @@ impl Solver {
             let avail = self.fired[self.p.task_avail[t] as usize] != 0;
             let w = if self.p.task_flags[t] & TF_EXTRA_SET != 0 { self.set_winner[self.p.task_set[t] as usize] } else { -1 };
             let outclassed = valid && w >= 0 && w != t as i32; // no winner outclasses nothing
-            self.status[t] = (if ready { ST_READY } else { 0 }) | (if valid { ST_VALID } else { 0 }) | (if avail && !outclassed { ST_AVAILABLE } else { 0 }) | (if self.admitted[t] != 0 { ST_ADMITTED } else { 0 }) | (if self.multi_adm[t] != 0 { ST_MULTI } else { 0 });
+            let obligated = self.p.task_obl[t] < 0 || self.on(self.p.task_obl[t]);
+            self.status[t] = (if ready { ST_READY } else { 0 }) | (if valid { ST_VALID } else { 0 }) | (if avail && !outclassed { ST_AVAILABLE } else { 0 }) | (if self.admitted[t] != 0 { ST_ADMITTED } else { 0 }) | (if self.multi_adm[t] != 0 { ST_MULTI } else { 0 }) | (if obligated { ST_OBL } else { 0 });
         }
         self.session = None;
         Ok(())
@@ -688,6 +695,10 @@ impl Solver {
     /// Fired flag of every gate (diagnostics: levels / access probes).
     pub fn fired(&self) -> &[u8] { &self.fired }
     pub fn levels(&self) -> (&[i32], &[i32]) { (&self.levels, &self.passive) }
+    /// Final skill state of the last solve, one entry per pack skill.
+    pub fn skills(&self) -> (&[u8], &[f64]) { (&self.trained, &self.xp) }
+    /// Final value of every threshold variable (levels, passive levels, points).
+    pub fn vars(&self) -> &[f64] { &self.var_val }
 }
 
 // ---- wasm32 exports -----------------------------------------------------------
@@ -731,6 +742,18 @@ mod wasm {
     #[no_mangle] pub unsafe extern "C" fn cs_error(h: *const Handle) -> i32 { (*h).error }
     /// # Safety: h must come from cs_load.
     #[no_mangle] pub unsafe extern "C" fn cs_stats(h: *const Handle) -> *const u32 { (*h).stats.as_ptr() }
+    // O(1) views of the last solve's final state. Each pointer stays valid
+    // until the next cs_solve or cs_drop; JS re-reads it after memory growth.
+    /// # Safety (all views): h must come from cs_load.
+    #[no_mangle] pub unsafe extern "C" fn cs_gates(h: *const Handle) -> i32 { (*h).solver.fired().len() as i32 }
+    #[no_mangle] pub unsafe extern "C" fn cs_fired(h: *const Handle) -> *const u8 { (*h).solver.fired().as_ptr() }
+    #[no_mangle] pub unsafe extern "C" fn cs_skills(h: *const Handle) -> i32 { (*h).solver.levels().0.len() as i32 }
+    #[no_mangle] pub unsafe extern "C" fn cs_levels(h: *const Handle) -> *const i32 { (*h).solver.levels().0.as_ptr() }
+    #[no_mangle] pub unsafe extern "C" fn cs_passive(h: *const Handle) -> *const i32 { (*h).solver.levels().1.as_ptr() }
+    #[no_mangle] pub unsafe extern "C" fn cs_trained(h: *const Handle) -> *const u8 { (*h).solver.skills().0.as_ptr() }
+    #[no_mangle] pub unsafe extern "C" fn cs_xp(h: *const Handle) -> *const f64 { (*h).solver.skills().1.as_ptr() }
+    #[no_mangle] pub unsafe extern "C" fn cs_vars(h: *const Handle) -> i32 { (*h).solver.vars().len() as i32 }
+    #[no_mangle] pub unsafe extern "C" fn cs_var_val(h: *const Handle) -> *const f64 { (*h).solver.vars().as_ptr() }
     /// # Safety: h must come from cs_load and is invalid afterwards.
     #[no_mangle] pub unsafe extern "C" fn cs_drop(h: *mut Handle) { if !h.is_null() { drop(Box::from_raw(h)); } }
 }
@@ -883,6 +906,46 @@ mod tests {
         assert_eq!(open[0] & (ST_VALID | ST_AVAILABLE | ST_ADMITTED), 0);
         // Boolean literal/base bytes must be strictly 0 or 1.
         assert_eq!(err(solver.solve(&blob(header, &[2]))), Error::BlobIndex);
+    }
+
+    #[test]
+    fn the_obligation_bit_follows_the_task_obligation_gate() {
+        for (obl, expected) in [(-1, ST_OBL), (0, 0), (1, ST_OBL)] {
+            let mut s = sections(); s[sec::TASK_OBL] = Data::I(vec![obl]);
+            let mut solver = Solver::new(Pack::parse(&write(&s)).unwrap());
+            let status = solver.solve(&blob([0; HEADER_INTS], &[])).unwrap().to_vec();
+            assert_eq!(status[0] & ST_OBL, expected, "taskObl {obl}");
+            assert_eq!(solver.stats.noxp_dup, 0);
+        }
+        // The final-state views cover every gate, skill and threshold variable.
+        let mut solver = Solver::new(Pack::parse(&write(&sections())).unwrap());
+        solver.solve(&blob([0; HEADER_INTS], &[])).unwrap();
+        assert_eq!(solver.fired(), &[0, 1]);
+        assert_eq!((solver.skills().0.len(), solver.skills().1.len(), solver.vars().len()), (1, 1, 7));
+    }
+
+    /// One ready NoXp recipe row producing item 0 (no ingredients).
+    fn noxp_sections() -> Vec<Data> {
+        let mut s = completed_row_sections(LK_COMPLETED, 0);
+        if let Data::I(d) = &mut s[sec::DIMS] { d[dim::ITEMS] = 1; }
+        s[sec::TASK_READY] = Data::I(vec![1]); s[sec::TASK_VALID] = Data::I(vec![1]); s[sec::TASK_AVAIL] = Data::I(vec![1]);
+        s[sec::ROW_FLAGS] = Data::I(vec![RF_RECIPE | RF_NOXP]);
+        s[sec::ROW_OUT_OFF] = Data::I(vec![0, 1]); s[sec::ROW_OUT] = Data::I(vec![0]);
+        s[sec::ITEM_EDGE_OFF] = Data::I(vec![0, 0]); s[sec::ITEM_TOOL] = Data::B(vec![0]); s[sec::ITEM_BASE] = Data::I(vec![-1]);
+        s
+    }
+
+    #[test]
+    fn a_noxp_duplicate_output_exclusion_is_reported() {
+        let mut solver = Solver::new(Pack::parse(&write(&noxp_sections())).expect("noxp pack"));
+        let header = [0, 0, 0, 0, 0, 1, 1, 0, 0];
+        // Item 0 already has an independent base source: the recipe is excluded.
+        solver.solve(&blob(header, &[0, 1])).unwrap();
+        assert_eq!(solver.stats.noxp_dup, 1);
+        assert_eq!(solver.stats.words()[STAT_WORDS - 1], 1);
+        // No other source: nothing is excluded, and the flag resets per solve.
+        solver.solve(&blob(header, &[0, 0])).unwrap();
+        assert_eq!(solver.stats.noxp_dup, 0);
     }
 
     #[test]

@@ -19,11 +19,16 @@ proposed sets.
   if that pass reproduces exactly the same sets. Otherwise the proposal is
   discarded and JS discovery runs as before.
 - Cycle, bounded-pass and full-discovery restart cases are never proposed; they
-  publish JS-specific diagnostics.
+  publish JS-specific diagnostics. Neither is a solve whose final selection
+  excluded a NoXp recipe for a duplicate output (`noxpDup`): the final pass
+  would report `sourceExclusions` and be rejected anyway, so the engine skips it.
 
 The result contract is the JS one. `metrics.processingPasses` is 1 and
 `metrics.coldSolver` holds the solve time and solver counters; both are
 non-enumerable, so serialized results match the JS discovery.
+`metrics.coldSolver.obligationMismatches` counts rows whose `obligation`
+differs from the solver's obligation bit (`ST.OBL`, the pack's `taskObl` gate).
+It does not affect acceptance; the parity tests require it to be 0.
 
 ## Modes and the pack cache
 
@@ -122,8 +127,9 @@ the way `evaluatePass` reads it (`BOUND_PERSONAL_FIELDS`):
 Boosting, Multi Step, F2P and members content, explicit transport and the
 completion scopes above are compared byte for byte against JS discovery in
 `tests/cold-solver-wasm.test.mjs`. The pack format is version 3 (69
-sections, nine-word input header) and the pack-cache version is 2, so older
-cached packs are misses.
+sections, nine-word input header) and the pack-cache version is 3 (obligation
+status bit, `noxpDup` stat and final-state views), so older cached packs are
+misses.
 
 `engine.coldSolverState()` reports admission and per-variant status and counts.
 Pack roots and the WASM memory are part of `retentionRoots()`. The solver
@@ -149,6 +155,27 @@ of it; the final `evaluatePass` takes the rest, with personal transport access
 (`refreshAccess`, about 450 ms) dominating the personal save. A play view
 within 100 ms with exact parity needs those stages, with their safety
 invariants, computed in the module; that is the remaining work.
+
+What the module already proves per task, for every catalogue row:
+
+- availability (`ST.AVAILABLE`, checked on every accepted proposal);
+- own-origin obligation (`ST.OBL`). It matched the JS row on all 20,436 rows of
+  the empty and the personal-progress synthetic duo saves.
+
+Rule-free `hidden` follows from obligation, so the solver alone decides the
+minimal fields of the roughly 17,500 hidden rows. It does not decide the
+visible ones. On the same saves, 2,915 rows are visible and about 2,090 of
+those are blocked. Each blocked visible row shows `blockers[0].detail`, which
+is the first failing requirement in `check(task, true)` order, worded from the
+shared access sets, item source lists, levels, boosts and points.
+
+The worker also reads `items[].sources`, `access` and the rows' `sources` for
+collection, equipment, presentation and map locations, so those must be
+rebuilt as well. The pack holds source and access *presence* as gates. It has
+none of the source objects (rates, placements, processing outputs) or their
+JS insertion order. `instantiateSolver(...).views()` exposes the final fired
+gates, levels, passive levels, trained flags, XP and threshold variables
+without copying, for that decoding.
 
 ## Building the module
 
