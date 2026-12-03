@@ -277,7 +277,7 @@ test('full check has its own longer deadline, runs at most daily including failu
   const running = new Promise(resolve => { began = resolve; });
   const blocked = new Promise(resolve => { finish = resolve; });
   const options = { settings: f.settings, config: {}, now: () => at, run: async (args, { timeoutMs, useCache }) => {
-    checks++; assert.deepEqual(args, ['check']); assert.equal(timeoutMs, 120 * 60000); assert.equal(useCache, false);
+    checks++; assert.deepEqual(args, ['check']); assert.equal(timeoutMs, 240 * 60000); assert.equal(useCache, false);
     began(); await blocked; throw Error('synthetic check failure');
   } };
   const check = offhostCheck(options); const rejected = assert.rejects(check);
@@ -323,6 +323,6 @@ test('daily delivery follows local backup, check is separate, and local/release 
   assert.match(await read('systemd/chunk-picker-backup.service'), /OnSuccess=chunk-picker-offhost.service/);
   assert.match(await read('operator.mjs'), /\['--no-block', 'start', 'chunk-picker-offhost.service'\]/);
   const check = await read('systemd/chunk-picker-offhost-check.service');
-  assert.match(check, /offhost-backup.mjs check/); assert.match(check, /TimeoutStartSec=125min/);
+  assert.match(check, /offhost-backup.mjs check/); assert.match(check, /TimeoutStartSec=245min/);
   assert(!check.includes('After=chunk-picker-offhost.service'));
 });

@@ -37,11 +37,14 @@ test('restic pack concurrency and kernel-enforced temp bound are pinned', () => 
   assert(args.includes('b2.connections=1')); assert(args.includes('--read-concurrency'));
   assert.equal(args[args.indexOf('--pack-size') + 1], '16');
   assert.equal(resticTempBound, 6 * resticPackLimit + 1024 ** 2);
-  for (const command of [['prune'], ['forget', '--prune'], ['check']]) {
+  for (const command of [['prune'], ['forget', '--prune']]) {
     const args = resticArgs(command);
     assert(args.includes('b2.connections=2')); assert(args.includes('local.connections=2'));
     assert.equal(resticTempBudget(command), 7 * resticPackLimit + 1024 ** 2);
   }
+  const checkArgs = resticArgs(['check']);
+  assert(checkArgs.includes('b2.connections=5')); assert(checkArgs.includes('local.connections=5'));
+  assert.equal(resticTempBudget(['check']), 10 * resticPackLimit + 1024 ** 2);
 });
 test('temp admission refuses reserve shortfall before launch and cleans on success, failure and cancellation', async t => {
   const root = await temporary(t);

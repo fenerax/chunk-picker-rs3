@@ -159,8 +159,8 @@ export async function offhostBackup({ settings, config, run, bundle = recoveryBu
 
 // Independent of upload/release locks and status. Record the attempt before
 // launch so failures and restarts cannot cause repeated full checks in a day.
-export async function offhostCheck({ settings, config, run, now = () => Date.now(), deadlineMs = 120 * 60000 }) {
-  if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > 120 * 60000) throw Error('Invalid check deadline.');
+export async function offhostCheck({ settings, config, run, now = () => Date.now(), deadlineMs = 240 * 60000 }) {
+  if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > 240 * 60000) throw Error('Invalid check deadline.');
   await directory(settings.controlDir);
   return exclusive(path.join(settings.controlDir, 'offhost-check.lock'), async () => {
     const file = path.join(settings.controlDir, 'offhost-check-status.json');

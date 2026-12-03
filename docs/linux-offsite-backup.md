@@ -36,7 +36,8 @@ the selected snapshot's size. The restored files are never logged. An actual
 application restore rehearsal remains a separate operator procedure.
 
 The full repository check is a **separate daily service**, at 06:00
-America/Moncton, with a two-hour command deadline and its own lock and status.
+America/Moncton, with a four-hour command deadline (5 read-only B2 connections)
+and its own lock and status.
 An attempt is recorded before launch; retries cannot run it more than once per
 UTC date. It holds neither the upload lock nor the operator lock and cannot
 fail the release freshness gate. It runs without `--with-cache` and with

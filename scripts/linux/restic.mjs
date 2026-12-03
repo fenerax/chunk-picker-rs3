@@ -23,7 +23,7 @@ export async function verifyRestic(binary = '/usr/local/bin/restic') {
 // backup and forget require repository locks in 0.18.1; read-only commands
 // can avoid them. Locks on B2 do not grant the VPS permanent-delete authority.
 const prunes = args => args[0] === 'prune' || args[0] === 'forget' && args.includes('--prune');
-export const resticConnections = args => prunes(args) || args[0] === 'check' ? 2 : 1;
+export const resticConnections = args => args[0] === 'check' ? 5 : prunes(args) ? 2 : 1;
 export const resticArgs = (args, cacheDir) => [...(cacheDir ? ['--cache-dir', cacheDir] : ['--no-cache']), '--pack-size', '16', '-o', `b2.connections=${resticConnections(args)}`,
   '-o', `local.connections=${resticConnections(args)}`,
   ...(['check', 'snapshots', 'stats', 'restore', 'ls'].includes(args[0]) ? ['--no-lock'] : []),
@@ -61,7 +61,7 @@ export function executeRestic(binary, args, { env, signal, packProducing = false
   log = message => process.stderr.write(message + '\n') }) {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120 * 60000) throw Error('Invalid restic deadline.');
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 240 * 60000) throw Error('Invalid restic deadline.');
     // Wait for close before allowing temp cleanup, including on cancellation.
     // Linux has a hard per-pack ceiling. The trusted Windows PC uses the
     // same private temp directory, reserve admission and sampled byte budget.
