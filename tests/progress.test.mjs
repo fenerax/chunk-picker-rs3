@@ -2,7 +2,7 @@ import { readScreenGraph, screenFunctionSource } from './browser-screen-harness.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTaskFactsIndex, goalProgress } from '../app/core/progress.mjs';
-import { createSavedTaskIdResolver } from '../app/core/progress-index.mjs';
+import { createTaskFactsIndex as createBrowserTaskFactsIndex, createSavedTaskIdResolver } from '../app/core/progress-index.mjs';
 import { createRuleRegistry, taskCompletion, challengeCompletion } from '../app/core/rules.mjs';
 import { permanentTaskId, legacyTaskId } from '../app/tasks/identity.mjs';
 import { equipmentContext } from '../app/tasks/equipment.mjs';
@@ -95,9 +95,13 @@ test('main task-facts cache refreshes when worker results add new derived IDs or
   const source = ['buildTaskFactsCache', 'taskFacts'].map(name => screenFunctionSource(graph, name)).join('\n');
   const old = { id: 'drop:old' }, derived = { id: 'drop:new', completionGroup: 'item:drop' };
   const state = { rules: {}, tasks: [old], members: [{ id: 'a', completedTasks: [old.id], taskStatus: {} }] };
-  const context = createContext({ createTaskFactsIndex, createTaskIconPainter, skillIcon: () => null, registry, state, taskDisplayState: () => state, memberId: 'a', result: { tasks: [old] }, taskFactsCache: undefined, savedTaskIds: createSavedTaskIdResolver() });
+  const baseResolver = createSavedTaskIdResolver();
+  let resolveCalls = 0;
+  const savedTaskIds = Object.assign((...args) => { resolveCalls++; return baseResolver(...args); }, { immutableRegistry: true });
+  const context = createContext({ createTaskFactsIndex: createBrowserTaskFactsIndex, createTaskIconPainter, skillIcon: () => null, registry, state, taskDisplayState: () => state, memberId: 'a', result: { tasks: [old] }, taskFactsCache: undefined, savedTaskIds });
   runInContext(source, context);
   assert.equal(context.taskFacts(old).group, true);
+  assert.ok(resolveCalls > 0, 'Browser facts cache uses the supplied savedTaskIds resolver.');
   const first = context.taskFactsCache;
   context.result = { tasks: [derived], collectionPlanning: { completionGroups: { [derived.completionGroup]: [derived.id, old.id] } } };
   const facts = context.taskFacts(derived);
@@ -129,4 +133,15 @@ test('compact completion-group references preserve family progress without per-r
   assert.deepEqual(state, before);
   const missing = createTaskFactsIndex(state, 'a', registry, { tasks: [current] });
   assert.throws(() => missing.get(current.id), /Unknown completion group/);
+});
+
+test('mutable identity registries do not cache stale unresolved aliases on default facts indexes', () => {
+  const a = { id: 'rs3:task:a' }, b = { id: 'rs3:task:b' };
+  const identityRegistry = { schemaVersion: 1, entries: { [a.id]: {}, [b.id]: {} }, aliases: { 'legacy:old': a.id } };
+  const state = { rules: {}, tasks: [a, b], identityRegistry, members: [{ id: 'm', completedTasks: [a.id], taskStatus: {} }] };
+  const index = createBrowserTaskFactsIndex(state, 'm', registry, { tasks: [a, b] });
+  assert.equal(index.get('legacy:old').group, true);
+  identityRegistry.aliases['legacy:old'] = b.id;
+  assert.equal(index.get('legacy:old').group, false);
+  assert.equal(index.get('legacy:old', []).group, false);
 });

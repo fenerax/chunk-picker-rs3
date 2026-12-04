@@ -97,14 +97,28 @@ test('the JSON length bound never exceeds JSON.stringify and refuses large lists
   let deep = []; for (let index = 0; index < 300; index++) deep = ['x'.repeat(10), deep];
   assert.equal(jsonCertainlyLongerThan(deep, 100), true, 'The bound is met before the depth limit.');
   assert.equal(jsonCertainlyLongerThan(deep, 10000), false, 'Deeper input is left to JSON.stringify.');
-  // A whole task list is refused before it is serialised.
+  // A whole plain-JSON task list is refused before it is serialised.
   const cache = configured({ entryBytes: 2000 }), list = Array.from({ length: 200 }, (_, index) => ({ id: `task-${index}`, label: 'Label' }));
   const stringify = JSON.stringify;
   let serialised = 0;
   JSON.stringify = (...args) => { if (args[0] === list) serialised++; return stringify(...args); };
-  try { cache.remember('view', 'tasks', 1, list); } finally { JSON.stringify = stringify; }
+  try { cache.remember('view', 'tasks', 1, list, { plainJson: true }); } finally { JSON.stringify = stringify; }
   assert.equal(serialised, 0); assert.equal(cache.peek('view', 'tasks', 1), undefined);
-  cache.remember('view', 'small', 1, list.slice(0, 2)); assert.deepEqual(cache.peek('view', 'small', 1).value, list.slice(0, 2));
+  cache.remember('view', 'small', 1, list.slice(0, 2), { plainJson: true }); assert.deepEqual(cache.peek('view', 'small', 1).value, list.slice(0, 2));
+  // Arbitrary values still run JSON.stringify so toJSON hooks that shrink or
+  // remove siblings can fit, and throwing getters never escape remember().
+  const tiny = configured({ entryBytes: 64 });
+  const shrinking = {
+    hook: { toJSON() { delete shrinking.huge; return 'ok'; } },
+    huge: 'x'.repeat(200),
+  };
+  tiny.remember('view', 'shrink', 1, shrinking);
+  assert.deepEqual(tiny.peek('view', 'shrink', 1)?.value, { hook: 'ok' });
+  const throwing = { get bad() { throw new Error('boom'); } };
+  assert.doesNotThrow(() => tiny.remember('view', 'throw-default', 1, throwing));
+  assert.doesNotThrow(() => tiny.remember('view', 'throw-plain', 1, throwing, { plainJson: true }));
+  assert.equal(tiny.peek('view', 'throw-default', 1), undefined);
+  assert.equal(tiny.peek('view', 'throw-plain', 1), undefined);
 });
 
 test('How paints cached content synchronously, then replaces it; late permission and close responses are ignored', async () => {

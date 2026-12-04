@@ -456,7 +456,7 @@ export function createScreenLoading(c) {
       c.normalPlayResults.set(value.memberId, value);
     }
     c.duoResults().remember(value);
-    if (!inline) c.viewCache?.remember('play', value.projection ?? 'personal', c.state.revision, value);
+    if (!inline) c.viewCache?.remember('play', value.projection ?? 'personal', c.state.revision, value, { plainJson: true });
     c.inlineTaskPreviousShown = inline && c.shownResult !== value ? c.shownResult : undefined;
     c.inlineTaskPreviousLastDuo = inline ? c.lastDuoResults : undefined;
     c.inlineTaskResult = inline ? value : undefined;
@@ -476,7 +476,7 @@ export function createScreenLoading(c) {
       return;
     }
     c.settlePendingTaskWindows?.(generation);
-    if (inline) c.viewCache?.remember('play', value.projection ?? 'personal', c.state.revision, value);
+    if (inline) c.viewCache?.remember('play', value.projection ?? 'personal', c.state.revision, value, { plainJson: true });
     const timingMs = Object.fromEntries(['engineMs', 'collectionMs', 'equipmentMs', 'presentationMs', 'currentBiSMs', 'activityMs', 'predictionMs', 'deathMs', 'totalMs']
       .filter(key => Number.isFinite(value.cache?.timingMs?.[key])).map(key => [key, value.cache.timingMs[key]]));
     c.perfMark('tasks-shown', { revision: value.stateRevision, memberId: value.memberId,

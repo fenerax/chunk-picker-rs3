@@ -11,7 +11,7 @@ export function createSavedTaskIdResolver(resolve = resolveSavedTaskId) {
   const registries = new WeakMap();
   // Renders resolve thousands of IDs against one registry and category in a row.
   let lastRegistry, lastCategory, lastIds;
-  return function resolveRemembered(registry, id, category) {
+  function resolveRemembered(registry, id, category) {
     if (registry === null || typeof registry !== 'object' || typeof id !== 'string'
       || category !== undefined && typeof category !== 'string') return resolve(registry, id, category);
     let ids;
@@ -27,6 +27,7 @@ export function createSavedTaskIdResolver(resolve = resolveSavedTaskId) {
     if (resolved === undefined) { resolved = resolve(registry, id, category); ids.set(id, resolved); }
     return resolved;
   };
+  return Object.assign(resolveRemembered, { immutableRegistry: true });
 }
 
 /** Index explicit challenge checks and actual personal completion separately.
@@ -48,11 +49,14 @@ export function createTaskFactsIndex(snapshot, activeMemberId, registry, { tasks
   const assignments = new Map([...tasks, ...snapshot.tasks].filter(task =>
     task.id.startsWith('custom:') || task.id.startsWith('rs3:task:custom:'))
     .map(task => [resolveId(snapshot.identityRegistry, task.id), (task.memberIds ?? roster).filter(id => roster.includes(id)).slice().sort()]));
-  // Facts for a plain get(id), by the caller's unresolved ID: repeated
-  // reads of one row (completed, then active filtering) return at once.
+  // Facts for a plain get(id), by the caller's unresolved ID, only when the
+  // caller supplies an immutable-registry resolver: repeated reads of one row
+  // (completed, then active filtering) return at once without risking stale
+  // aliases if a server caller mutates the registry in place.
   // One-ID unassigned families (most rows) are keyed by that ID in singleFacts
   // instead of a JSON family key; their facts can only belong to that ID.
-  const completedByTask = new Map(), familyFacts = new Map(), normalizedFamilies = new WeakMap(), plainFacts = new Map(), singleFacts = new Map();
+  const cacheUnresolved = resolveId?.immutableRegistry === true;
+  const completedByTask = new Map(), familyFacts = new Map(), normalizedFamilies = new WeakMap(), plainFacts = cacheUnresolved ? new Map() : null, singleFacts = new Map();
   for (const owner of snapshot.members) {
     const satisfied = new Set([...(owner.completedTasks ?? []), ...Object.entries(owner.taskStatus ?? {}).filter(([, status]) => status.challengeCompleted === true).map(([id]) => id)]);
     for (const id of satisfied) {
@@ -67,7 +71,7 @@ export function createTaskFactsIndex(snapshot, activeMemberId, registry, { tasks
   return {
     state: sourceSnapshot, memberId: activeMemberId, registry,
     get(id, completionIds) {
-      const plainId = completionIds === undefined && typeof id === 'string' ? id : undefined;
+      const plainId = plainFacts && completionIds === undefined && typeof id === 'string' ? id : undefined;
       if (plainId !== undefined) { const known = plainFacts.get(plainId); if (known) return known; }
       id = resolveId(snapshot.identityRegistry, id);
       if (!taskIds.has(id)) throw new RangeError(`Unknown task: ${id}.`);

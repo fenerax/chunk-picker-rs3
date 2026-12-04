@@ -101,11 +101,13 @@ export function createViewCache({ storage = indexedViewStorage(), maxBytes = 8 *
     scope = next; epoch++; bytes = 0; entries.clear(); loaded = undefined;
     if (hadScope) persist();
   }
-  function remember(view, key, revision, value, { persist: durable = true } = {}) {
+  function remember(view, key, revision, value, { persist: durable = true, plainJson = false } = {}) {
     if (!scope || !Number.isSafeInteger(revision)) return;
-    // A whole task list is usually far over the entry bound; prove that
-    // without serialising it, as the full stringify below would only discard it.
-    if (jsonCertainlyLongerThan(value, entryBytes / 2)) return;
+    // Only opt-in plain-JSON task payloads skip serialisation via the bound;
+    // arbitrary values may carry toJSON hooks that mutate siblings or shrink.
+    if (plainJson) {
+      try { if (jsonCertainlyLongerThan(value, entryBytes / 2)) return; } catch { return; }
+    }
     let json; try { json = JSON.stringify(value); } catch { return; }
     if (typeof json !== 'string' || json.length * 2 > entryBytes) return;
     const identifier = id(view, key, revision), previous = entries.get(identifier);
