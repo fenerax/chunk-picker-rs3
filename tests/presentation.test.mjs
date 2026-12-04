@@ -349,3 +349,26 @@ test('selectProcessingSources preserves last-row lookup for duplicate producer I
   assert.equal(selected.eligibleTaskIds.includes('rs3:task:cook-low'), true);
   assert.equal(selected.eligibleTaskIds.includes('rs3:task:cook-high'), true);
 });
+
+test('selectProcessingSources lazy promotion lookup covers candidate chains and shadowed duplicate keys', () => {
+  const items = [
+    { name: 'Root A', sources: [{ kind: 'spawn', source: '100' }] },
+    { name: 'Root B', sources: [{ kind: 'spawn', source: '100' }] },
+  ];
+  const training = { Cooking: { primary: true, passiveLevel: 50 } };
+  // Candidate chain: Cook mid is promoted by frontier (50), then Cook chained promotes depending on Cook mid.
+  const winA = { id: 'rs3:task:win-a', category: 'Cooking', rawLabel: 'Win A', level: 1, status: 'available', record: { Level: 1, Items: ['Root A'], Output: ['Out A'] } };
+  const mid = { id: 'rs3:task:cook-mid', category: 'Cooking', rawLabel: 'Cook mid', level: 20, status: 'available', record: { Level: 20, Items: ['Root A'], Output: ['Out mid'] } };
+  const chained = { id: 'rs3:task:cook-chained', category: 'Cooking', rawLabel: 'Cook chained', level: 30, status: 'available', record: { Level: 30, Items: ['Root A'], Tasks: { 'Cook mid': 'Cooking' }, Output: ['Out chained'] } };
+  const chainedRes = selectProcessingSources([winA, mid, chained], items, training, {});
+  assert.equal(chainedRes.eligibleTaskIds.includes('rs3:task:cook-mid'), true);
+  assert.equal(chainedRes.eligibleTaskIds.includes('rs3:task:cook-chained'), true);
+
+  // A later non-eligible row with the same (category, rawLabel) shadows an earlier eligible row.
+  const eligEarly = { id: 'rs3:task:shadow-early', category: 'Cooking', rawLabel: 'Shared label', level: 1, status: 'available', record: { Level: 1, Items: ['Root B'], Output: ['Out early'] } };
+  const blockedLate = { id: 'rs3:task:shadow-late', category: 'Cooking', rawLabel: 'Shared label', level: 1, status: 'blocked', record: { Level: 1, Items: ['Root B'], Output: ['Out late'] } };
+  const depOnShared = { id: 'rs3:task:dep-shared', category: 'Cooking', rawLabel: 'Dep shared', level: 25, status: 'available', record: { Level: 25, Items: ['Root A'], Tasks: { 'Shared label': 'Cooking' }, Output: ['Out dep'] } };
+  const shadowRes = selectProcessingSources([winA, eligEarly, blockedLate, depOnShared], items, training, {});
+  assert.equal(shadowRes.eligibleTaskIds.includes('rs3:task:shadow-early'), true);
+  assert.equal(shadowRes.eligibleTaskIds.includes('rs3:task:dep-shared'), false);
+});

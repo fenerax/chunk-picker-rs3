@@ -146,12 +146,34 @@ export function selectProcessingSources(rows, itemRows, training, rules, definit
   }
   const priority = row => Number.isFinite(Number(row.record?.Priority)) ? Number(row.record.Priority) : Infinity;
   const primary = row => !!row.record?.Primary && (row.processingPrimary ?? row.primaryMethod) !== false;
-  const byKey = new Map(rows.map(row => [`${row.category}\u0000${row.rawLabel}`, row]));
+  let byKey;
+  const rowByKey = key => {
+    if (!byKey) {
+      byKey = new Map();
+      const candidateLabels = new Set();
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (eligible.has(row.id) || candidates.has(row.id) || multi.has(row.id)) candidateLabels.add(row.rawLabel);
+      }
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (candidateLabels.has(row.rawLabel)) byKey.set(`${row.category}\u0000${row.rawLabel}`, row);
+      }
+    }
+    return byKey.get(key);
+  };
   // The upstream promotion pass intentionally checks exact task keys in its
   // selected set (worker:2275,2332). Alias resolution establishes catalogue
   // availability earlier, but does not grant this later frontier promotion.
-  const promotionDependencies = row => Object.entries(row.record?.Tasks ?? {}).every(([label, category]) =>
-    eligible.has(byKey.get(`${category}\u0000${label}`)?.id));
+  const promotionDependencies = row => {
+    const tasks = row.record?.Tasks;
+    if (!tasks) return true;
+    for (const label in tasks) {
+      if (!Object.hasOwn(tasks, label)) continue;
+      if (!eligible.has(rowByKey(`${tasks[label]}\u0000${label}`)?.id)) return false;
+    }
+    return true;
+  };
   const highestLevel = enabled(rules, 'Highest Level');
   const groupWinners = highestLevel ? null : [];
   for (const [groupKey, group] of groups.entries()) {

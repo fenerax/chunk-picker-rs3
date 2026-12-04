@@ -407,16 +407,19 @@ function evaluateFull(state, memberId, { includeViews = true, timingMs, cacheSiz
   const merged = new Map();
   for (const rows of [result.tasks, equipment.catalogue, hiddenDuties]) for (const task of rows) merged.set(task.id, task);
   result.tasks = [...merged.values()];
-  const present = new Set(merged.keys());
   // Saved checks/backlogs remain facts, but a missing known derived row
   // must not be resurrected by the browser's unresolved-import fallback.
-  const ownSaved = new Set(result.collectionPlanning.obligationIds), ownItems = new Set(result.ownItemOrigins);
   const savedIds = new Set([...Object.keys(member.taskStatus ?? {}), ...member.completedTasks ?? []]);
-  result.tasks.push(...state.tasks.filter(task => savedIds.has(task.id) && getDerivedIds().has(task.id) && !present.has(task.id)).map(task => {
-    const own = ownSaved.has(task.id) || ownItems.has(equipmentById.get(task.id));
-    const detail = own ? 'The defining source is on this member’s own map; current requirements, rules or backlog prevent an active goal.' : 'No defining source on this member’s own reachable map.';
-    return { ...task, obligation: own, hidden: !own, hiddenReasons: own ? [] : ['Outside your own reachable map.'], status: 'blocked', explanation: detail, blockers: [{ kind: 'access', detail }], sources: [] };
-  }));
+  if (savedIds.size) {
+    const ownSaved = new Set(result.collectionPlanning.obligationIds), ownItems = new Set(result.ownItemOrigins);
+    const derived = getDerivedIds();
+    for (const task of state.tasks) {
+      if (!savedIds.has(task.id) || !derived.has(task.id) || merged.has(task.id)) continue;
+      const own = ownSaved.has(task.id) || ownItems.has(equipmentById.get(task.id));
+      const detail = own ? 'The defining source is on this member’s own map; current requirements, rules or backlog prevent an active goal.' : 'No defining source on this member’s own reachable map.';
+      result.tasks.push({ ...task, obligation: own, hidden: !own, hiddenReasons: own ? [] : ['Outside your own reachable map.'], status: 'blocked', explanation: detail, blockers: [{ kind: 'access', detail }], sources: [] });
+    }
+  }
   result.equipmentPlanning = { obligationIds: dutyEquipment.tasks.map(task => task.id), loadouts: equipment.loadouts, recommendations: equipment.recommendations, specialist: equipment.specialist, diagnostics: equipment.diagnostics, coverage: equipment.coverage };
   if (workerData.ownedCatalogueSemantics && hasResidentIdentities(state)) {
     result.tasks = applyOwnedCatalogueRows(result.tasks, state);
@@ -424,7 +427,7 @@ function evaluateFull(state, memberId, { includeViews = true, timingMs, cacheSiz
     result.equipmentPlanning.obligationIds = result.equipmentPlanning.obligationIds.filter(id => !retired.has(id));
     result.collectionPlanning.obligationIds = result.collectionPlanning.obligationIds.filter(id => !retired.has(id));
   }
-  viewContexts.set(result, { equipment, state: viewContextState(state), memberId });
+  if (!result.metrics.playOnly || includeViews) viewContexts.set(result, { equipment, state: viewContextState(state), memberId });
   if (includeViews) appendViews(result, timingMs);
   let availableCount = 0;
   for (const task of result.tasks) if (task.status === 'available' && task.obligation !== false) availableCount++;
@@ -487,10 +490,10 @@ const calculationKey = (state, memberId, input) => [typeof input === 'string' ? 
 function snapshotFor(state, memberId, timingMs, input, includeViews = true, pickerId = 'legacy-shared', httpEvaluation = false, playFastPath = false) {
   const key = JSON.stringify(calculationKey(state, memberId, input));
   let snapshot = snapshots.get(key), hit = !!snapshot;
-  // A play-only snapshot answers compact play replies only. Every other caller
-  // replaces it under the same key with a full baseline; set() below swaps
-  // the cache record and its charge.
-  if (snapshot?.playOnly && !playFastPath) { snapshot = undefined; hit = false; }
+  // A play-only snapshot marker only records that this key was evaluated so
+  // why-task upgrades it in place instead of reporting unavailable. Every
+  // snapshotFor caller evaluates fresh (HTTP and warm caches own play bytes).
+  if (snapshot?.playOnly) { snapshot = undefined; hit = false; }
   if (!snapshot) {
     const baseline = evaluateFull(state, memberId, { includeViews, timingMs, pickerId, playFastPath });
     snapshot = { baseline, includeViews, estimates: new Map() };
@@ -507,14 +510,19 @@ function snapshotFor(state, memberId, timingMs, input, includeViews = true, pick
   snapshot.revision = state.revision;
   // An HTTP evaluation always needs these locations. Build them before the
   // first admission so a cold graph is not walked and encoded twice.
-  if (httpEvaluation) mapLocationsFor(snapshot.baseline);
+  if (httpEvaluation && !snapshot.playOnly) mapLocationsFor(snapshot.baseline);
+  // A play-only baseline cannot serve full-baseline callers, and HTTP/warm
+  // caches already retain its compact play bytes. Admit only a tiny marker so
+  // why-task still upgrades this revision without walking or serializing a
+  // multi-megabyte play-only graph on every roll.
+  const admitted = snapshot.playOnly ? { playOnly: true, revision: snapshot.revision } : snapshot;
   // An HTTP evaluation ends with this snapshot, so its admission (heap walk or
   // serialize+encode) follows the reply. Until then the graph is the request's
   // uncharged working set, exactly as before set(); the next cache reader
   // drains it first, so it is never recomputed. Other kinds keep extending
   // and refreshing an admitted record, so they admit inline.
-  if (httpEvaluation) bookkeeping.defer(() => completeCache.set(key, snapshot, state, pickerId));
-  else completeCache.set(key, snapshot, state, pickerId);
+  if (httpEvaluation) bookkeeping.defer(() => completeCache.set(key, admitted, state, pickerId));
+  else completeCache.set(key, admitted, state, pickerId);
   return { snapshot, hit };
 }
 const taskReuseFingerprint = createTaskReuseFingerprint({ ownedCatalogueSemantics: workerData.ownedCatalogueSemantics === true });
@@ -1043,9 +1051,21 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
       : { result };
     timingMs.totalMs = performance.now() - started;
     const reply = { ...payload, ...(unlockReuse ? { unlockReuse } : {}), ...(partnerUnlockReuse ? { partnerUnlockReuse } : {}) };
-    if (!abandoned() && state.revision >= pickerRevision(pickerId)) warmResults?.put(warmKey, reply);
+    const shouldPersistWarm = Boolean(warmResults && warmKey && !abandoned() && state.revision >= pickerRevision(pickerId));
+    // Compact HTTP play replies and their companion roll-pool jobs persist to
+    // the disposable warm store behind the reply via deferred bookkeeping so
+    // synchronous disk I/O stays off the interactive roll path.
+    const deferWarmPut = shouldPersistWarm && stateTransport !== undefined
+      && (type === 'roll-pool' || type === 'evaluate' && resultTransport === 'json-shared-v1' && resultView === 'play-v1');
+    if (shouldPersistWarm && !deferWarmPut) warmResults.put(warmKey, reply);
     notifyPredictionMetadata();
     parentPort.postMessage({ id, ...reply, evaluationMs: timingMs.totalMs, timingMs });
+    if (deferWarmPut) {
+      const targetRevision = state.revision;
+      bookkeeping.defer(() => {
+        if (targetRevision >= pickerRevision(pickerId)) warmResults.put(warmKey, reply);
+      });
+    }
     // The next play reply can carry compact bytes; never delay this one.
     if (playJSON || unlockReuse) queuePlayV2Catalogue();
   } catch (error) {

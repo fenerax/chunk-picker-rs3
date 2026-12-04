@@ -1072,7 +1072,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         const reads = new Map();
         const tasks = { has(key) { const present = observeCapabilityTask(key); reads.set(key, present); return present; } };
         entry = { reads, value: collectBaseItemSources(definitions, access, { validTasks: tasks, rules,
-          expansionCache: replay.expansions, entityCache: replay.entitySources, membershipChecks: replay.membership, proof }) };
+          expansionCache: replay.expansions, entityCache: replay.entitySources, membershipChecks: replay.membership, proof, collectDiagnostics: !fastPlay }) };
         replay.baseCollections++;
         entries.push(entry); baseMemo.set(view, entries);
       }
@@ -1456,13 +1456,13 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     memo?.root('access', () => access);
     memo?.root('points', () => points);
     memo?.root('connections', () => connections);
-    function check(task, explain = false) {
+    function check(task, explain = false, firstOnly = false) {
       counters.checks++;
-      if (!memo || proof) return checkFresh(task, explain);
-      return memo.check(`${task.order}:${explain}`, () => {
+      if (!memo || proof) return checkFresh(task, explain, firstOnly);
+      return memo.check(`${task.order}:${explain}:${firstOnly}`, () => {
         const rawAccess = access, rawPoints = points;
         access = memo.wrap('access', access); points = memo.wrap('points', points);
-        try { return checkFresh(task, explain); }
+        try { return checkFresh(task, explain, firstOnly); }
         finally { access = rawAccess; points = rawPoints; }
       }, counters);
     }
@@ -1474,7 +1474,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (!entry) { entry = { kind, detail }; byDetail.set(detail, entry); }
       return entry;
     }
-    function checkFresh(task, explain = false) {
+    function checkFresh(task, explain = false, firstOnly = false) {
+      const stop = explain && firstOnly;
       if (!explain) { lastFailedReq = null; lastFailedNeed = null; lastFailedDep = null; }
       if (!explain && staticBlocked.has(task)) return unavailableCheck;
       const { record, category } = task;
@@ -1503,11 +1504,13 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (blocked) return explain ? blockers : unavailableCheck;
       if (task.tags.includes('PortSkills') && !canTrainAllPortSkills(levels, caps)) {
         add('training', explain ? 'These goals start when all twelve port skills can reach level 90.' : undefined);
+        if (stop) return blockers;
       }
       if (effectiveSlayerLock && !items.has('Slayer points')
         && (record.Shops?.includes('Slayer Rewards') || task.itemRequirements.some(req => (req.alternatives ?? [req.clean]).includes('Slayer points')))) {
         memo?.depend('slayerLock');
         add('slayer-lock', explain ? `Slayer is locked at level ${effectiveSlayerLock.level}; finish or unlock your current Slayer assignment to earn Slayer points.` : undefined);
+        if (stop) return blockers;
         if (!explain) {
           if (useWatchers) {
             watchAdd(itemWatchers, 'Slayer points', task.order);
@@ -1520,6 +1523,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       const slayerGate = slayerGates.get(task);
       if (slayerGate && !slayerGateStatus(task, slayerGate).open) {
         add('slayer-unlock', explain ? `Requires: ${slayerGate.condition}` : undefined);
+        if (stop) return blockers;
         if (!explain) return unavailableCheck;
       }
       const usefulGate = usefulGates.get(task);
@@ -1530,34 +1534,35 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
               ? 'Waiting until a cannon is available' : null;
       if (waiting) {
         add('useful-unlock', waiting);
+        if (stop) return blockers;
         if (!explain) return unavailableCheck;
       }
       // Manual checks need in-game evidence, never inferred map or supply access.
       // A recorded personal completion uses the existing completed-task path.
-      for (const reason of task.manualChecks) add('manual-check', reason);
+      for (const reason of task.manualChecks) { add('manual-check', reason); if (stop) return blockers; }
       if (Object.hasOwn(record, 'PersonalQuestProgress')) {
         const prerequisite = personalQuestProgressBlocker(record.PersonalQuestProgress, personallyCompletedQuests);
-        if (prerequisite) add(prerequisite.kind, prerequisite.detail);
+        if (prerequisite) { add(prerequisite.kind, prerequisite.detail); if (stop) return blockers; }
       }
       const personalAlternative = personalAlternativesBlocker(task.personalAlternatives, personallyCompletedQuests, supportedPersonalCompletions,
         id => byId.get(id)?.label ?? 'the entry confirmation');
-      if (personalAlternative) add(personalAlternative.kind, personalAlternative.detail);
+      if (personalAlternative) { add(personalAlternative.kind, personalAlternative.detail); if (stop) return blockers; }
       const payment = dialogueSupplyBlocker(task.dialogueSupply, name => hasItem(name, record, category));
-      if (payment) add(payment.kind, payment.detail);
+      if (payment) { add(payment.kind, payment.detail); if (stop) return blockers; }
       const sourceLocation = sourceLocationBlocker(task.sourceLocations, access);
-      if (sourceLocation) add(sourceLocation.kind, sourceLocation.detail);
+      if (sourceLocation) { add(sourceLocation.kind, sourceLocation.detail); if (stop) return blockers; }
       for (const id of task.completedDependencies) {
         counters.dependencyChecks++;
         const target = byId.get(id);
-        if (target && !completedTask(target)) add('personal-completion', explain ? `Requires ${target.label} (${target.category}) with personal completion evidence.` : undefined);
+        if (target && !completedTask(target)) { add('personal-completion', explain ? `Requires ${target.label} (${target.category}) with personal completion evidence.` : undefined); if (stop) return blockers; }
       }
       if (record.UnlocksArea && !access.areas.has(task.rawLabel) && !access.bases.has(task.rawLabel)) {
         const entrance = access.possibleAreas?.has(task.rawLabel) ?? (entrances.get(task.rawLabel) ?? []).some(availableLocation);
-        if (!entrance) add('access', explain ? `No reachable entrance to ${task.rawLabel}.` : undefined);
+        if (!entrance) { add('access', explain ? `No reachable entrance to ${task.rawLabel}.` : undefined); if (stop) return blockers; }
       }
       if (record.ConnectsSections) {
-        if (!array(record.Sections).every(name => /^\d+-\d+$/.test(name) ? access.bases.has(name.split('-')[0]) : access.areas.has(name) || access.bases.has(name))) add('access', 'Both connected section bases must be unlocked.');
-        if (!array(record.Sections).some(availableLocation)) add('access', 'Neither connected section is reachable.');
+        if (!array(record.Sections).every(name => /^\d+-\d+$/.test(name) ? access.bases.has(name.split('-')[0]) : access.areas.has(name) || access.bases.has(name))) { add('access', 'Both connected section bases must be unlocked.'); if (stop) return blockers; }
+        if (!array(record.Sections).some(availableLocation)) { add('access', 'Neither connected section is reachable.'); if (stop) return blockers; }
       }
       if (!explain && !memo?.active) {
         const failed = failedRequirements.get(task);
@@ -1570,6 +1575,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       }
       for (const requirement of task.requirements) if (!requirementAvailable(requirement, task)) {
         add(explain ? requirement.alias && !requirement.alternatives && requirement.clean !== 'Monster[+]' ? 'unsupported' : requirement.field.toLowerCase() : undefined, explain ? `${requirement.field}: ${requirement.displayLabel}${requirement.count > 1 ? ` (need ${requirement.count} distinct alternatives)` : ''}.` : undefined);
+        if (stop) return blockers;
         if (!explain) {
           const raw = fixedRequirementFields.has(requirement.field) && requirement.clean !== 'Monster[+]' ? cachedAccess.shared : null;
           failedRequirements.set(task, { requirement, raw });
@@ -1599,21 +1605,25 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         const [skill, required] = need;
         if (typeof required !== 'number' || !Number.isFinite(required) || !caps[skill]) {
           failedNeed ??= need;
-          add('unsupported', explain ? `Invalid skill requirement ${skill}: ${String(required)}.` : undefined); continue;
+          add('unsupported', explain ? `Invalid skill requirement ${skill}: ${String(required)}.` : undefined);
+          if (stop) return blockers;
+          continue;
         }
         if (required > caps[skill] && !(record['Allow Virtual'] && !f2p && required <= 120)) {
           failedNeed ??= need;
           add('membership', explain ? `${skill} ${required} exceeds the ${f2p ? 'free-to-play or saved' : 'real or saved'} level cap ${caps[skill]}.` : undefined);
+          if (stop) return blockers;
         } else if (required > (levels[skill] ?? 1) && required > (levels[skill] ?? 1) + boost(skill, task)) {
           failedNeed ??= need;
           add('training', explain ? `${skill} ${required} needs an accessible primary training method or personal level/completion evidence; currently reachable level ${levels[skill] ?? 1}.${disconnectedExplanation()}` : undefined);
+          if (stop) return blockers;
         }
       }
       if (!explain && failedNeed) { failedTrainingNeeds.set(task, failedNeed); lastFailedNeed = failedNeed; }
       for (let di = 0; di < task.dependencies.length; di++) {
         const dependency = task.dependencies[di];
         counters.dependencyChecks++;
-        if (dependency.alias && !dependency.alternatives) { add('unsupported', `Unknown task alias ${dependency.token}.`); continue; }
+        if (dependency.alias && !dependency.alternatives) { add('unsupported', `Unknown task alias ${dependency.token}.`); if (stop) return blockers; continue; }
         if (dependency.allSelf) continue;
         const relaxed = anyAchievements ? dependency.relaxedAny : dependency.relaxedAlways;
         const resolved = dependency.resolved;
@@ -1641,11 +1651,12 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         if (hitCount < needed) {
           if (!explain && !lastFailedDep) lastFailedDep = dependency;
           add(explain ? dependency.allUnknown ? 'unsupported' : isSlayerQuest ? 'personal-completion' : 'tasks' : undefined, explain ? `Requires ${dependency.displayLabel} (${dependency.category})${isSlayerQuest ? ' with personal completion evidence' : ''}.` : undefined);
+          if (stop) return blockers;
         }
       }
       for (let pi = 0; pi < task.pointChecks.length; pi++) {
         const name = task.pointChecks[pi];
-        if (points[name] < record[name]) add('points', explain ? `${name}: needs ${record[name]}, reachable ${points[name]}.` : undefined);
+        if (points[name] < record[name]) { add('points', explain ? `${name}: needs ${record[name]}, reachable ${points[name]}.` : undefined); if (stop) return blockers; }
       }
       if (task.requirementAlternatives.length && !task.requirementAlternatives.some(clause =>
         clause.needs.every(([skill, required]) => required <= caps[skill] && required <= (levels[skill] ?? 1))
@@ -1654,6 +1665,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
           ...clause.needs.map(([skill, required]) => `${skill} ${required}`),
           ...clause.points.map(([name, required]) => `${name === 'TotalLevelNeeded' ? 'total level' : name} ${required}`)
         ].join(' and ')).map(clause => task.requirementAlternatives.length > 1 && clause.includes(' and ') ? `(${clause})` : clause).join(' or ')}.` : undefined);
+        if (stop) return blockers;
       }
       if (record.ClueTier) {
         const clues = access.clues.get(record.ClueTier);
@@ -2408,9 +2420,35 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       for (let i = 0; i < task.needs.length; i++) if (!caps[task.needs[i][0]]) return true;
       return false;
     };
+    function fastVisibleRow(task) {
+      const record = task.record, isValid = valid.has(task.key);
+      const firstOnly = !playUnsupportedTasks.has(task) && !hasUncappedNeed(task) && usefulGates.get(task) !== 'furniture';
+      const blockers = isValid ? membershipByTask.get(task).slice() : check(task, true, firstOnly);
+      if (isValid && f2p && record['Not F2P']) blockers.push(canonicalBlocker('membership', 'This activity requires membership.'));
+      const winner = record.Set ? setWinners.get(record.Set) : undefined;
+      if (isValid && task.category === 'Extra' && winner && winner.key !== task.key) blockers.push(canonicalBlocker('outclassed', `${winner.label} is the preferred reachable task in ${record.Set}.`));
+      const rowSources = projectTaskSources(task);
+      const isProcessing = processingTasks.has(task);
+      const sourceEligible = !isProcessing || admitted.has(task.id) || completedTask(task);
+      const excludedRecipe = !sourceEligible && !blockers.length;
+      const procPrimary = !!primaryEligible(task, true);
+      let status = 'available';
+      if (blockers.length) {
+        status = 'blocked';
+        for (let i = 0; i < blockers.length; i++) if (blockers[i].kind === 'unsupported') { status = 'unsupported'; break; }
+      }
+      const row = { id: task.id, label: task.label, rawLabel: task.rawLabel, category: task.category, obligation: true, level: task.level, primary: !!record.Primary,
+        ...(excludedRecipe ? { sourceEligible: false } : {}), primaryMethod: (blockers.length > 0 || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary),
+        status, blockers, sources: rowSources, explanation: '', personalCompleted: recordedCompleted.has(task.id),
+        challengeSatisfied: challengeSatisfied(task.id), hidden: false, hiddenReasons: emptyFilters, wiki: task.wiki, baseQuest: record.BaseQuest, record };
+      if (task.questDependencyTaskIds) row.dependencyTaskIds = task.questDependencyTaskIds.slice();
+      if (isProcessing) Object.defineProperty(row, 'processingPrimary', { value: procPrimary });
+      return row;
+    }
     function fastHiddenRow(task) {
       const own = obligation(task);
-      if (own && !ruleHidden(task) || playSpecialistTasks.has(task)) return null;
+      if (own && !ruleHidden(task)) return fastVisibleRow(task);
+      if (playSpecialistTasks.has(task)) return null;
       const record = task.record, isValid = valid.has(task.key);
       let blockers;
       if (isValid) {

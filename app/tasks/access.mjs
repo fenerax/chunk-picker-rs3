@@ -904,7 +904,7 @@ export function baseItemSourceView(access, definitions) {
 const BACKLOG_KIND_BY_REASON = { drop: 'monsters', object: 'objects', shop: 'shops', spawn: 'spawns' };
 const MEMBERSHIP_KIND_BY_REASON = { drop: 'Monster', object: 'Object', shop: 'Shop' };
 
-export function collectBaseItemSources(definitions, access, { rules = {}, validTasks = new Set(), expansionCache, entityCache, membershipChecks, proof } = {}) {
+export function collectBaseItemSources(definitions, access, { rules = {}, validTasks = new Set(), expansionCache, entityCache, membershipChecks, proof, collectDiagnostics = true } = {}) {
   const sourceMembershipBlocker = membershipChecks?.source ?? evaluateSourceMembership;
   const accessSourceBlocker = membershipChecks?.accessSource ?? ((kind, name, location, freeOnly) =>
     membershipSourceBlocker(kind, name, location, freeOnly) ?? sourceMembershipBlocker(kind, name, freeOnly));
@@ -928,6 +928,7 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
   let entityRecorder = null;
   let entityValidTasks = validTasks;
   const emitDiagnostic = (code, detail) => {
+    if (!collectDiagnostics) return;
     if (entityRecorder) entityRecorder.diagnostics.push({ code, detail });
     diagnostic(result.diagnostics, code, detail);
   };
@@ -967,13 +968,13 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
         }
       }
       if (membership) {
-        emitDiagnostic('members-only-source', { item, source: reason.source, kind: reason.kind,
+        if (collectDiagnostics) emitDiagnostic('members-only-source', { item, source: reason.source, kind: reason.kind,
           location: reason.location, detail: membership.detail, evidence: membership.evidence, verifiedOn: membership.verifiedOn });
         return;
       }
       const itemMembership = itemMembershipBlocker(item, f2p, definitions);
       if (itemMembership) {
-        emitDiagnostic(itemMembership.code, { ...itemMembership, source: reason.source,
+        if (collectDiagnostics) emitDiagnostic(itemMembership.code, { ...itemMembership, source: reason.source,
           sourceKind: reason.kind, location: reason.location });
         return;
       }
@@ -986,13 +987,13 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
         const suffix = selector?.endsWith('-source') ? '-source' : selector?.endsWith('-npc') ? '-npc' : null;
         const applies = selector === undefined || selector === '' || selector === reason.source || (suffix && reason.source.toLowerCase().includes(selector.slice(0, -suffix.length).toLowerCase()));
         if (applies && gate.effigies && !effigiesEnabled) {
-          emitDiagnostic('item-rule-disabled', { item, source: reason.source, rule: ANCIENT_EFFIGIES_RULE,
+          if (collectDiagnostics) emitDiagnostic('item-rule-disabled', { item, source: reason.source, rule: ANCIENT_EFFIGIES_RULE,
             detail: `Turned off in Rules: ${ANCIENT_EFFIGIES_RULE}.` });
           return;
         }
         if (applies) {
-          const passed = taskRequirements(gate.gate, entityValidTasks, entityRecorder ? entityRecorder.gateDiagnostics : result.diagnostics, { item, source: reason.source });
-          if (entityRecorder && entityRecorder.gateDiagnostics.length) {
+          const passed = taskRequirements(gate.gate, entityValidTasks, collectDiagnostics ? (entityRecorder ? entityRecorder.gateDiagnostics : result.diagnostics) : null, { item, source: reason.source });
+          if (collectDiagnostics && entityRecorder && entityRecorder.gateDiagnostics.length) {
             for (const entry of entityRecorder.gateDiagnostics) {
               const { code, ...detail } = entry;
               emitDiagnostic(code, detail);
@@ -1029,7 +1030,7 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
             const [item, reason] = entry.sources[j];
             recordSource(item, reason);
           }
-          for (let j = 0; j < entry.diagnostics.length; j++) {
+          if (collectDiagnostics) for (let j = 0; j < entry.diagnostics.length; j++) {
             const d = entry.diagnostics[j];
             diagnostic(result.diagnostics, d.code, d.detail, d.key ??= diagnosticKey(d.code, d.detail));
           }
@@ -1057,7 +1058,7 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
   }
   for (const shop of access.shops) {
     if (rules.Minigame === false && has(definitions.codeItems?.minigameShops, shop)) continue;
-    if (!definitions.shopItems?.[shop]) { diagnostic(result.diagnostics, 'missing-shop-stock', { source: shop }); continue; }
+    if (!definitions.shopItems?.[shop]) { if (collectDiagnostics) diagnostic(result.diagnostics, 'missing-shop-stock', { source: shop }); continue; }
     const shopLocs = access.locations.get(`Shop:${shop}`) ?? [];
     if (!shopLocs.length) continue;
     const stockEntries = entries(definitions.shopItems[shop]);
@@ -1069,8 +1070,8 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
         for (let j = 0; j < shopLocs.length; j++) {
           const location = shopLocs[j];
           const gate = selectors?.[location] ?? (SECTION.test(location) ? selectors?.[location.match(SECTION)[1]] : undefined);
-          if (taskRequirements(gate, entityValidTasks, entityRecorder ? entityRecorder.gateDiagnostics : result.diagnostics, { item, source: shop, location })) {
-            if (entityRecorder && entityRecorder.gateDiagnostics.length) {
+          if (taskRequirements(gate, entityValidTasks, collectDiagnostics ? (entityRecorder ? entityRecorder.gateDiagnostics : result.diagnostics) : null, { item, source: shop, location })) {
+            if (collectDiagnostics && entityRecorder && entityRecorder.gateDiagnostics.length) {
               for (const entry of entityRecorder.gateDiagnostics) {
                 const { code, ...detail } = entry;
                 emitDiagnostic(code, detail);
@@ -1078,7 +1079,7 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
               entityRecorder.gateDiagnostics.length = 0;
             }
             add(item, { kind: 'shop', source: shop, location, ...(stock === true ? {} : { quantity: stock }) });
-          } else if (entityRecorder && entityRecorder.gateDiagnostics.length) {
+          } else if (collectDiagnostics && entityRecorder && entityRecorder.gateDiagnostics.length) {
             for (const entry of entityRecorder.gateDiagnostics) {
               const { code, ...detail } = entry;
               emitDiagnostic(code, detail);
@@ -1096,14 +1097,14 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
     for (let j = 0; j < locations.length; j++) {
       const [location, gate] = locations[j];
       const admitted = access.bases.has(location) || access.sections.has(location) || access.areas.has(location);
-      if (!admitted || !taskRequirements(gate, validTasks, result.diagnostics, { item, source: shop, location })) continue;
+      if (!admitted || !taskRequirements(gate, validTasks, collectDiagnostics ? result.diagnostics : null, { item, source: shop, location })) continue;
       if (!result.sources.get(item)?.some(reason => reason.kind === 'shop' && reason.source === shop && reason.location === location)) add(item, { kind: 'shop', source: shop, location });
     }
   }
   const multipliedQuantity = (parent, child) => /^\d+$/.test(String(parent)) && /^\d+$/.test(String(child)) ? String(Number(parent) * Number(child)) : `${parent} × ${child}`;
   let expansionEvents, expansionReads;
   const publishExpansion = (item, reason) => expansionEvents ? expansionEvents.push({ item, reason }) : add(item, reason);
-  const expansionDiagnostic = (code, detail) => expansionEvents ? expansionEvents.push({ code, detail }) : emitDiagnostic(code, detail);
+  const expansionDiagnostic = (code, detail) => { if (!collectDiagnostics) return; if (expansionEvents) expansionEvents.push({ code, detail }); else emitDiagnostic(code, detail); };
   const expansionTask = key => {
     const present = entityValidTasks.has(key);
     expansionReads?.set(key, present);

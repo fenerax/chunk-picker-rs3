@@ -415,6 +415,9 @@ test('compact play-v1 replies match with the fast path; every full-baseline call
   for (const [name, message, isJson] of followUps) {
     const input = `follow-up-${name}`;
     await checkPlay(followUpState, 'p1', input, followUpExpectedPlay, input);
+    // Repeat play-v1 under the same key exercises the play-only marker path
+    // (no full baseline retained), and why-task below still upgrades in place.
+    if (name === 'why') await checkPlay(followUpState, 'p1', input, followUpExpectedPlay, input);
     const ask = message.type === 'why-task' || message.type === 'how-task' ? { ...message, chunkId: subjectId } : message;
     const reply = await request(on, { pickerId: input, state: followUpState, memberId: 'p1', input, ...ask });
     const hasBaselineHit = message.type === 'sandbox' || message.type === 'area-check' || message.type === 'death-estimates';

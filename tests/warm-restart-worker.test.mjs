@@ -150,3 +150,35 @@ test('scheduler startup/task warm queues restore exact list bytes and revision c
   assert.ok(changed.timingMs.engineMs > 0, 'even an unchanged input label cannot reuse another revision');
   assert.deepEqual(canonical(changed.result), canonical(first.result));
 });
+
+test('deferred compact play-v1 and roll-pool warm writes persist after bookkeeping settles', async t => {
+  const { createTaskScheduler } = await import('../app/tasks/scheduler.mjs');
+  const directory = await mkdtemp(path.join(tmpdir(), 'warm-deferred-play-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const open = () => createTaskScheduler({ workerData: data(), warmStoreDirectory: directory, maxCalculators: 1 });
+  const buf = Buffer.from(JSON.stringify(state));
+  const shared = new SharedArrayBuffer(buf.length);
+  Buffer.from(shared).set(buf);
+  const stateInput = { stateJSON: shared, inputKey: 'input' };
+  let scheduler = await open();
+  const playReply = await scheduler.evaluate(state, 'a', 'evaluate', undefined, 'play-list', 'input', undefined, [], 'play-v1', stateInput);
+  const poolReply = await scheduler.evaluate(state, 'a', 'roll-pool', undefined, 'roll-pool-key', 'input', undefined, [], 'full', stateInput);
+  assert.ok(playReply.playJSON);
+  assert.ok(poolReply.result);
+  // Allow deferred bookkeeping grace window to flush warm-store artifacts before closing.
+  const resultsDir = path.join(directory, 'results');
+  const deadline = Date.now() + 5000;
+  let warmFiles = [];
+  while (Date.now() < deadline) {
+    try { warmFiles = (await readdir(resultsDir)).filter(name => name.endsWith('.warm')); } catch {}
+    if (warmFiles.length >= 2) break;
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  assert.ok(warmFiles.length >= 2, `expected deferred play-v1 and roll-pool warm files, got ${warmFiles.length}`);
+  await scheduler.close();
+  scheduler = await open();
+  t.after(() => scheduler.close());
+  const restored = await scheduler.evaluate(state, 'a', 'evaluate', undefined, 'play-list-2', 'input', undefined, [], 'play-v1', stateInput);
+  assert.deepEqual(restored.playJSON, playReply.playJSON);
+  assert.equal(restored.timingMs.engineMs, 0, 'restored compact play-v1 reply came from warm store');
+});

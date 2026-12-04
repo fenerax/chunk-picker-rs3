@@ -199,16 +199,18 @@ export function createWarmStore(directory, limits = {}, { lockWarnings = { warne
     put(key, bytes) {
       if (!warmStoreAllowed() || !available || !digest.test(key) || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > caps.entryBytes) return;
       const file = fileFor(key), temporary = path.join(directory, `${randomUUID()}.tmp`);
+      let sha256, renamed = false;
       const written = writeLocked(() => {
         // Prune before allocating disk space, leaving room for this publication.
         prune(undefined, bytes.length + headerBytes, 1);
+        sha256 = warmHash(bytes);
         const prefix = Buffer.alloc(headerBytes); magic.copy(prefix);
-        Buffer.from(key, 'hex').copy(prefix, 8); Buffer.from(warmHash(bytes), 'hex').copy(prefix, 40); prefix.writeUInt32BE(bytes.length, 72);
+        Buffer.from(key, 'hex').copy(prefix, 8); Buffer.from(sha256, 'hex').copy(prefix, 40); prefix.writeUInt32BE(bytes.length, 72);
         writeFileSync(temporary, Buffer.concat([prefix, bytes]), { flag: 'wx', mode: 0o600 });
-        renameSync(temporary, file); prune(file);
+        renameSync(temporary, file); renamed = true;
       });
-      try { unlinkSync(temporary); } catch {}
-      return written ? this.reference(key) : undefined;
+      if (!renamed) { try { unlinkSync(temporary); } catch {} }
+      return written ? { file, key, bytes: bytes.length, sha256, warm: true } : undefined;
     },
     close() { available = false; },
   };
