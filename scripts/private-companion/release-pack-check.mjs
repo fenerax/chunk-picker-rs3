@@ -42,6 +42,8 @@ export async function snapshot(dataDir, target) {
   const before = await saveIdentity(dataDir);
   await mkdir(target);
   await cp(path.join(dataDir, 'state.json'), path.join(target, 'state.json'), { errorOnExist: true, force: false });
+  try { await cp(await regular(path.join(dataDir, 'state.journal')), path.join(target, 'state.journal'), { errorOnExist: true, force: false }); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
   for (const name of ['static', 'history']) {
     try { await cp(path.join(dataDir, name), path.join(target, name), { recursive: true, errorOnExist: true, force: false }); }
     catch (e) { if (e.code !== 'ENOENT') throw e; }
@@ -55,6 +57,8 @@ export async function snapshot(dataDir, target) {
 }
 export async function saveIdentity(dataDir) {
   const files = [{ path: 'state.json', sha256: sha(await readFile(await regular(path.join(dataDir, 'state.json')))) }];
+  try { files.push({ path: 'state.journal', sha256: sha(await readFile(await regular(path.join(dataDir, 'state.journal')))) }); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
   for (const name of itemFiles) {
     try { files.push({ path: name, sha256: sha(await readFile(await regular(path.join(dataDir, name)))) }); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }

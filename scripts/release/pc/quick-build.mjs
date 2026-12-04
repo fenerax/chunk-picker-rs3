@@ -117,17 +117,24 @@ async function treeShape(root) {
 
 // Same copy rule as release-pack-check's snapshot, retried while the live
 // picker is writing, because the save stays in use during the build.
-async function snapshotSave(dataDir, target, { saveIdentity, digestValue }) {
+async function snapshotSave(dataDir, target, { snapshot, saveIdentity, digestValue }) {
   for (let attempt = 1; ; attempt++) {
-    const before = digestValue(await saveIdentity(dataDir));
     await rm(target, { recursive: true, force: true });
-    await mkdir(target);
-    await cp(path.join(dataDir, 'state.json'), path.join(target, 'state.json'), { errorOnExist: true, force: false });
-    for (const name of ['static', 'history']) {
-      try { await cp(path.join(dataDir, name), path.join(target, name), { recursive: true, errorOnExist: true, force: false }); }
+    try {
+      if (snapshot) { await snapshot(dataDir, target); return; }
+      const before = digestValue(await saveIdentity(dataDir));
+      await mkdir(target);
+      await cp(path.join(dataDir, 'state.json'), path.join(target, 'state.json'), { errorOnExist: true, force: false });
+      try { await cp(path.join(dataDir, 'state.journal'), path.join(target, 'state.journal'), { errorOnExist: true, force: false }); }
       catch (error) { if (error.code !== 'ENOENT') throw error; }
+      for (const name of ['static', 'history']) {
+        try { await cp(path.join(dataDir, name), path.join(target, name), { recursive: true, errorOnExist: true, force: false }); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+      if (digestValue(await saveIdentity(target)) === before && digestValue(await saveIdentity(dataDir)) === before) return;
+    } catch (error) {
+      if (error?.message !== 'Save changed during snapshot.') throw error;
     }
-    if (digestValue(await saveIdentity(target)) === before && digestValue(await saveIdentity(dataDir)) === before) return;
     if (attempt === 5) throw new Error('The live save kept changing while it was copied; try again in a minute.');
     await new Promise(resolve => setTimeout(resolve, 2000));
   }
@@ -160,7 +167,7 @@ export async function probeChain(core, dataDir, steps, lap = () => {}, { probe =
   try {
     for (const [index, step] of steps.entries()) {
       const copy = path.join(scratch, step.name);
-      await snapshotSave(index ? path.join(scratch, steps[index - 1].name) : dataDir, copy, { saveIdentity: check.saveIdentity, digestValue: identity.digestValue });
+      await snapshotSave(index ? path.join(scratch, steps[index - 1].name) : dataDir, copy, { snapshot: check.snapshot, saveIdentity: check.saveIdentity, digestValue: identity.digestValue });
       await writeFile(copy + '.dataset.json', step.binding, { flag: 'wx' });
       const report = await probe(script, step.config, copy, path.join(scratch, step.name + '.json'), identity.sanitizeExecutionEnvironment);
       const additions = assertCompatibleStep(probes.at(-1), report, { forward: index === 1 && forward,

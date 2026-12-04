@@ -707,6 +707,46 @@ test('server app enables journaled saves by default and disables them when RS3_J
   }
 });
 
+test('release-pack-check and quick-build snapshots include state.journal and detect journal-only writes', async t => {
+  const { snapshot, saveIdentity } = await import('../scripts/private-companion/release-pack-check.mjs');
+  const { digestValue } = await import('../scripts/private-companion/release-identity.mjs');
+  const { probeChain } = await import('../scripts/release/pc/quick-build.mjs');
+  const root = await directory(t), open = opener(t), dataDir = path.join(root, 'live');
+  const writer = await open(dataDir, { journaledSave: { idleMs: 3_600_000 } });
+  const before = digestValue(await saveIdentity(dataDir));
+  await writer.command(script[0], 0);
+  assert.equal(await exists(path.join(dataDir, JOURNAL_FILE)), true);
+  const after = digestValue(await saveIdentity(dataDir));
+  assert.notEqual(after, before, 'saveIdentity changes when a command writes only to state.journal');
+
+  // Direct release-pack-check snapshot preserves the journaled revision.
+  const copy = path.join(root, 'pack-copy');
+  await snapshot(dataDir, copy);
+  assert.equal(await exists(path.join(copy, JOURNAL_FILE)), true);
+  const reader = await open(copy);
+  assert.equal(reader.getState().revision, 1, 'release-pack-check snapshot replays revision 1');
+  await reader.close();
+
+  // quick-build probeChain copies state.journal so probes inspect revision 1, not stale revision 0.
+  let probedRevision = -1;
+  const fakeReport = {
+    authored: { ids: ['t1'], aliases: {} }, saved: {}, datasetAuthored: {}, datasetAuthoredKeys: {},
+    historyEvents: ['h0'], historyTypes: ['set-note'], historyFieldDigests: [{}],
+    migrationArchives: [], migrationConversions: [], migrationConflicts: [],
+    migrationSummary: { lostRecords: 0, conflicts: 0, conflictReasons: {}, archiveHistoryCounts: [] },
+    progressFields: { members: 'm' }, progressDigest: 'p', taskIds: ['t1'], registryDigest: 'r', tasksServed: true,
+  };
+  await probeChain(path.resolve(import.meta.dirname, '..'), dataDir, [{ name: 'step0', config: {}, binding: Buffer.from('{}') }], () => {}, {
+    probe: async (_script, _config, copyDir) => {
+      assert.equal(await exists(path.join(copyDir, JOURNAL_FILE)), true, 'quick-build snapshot copies state.journal');
+      const r = await open(copyDir);
+      try { probedRevision = r.getState().revision; } finally { await r.close(); }
+      return fakeReport;
+    },
+  });
+  assert.equal(probedRevision, 1, 'quick-build probeChain saw journaled revision 1');
+});
+
 test('commit syncs the newline boundary before acknowledgement; freeze compaction errors normalize and recover', async t => {
   const root = await directory(t), open = opener(t), dataDir = path.join(root, 'sync-order'), journalPath = path.join(dataDir, JOURNAL_FILE);
   const syncTails = [];
