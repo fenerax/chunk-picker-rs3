@@ -293,7 +293,11 @@ test('explicit transport memo preserves distinct initial node forms and never ca
   const freshPaid = transportReachabilityPaths(world, state, 'player1', ['12854'], {
     transportRoutes: paidRoutes,
   });
+  const nullOverridePaid = transportReachabilityPaths(world, state, 'player1', ['12854'], {
+    transportRoutes: paidRoutes, transportMemo: {}, transportBudgetOverride: null,
+  });
   assert.equal(emptyBudget.has('12855'), false);
   assert.equal(freshPaid.has('12855'), true);
   assert.equal(cachedPaid.has('12855'), true, 'default player budget reaches 12855 after an empty override call');
+  assert.equal(nullOverridePaid.has('12855'), true, 'null transportBudgetOverride falls back to player budget');
 });

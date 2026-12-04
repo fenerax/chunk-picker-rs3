@@ -403,7 +403,7 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   }
   const seeds = [...initial].filter(eligible).map(id => ({ id }));
   const cachedBudget = cached && cached.facts === transportFactsByMember ? cached.budget : undefined;
-  const defaultBudget = transportBudgetOverride === undefined
+  const defaultBudget = transportBudgetOverride == null
     ? (cachedBudget ?? transportBudget(state, memberId, transportFactsByMember, world))
     : cachedBudget;
   const budget = transportBudgetOverride ?? defaultBudget;
