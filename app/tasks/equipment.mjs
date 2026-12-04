@@ -477,7 +477,8 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
     const complete = owner => facts.get(owner.id).completedTasks?.includes(task.id) || facts.get(owner.id).taskStatus?.[task.id]?.challengeCompleted;
     task.challengeSatisfied = scope === 'all' ? owners.every(complete) : owners.some(complete);
   }
-  addUnknownDropWarnings([...tasks.values()], unknownDropContext(result, definitions, undefined, rules), rules);
+  // Unknown-drop warnings only extend explanations, which the play view omits.
+  if (!result.metrics?.playOnly && tasks.size) addUnknownDropWarnings([...tasks.values()], unknownDropContext(result, definitions, undefined, rules), rules);
   const uniqueDiagnostics = [...new Map(diagnostics.map(value => [JSON.stringify(value), value])).values()];
   return { tasks: [...tasks.values()].filter(task => selected.has(task.id)), catalogue: [...tasks.values()], loadouts, recommendations, alternatives, specialist, diagnostics: uniqueDiagnostics,
     coverage: { eligibleEquipment: eligibleCount, generatedTasks: selected.size, weaponStyles: loadouts.map(value => value.style), limitations: [

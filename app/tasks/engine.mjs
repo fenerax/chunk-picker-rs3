@@ -712,7 +712,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     // evaluates every guard in its original order, including dynamic access.
     const staticBlocked = replay.staticBlocked ??= new Set(compiled.filter(task => task.unknown.length || task.manualChecks.length || task.record.Categories || task.record.OutputVar
       || task.invalidRequirements.length || task.invalidDependencies.length || task.invalidCompletedDependencies.length || task.unsupportedCompletedDependencies.length || f2p && task.record['Not F2P']
-      || membershipByTask.get(task).length
+      || f2p && task.membershipBlockers.length
       || task.record['Not Skiller'] && on(rules, 'Skiller', false)
       || task.tags.some(tag => !PRESENTATION_RULES.has(tag) && !MAYBE_PRIMARY.has(tag) && !on(rules, tag))
       || task.level > 1 && task.tags.includes('InsidePOH Primary') && !on(rules, 'InsidePOH', true)
@@ -777,7 +777,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         || progressBelongsToMember(member.questProgress[task.id], member)))
       .flatMap(task => [task.record.BaseQuest, plainLabel(task.rawLabel).replace(/ Complete the quest$/, '')].filter(Boolean));
     const proof = howRequest ? createHowCapture({ state, memberId, definitions, byKey, completedTask, limits: howRequest.limits, deadline: howRequest.deadline }) : null;
-    const useWatchers = !proof && !memo && uniqueTaskKeys;
+    const useWatchers = !proof && !memo && !replay.fastPlay && uniqueTaskKeys;
     const activeMask = useWatchers ? new Uint32Array((compiled.length + 31) >>> 5) : null;
     const parkedState = useWatchers ? new Uint8Array(compiled.length) : null;
     const parkedDepCost = useWatchers ? new Uint16Array(compiled.length) : null;
@@ -2356,6 +2356,18 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const fastRows = !!fastPlay && !proofSubject;
     const ruleHidden = task => caps[task.category] && hideSkills || task.category === 'Quest'
       && (hideQuests || wholeQuests && task.record.QuestPoints === undefined && !task.record.ManualShow) || task.category === 'Diary' && hideDiaries;
+    const fastEmptyList = Object.freeze([]);
+    const hasZeroSkillCap = Object.values(caps).some(value => !value);
+    const hasMultiSources = multiAdmitted.size > 0;
+    const mayRejectItemSourcePolicy = task => {
+      if (hasMultiSources) return true;
+      const record = task.record;
+      if (record.NonShop || record.AllowedSources || (record.Source && array(record.Output).length === 0)) return true;
+      return !wieldCraftedEnabled && !record['Not Equip'] && (
+        MONSTER_TRAINING.has(task.category) || task.category === 'Ranged' || task.category === 'Summoning' || task.category === 'Necromancy'
+        || task.category === 'Prayer' || Boolean(record.Category?.includes('BIS Skilling'))
+      );
+    };
     function hasEarlyBlocker(task) {
       if (task.record.UnlocksArea && access.blockedAreas?.has(task.rawLabel)) return true;
       if (!staticBlocked.has(task)) return false;
@@ -2364,14 +2376,14 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       return task.unknown.length > 0 || Boolean(record.Categories) || Boolean(record.OutputVar)
         || task.invalidRequirements.length > 0 || task.invalidDependencies.length > 0
         || task.invalidCompletedDependencies.length > 0 || task.unsupportedCompletedDependencies.length > 0
-        || (f2p && Boolean(record['Not F2P'])) || membershipByTask.get(task).length > 0
+        || (f2p && Boolean(record['Not F2P'])) || (f2p && task.membershipBlockers.length > 0)
         || (Boolean(record['Not Skiller']) && on(rules, 'Skiller', false))
         || task.tags.some(tag => !PRESENTATION_RULES.has(tag) && !MAYBE_PRIMARY.has(tag) && !on(rules, tag))
         || (task.level > 1 && task.tags.includes('InsidePOH Primary') && !on(rules, 'InsidePOH', true))
         || Boolean(member.taskStatus?.[task.id]?.backlogged);
     }
     function hasLocalSourcePolicyRejection(task) {
-      if (!task.itemRequirements.length || hasEarlyBlocker(task)) return false;
+      if (!task.itemRequirements.length || !mayRejectItemSourcePolicy(task) || hasEarlyBlocker(task)) return false;
       const record = task.record;
       for (let r = 0; r < task.itemRequirements.length; r++) {
         const requirement = task.itemRequirements[r];
@@ -2391,6 +2403,11 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       }
       return false;
     }
+    const hasUncappedNeed = task => {
+      if (!hasZeroSkillCap) return false;
+      for (let i = 0; i < task.needs.length; i++) if (!caps[task.needs[i][0]]) return true;
+      return false;
+    };
     function fastHiddenRow(task) {
       const own = obligation(task);
       if (own && !ruleHidden(task) || playSpecialistTasks.has(task)) return null;
@@ -2401,27 +2418,38 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         if (f2p && record['Not F2P']) blockers.push(canonicalBlocker('membership', 'This activity requires membership.'));
         const winner = record.Set ? setWinners.get(record.Set) : undefined;
         if (task.category === 'Extra' && winner && winner.key !== task.key) blockers.push(canonicalBlocker('outclassed', `${winner.label} is the preferred reachable task in ${record.Set}.`));
-      } else if (fastStatus[task.order] & ST.AVAILABLE) blockers = [];
-      else if (playUnsupportedTasks.has(task) || task.needs.some(([skill]) => !caps[skill])) blockers = check(task, true);
+      } else if (fastStatus[task.order] & ST.AVAILABLE) blockers = fastEmptyList;
+      else if (playUnsupportedTasks.has(task) || hasUncappedNeed(task)) blockers = check(task, true);
       const status = !blockers ? 'blocked' : !blockers.length ? 'available' : blockers.some(blocker => blocker.kind === 'unsupported') ? 'unsupported' : 'blocked';
       const localPolicyRejected = !own && !isValid && status !== 'available' && hasLocalSourcePolicyRejection(task);
-      const filters = [];
-      if (!own) filters.push(localPolicyRejected ? 'Local supplies do not meet this task’s source conditions.' : status !== 'available' || !sharedAccessEnabled ? 'Outside your unlocked chunks.' : outsideSharedReason);
-      if (caps[task.category] && hideSkills) filters.push('Skills are hidden by the task rule.');
-      if (task.category === 'Quest') {
-        if (hideQuests) filters.push('Quests are hidden by the task rule.');
-        if (wholeQuests && record.QuestPoints === undefined && !record.ManualShow) filters.push('Quest tasks are configured to show whole completion tasks.');
-      } else if (task.category === 'Diary' && hideDiaries) filters.push('Achievement tasks are hidden by the task rule.');
-      const sourceEligible = !processingTasks.has(task) || admitted.has(task.id) || completedTask(task);
+      const primaryReason = !own ? (localPolicyRejected ? 'Local supplies do not meet this task’s source conditions.' : status !== 'available' || !sharedAccessEnabled ? 'Outside your unlocked chunks.' : outsideSharedReason) : null;
+      const skillHidden = caps[task.category] && hideSkills;
+      const questHidden = task.category === 'Quest' && hideQuests;
+      const wholeQuestHidden = task.category === 'Quest' && wholeQuests && record.QuestPoints === undefined && !record.ManualShow;
+      const diaryHidden = task.category === 'Diary' && hideDiaries;
+      let hiddenReasons;
+      if (primaryReason && !skillHidden && !questHidden && !wholeQuestHidden && !diaryHidden) {
+        hiddenReasons = canonicalFilter(primaryReason);
+      } else {
+        const filters = [];
+        if (primaryReason) filters.push(primaryReason);
+        if (skillHidden) filters.push('Skills are hidden by the task rule.');
+        if (questHidden) filters.push('Quests are hidden by the task rule.');
+        if (wholeQuestHidden) filters.push('Quest tasks are configured to show whole completion tasks.');
+        if (diaryHidden) filters.push('Achievement tasks are hidden by the task rule.');
+        hiddenReasons = filters.length === 1 ? canonicalFilter(filters[0]) : filters;
+      }
+      const isProcessing = processingTasks.has(task);
+      const sourceEligible = !isProcessing || admitted.has(task.id) || completedTask(task);
       const excludedRecipe = !sourceEligible && status === 'available';
       const procPrimary = !!primaryEligible(task, true);
       const row = { id: task.id, label: task.label, rawLabel: task.rawLabel, category: task.category, obligation: own, level: task.level, primary: !!record.Primary,
         ...(excludedRecipe ? { sourceEligible: false } : {}), primaryMethod: (status !== 'available' || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary),
-        status, blockers: blockers ?? [], sources: isValid ? projectTaskSources(task) : [], explanation: '', personalCompleted: recordedCompleted.has(task.id),
-        challengeSatisfied: challengeSatisfied(task.id), hidden: true, hiddenReasons: filters.length === 1 ? canonicalFilter(filters[0]) : filters, wiki: task.wiki, baseQuest: record.BaseQuest, record };
+        status, blockers: blockers ?? fastEmptyList, sources: isValid ? projectTaskSources(task) : fastEmptyList, explanation: '', personalCompleted: recordedCompleted.has(task.id),
+        challengeSatisfied: challengeSatisfied(task.id), hidden: true, hiddenReasons, wiki: task.wiki, baseQuest: record.BaseQuest, record };
       if (localPolicyRejected) row.sourcePolicyRejections = [{ local: true }];
       if (task.questDependencyTaskIds) row.dependencyTaskIds = task.questDependencyTaskIds.slice();
-      Object.defineProperty(row, 'processingPrimary', { value: procPrimary });
+      if (isProcessing) Object.defineProperty(row, 'processingPrimary', { value: procPrimary });
       return row;
     }
     const rows = (proofSubject ? [proofSubject] : compiled).map(task => {

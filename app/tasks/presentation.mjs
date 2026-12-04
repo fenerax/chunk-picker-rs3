@@ -106,6 +106,7 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   const savedMember = state.members.find(value => value.id === memberId);
   const member = savedMember && projectMemberTaskFacts(state, savedMember, result.tasks);
   if (!member) throw new TypeError(`Unknown member: ${memberId}`);
+  const playOnly = Boolean(result.metrics?.playOnly);
   const legacyMap = state.legacy?.maps?.[member.sourceMapId] ?? {};
   const migrated = hasGameplayMigration(state, member);
   // Retained import payloads are provenance after conversion. Missing authored
@@ -220,8 +221,21 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   // Engine results carry the admitted source frontier; every other row's ID is
   // in that frontier, so only its own rejected rows need a later reason.
   const engineSources = result.metrics?.processingPasses != null, sourceRejected = [];
+  const playOnlySuppressed = Object.freeze(['Hidden in play view.']);
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index];
+    if (playOnly && (row.obligation === false || row.status !== 'available' || row.hidden)) {
+      if (done(row) && isSkill(row)) {
+        const data = record(row);
+        if (!(data.RequirementAlternatives && Number(row.level ?? data.Level ?? 1) === 1)) {
+          completedLevels.set(row.category, Math.max(completedLevels.get(row.category) ?? 0, level(row)));
+        }
+      }
+      const existing = suppressedById.get(row.id);
+      if (existing === undefined) { suppressedById.set(row.id, playOnlySuppressed); suppressedCount++; }
+      else if (existing !== playOnlySuppressed) existing.push(playOnlySuppressed[0]);
+      continue;
+    }
     if (row.obligation === false) hide(row, row.sourcePolicyRejections?.some(reason => reason.local)
       ? 'Local supplies do not meet this task’s source conditions.' : 'Outside this member’s own obligation map.');
     const data = record(row);

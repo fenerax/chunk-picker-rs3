@@ -35,13 +35,20 @@ function sameJSON(left, right) {
 // stored once and referenced by index from every column that uses them.
 // Primitives key the map directly; objects key it by their JSON text.
 function valueTable() {
-  const values = [], primitives = new Map(), objects = new Map();
+  const values = [], primitives = new Map(), objects = new Map(), objectRefs = new Map();
   return { values, ref(value) {
     if (value === ABSENT) return -1;
-    const object = value !== null && typeof value === 'object';
-    const map = object ? objects : primitives, key = object ? JSON.stringify(value) : value;
-    let ref = map.get(key);
-    if (ref === undefined) { ref = values.length; values.push(value); map.set(key, ref); }
+    if (value !== null && typeof value === 'object') {
+      const cached = objectRefs.get(value);
+      if (cached !== undefined) return cached;
+      const key = JSON.stringify(value);
+      let ref = objects.get(key);
+      if (ref === undefined) { ref = values.length; values.push(value); objects.set(key, ref); }
+      objectRefs.set(value, ref);
+      return ref;
+    }
+    let ref = primitives.get(value);
+    if (ref === undefined) { ref = values.length; values.push(value); primitives.set(value, ref); }
     return ref;
   } };
 }
@@ -147,49 +154,60 @@ function encodeRows(tasks, index) {
     if (last >= 0 && contiguous(runs[last], runs[last + 1])) runs[last + 1]++;
     else runs.push(start, 1);
   };
-  const keyCount = ROW_KEYS.length, templates = new Array(keyCount), omitted = new Array(keyCount), templateKeys = [];
+  const keyCount = ROW_KEYS.length, templates = new Array(keyCount), omitted = new Array(keyCount), templateKeys = [], hiddenTemplateKeys = [];
   const positions = [], values = [];
   for (let key = 1; key < keyCount; key++) {
     templates[key] = index.columns[ROW_KEYS[key]]; omitted[key] = HIDDEN_OMITS.has(ROW_KEYS[key]);
-    if (templates[key]) templateKeys.push(key);
+    if (templates[key]) {
+      templateKeys.push(key);
+      if (!omitted[key]) hiddenTemplateKeys.push(key);
+    }
     positions[key] = []; values[key] = [];
   }
-  const order = new Int8Array(keyCount);
+  const ids = index.ids;
+  const order = new Int8Array(keyCount), keyNames = new Array(keyCount);
   for (let position = 0; position < tasks.length; position++) {
     const row = tasks[position];
     if (row === null || row === undefined) { push(NULL_RUN, start => start === NULL_RUN); continue; }
     // play-v1 rows are task objects; anything else stays on play-v1.
     if (!plainObject(row) || typeof row.id !== 'string') return undefined;
     // A catalogue row carries only play-v1 keys, in play-v1 order, id first.
-    const keys = Object.keys(row);
-    let canonical = keys[0] === 'id' && keys.length <= keyCount;
-    for (let at = 1, previous = 0; canonical && at < keys.length; at++) {
-      const key = ROW_KEY_ORDER.get(keys[at]);
-      if (key === undefined || key <= previous || row[keys[at]] === undefined) canonical = false;
-      else order[at] = previous = key;
+    let keyLen = 0, canonical = true, previous = 0;
+    for (const name in row) {
+      if (!own.call(row, name)) continue;
+      if (keyLen === 0) {
+        if (name !== 'id') canonical = false;
+      } else if (canonical) {
+        const key = ROW_KEY_ORDER.get(name);
+        if (key === undefined || key <= previous || row[name] === undefined) canonical = false;
+        else { order[keyLen] = previous = key; keyNames[keyLen] = name; }
+      }
+      keyLen++;
     }
-    const catalogueIndex = canonical ? index.idIndex.get(row.id) : undefined;
+    if (keyLen === 0 || keyLen > keyCount) canonical = false;
+    const catalogueIndex = canonical ? (ids && ids[position] === row.id ? position : index.idIndex.get(row.id)) : undefined;
     if (catalogueIndex === undefined) {
       // The hydrator rejects a field value play-v1 could not carry; keep such a list on play-v1.
-      for (const key of keys) if (ROW_KEY_ORDER.has(key) && row[key] !== undefined && !validPlayTaskField(key, row[key])) return undefined;
+      for (const name in row) if (own.call(row, name) && ROW_KEY_ORDER.has(name) && row[name] !== undefined && !validPlayTaskField(name, row[name])) return undefined;
       inline.push(row); push(INLINE_RUN, start => start === INLINE_RUN); continue;
     }
     push(catalogueIndex, (start, size) => start >= 0 && start + size === catalogueIndex);
     const hidden = !!row.hidden;
     let present = 0;
-    for (let at = 1; at < keys.length; at++) {
-      const key = order[at], actual = row[keys[at]];
+    for (let at = 1; at < keyLen; at++) {
+      const key = order[at], name = keyNames[at], actual = row[name];
       present |= 1 << key;
       const template = templates[key], baseline = (hidden && omitted[key]) || !template ? ABSENT : template[catalogueIndex];
       if (actual === baseline || baseline !== ABSENT && sameJSON(actual, baseline)) continue;
       // Template values are already valid; an override must be too (see the hydrator).
-      if (!validPlayTaskField(keys[at], actual)) return undefined;
+      if (!validPlayTaskField(name, actual)) return undefined;
       positions[key].push(catalogueRows); values[key].push(actual);
     }
     // A template value the row does not carry is an explicit absence.
-    for (let at = 0; at < templateKeys.length; at++) {
-      const key = templateKeys[at];
-      if (present & (1 << key) || (hidden && omitted[key]) || templates[key][catalogueIndex] === ABSENT) continue;
+    const checkTemplates = hidden ? hiddenTemplateKeys : templateKeys;
+    for (let at = 0; at < checkTemplates.length; at++) {
+      const key = checkTemplates[at];
+      if (present & (1 << key) || templates[key][catalogueIndex] === ABSENT) continue;
       positions[key].push(catalogueRows); values[key].push(ABSENT);
     }
     catalogueRows++;

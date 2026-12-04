@@ -61,6 +61,19 @@ export function selectCollectionGoals(presentation, state, memberId, { adopt = f
   const savedMember = state.members?.find(value => value.id === memberId);
   if (!savedMember) throw new TypeError(`Unknown member: ${memberId}`);
   if (!Array.isArray(presentation?.tasks)) throw new TypeError('Collection selection needs presentation tasks');
+  let hasEveryDrop = false;
+  for (let i = 0; i < presentation.tasks.length; i++) {
+    const row = presentation.tasks[i];
+    if (row.record?.Label === 'Every Drop' && typeof row.item === 'string') { hasEveryDrop = true; break; }
+  }
+  if (!hasEveryDrop) {
+    const alternatives = adopt ? presentation.alternatives : { ...presentation.alternatives };
+    const suppressed = adopt ? presentation.suppressed : { ...presentation.suppressed };
+    const diagnostics = [...(presentation.diagnostics ?? [])];
+    const tasks = presentation.tasks.slice();
+    return { ...presentation, tasks, alternatives, suppressed, diagnostics,
+      metrics: { ...presentation.metrics, presentedCount: tasks.length, suppressedCount: adopt ? presentation.metrics.suppressedCount : Object.keys(suppressed).length } };
+  }
   const member = projectMemberTaskFacts(state, savedMember, presentation.tasks);
   const choices = resolveTaskAlternatives(state, member);
   const groups = new Map(), retained = new Set();
@@ -260,15 +273,24 @@ export function createCollectionEngine(definitions, { dataset, cacheShops = data
   }));
   onPrepared?.({ channels, catalogue, completionGroups });
 
+  const emptyCoverage = { generators: ['Kill X', 'Every Drop', 'All Droptables', 'All Shops'], limitations: ['A collection tick does not record that you still own the item or completed an in-game achievement.', 'Unclear drop rates are kept as recorded. Missing tables or tables that refer back to themselves are excluded.'] };
   function evaluate(state, memberId, result, { obligationQueries = [] } = {}) {
+    const rawMember = state.members?.find(value => value.id === memberId);
+    if (!rawMember) throw new TypeError(`Unknown member: ${memberId}`);
+    if (!result?.access || !Array.isArray(result.items) || !Array.isArray(result.tasks)) throw new TypeError('Collection evaluation needs a final task engine result');
+    const rules = collectionRules(state, memberId);
+    const anyRule = enabled(rules, 'Kill X') || enabled(rules, 'Every Drop') || enabled(rules, 'All Droptables') || enabled(rules, 'All Droptables Nest') || enabled(rules, 'All Shops');
+    const queryIds = new Set();
+    for (const id of obligationQueries) if (catalogue.has(id)) queryIds.add(id);
+    if (!anyRule && !queryIds.size) {
+      return { tasks: [], obligationIds: [], alternatives: {}, completionGroups: {}, diagnostics: [], coverage: { generators: [...emptyCoverage.generators], limitations: [...emptyCoverage.limitations] } };
+    }
     const facts = new Map(state.members.map(owner => [owner.id, projectMemberTaskFacts(state, owner, catalogueRows)]));
     const member = facts.get(memberId);
-    if (!member) throw new TypeError(`Unknown member: ${memberId}`);
-    if (!result?.access || !Array.isArray(result.items) || !Array.isArray(result.tasks)) throw new TypeError('Collection evaluation needs a final task engine result');
-    const rules = collectionRules(state, memberId), diagnostics = [], generated = new Map(), alternatives = {}, usedCompletionGroups = {};
+    const diagnostics = [], generated = new Map(), alternatives = {}, usedCompletionGroups = {};
     const items = new Map(result.items.map(item => [item.name, item]));
     const access = result.obligationAccess ?? result.access, reachableMonsters = new Set(access.monsters ?? []);
-    const ownTasks = new Set(result.tasks.filter(task => task.obligation !== false).map(task => task.id)), queryIds = new Set(obligationQueries), obligationIds = new Set();
+    const ownTasks = new Set(result.tasks.filter(task => task.obligation !== false).map(task => task.id)), obligationIds = new Set();
     const retainOwn = id => { if (queryIds.has(id)) obligationIds.add(id); };
     if (queryIds.size) {
       for (const name of reachableMonsters) retainOwn(killId(name));
@@ -367,7 +389,7 @@ export function createCollectionEngine(definitions, { dataset, cacheShops = data
       for (const [item, { drop, sources }] of everyRows) emit(drop.everyRaw, drop.everyId, 'Every Drop', sources, { item, rate: drop.rate, collectionSource: channel.display }, `Every Drop\u0000${collectionEntityId('item', item)}`);
     }
     const tasks = [...generated.values()].sort((a, b) => a.rawLabel.localeCompare(b.rawLabel));
-    addUnknownDropWarnings(tasks, unknownDropContext(result, definitions, undefined, rules), rules);
+    if (!result.metrics?.playOnly && tasks.length) addUnknownDropWarnings(tasks, unknownDropContext(result, definitions, undefined, rules), rules);
     const everyGroups = new Map();
     for (const row of tasks) if (row.record.Label === 'Every Drop') { const peers = everyGroups.get(row.item) ?? []; peers.push(row.id); everyGroups.set(row.item, peers); }
     // Presentation adds the chosen source's alternatives. Keep just the default

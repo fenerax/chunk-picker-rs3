@@ -42,11 +42,26 @@ export function processingLevel(row, rules, definitions, items, access = {}) {
  * This operates on the current admitted source pass, never a speculative chain.
  */
 export function selectProcessingSources(rows, itemRows, training, rules, definitions = {}, access = {}, ordinaryInput) {
-  const items = new Map(itemRows.map(item => [item.name, item]));
+  const items = new Map();
+  for (let i = 0; i < itemRows.length; i++) items.set(itemRows[i].name, itemRows[i]);
   const eligible = new Set(), candidates = new Set(), conditional = new Set(), multi = new Set(), groups = new Map(), effectiveLevels = {}, diagnostics = [], sourceExclusions = {};
-  const byId = new Map(rows.map(row => [row.id, row]));
+  const activeById = new Map();
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.status === 'available' || row.personalCompleted) activeById.set(row.id, row);
+  }
+  let allById;
+  const rowById = id => {
+    const found = activeById.get(id);
+    if (found !== undefined) return found;
+    if (!allById) {
+      allById = new Map();
+      for (let i = 0; i < rows.length; i++) allById.set(rows[i].id, rows[i]);
+    }
+    return allById.get(id);
+  };
+  const sourceRow = source => rowById(source.taskId);
   const level = row => effectiveLevels[row.id] ??= processingLevel(row, rules, definitions, items, access);
-  const sourceRow = source => byId.get(source.taskId);
   // A star on a nonskill SOURCE name marks an independent gathering route.
   // Only unstarred nonskill sources expand through their declared inputs
   // (worker:4848,4902); this is distinct from a star on the consuming item.
@@ -157,18 +172,18 @@ export function selectProcessingSources(rows, itemRows, training, rules, definit
     if (frontier.has(skill)) frontier.set(skill, Math.max(frontier.get(skill), personal));
   }
   for (const id of candidates) {
-    const row = byId.get(id);
+    const row = rowById(id);
     if (!conditional.has(id) && level(row) <= (frontier.get(row.category) ?? 0) && promotionDependencies(row)) eligible.add(id);
   }
   const multiFrontier = new Map();
   for (const row of rows) if (eligible.has(row.id) && processingSkills.has(row.category) && !milestone(row)) multiFrontier.set(row.category,
     Math.max(multiFrontier.get(row.category) ?? 0, Number(row.level ?? 1), Number(training?.[row.category]?.passiveLevel ?? 1)));
   for (const id of multi) {
-    const row = byId.get(id);
+    const row = rowById(id);
     if (Number(row.level ?? 1) <= (multiFrontier.get(row.category) ?? 0) && promotionDependencies(row)) eligible.add(id);
   }
   const multiTaskIds = enabled(rules, 'Multi Step Processing') ? [...candidates].filter(id => !eligible.has(id)
-    && (training?.[byId.get(id).category]?.primary || training?.[byId.get(id).category]?.manualPrimary)) : [];
+    && (training?.[rowById(id).category]?.primary || training?.[rowById(id).category]?.manualPrimary)) : [];
   const result = { eligibleTaskIds: [...eligible], multiTaskIds, effectiveLevels, diagnostics, sourceExclusions };
   Object.defineProperties(result, {
     conditionalTaskIds: { value: [...conditional].sort() },

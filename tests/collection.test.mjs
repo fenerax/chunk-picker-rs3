@@ -313,4 +313,27 @@ test('collection output admission follows an explicitly registered task through 
   assert.ok(apple); assert.ok(apple.sources.every(source => source.taskId === record.PickerId));
 });
 
+test('collection early exits keep obligation queries, input validation, and non-Every-Drop presentation exact', () => {
+  const defs = definitions(), current = state({}), memberId = current.members[0].id;
+  const { collection, result } = evaluate(current, defs);
+  const killGoblin = collection.catalogue.find(row => row.rawLabel === 'Kill X ~|Goblin|~');
+  assert.ok(killGoblin);
+  const empty = collection.evaluate(current, memberId, result, { obligationQueries: ['unrelated-id'] });
+  assert.deepEqual(empty.tasks, []);
+  assert.deepEqual(empty.obligationIds, []);
+  const queried = collection.evaluate(current, memberId, result, { obligationQueries: [killGoblin.id] });
+  assert.deepEqual(queried.tasks, []);
+  assert.deepEqual(queried.obligationIds, [killGoblin.id]);
+  assert.throws(() => collection.evaluate(current, 'missing', result), /Unknown member/);
+  assert.throws(() => collection.evaluate(current, memberId, {}), /final task engine result/);
+
+  const basePres = { tasks: [{ id: 't1', category: 'Mining', rawLabel: 'Mine copper', record: {} }], alternatives: {}, suppressed: { s1: ['Hidden.'] }, diagnostics: [], metrics: { suppressedCount: 1 } };
+  const copied = selectCollectionGoals(basePres, current, memberId);
+  assert.notEqual(copied.suppressed, basePres.suppressed);
+  assert.equal(copied.metrics.suppressedCount, 1);
+  const adopted = selectCollectionGoals(basePres, current, memberId, { adopt: true });
+  assert.equal(adopted.suppressed, basePres.suppressed);
+  assert.equal(adopted.metrics.suppressedCount, 1);
+});
+
 

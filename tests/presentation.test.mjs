@@ -262,3 +262,22 @@ test('migration authority belongs only to the converted owner and source map', (
   saved.legacy.gameplayMigration.migratedMembers = [{ memberId: 'a', sourceMapId: 'demo' }];
   assert.deepEqual(names(selectPresentedTasks(result([target]), saved, 'a')), ['Mine']);
 });
+
+test('playOnly presentation keeps exact active tasks, completed tasks, and hidden completed skill level cutoffs', () => {
+  const low = task('Mining', 'Mine copper', 1, { Primary: true });
+  const mid = task('Mining', 'Mine iron', 15, { Primary: true });
+  const highCompletedHidden = { ...task('Mining', 'Mine mithril', 50, { Primary: true }), status: 'blocked', hidden: true, personalCompleted: true, challengeSatisfied: true };
+  const ownCompleted = { ...task('Quest', 'Cook', 1, { QuestPoints: 1 }), personalCompleted: true, challengeSatisfied: true };
+  const blockedQuest = { ...task('Quest', 'Dragon', 1, { QuestPoints: 1 }), status: 'blocked', obligation: false, hidden: true };
+  const saved = state();
+  const fullResult = result([low, mid, highCompletedHidden, ownCompleted, blockedQuest]);
+  const playResult = { ...result([low, mid, highCompletedHidden, ownCompleted, blockedQuest]), metrics: {} };
+  Object.defineProperty(playResult.metrics, 'playOnly', { value: true, configurable: true });
+  const fullPres = selectPresentedTasks(fullResult, saved, 'a');
+  const playPres = selectPresentedTasks(playResult, saved, 'a');
+  assert.deepEqual(names(playPres), names(fullPres));
+  assert.deepEqual(names(playPres), []);
+  assert.deepEqual(playPres.suppressed[ownCompleted.id], ['Challenge already satisfied.']);
+  assert.equal(playPres.suppressed[highCompletedHidden.id], undefined);
+  assert.equal(playPres.suppressed[blockedQuest.id], undefined);
+});

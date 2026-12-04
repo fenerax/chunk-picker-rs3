@@ -104,20 +104,46 @@ export function* projectPlayStateSteps(state, { ownedCatalogueSemantics = false 
 /** Browser facts always retain identity, scope and completion-family evidence.
  * Hidden rows need display fields only in an explicitly opened planning view. */
 export function projectPlayTask(task, { retainHiddenDisplay = false, reuse = true } = {}) {
+  const showDisplay = !task.hidden || retainHiddenDisplay;
   let projected;
   if (reuse) {
+    if (!showDisplay
+      && Object.hasOwn(task, 'id') && Object.hasOwn(task, 'label') && Object.hasOwn(task, 'category')
+      && Object.hasOwn(task, 'status') && Object.hasOwn(task, 'hidden') && Object.hasOwn(task, 'obligation')
+      && !Object.hasOwn(task, 'aliases') && !Object.hasOwn(task, 'completionGroup') && !Object.hasOwn(task, 'completionIds')) {
+      return { id: task.id, label: task.label, category: task.category, status: task.status, hidden: task.hidden, obligation: task.obligation };
+    }
     projected = {};
-    for (const key of factKeys) if (Object.hasOwn(task, key)) projected[key] = task[key];
-    if (!task.hidden || retainHiddenDisplay) for (const key of displayKeys) if (Object.hasOwn(task, key)) projected[key] = task[key];
+    if (Object.hasOwn(task, 'id')) projected.id = task.id;
+    if (Object.hasOwn(task, 'label')) projected.label = task.label;
+    if (Object.hasOwn(task, 'category')) projected.category = task.category;
+    if (Object.hasOwn(task, 'status')) projected.status = task.status;
+    if (Object.hasOwn(task, 'hidden')) projected.hidden = task.hidden;
+    if (Object.hasOwn(task, 'obligation')) projected.obligation = task.obligation;
+    if (Object.hasOwn(task, 'aliases')) projected.aliases = task.aliases;
+    if (Object.hasOwn(task, 'completionGroup')) projected.completionGroup = task.completionGroup;
+    if (Object.hasOwn(task, 'completionIds')) projected.completionIds = task.completionIds;
+    if (showDisplay) {
+      if (Object.hasOwn(task, 'level')) projected.level = task.level;
+      if (Object.hasOwn(task, 'primary')) projected.primary = task.primary;
+      if (Object.hasOwn(task, 'generated')) projected.generated = task.generated;
+      if (Object.hasOwn(task, 'equipmentName')) projected.equipmentName = task.equipmentName;
+      if (Object.hasOwn(task, 'item')) projected.item = task.item;
+      if (Object.hasOwn(task, 'rawLabel')) projected.rawLabel = task.rawLabel;
+      if (Object.hasOwn(task, 'wiki')) projected.wiki = task.wiki;
+    }
   } else {
     const keys = [...factKeys];
-    if (!task.hidden || retainHiddenDisplay) keys.push(...displayKeys);
+    if (showDisplay) keys.push(...displayKeys);
     projected = Object.fromEntries(keys.filter(key => Object.hasOwn(task, key)).map(key => [key, task[key]]));
   }
-  if (!task.hidden || retainHiddenDisplay) { const levels = helperTaskLevels(task); if (Object.keys(levels).length) projected.skillRequirements = levels; }
-  if (task.record?.RequirementAlternatives && Number(task.level ?? task.record.Level ?? 1) === 1) delete projected.level;
-  if ((!task.hidden || retainHiddenDisplay) && task.blockers?.length) projected.blockers = [{ detail: task.blockers[0].detail }];
-  if ((!task.hidden || retainHiddenDisplay) && typeof task.record?.Description === 'string') projected.description = task.record.Description;
+  if (showDisplay) {
+    const levels = helperTaskLevels(task);
+    if (Object.keys(levels).length) projected.skillRequirements = levels;
+    if (task.record?.RequirementAlternatives && Number(task.level ?? task.record.Level ?? 1) === 1) delete projected.level;
+    if (task.blockers?.length) projected.blockers = [{ detail: task.blockers[0].detail }];
+    if (typeof task.record?.Description === 'string') projected.description = task.record.Description;
+  }
   return projected;
 }
 

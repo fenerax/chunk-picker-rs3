@@ -106,10 +106,10 @@ function diagnosticKey(code, details) {
   return key;
 }
 
-function diagnostic(list, code, details) {
+function diagnostic(list, code, details, precomputedKey) {
   if (!list) return;
   // A fixed point can revisit a failed edge many times.
-  const key = diagnosticKey(code, details);
+  const key = precomputedKey ?? diagnosticKey(code, details);
   let keys = diagnosticKeys.get(list);
   if (!keys) { keys = new Set(list.map(value => diagnosticKey(value.code, value))); diagnosticKeys.set(list, keys); }
   if (!keys.has(key)) { keys.add(key); list.push({ code, ...details }); }
@@ -1031,7 +1031,7 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
           }
           for (let j = 0; j < entry.diagnostics.length; j++) {
             const d = entry.diagnostics[j];
-            diagnostic(result.diagnostics, d.code, d.detail);
+            diagnostic(result.diagnostics, d.code, d.detail, d.key ??= diagnosticKey(d.code, d.detail));
           }
           return;
         }
