@@ -141,6 +141,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
       else fail(new Error('Calculator exited.'), 'crash', 'worker-exit');
     });
     slot.worker.on('message', message => {
+      if (message.type === 'bookkeeping-flushed') { slot.onFlushed?.(message.id); return; }
       if (slot.stopping) { releaseEligibilityChunk(message); return; }
       if (message.type === 'ready') {
         if (ready?.datasetDigest !== undefined && message.datasetDigest !== ready.datasetDigest) { fail(new Error('Calculator dataset mismatch.')); return; }
@@ -157,7 +158,6 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
       }
       // A calculator publishes its static task catalogue once, outside any job.
       if (message.type === 'task-catalogue') { onTaskCatalogue?.(message); return; }
-      if (message.type === 'bookkeeping-flushed') { slot.onFlushed?.(message.id); return; }
       const owner = slot.owner;
       if (!owner || message.id !== slot.id || message.pickerId !== undefined && message.pickerId !== slot.pickerId) { releaseEligibilityChunk(message); return; }
       if (message.type === 'progress' && message.ownedBaseInstalled) slot.ownedBases.add(message.ownedBaseInstalled);
