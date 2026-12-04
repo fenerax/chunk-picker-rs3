@@ -99,6 +99,7 @@ export function createScreenContext() {
     syncTimer: undefined,
     taskController: undefined,
     taskFactsCache: undefined,
+    savedTaskIds: undefined,
     taskFiltersView: undefined,
     taskFocus: undefined,
     taskHealth: undefined,
