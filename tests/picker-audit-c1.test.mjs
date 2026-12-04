@@ -16,6 +16,7 @@ const { createGroupState } = await import('../app/core/state.mjs');
 const { selectedDataset } = await import('../app/dataset-runtime.mjs');
 const { openRegistry } = await import('../app/storage/registry.mjs');
 const { snapshotPath } = await import('../app/storage/snapshot.mjs');
+const { JOURNAL_FILE, applyOps, assembleParts, documentParts, parseJournal } = await import('../app/storage/store-journal.mjs');
 const { restoreServiceStopped } = await import('../scripts/linux/service-recovery.mjs');
 const { readRelease } = await import('../scripts/linux/runtime.mjs');
 const { inventory } = await import('../scripts/linux/files.mjs');
@@ -164,7 +165,14 @@ for (const deletion of ['none', 'picker', 'account']) {
       const picker = document.pickers.find(p => p.id === old.pickerId);
       assert.equal(picker.lifecycle, old === sessions[0] && deletion !== 'none' ? 'deleted' : 'active');
       if (picker.lifecycle === 'active') {
-        const saved = JSON.parse(await readFile(path.join(target.multiPicker.pickerRoot, old.pickerId, 'state.json'), 'utf8'));
+        const pickerDir = path.join(target.multiPicker.pickerRoot, old.pickerId);
+        let saved = JSON.parse(await readFile(path.join(pickerDir, 'state.json'), 'utf8'));
+        const journalBytes = await readFile(path.join(pickerDir, JOURNAL_FILE)).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+        if (journalBytes) {
+          let parts = documentParts(saved);
+          for (const { payload } of parseJournal(journalBytes).records) if (payload.kind === 'commit') parts = applyOps(parts, payload.ops);
+          saved = JSON.parse(assembleParts(parts));
+        }
         assert.equal(saved.state.members[0].notes['12341'], 'Player ' + (sessions.indexOf(old) + 1));
       }
     }
