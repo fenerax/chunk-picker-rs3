@@ -178,3 +178,58 @@ for (const maxCalculators of [undefined, 1]) test(`graceful shutdown flushes def
   assert.deepEqual(restoredPool.result, poolReply.result);
   assert.equal(restoredPool.timingMs.rollPoolMs, undefined, 'restored roll-pool reply came from warm store without recomputing');
 });
+
+for (const maxCalculators of [undefined, 2]) test(`concurrent multi-calculator shutdown flushes all deferred warm writes (${maxCalculators ? 'pool' : 'lane'})`, async t => {
+  const { createTaskScheduler } = await import('../app/tasks/scheduler.mjs');
+  const directory = await mkdtemp(path.join(tmpdir(), 'warm-multi-close-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const open = () => createTaskScheduler({ workerData: data(), warmStoreDirectory: directory, ...(maxCalculators ? { maxCalculators } : {}) });
+  const buf = Buffer.from(JSON.stringify(state));
+  const shared = new SharedArrayBuffer(buf.length);
+  Buffer.from(shared).set(buf);
+  const stateInput = { stateJSON: shared, inputKey: 'input' };
+  let scheduler = await open();
+  // Run transported play-v1 on foreground ('a') and duo ('b') across separate calculators.
+  const [replyA, replyB] = await Promise.all([
+    scheduler.evaluate(state, 'a', 'evaluate', undefined, 'play-a', 'input', undefined, [], 'play-v1', stateInput, 'foreground'),
+    scheduler.evaluate(state, 'b', 'evaluate', undefined, 'play-b', 'input', undefined, [], 'play-v1', stateInput, 'duo'),
+  ]);
+  assert.ok(replyA.playJSON);
+  assert.ok(replyB.playJSON);
+  await scheduler.close();
+  scheduler = await open();
+  t.after(() => scheduler.close());
+  const restoredA = await scheduler.evaluate(state, 'a', 'evaluate', undefined, 'play-a-2', 'input', undefined, [], 'play-v1', stateInput, 'foreground');
+  const restoredB = await scheduler.evaluate(state, 'b', 'evaluate', undefined, 'play-b-2', 'input', undefined, [], 'play-v1', stateInput, 'duo');
+  assert.deepEqual(restoredA.playJSON, replyA.playJSON);
+  assert.deepEqual(restoredB.playJSON, replyB.playJSON);
+  assert.equal(restoredA.timingMs.engineMs, 0, 'foreground play-v1 restored from warm store');
+  assert.equal(restoredB.timingMs.engineMs, 0, 'duo play-v1 restored from warm store');
+});
+
+for (const maxCalculators of [undefined, 1]) test(`idle retirement flushes deferred play-v1 warm writes (${maxCalculators ? 'pool' : 'lane'})`, async t => {
+  const { createTaskScheduler } = await import('../app/tasks/scheduler.mjs');
+  const directory = await mkdtemp(path.join(tmpdir(), 'warm-idle-flush-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const open = () => createTaskScheduler({ workerData: data(), warmStoreDirectory: directory, idleMs: 1, ...(maxCalculators ? { maxCalculators } : {}) });
+  const buf = Buffer.from(JSON.stringify(state));
+  const shared = new SharedArrayBuffer(buf.length);
+  Buffer.from(shared).set(buf);
+  const stateInput = { stateJSON: shared, inputKey: 'input' };
+  const scheduler = await open();
+  t.after(() => scheduler.close());
+  const first = await scheduler.evaluate(state, 'a', 'evaluate', undefined, 'play-idle-1', 'input', undefined, [], 'play-v1', stateInput);
+  assert.ok(first.playJSON);
+  // Wait for the calculator to retire on its 1 ms idle timeout.
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    const health = scheduler.getHealth();
+    if (health.status === 'sleeping' || health.resident === false) break;
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  const retired = scheduler.getHealth();
+  assert.ok(retired.status === 'sleeping' || retired.resident === false, 'worker retired on idle timeout');
+  const restored = await scheduler.evaluate(state, 'a', 'evaluate', undefined, 'play-idle-2', 'input', undefined, [], 'play-v1', stateInput);
+  assert.deepEqual(restored.playJSON, first.playJSON);
+  assert.equal(restored.timingMs.engineMs, 0, 'idle-retired play-v1 reply restored from warm store');
+});

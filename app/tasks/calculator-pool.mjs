@@ -50,6 +50,27 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         pool: diagnostics() });
     } catch { /* Diagnostics cannot interrupt retirement or recovery. */ }
   }
+  let flushChain = Promise.resolve();
+  const serializeFlush = work => (flushChain = flushChain.then(work, work));
+  const flushSlot = (slot, budgetMs) => new Promise(resolve => {
+    const id = ++sequence;
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      slot.onFlushed = undefined;
+      slot.worker.off?.('exit', done);
+      slot.worker.off?.('error', done);
+      resolve();
+    };
+    const timer = setTimeout(done, Math.max(0, budgetMs));
+    timer.unref?.();
+    slot.onFlushed = replyId => { if (replyId === id) done(); };
+    slot.worker.once?.('exit', done);
+    slot.worker.once?.('error', done);
+    try { slot.worker.postMessage({ id, type: 'flush-bookkeeping' }); } catch { done(); }
+  });
   function retire(slot, force = false, initiator, reason) {
     if (!slot.stopping && initiator) observeLifecycle(slot, 'retirement', initiator, reason);
     if (force && !slot.forceStop) {
@@ -61,6 +82,17 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     }
     if (slot.stopping) return slot.stopping;
     clock.clearTimeout(slot.timer); clearTimeout(slot.startupTimer);
+    if (!force && initiator === 'idle' && slot.ready && !slot.owner && slot.supportsFlush) {
+      slot.idleFlushing = true;
+      const deadline = Date.now() + 2000;
+      slot.stopping = serializeFlush(() => {
+        const remaining = deadline - Date.now();
+        return !slot.forceStop && remaining > 0 ? flushSlot(slot, remaining) : Promise.resolve();
+      }).finally(() => { slot.idleFlushing = false; })
+        .then(() => slot.worker.terminate({ force: !!slot.forceStop })).catch(() => slot.exit)
+        .then(() => { slots.delete(slot); pump(); });
+      return slot.stopping;
+    }
     slot.stopping = Promise.resolve().then(() => slot.worker.terminate({ force: !!slot.forceStop })).catch(() => slot.exit).then(() => {
       slots.delete(slot); pump();
     }); // A failed termination remains charged until an actual exit event.
@@ -422,31 +454,18 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
       for (const cancel of [...maintenanceCancels]) cancel('Calculator pool is closing.');
       for (const endpoint of endpoints) endpoint.stopped = true;
       endpoints.clear();
-      // Shutdown cancels active calculator work immediately, but idle workers
-      // drain deferred post-reply bookkeeping (such as warm-store writes) first.
-      const flushSlot = (slot, budgetMs) => new Promise(resolve => {
-        const id = ++sequence;
-        let settled = false;
-        const done = () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          slot.onFlushed = undefined;
-          slot.worker.off?.('exit', done);
-          slot.worker.off?.('error', done);
-          resolve();
-        };
-        const timer = setTimeout(done, budgetMs);
-        timer.unref?.();
-        slot.onFlushed = replyId => { if (replyId === id) done(); };
-        slot.worker.once?.('exit', done);
-        slot.worker.once?.('error', done);
-        try { slot.worker.postMessage({ id, type: 'flush-bookkeeping' }); } catch { done(); }
-      });
+      // Shutdown cancels active calculator work immediately, while idle workers
+      // drain deferred post-reply bookkeeping sequentially within the budget so
+      // they never contend on the shared warm-store write lock.
+      const deadline = Date.now() + Math.min(2000, timeoutMs);
       const exits = [...slots].map(slot => {
         slot.worker.unref?.();
+        if (slot.idleFlushing && slot.stopping) return slot.stopping;
         if (slot.ready && !slot.owner && !slot.stopping && slot.supportsFlush) {
-          return flushSlot(slot, Math.min(2000, timeoutMs)).finally(() => retire(slot, true, 'shutdown', 'pool-close'));
+          return serializeFlush(() => {
+            const remaining = deadline - Date.now();
+            return remaining > 0 ? flushSlot(slot, remaining) : Promise.resolve();
+          }).finally(() => retire(slot, true, 'shutdown', 'pool-close'));
         }
         return retire(slot, true, 'shutdown', 'pool-close');
       });

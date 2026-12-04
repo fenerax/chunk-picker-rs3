@@ -30,6 +30,7 @@ export const WARM_RESULT_LIMITS = Object.freeze({ ...WARM_STORE_LIMITS, bytes: 2
 export const WARM_COLD_SOLVER_LIMITS = Object.freeze({ ...WARM_STORE_LIMITS, bytes: 96 * 1024 * 1024, entries: 2, entryBytes: 48 * 1024 * 1024 });
 export const COLD_SOLVER_STORE = 'cold-solver';
 const magic = Buffer.from('RS3WARM1'), headerBytes = 76, digest = /^[a-f0-9]{64}$/;
+const retrySleep = new Int32Array(new SharedArrayBuffer(4));
 const ownerName = name => name === 'owner' || /^owner-[a-f0-9-]{36}$/.test(name);
 const instanceId = workerData?.warmStoreOwnerId ?? randomUUID();
 function lockOwner(file) {
@@ -133,57 +134,74 @@ export function createWarmStore(directory, limits = {}, { lockWarnings = { warne
   }
   // Writers across lanes share one non-blocking lock. Busy means skip, never
   // queue unbounded buffers. Parents clean exited threads; dead-process locks
-  // are reclaimed after a minute.
-  function writeLocked(operation) {
+  // are reclaimed after a minute. Optional retryMs retries only transient live
+  // contention during explicit graceful shutdown drains.
+  function writeLocked(operation, retryMs = 0) {
     if (!warmStoreAllowed() || !available) return false;
-    let locked = false, stagedLock;
-    const token = `owner-${randomUUID()}`;
-    try {
-      mkdirSync(directory, { recursive: true, mode: 0o700 });
-      if (!lstatSync(directory).isDirectory() || lstatSync(directory).isSymbolicLink()) return lockFailure('unsafe directory');
-      // Unpublished stages never protect a write; stale ones are disposable.
-      for (const name of readdirSync(directory)) {
-        if (!/^\.write-lock-[a-zA-Z0-9]{6}$/.test(name)) continue;
-        const file = path.join(directory, name), info = lstatSync(file);
-        if (!info.isDirectory() || info.isSymbolicLink() || Date.now() - info.mtimeMs < 60000) continue;
-        // An interrupted writer can leave an empty unpublished stage.
-        try { rmdirSync(file); continue; } catch (error) { if (!['ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; }
-        const names = readdirSync(file);
-        // A paused publisher can still expose its stage. Never empty a live
-        // stage: every lock must remain nonempty when it is published.
-        if (names.length !== 1 || !ownerName(names[0]) || !deadOwner(path.join(file, names[0]))) continue;
-        unlinkSync(path.join(file, names[0]));
-        rmdirSync(file);
-      }
-      stagedLock = mkdtempSync(path.join(directory, '.write-lock-'));
-      const ownerFile = path.join(stagedLock, token);
-      writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, threadId, instanceId }), { flag: 'wx', mode: 0o600 });
-      // Every published lock is nonempty: rename cannot replace a live lock.
+    const retryDeadline = retryMs > 0 ? Date.now() + retryMs : 0;
+    for (;;) {
+      let locked = false, stagedLock, retryBusy = false;
+      const token = `owner-${randomUUID()}`;
       try {
-        if (lstatSync(lock, { throwIfNoEntry: false })) throw Object.assign(new Error('Lock exists.'), { code: 'EEXIST' });
-        renameSync(stagedLock, lock); stagedLock = undefined; locked = true;
-      }
-      catch {
-        const info = lstatSync(lock);
-        if (!info.isDirectory() || info.isSymbolicLink() || Date.now() - info.mtimeMs < 60000) return lockFailure('busy or unsafe lock');
-        const names = readdirSync(lock);
-        if (names.length > 1 || names.length === 1 && !ownerName(names[0])) return lockFailure('unsafe owner');
-        if (names.length) {
-          const ownerFile = path.join(lock, names[0]);
-          if (!deadOwner(ownerFile)) return lockFailure('live owner');
-          // Unlink is the atomic claim on this stale instance. Only one
-          // reclaimer can remove its unique token; losers must skip, including
-          // ENOENT. A later writer has a different token and remains nonempty.
-          // The fixed legacy name is safe too: new writers never reuse it.
-          unlinkSync(ownerFile);
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+        if (!lstatSync(directory).isDirectory() || lstatSync(directory).isSymbolicLink()) return lockFailure('unsafe directory');
+        // Unpublished stages never protect a write; stale ones are disposable.
+        for (const name of readdirSync(directory)) {
+          if (!/^\.write-lock-[a-zA-Z0-9]{6}$/.test(name)) continue;
+          const file = path.join(directory, name), info = lstatSync(file);
+          if (!info.isDirectory() || info.isSymbolicLink() || Date.now() - info.mtimeMs < 60000) continue;
+          // An interrupted writer can leave an empty unpublished stage.
+          try { rmdirSync(file); continue; } catch (error) { if (!['ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; }
+          const names = readdirSync(file);
+          // A paused publisher can still expose its stage. Never empty a live
+          // stage: every lock must remain nonempty when it is published.
+          if (names.length !== 1 || !ownerName(names[0]) || !deadOwner(path.join(file, names[0]))) continue;
+          unlinkSync(path.join(file, names[0]));
+          rmdirSync(file);
         }
-        rmdirSync(lock); renameSync(stagedLock, lock); stagedLock = undefined; locked = true;
+        stagedLock = mkdtempSync(path.join(directory, '.write-lock-'));
+        const ownerFile = path.join(stagedLock, token);
+        writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, threadId, instanceId }), { flag: 'wx', mode: 0o600 });
+        // Every published lock is nonempty: rename cannot replace a live lock.
+        try {
+          if (lstatSync(lock, { throwIfNoEntry: false })) throw Object.assign(new Error('Lock exists.'), { code: 'EEXIST' });
+          renameSync(stagedLock, lock); stagedLock = undefined; locked = true;
+        }
+        catch {
+          const info = lstatSync(lock, { throwIfNoEntry: false });
+          if (!info) {
+            if (retryDeadline && Date.now() < retryDeadline) { retryBusy = true; continue; }
+            return lockFailure('ENOENT');
+          }
+          if (!info.isDirectory() || info.isSymbolicLink()) return lockFailure('busy or unsafe lock');
+          if (Date.now() - info.mtimeMs < 60000) {
+            if (retryDeadline && Date.now() < retryDeadline) { retryBusy = true; continue; }
+            return lockFailure('busy or unsafe lock');
+          }
+          const names = readdirSync(lock);
+          if (names.length > 1 || names.length === 1 && !ownerName(names[0])) return lockFailure('unsafe owner');
+          if (names.length) {
+            const ownerFile = path.join(lock, names[0]);
+            if (!deadOwner(ownerFile)) return lockFailure('live owner');
+            // Unlink is the atomic claim on this stale instance. Only one
+            // reclaimer can remove its unique token; losers must skip, including
+            // ENOENT. A later writer has a different token and remains nonempty.
+            // The fixed legacy name is safe too: new writers never reuse it.
+            unlinkSync(ownerFile);
+          }
+          rmdirSync(lock); renameSync(stagedLock, lock); stagedLock = undefined; locked = true;
+        }
+        operation(); return true;
+      } catch (error) {
+        if (!locked && retryDeadline && Date.now() < retryDeadline && ['EEXIST', 'ENOENT', 'EBUSY', 'EPERM'].includes(error.code)) {
+          retryBusy = true; continue;
+        }
+        return locked ? false : lockFailure(error.code ?? 'error');
+      } finally {
+        if (stagedLock) { try { unlinkSync(path.join(stagedLock, token)); } catch {} try { rmdirSync(stagedLock); } catch {} }
+        if (locked) { try { unlinkSync(path.join(lock, token)); rmdirSync(lock); } catch {} }
+        if (retryBusy) Atomics.wait(retrySleep, 0, 0, 5);
       }
-      operation(); return true;
-    } catch (error) { return locked ? false : lockFailure(error.code ?? 'error'); }
-    finally {
-      if (stagedLock) { try { unlinkSync(path.join(stagedLock, token)); } catch {} try { rmdirSync(stagedLock); } catch {} }
-      if (locked) { try { unlinkSync(path.join(lock, token)); rmdirSync(lock); } catch {} }
     }
   }
   writeLocked(() => prune());
@@ -196,7 +214,7 @@ export function createWarmStore(directory, limits = {}, { lockWarnings = { warne
       return header(file, key, caps.entryBytes);
     },
     get(key) { return this.reference(key) ? readWarmFile(fileFor(key), key, caps.entryBytes) : undefined; },
-    put(key, bytes) {
+    put(key, bytes, { retryMs = 0 } = {}) {
       if (!warmStoreAllowed() || !available || !digest.test(key) || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > caps.entryBytes) return;
       const file = fileFor(key), temporary = path.join(directory, `${randomUUID()}.tmp`);
       let sha256, renamed = false;
@@ -208,7 +226,7 @@ export function createWarmStore(directory, limits = {}, { lockWarnings = { warne
         Buffer.from(key, 'hex').copy(prefix, 8); Buffer.from(sha256, 'hex').copy(prefix, 40); prefix.writeUInt32BE(bytes.length, 72);
         writeFileSync(temporary, Buffer.concat([prefix, bytes]), { flag: 'wx', mode: 0o600 });
         renameSync(temporary, file); renamed = true;
-      });
+      }, retryMs);
       if (!renamed) { try { unlinkSync(temporary); } catch {} }
       return written ? { file, key, bytes: bytes.length, sha256, warm: true } : undefined;
     },

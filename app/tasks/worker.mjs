@@ -778,6 +778,7 @@ function serializedState({ stateJSON, stateJSONBytes, stateRevision, stateMember
   serializedStateSizes.set(state, stateJSONBytes);
   return state;
 }
+let flushingBookkeeping = false;
 const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate', state, memberId, chunkId, draft, chunkIds = [], revision, input, snapshotKey, resultTransport, resultView = 'full', cancellation, predictionProgress = false, previewProgress = false,
   stateTransport, stateJSON, stateJSONBytes, stateRevision, stateMemberIds, duoProjection = false, duoSidebarProjection = false, stateSnapshotInput, reportProgress = false, residentOnly = false, seedEligibility = false, proof, ownedDocument, ownedBase, playV2Deadline, stateStatic }) => {
   if (type === 'eligibility-seed') {
@@ -787,7 +788,8 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
   }
   if (type === 'cancel') { if (requests.get(id)?.pickerId === pickerId) requests.get(id).cancelled = true; return; }
   if (type === 'flush-bookkeeping') {
-    bookkeeping.drain();
+    flushingBookkeeping = true;
+    try { bookkeeping.drain(); } finally { flushingBookkeeping = false; }
     parentPort.postMessage({ id, type: 'bookkeeping-flushed' });
     return;
   }
@@ -1068,7 +1070,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     if (deferWarmPut) {
       const targetRevision = state.revision;
       bookkeeping.defer(() => {
-        if (targetRevision >= pickerRevision(pickerId)) warmResults.put(warmKey, reply);
+        if (targetRevision >= pickerRevision(pickerId)) warmResults.put(warmKey, reply, flushingBookkeeping ? { retryMs: 250 } : undefined);
       });
     }
     // The next play reply can carry compact bytes; never delay this one.
