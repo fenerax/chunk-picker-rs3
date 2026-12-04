@@ -131,6 +131,20 @@ test('the worker encodes projected objects to bytes that hydrate to the exact pl
   assert.deepEqual(hydratePlayV2(roundTrip(encodePlayV2(odd, catalogue.index)), catalogue.index), odd);
 });
 
+test('hydrated catalogue rows are plain data objects, like parsed play-v1 rows', () => {
+  const v1 = roundTrip(projectPlayResult(fullResult()));
+  const hydrated = hydratePlayV2(roundTrip(encodePlayV2(v1, catalogue.index)), wireCatalogue());
+  const rows = hydrated.tasks.filter(Boolean);
+  assert.ok(rows.length > 8);
+  for (const row of rows) {
+    assert.equal(Object.getPrototypeOf(row), Object.prototype, row.id);
+    assert.equal(Object.hasOwn(row, 'constructor'), false); assert.equal(row.constructor, Object);
+    assert.deepEqual(Object.keys(row), Object.keys(v1.tasks.find(task => task?.id === row.id && JSON.stringify(task) === JSON.stringify(row))), row.id);
+    assert.deepEqual(structuredClone(row), row);
+  }
+  assert.equal(JSON.stringify(hydrated), JSON.stringify(v1));
+});
+
 test('hydration bounds expanded rows before allocating and keeps __proto__ keys as own data', () => {
   const v2 = roundTrip(encodePlayV2(roundTrip(projectPlayResult(fullResult())), catalogue.index));
   // Row bombs: a few bytes of runs may not expand past the protocol row limit,

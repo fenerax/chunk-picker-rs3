@@ -1,6 +1,6 @@
 import { appendTaskHow } from './task-how.mjs';
 import { gameStorage } from './screen-save-status.mjs';
-import { createTaskFactsIndex, goalProgress } from './core/progress-index.mjs';
+import { createTaskFactsIndex, createSavedTaskIdResolver, goalProgress } from './core/progress-index.mjs';
 import { createTaskIconPainter } from './task-icon-painter.mjs';
 import { taskIcon, taskCategoryIcon } from './browser-task-icons.mjs';
 import { itemIcon, skillIcon } from './icons.mjs';
@@ -25,6 +25,9 @@ import { isSlayerLockShortcutTask } from '../data/slayer-unlock-gates.mjs';
 export function createScreenTasks(c) {
   const taskDisplayState = () => c.taskDisplayState?.() ?? c.state;
   const displayResults = new WeakMap();
+  // Display registries are replaced, never edited, so resolutions carry over
+  // between renders and revisions (see createSavedTaskIdResolver).
+  if (typeof createSavedTaskIdResolver === 'function') c.savedTaskIds ??= createSavedTaskIdResolver();
   function currentDisplayResult(value) {
     if (value.stateRevision === c.state.revision) return value;
     let display = displayResults.get(value);
@@ -35,7 +38,7 @@ export function createScreenTasks(c) {
   if (typeof createCopyLists === 'function') c.copyLists = createCopyLists(c);
   if (typeof createTickActiveTasks === 'function') c.tickActiveTasks = createTickActiveTasks(c);
   function buildTaskFactsCache(snapshot, activeMemberId, ruleRegistry, sourceResult) {
-    return { ...createTaskFactsIndex(snapshot, activeMemberId, ruleRegistry, { tasks: sourceResult?.tasks ?? [], completionGroups: sourceResult?.collectionPlanning?.completionGroups ?? {} }), sourceResult };
+    return { ...createTaskFactsIndex(snapshot, activeMemberId, ruleRegistry, { tasks: sourceResult?.tasks ?? [], completionGroups: sourceResult?.collectionPlanning?.completionGroups ?? {} }, { resolveSavedTaskId: c.savedTaskIds }), sourceResult };
   }
 
   function taskFacts(task) {
@@ -563,7 +566,7 @@ export function createScreenTasks(c) {
     if (!c.duoSelectionKey || selectionKey.length !== c.duoSelectionKey.length || selectionKey.some((value, index) => value !== c.duoSelectionKey[index])) {
       c.duoSelection = selectDuoTasks({ state, results: c.duoDisplayResults, registry: c.registry, selectedMemberId: c.memberId, ownerFilter,
         personalFilter: showInspection ? personalFilter : 'group', showCompleted,
-        showBlocked: showInspection && showBlocked, showAll: showInspection && showAll, searchAll: showInspection && !!filter });
+        showBlocked: showInspection && showBlocked, showAll: showInspection && showAll, searchAll: showInspection && !!filter, resolveSavedTaskId: c.savedTaskIds });
       c.duoSelectionKey = selectionKey;
     }
     const duo = c.duoSelection;

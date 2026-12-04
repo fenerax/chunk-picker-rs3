@@ -1,6 +1,6 @@
 import { createTaskFactsIndex } from '../core/progress-index.mjs';
 import { taskOwnersLabel } from './roster-labels.mjs';
-import { projectMemberTaskFacts, resolveSavedTaskId } from '../tasks/fact-projection.mjs';
+import { projectMemberTaskFacts, resolveSavedTaskId as resolveSavedId } from '../tasks/fact-projection.mjs';
 import { isCustomTask, customTaskForMember, customTaskDoable } from './custom-tasks-model.mjs';
 import { normalizeDuoPersonalFilter } from './duo-task-preferences.mjs';
 
@@ -14,7 +14,7 @@ const resultFor = (results, id) => results instanceof Map ? results.get(id) : Ar
  * Counts describe the text/completion-filtered union before the owner filter.
  */
 export function selectDuoTasks({ state, results, registry, selectedMemberId, filter = '', ownerFilter = 'all', showCompleted = false,
-  showBlocked = false, showAll = false, searchAll = false, personalFilter = 'group' }) {
+  showBlocked = false, showAll = false, searchAll = false, personalFilter = 'group', resolveSavedTaskId = resolveSavedId }) {
   if (!state.members.some(member => member.id === selectedMemberId)) throw new RangeError(`Unknown member: ${selectedMemberId}.`);
   const canonical = task => resolveSavedTaskId(state.identityRegistry, task.id, task.category);
   personalFilter = normalizeDuoPersonalFilter(personalFilter);
@@ -35,7 +35,7 @@ export function selectDuoTasks({ state, results, registry, selectedMemberId, fil
   for (const id of [...savedIds]) savedIds.add(resolveSavedTaskId(state.identityRegistry, id));
   const familyIds = new Set(), trustedRows = new Set(), customRows = (state.tasks ?? []).filter(custom);
   for (const source of sources) {
-    const { result } = source, tasks = result.tasks ?? [], byId = new Map(tasks.map(task => [task.id, task]));
+    const { result } = source, tasks = result.tasks ?? [];
     source.neverShowIds = new Set(result.neverShowIds ?? []);
     source.presentedIds = new Set((result.presentation?.tasks ?? []).map(task => canonical(typeof task === 'string' ? { id: task } : task)));
     const references = inspect ? tasks.filter(task => !custom(task)) : [...(result.presentation?.tasks ?? []).filter(task => !custom(task))];
@@ -53,6 +53,10 @@ export function selectDuoTasks({ state, results, registry, selectedMemberId, fil
         && (Object.hasOwn(savedMember.taskStatus ?? {}, task.id) || savedMember.completedTasks?.includes(task.id)))
         .map(task => ({ ...task, status: 'unsupported', blockers: [{ detail: 'Preserved imported task; it has no current availability result.' }] })));
     }
+    // Index only the referenced IDs (the last row with an ID wins, as in a
+    // full map) rather than every engine row.
+    const wanted = new Set(references.map(reference => typeof reference === 'string' ? reference : reference.id)), byId = new Map();
+    for (const task of tasks) if (wanted.has(task.id)) byId.set(task.id, task);
     source.candidates = [...references.map(reference => byId.get(typeof reference === 'string' ? reference : reference.id)
       ?? (typeof reference === 'object' ? reference : undefined)).filter(task => task && !custom(task)), ...extras];
     for (const task of source.candidates) {
@@ -61,8 +65,9 @@ export function selectDuoTasks({ state, results, registry, selectedMemberId, fil
       for (const id of family) { familyIds.add(id); familyIds.add(resolveSavedTaskId(state.identityRegistry, id)); }
     }
   }
+  const aliases = state.identityRegistry?.aliases;
   for (const { result } of sources) for (const task of result.tasks ?? []) {
-    const id = state.identityRegistry?.aliases?.[task.id] ? canonical(task) : task.id;
+    const id = aliases?.[task.id] ? canonical(task) : task.id;
     if (savedIds.has(id) || familyIds.has(id) || task.aliases?.some(alias => savedIds.has(alias))) trustedRows.add(task);
   }
   const catalogue = [...trustedRows];
@@ -79,7 +84,7 @@ export function selectDuoTasks({ state, results, registry, selectedMemberId, fil
   // selection; the next call may have a different saved snapshot or catalogue.
   const projectedMembers = personalFilter !== 'group' && sources.length
     ? new Map(state.members.map(member => [member.id, projectMemberTaskFacts(state, member, catalogue)])) : undefined;
-  const projection = projectedMembers ? { projectMemberTaskFacts: (_state, member) => projectedMembers.get(member.id) } : undefined;
+  const projection = { resolveSavedTaskId, ...(projectedMembers ? { projectMemberTaskFacts: (_state, member) => projectedMembers.get(member.id) } : {}) };
   const combined = new Map();
   for (const { member: savedMember, result, candidates, presentedIds, neverShowIds } of sources) {
     const member = projectedMembers?.get(savedMember.id) ?? projectMemberTaskFacts(state, savedMember, catalogue);

@@ -33,6 +33,48 @@ export function projectBrowserState(state) {
   return provenance === state?.provenance ? state : { ...state, provenance };
 }
 
+/**
+ * True only when JSON.stringify(value) certainly yields more than `limit`
+ * characters, or certainly does not yield a string at all. It sums a lower
+ * bound (string contents plus their quotes, object keys with their quotes and
+ * colon, one character per other array/object value) and stops as soon as the
+ * bound exceeds `limit`, so proving a large list too big costs a fraction of
+ * stringifying it. Values it cannot bound (toJSON, boxed primitives, class
+ * instances) count zero; deep or unusual input answers false, leaving the
+ * decision to JSON.stringify.
+ */
+export function jsonCertainlyLongerThan(value, limit) {
+  if (value === null || typeof value !== 'object') return false;
+  let total = 0;
+  const stack = [value, 0];
+  while (stack.length) {
+    const depth = stack.pop(), node = stack.pop();
+    if (depth > 256) return false;
+    if (typeof node === 'string') { total += node.length + 2; if (total > limit) return true; continue; }
+    if (node === null || typeof node !== 'object') { total += 1; continue; }
+    if (typeof node.toJSON === 'function') continue;
+    if (Array.isArray(node)) {
+      total += 2;
+      for (let index = node.length - 1; index >= 0; index--) stack.push(node[index], depth + 1);
+      continue;
+    }
+    const prototype = Object.getPrototypeOf(node);
+    if (prototype !== Object.prototype && prototype !== null) continue;
+    total += 2;
+    const keys = Object.keys(node);
+    for (let index = keys.length - 1; index >= 0; index--) {
+      const item = node[keys[index]];
+      // Omitted by JSON.stringify inside objects; toJSON may omit its key too.
+      if (item === undefined || typeof item === 'function' || typeof item === 'symbol'
+        || item !== null && typeof item === 'object' && typeof item.toJSON === 'function') continue;
+      total += keys[index].length + 3;
+      stack.push(item, depth + 1);
+    }
+    if (total > limit) return true;
+  }
+  return total > limit;
+}
+
 // Display-only JSON. Nothing read here can acknowledge a save or satisfy a
 // calculator/command guard. One authenticated member scope, bounded in both tiers.
 export function createViewCache({ storage = indexedViewStorage(), maxBytes = 8 * 1024 * 1024, maxEntries = 64,
@@ -61,6 +103,9 @@ export function createViewCache({ storage = indexedViewStorage(), maxBytes = 8 *
   }
   function remember(view, key, revision, value, { persist: durable = true } = {}) {
     if (!scope || !Number.isSafeInteger(revision)) return;
+    // A whole task list is usually far over the entry bound; prove that
+    // without serialising it, as the full stringify below would only discard it.
+    if (jsonCertainlyLongerThan(value, entryBytes / 2)) return;
     let json; try { json = JSON.stringify(value); } catch { return; }
     if (typeof json !== 'string' || json.length * 2 > entryBytes) return;
     const identifier = id(view, key, revision), previous = entries.get(identifier);

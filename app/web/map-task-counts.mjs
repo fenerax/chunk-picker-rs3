@@ -4,7 +4,7 @@ import { selectDuoTasks } from './duo-tasks.mjs';
 export function countMapTasks(options) { return mapTaskEntries(options).counts; }
 /** The counts plus, per location, which task each owner holds for every counted row,
  * so Chunk Info can list exactly what the badge counts. */
-export function mapTaskEntries({ state, results, registry, memberId, groupView = false }) {
+export function mapTaskEntries({ state, results, registry, memberId, groupView = false, resolveSavedTaskId }) {
   const counts = new Map(), entries = new Map();
   const current = results.filter(value => value?.stateRevision === state.revision
     && state.members.some(owner => owner.id === value.memberId)
@@ -12,7 +12,7 @@ export function mapTaskEntries({ state, results, registry, memberId, groupView =
   const byMember = new Map(current.map(value => [value.memberId, value]));
   if (!byMember.has(memberId) || groupView && byMember.size !== state.members.length) return { counts, entries };
   const unlocked = new Set(state.members.filter(owner => groupView || owner.id === memberId).flatMap(owner => owner.unlocked));
-  const rows = selectDuoTasks({ state, results: byMember, registry, selectedMemberId: memberId }).rows;
+  const rows = selectDuoTasks({ state, results: byMember, registry, selectedMemberId: memberId, ...(resolveSavedTaskId ? { resolveSavedTaskId } : {}) }).rows;
   for (const row of rows) {
     const taskIdByMember = Object.fromEntries(row.memberIds.map(owner => [owner, row.tasksByMember[owner].id]));
     const locations = new Set(row.memberIds.flatMap(owner => byMember.get(owner)?.taskLocations?.[taskIdByMember[owner]] ?? []));
@@ -32,7 +32,7 @@ export function createMapTaskCounts(c) {
     if (key && next.length === key.length && next.every((value, index) => value === key[index])) return counts;
     key = next;
     ({ counts, entries } = c.sandbox.active ? { counts: new Map(), entries: new Map() }
-      : mapTaskEntries({ state: c.state, results, registry: c.registry, memberId: c.memberId, groupView }));
+      : mapTaskEntries({ state: c.state, results, registry: c.registry, memberId: c.memberId, groupView, resolveSavedTaskId: c.savedTaskIds }));
     c.map.setTaskCounts?.(counts);
     return counts;
   };

@@ -206,6 +206,12 @@ export function canonicalRow(row) {
   return !first;
 }
 
+// Rows are built by a constructor whose prototype is Object.prototype, so they
+// are indistinguishable from `{ id }` literals; V8 sizes constructed objects
+// for the fields later added to them, instead of growing a separate store.
+function CatalogueRow(id) { this.id = id; }
+CatalogueRow.prototype = Object.prototype;
+
 function hydrateRows(encoded, index) {
   if (!plainObject(encoded)) fail('tasks must be an encoded object');
   const { runs, inline = [], values = [], fields = {} } = encoded;
@@ -251,7 +257,7 @@ function hydrateRows(encoded, index) {
     // Inline rows are copied, so hydrating one reply twice yields independent lists.
     if (start === INLINE_RUN) { for (let step = 0; step < size; step++) tasks[position++] = cloneJSON(inline[inlinePosition++]); continue; }
     for (let catalogueIndex = start, end = start + size; catalogueIndex < end; catalogueIndex++) {
-      const row = { id: ids[catalogueIndex] };
+      const row = new CatalogueRow(ids[catalogueIndex]);
       let hidden = false;
       for (let slot = 0; slot < activeCount; slot++) {
         let value = BASELINE;

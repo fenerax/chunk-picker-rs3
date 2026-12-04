@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createViewCache, replaceView } from '../app/web/browser-state.mjs';
+import { createViewCache, jsonCertainlyLongerThan, replaceView } from '../app/web/browser-state.mjs';
 import { appendTaskHow } from '../app/web/task-how.mjs';
 import { appendTaskWhy } from '../app/web/task-why.mjs';
 import { createScreenLoading } from '../app/web/screen-loading.mjs';
@@ -79,6 +79,32 @@ test('entry, byte and persistent-size bounds exclude large results and never ret
   cache.remember('view', 'b', 1, 'x'.repeat(25)); cache.remember('view', 'c', 1, {});
   assert.equal(cache.stats().entries, 2); assert.ok(cache.stats().bytes <= 200); assert.equal(cache.peek('view', 'a', 1), undefined);
   await cache.flushed(); assert.deepEqual(record.entries.map(row => row.key), ['c']);
+});
+
+test('the JSON length bound never exceeds JSON.stringify and refuses large lists without serialising them', () => {
+  class Point { constructor() { this.x = 'a'.repeat(50); } }
+  const values = [{}, [], 'text', { a: 'b'.repeat(30), list: [1, null, true, 'x'] }, { skipped: undefined, fn() {}, symbol: Symbol('s'), kept: 'value' },
+    { date: new Date(0), nested: { toJSON: () => 'short' } }, [undefined, () => 1, Symbol('s')], { point: new Point(), boxed: new String('long string value') },
+    Object.assign(Object.create(null), { plain: 'z'.repeat(40) }), { 'ünicode “key”': '✓'.repeat(20) }, [[[['deep']]]], { count: 12345678901234, ok: false }];
+  for (const value of values) {
+    const length = JSON.stringify(value).length;
+    for (let limit = 0; limit <= length + 2; limit++) {
+      if (jsonCertainlyLongerThan(value, limit)) assert.ok(length > limit, `${JSON.stringify(value)} at ${limit}`);
+    }
+    assert.equal(jsonCertainlyLongerThan(value, length), false);
+  }
+  assert.equal(jsonCertainlyLongerThan('x'.repeat(100), 10), false, 'Only objects and arrays are bounded.');
+  let deep = []; for (let index = 0; index < 300; index++) deep = ['x'.repeat(10), deep];
+  assert.equal(jsonCertainlyLongerThan(deep, 100), true, 'The bound is met before the depth limit.');
+  assert.equal(jsonCertainlyLongerThan(deep, 10000), false, 'Deeper input is left to JSON.stringify.');
+  // A whole task list is refused before it is serialised.
+  const cache = configured({ entryBytes: 2000 }), list = Array.from({ length: 200 }, (_, index) => ({ id: `task-${index}`, label: 'Label' }));
+  const stringify = JSON.stringify;
+  let serialised = 0;
+  JSON.stringify = (...args) => { if (args[0] === list) serialised++; return stringify(...args); };
+  try { cache.remember('view', 'tasks', 1, list); } finally { JSON.stringify = stringify; }
+  assert.equal(serialised, 0); assert.equal(cache.peek('view', 'tasks', 1), undefined);
+  cache.remember('view', 'small', 1, list.slice(0, 2)); assert.deepEqual(cache.peek('view', 'small', 1).value, list.slice(0, 2));
 });
 
 test('How paints cached content synchronously, then replaces it; late permission and close responses are ignored', async () => {

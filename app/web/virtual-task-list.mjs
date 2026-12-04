@@ -161,8 +161,41 @@ export function createVirtualTaskList({ host, document = globalThis.document, vi
       if (item.hidden) return true;
       if (item.tagName === 'DETAILS' && !item.open && child?.tagName !== 'SUMMARY') return true;
     }
+    // A spacer has a box exactly when it has client rects (the app sets no
+    // content-visibility). checkVisibility needs only style, not layout, so
+    // adding each category after the previous one resized a spacer no longer
+    // forces a full synchronous layout.
+    if (node.checkVisibility) return !node.checkVisibility();
     if (node.getClientRects) return node.getClientRects().length === 0;
     return false;
+  }
+  // A new, unplaced window reserves its estimated height on its top spacer at
+  // once, so the list keeps its scroll height before rows are placed (a scroll
+  // position restored straight after a render still fits). Visibility is
+  // checked afterwards, once for every window added in one synchronous run:
+  // checking it after each category's spacer changed made the browser
+  // recompute style once per category. A window found hidden gets its earlier
+  // spacer height and range back; a hidden spacer has no box, so its interim
+  // height never showed. Reads of positions (update, reveal) check first.
+  let reserved;
+  function reserve(win) {
+    if (!reserved) {
+      reserved = new Map();
+      if (typeof queueMicrotask === 'function') queueMicrotask(checkReserved); else Promise.resolve().then(checkReserved);
+    }
+    if (!reserved.has(win)) reserved.set(win, { height: win.top.style.height, range: spacerRange.get(win.top) });
+    setHeight(win.top, offsets(win)[win.items.length]);
+    spacerRange.set(win.top, { win, first: 0, last: win.items.length - 1 });
+  }
+  function checkReserved() {
+    if (!reserved) return;
+    const pending = reserved; reserved = undefined;
+    // Every check before any restore, so the checks share one style pass.
+    const restore = [...pending].filter(([win]) => hidden(win.top));
+    for (const [win, previous] of restore) {
+      win.top.style.height = previous.height;
+      if (previous.range) spacerRange.set(win.top, previous.range); else spacerRange.delete(win.top);
+    }
   }
   function clearWindow(win) {
     for (const [index, row] of win.rows) { row.remove(); win.rows.delete(index); resize?.unobserve?.(row); }
@@ -264,6 +297,7 @@ export function createVirtualTaskList({ host, document = globalThis.document, vi
     if (frame) { cancelFrame(frame); frame = 0; }
     if (disposed) return;
     if (!settled && !live()) { cancelRender(); return; }
+    checkReserved();
     const current = windows.filter(win => win.top.isConnected !== false && win.body.contains?.(win.top) !== false);
     if (!current.length && windows.length) { dispose(); return; }
     // Reserve estimated heights on unplaced open windows before reading
@@ -308,6 +342,7 @@ export function createVirtualTaskList({ host, document = globalThis.document, vi
   }
 
   function revealIndex(win, index) {
+    checkReserved();
     if (disposed || hidden(win.top) || index < 0 || index >= win.items.length) return undefined;
     for (let pass = 0; pass < 3; pass++) {
       const port = viewport(), prefix = offsets(win), rowTop = win.rows.get(index)?.getBoundingClientRect().top ?? win.top.getBoundingClientRect().top + prefix[index];
@@ -348,10 +383,7 @@ export function createVirtualTaskList({ host, document = globalThis.document, vi
         add(items) {
           for (const item of items) { win.items.push(item); win.keys.push(keyOf(item)); }
           win.prefix = undefined;
-          if (!win.placed && !win.rows.size && !hidden(win.top) && win.items.length) {
-            setHeight(win.top, offsets(win)[win.items.length]);
-            spacerRange.set(win.top, { win, first: 0, last: win.items.length - 1 });
-          }
+          if (!win.placed && !win.rows.size && win.items.length) reserve(win);
           schedule();
         },
         get size() { return win.items.length; },

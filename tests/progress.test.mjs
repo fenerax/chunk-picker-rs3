@@ -2,6 +2,7 @@ import { readScreenGraph, screenFunctionSource } from './browser-screen-harness.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTaskFactsIndex, goalProgress } from '../app/core/progress.mjs';
+import { createSavedTaskIdResolver } from '../app/core/progress-index.mjs';
 import { createRuleRegistry, taskCompletion, challengeCompletion } from '../app/core/rules.mjs';
 import { permanentTaskId, legacyTaskId } from '../app/tasks/identity.mjs';
 import { equipmentContext } from '../app/tasks/equipment.mjs';
@@ -94,7 +95,7 @@ test('main task-facts cache refreshes when worker results add new derived IDs or
   const source = ['buildTaskFactsCache', 'taskFacts'].map(name => screenFunctionSource(graph, name)).join('\n');
   const old = { id: 'drop:old' }, derived = { id: 'drop:new', completionGroup: 'item:drop' };
   const state = { rules: {}, tasks: [old], members: [{ id: 'a', completedTasks: [old.id], taskStatus: {} }] };
-  const context = createContext({ createTaskFactsIndex, createTaskIconPainter, skillIcon: () => null, registry, state, taskDisplayState: () => state, memberId: 'a', result: { tasks: [old] }, taskFactsCache: undefined });
+  const context = createContext({ createTaskFactsIndex, createTaskIconPainter, skillIcon: () => null, registry, state, taskDisplayState: () => state, memberId: 'a', result: { tasks: [old] }, taskFactsCache: undefined, savedTaskIds: createSavedTaskIdResolver() });
   runInContext(source, context);
   assert.equal(context.taskFacts(old).group, true);
   const first = context.taskFactsCache;

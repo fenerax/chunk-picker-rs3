@@ -1,5 +1,34 @@
 import { projectMemberTaskFacts, resolveSavedTaskId } from '../tasks/fact-projection.mjs';
 
+/**
+ * resolveSavedTaskId, remembered per registry object. Only for registries that
+ * are never edited in place, such as the browser's display states: adopted
+ * states reuse an unchanged registry object across revisions, so each saved
+ * or task ID is resolved once rather than on every list render. String IDs and
+ * categories are remembered; anything else is resolved directly.
+ */
+export function createSavedTaskIdResolver(resolve = resolveSavedTaskId) {
+  const registries = new WeakMap();
+  // Renders resolve thousands of IDs against one registry and category in a row.
+  let lastRegistry, lastCategory, lastIds;
+  return function resolveRemembered(registry, id, category) {
+    if (registry === null || typeof registry !== 'object' || typeof id !== 'string'
+      || category !== undefined && typeof category !== 'string') return resolve(registry, id, category);
+    let ids;
+    if (registry === lastRegistry && category === lastCategory) ids = lastIds;
+    else {
+      let byCategory = registries.get(registry);
+      if (!byCategory) { byCategory = new Map(); registries.set(registry, byCategory); }
+      ids = byCategory.get(category);
+      if (!ids) { ids = new Map(); byCategory.set(category, ids); }
+      lastRegistry = registry; lastCategory = category; lastIds = ids;
+    }
+    let resolved = ids.get(id);
+    if (resolved === undefined) { resolved = resolve(registry, id, category); ids.set(id, resolved); }
+    return resolved;
+  };
+}
+
 /** Index explicit challenge checks and actual personal completion separately.
  * Actual completion can satisfy an obligation without creating a checkmark or
  * copying personal quest/reward progress to another member. */
@@ -9,14 +38,21 @@ export function createTaskFactsIndex(snapshot, activeMemberId, registry, { tasks
   if (!snapshot.members.some(owner => owner.id === activeMemberId)) throw new RangeError(`Unknown member: ${activeMemberId}.`);
   // Derived presentation rows are trusted read-only identities. They need not
   // be persisted before their first check; unrelated queries still fail closed.
-  const taskIds = new Set([...snapshot.tasks, ...tasks].map(task => resolveId(snapshot.identityRegistry, task.id)));
-  const derivedGroups = new Map(tasks.filter(task => typeof task.completionGroup === 'string').map(task => [resolveId(snapshot.identityRegistry, task.id), task.completionGroup]));
+  // Plain loops over the (often 20,000-row) lists: no spread or mapped copies.
+  const identities = snapshot.identityRegistry, taskIds = new Set(), derivedGroups = new Map();
+  for (const task of snapshot.tasks) taskIds.add(resolveId(identities, task.id));
+  for (const task of tasks) taskIds.add(resolveId(identities, task.id));
+  for (const task of tasks) if (typeof task.completionGroup === 'string') derivedGroups.set(resolveId(identities, task.id), task.completionGroup);
   const mode = registry.resolve(snapshot.rules)['tasks.completion'];
   const roster = snapshot.members.map(owner => owner.id).sort();
   const assignments = new Map([...tasks, ...snapshot.tasks].filter(task =>
     task.id.startsWith('custom:') || task.id.startsWith('rs3:task:custom:'))
     .map(task => [resolveId(snapshot.identityRegistry, task.id), (task.memberIds ?? roster).filter(id => roster.includes(id)).slice().sort()]));
-  const completedByTask = new Map(), familyFacts = new Map(), normalizedFamilies = new WeakMap();
+  // Facts for a plain get(id), by the caller's unresolved ID: repeated
+  // reads of one row (completed, then active filtering) return at once.
+  // One-ID unassigned families (most rows) are keyed by that ID in singleFacts
+  // instead of a JSON family key; their facts can only belong to that ID.
+  const completedByTask = new Map(), familyFacts = new Map(), normalizedFamilies = new WeakMap(), plainFacts = new Map(), singleFacts = new Map();
   for (const owner of snapshot.members) {
     const satisfied = new Set([...(owner.completedTasks ?? []), ...Object.entries(owner.taskStatus ?? {}).filter(([, status]) => status.challengeCompleted === true).map(([id]) => id)]);
     for (const id of satisfied) {
@@ -31,6 +67,8 @@ export function createTaskFactsIndex(snapshot, activeMemberId, registry, { tasks
   return {
     state: sourceSnapshot, memberId: activeMemberId, registry,
     get(id, completionIds) {
+      const plainId = completionIds === undefined && typeof id === 'string' ? id : undefined;
+      if (plainId !== undefined) { const known = plainFacts.get(plainId); if (known) return known; }
       id = resolveId(snapshot.identityRegistry, id);
       if (!taskIds.has(id)) throw new RangeError(`Unknown task: ${id}.`);
       if (completionIds === undefined && derivedGroups.has(id)) {
@@ -48,23 +86,40 @@ export function createTaskFactsIndex(snapshot, activeMemberId, registry, { tasks
           normalized = { ids, members: new Set(ids), key: JSON.stringify(ids) }; normalizedFamilies.set(completionIds, normalized);
         }
         if (normalized.members.has(id)) { family = normalized.ids; key = normalized.key; }
-        else { family = [...normalized.ids, id].sort(); key = JSON.stringify(family); }
-      } else { family = [id]; key = JSON.stringify(family); }
-      const assigned = assignments.get(id) ?? roster;
-      const requiredBy = mode === 'personal' ? assigned.includes(activeMemberId) ? [activeMemberId] : [] : assigned;
-      if (assignments.has(id)) key += JSON.stringify(assigned);
-      let indexed = familyFacts.get(key);
-      if (!indexed) {
-        const completedBy = [...new Set(family.flatMap(alias => completedByTask.get(alias) ?? []))].filter(owner => assigned.includes(owner)).sort();
-        const group = mode === 'personal' ? completedBy.includes(activeMemberId) : mode === 'all' ? requiredBy.length > 0 && requiredBy.every(owner => completedBy.includes(owner)) : completedBy.length > 0;
-        indexed = { completedBy, group, tasks: new Map() }; familyFacts.set(key, indexed);
+        else family = [...normalized.ids, id].sort();
+      } else family = [id];
+      const assignment = assignments.get(id), assigned = assignment ?? roster;
+      // A one-ID unassigned family (most rows) can only hold this ID's facts:
+      // keep them by ID rather than by a JSON family key.
+      const single = family.length === 1 && assignment === undefined;
+      let indexed;
+      if (single) {
+        const known = singleFacts.get(id);
+        if (known) { if (plainId !== undefined) plainFacts.set(plainId, known); return known; }
+      } else {
+        key ??= JSON.stringify(family);
+        if (assignment !== undefined) key += JSON.stringify(assigned);
+        indexed = familyFacts.get(key);
+        if (indexed?.tasks.has(id)) { const facts = indexed.tasks.get(id); if (plainId !== undefined) plainFacts.set(plainId, facts); return facts; }
       }
-      if (indexed.tasks.has(id)) return indexed.tasks.get(id);
+      const requiredBy = mode === 'personal' ? assigned.includes(activeMemberId) ? [activeMemberId] : [] : assigned;
+      if (!indexed) {
+        // A one-ID family's owners are already sorted; only duplicates need removing.
+        const owners = family.length === 1 ? completedByTask.get(family[0]) : undefined;
+        const completedBy = family.length === 1
+          ? owners === undefined ? [] : owners.filter((owner, index) => (index === 0 || owners[index - 1] !== owner) && assigned.includes(owner))
+          : [...new Set(family.flatMap(alias => completedByTask.get(alias) ?? []))].filter(owner => assigned.includes(owner)).sort();
+        const group = mode === 'personal' ? completedBy.includes(activeMemberId) : mode === 'all' ? requiredBy.length > 0 && requiredBy.every(owner => completedBy.includes(owner)) : completedBy.length > 0;
+        indexed = { completedBy, group, tasks: undefined };
+        if (!single) { indexed.tasks = new Map(); familyFacts.set(key, indexed); }
+      }
       const { completedBy, group } = indexed;
       const personal = assigned.includes(activeMemberId) && member.taskStatus?.[id]?.challengeCompleted === true;
       const actual = assigned.includes(activeMemberId) && actualCompletions.has(id);
       const facts = { personal, actual, group, completedBy, requiredBy };
-      indexed.tasks.set(id, facts); return facts;
+      if (single) singleFacts.set(id, facts); else indexed.tasks.set(id, facts);
+      if (plainId !== undefined) plainFacts.set(plainId, facts);
+      return facts;
     },
   };
 }

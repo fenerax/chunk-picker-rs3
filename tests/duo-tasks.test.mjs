@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { selectDuoTasks, duoCommandTarget, createDuoResultCache } from '../app/web/duo-tasks.mjs';
 import { projectPlayResult } from '../app/play-view.mjs';
-import { createTaskFactsIndex } from '../app/core/progress-index.mjs';
+import { createTaskFactsIndex, createSavedTaskIdResolver } from '../app/core/progress-index.mjs';
+import { resolveSavedTaskId } from '../app/tasks/fact-projection.mjs';
 
 const registry = { resolve: rules => ({ 'tasks.completion': 'any', ...rules }) };
 const task = (id, extra = {}) => ({ id, label: id, category: 'Extra', status: 'available', ...extra });
@@ -221,6 +222,108 @@ test('narrow catalogue facts match the full engine index across every completion
     const full = createTaskFactsIndex(snapshot, 'actor1', registry, { tasks: catalogue, completionGroups });
     const view = select(snapshot, [a], { showCompleted: true });
     for (const row of view.rows) assert.deepEqual(row.facts, full.get(row.task.id, row.task.completionIds), `${mode}: ${row.id}`);
+  }
+});
+
+// A synthetic Group fixture covering persisted aliases, completion families
+// and groups, custom assignments, checks, backlog, blocked, hidden and
+// never-show rows, presented and unpresented rows, and imported extras.
+function parityFixture() {
+  const snapshot = state(), canonical = 'rs3:task:canon';
+  snapshot.identityRegistry = { entries: { [canonical]: { category: 'Extra' } }, aliases: { 'old-canon': canonical } };
+  snapshot.tasks = [task('custom:mine', { memberIds: ['actor1'] }), task('custom:ours'), task('imported')];
+  snapshot.members[0].completedTasks = ['done', 'old-family', 'custom:mine'];
+  snapshot.members[0].taskStatus = { checked: { challengeCompleted: true }, parked: { backlogged: true }, imported: { note: 'kept' }, favourite: { favorite: true } };
+  snapshot.members[1].completedTasks = ['old-canon', 'group-b', 'custom:ours'];
+  snapshot.members[1].taskStatus = { done: { challengeCompleted: true } };
+  const rows = [task(canonical), task('done'), task('checked'), task('parked'), task('favourite', { category: 'Quest', level: 3 }),
+    task('family', { completionIds: ['family', 'old-family'] }), task('old-family', { status: 'blocked' }),
+    task('grouped', { completionGroup: 'g' }), task('group-b', { status: 'blocked' }), task('blocked', { status: 'blocked', blockers: [{ detail: 'Locked.' }] }),
+    task('hidden', { hidden: true }), task('resource', { obligation: false }), task('never', { record: { NeverShow: true } }), task('unpresented'), task('Mixed Case', { category: 'Combat' })];
+  const presented = rows.filter(row => row.id !== 'unpresented' && row.id !== 'done');
+  const make = (memberId, list, shown) => ({ ...result(memberId, list, shown), collectionPlanning: { completionGroups: { g: ['grouped', 'group-b'] } },
+    presentation: { tasks: shown, suppressed: { done: ['Challenge already satisfied.'] } } });
+  return { snapshot, results: [make('actor1', rows, presented), make('reed', rows.slice(0, 9), presented.slice(0, 6))] };
+}
+
+test('a remembered ID resolver selects exactly the rows, facts and counts of direct resolution', () => {
+  const { snapshot, results } = parityFixture(), before = structuredClone({ snapshot, results });
+  const options = [{}, { showCompleted: true }, { showBlocked: true }, { showAll: true }, { searchAll: true }, { filter: 'mixed' },
+    { personalFilter: 'not-done' }, { personalFilter: 'only-player', showCompleted: true }, { ownerFilter: 'reed' }, { ownerFilter: 'both', showAll: true },
+    { selectedMemberId: 'reed', showCompleted: true, showBlocked: true }];
+  const remembered = createSavedTaskIdResolver();
+  for (const option of options) {
+    const direct = select(snapshot, results, option);
+    // Twice, so the second call reads only remembered resolutions.
+    for (let pass = 0; pass < 2; pass++) assert.deepEqual(select(snapshot, results, { ...option, resolveSavedTaskId: remembered }), direct, JSON.stringify(option));
+  }
+  assert.deepEqual({ snapshot, results }, before);
+});
+
+test('default and inspection selections agree on every presented row', () => {
+  const { snapshot, results } = parityFixture();
+  for (const showCompleted of [false, true]) for (const selectedMemberId of ['actor1', 'reed']) {
+    const preset = select(snapshot, results, { showCompleted, selectedMemberId }), inspected = select(snapshot, results, { showCompleted, selectedMemberId, showAll: true });
+    assert.ok(preset.rows.length > 1, 'The fixture presents rows.');
+    for (const row of preset.allRows) {
+      const other = inspected.allRows.find(candidate => candidate.id === row.id);
+      assert.ok(other, `${row.id} is inspectable`);
+      // Inspection may add a partner's unpresented row; each presented
+      // contribution keeps its task and facts.
+      for (const member of row.memberIds) {
+        assert.ok(other.memberIds.includes(member), `${row.id}: ${member}`);
+        assert.deepEqual(other.tasksByMember[member], row.tasksByMember[member], `${row.id}: ${member} task`);
+        assert.deepEqual(other.factsByMember[member], row.factsByMember[member], `${row.id}: ${member} facts`);
+      }
+      assert.deepEqual(other.presentedMemberIds, row.presentedMemberIds, `${row.id}: presented`);
+    }
+  }
+  // A presented ID with several engine rows reads the last of them, as a full
+  // ID map would.
+  const first = task('twin', { label: 'First' }), last = task('twin', { label: 'Last' });
+  const view = select(state(), [result('actor1', [first, last], [{ id: 'twin' }])]);
+  assert.strictEqual(view.rows[0].task, last);
+});
+
+test('remembered ID resolution and repeated facts reads return the direct, shared answers', () => {
+  const { snapshot, results } = parityFixture(), rows = results[0].tasks, completionGroups = results[0].collectionPlanning.completionGroups;
+  const calls = [];
+  const counted = (registry, id, category) => { calls.push(id); return resolveSavedTaskId(registry, id, category); };
+  const remember = createSavedTaskIdResolver(counted);
+  for (const id of ['old-canon', 'rs3:task:canon', 'old-canon']) assert.equal(remember(snapshot.identityRegistry, id), resolveSavedTaskId(snapshot.identityRegistry, id));
+  assert.deepEqual(calls, ['old-canon', 'rs3:task:canon'], 'Each ID resolves once per registry.');
+  assert.equal(remember(snapshot.identityRegistry, 'old-canon', 'Extra'), resolveSavedTaskId(snapshot.identityRegistry, 'old-canon', 'Extra'));
+  assert.equal(calls.length, 3, 'Categories are remembered separately.');
+  remember({ ...snapshot.identityRegistry }, 'old-canon');
+  assert.equal(calls.length, 4, 'Another registry object resolves afresh.');
+  assert.equal(remember(null, 'x'), 'x'); assert.equal(remember(snapshot.identityRegistry, 7), 7);
+  for (const mode of ['any', 'all', 'personal']) {
+    snapshot.rules = { 'tasks.completion': mode };
+    const direct = createTaskFactsIndex(snapshot, 'actor1', registry, { tasks: rows, completionGroups });
+    const quick = createTaskFactsIndex(snapshot, 'actor1', registry, { tasks: rows, completionGroups }, { resolveSavedTaskId: createSavedTaskIdResolver() });
+    for (const row of [...rows, ...snapshot.tasks]) {
+      const facts = direct.get(row.id, row.completionIds);
+      assert.deepEqual(quick.get(row.id, row.completionIds), facts, `${mode}: ${row.id}`);
+      assert.strictEqual(direct.get(row.id, row.completionIds), facts, 'Repeated reads share one answer.');
+      assert.deepEqual(facts.completedBy, [...new Set(facts.completedBy)].sort(), 'Owners are sorted and unique.');
+    }
+    // Every route to one single-ID family shares its answer: plain, empty
+    // family, the ID's own family and a persisted alias.
+    const canon = direct.get('rs3:task:canon');
+    for (const [id, family] of [['rs3:task:canon', []], ['rs3:task:canon', ['rs3:task:canon']], ['old-canon', undefined], ['old-canon', ['old-canon']]]) {
+      assert.strictEqual(direct.get(id, family), canon, `${mode}: ${id} ${JSON.stringify(family)}`);
+    }
+    assert.deepEqual(canon.completedBy, ['reed']);
+    // Family members share completion evidence but keep their own facts.
+    const family = direct.get('family', ['family', 'old-family']), old = direct.get('old-family', ['family', 'old-family']);
+    assert.notStrictEqual(family, old); assert.strictEqual(family.completedBy, old.completedBy);
+    assert.notStrictEqual(direct.get('old-family'), old, 'A single-ID read is its own family.');
+    // An assigned custom row keeps its assignment in every route.
+    assert.deepEqual(direct.get('custom:mine').requiredBy, ['actor1']);
+    assert.strictEqual(direct.get('custom:mine', ['custom:mine']), direct.get('custom:mine'));
+    assert.throws(() => direct.get('missing'), /Unknown task: missing/);
+    assert.throws(() => direct.get('missing'), /Unknown task: missing/, 'Errors are not remembered.');
+    assert.throws(() => direct.get('done', 'bad'), TypeError);
   }
 });
 

@@ -290,6 +290,38 @@ test('several windows in one list each mount only their visible part', () => {
   assert.ok(row.getBoundingClientRect().top >= 0 && row.getBoundingClientRect().bottom <= 600);
 });
 
+test('windows reserve estimated heights as they are added and check visibility together afterwards', async () => {
+  const f = fixture(), proto = Object.getPrototypeOf(f.body), rects = proto.getClientRects;
+  let checks = 0;
+  proto.getClientRects = function () { checks++; return rects.call(this); };
+  const render = item => { const row = f.document.createElement('div'); row.className = 'task-row'; row.dataset.index = String(item.index); return row; };
+  const details = f.document.createElement('details'), closed = f.document.createElement('div');
+  details.append(f.document.createElement('summary'), closed);
+  const bodies = Array.from({ length: 40 }, () => { const body = f.document.createElement('div'); f.host.append(body); return body; });
+  f.host.append(details);
+  bodies.forEach((body, group) => f.list.window(body, { render, keyOf: item => item.id }).add(f.items.slice(group * 100, group * 100 + 100)));
+  f.list.window(closed, { render, keyOf: item => item.id }).add(f.items.slice(4000, 4100));
+  // Adding a category reserves its height at once, so a scroll position
+  // restored straight away still fits, but renders no row and checks no
+  // visibility: each check after a resized spacer costs the browser a style pass.
+  assert.equal(checks, 0); assert.equal(f.rows().length, 0);
+  assert.ok(bodies.every(body => f.layout.height(body) === 100 * 44));
+  f.sidebar.scrollTop = 100000; assert.equal(f.sidebar.scrollTop, 100000);
+  await Promise.resolve();
+  assert.equal(checks, 40, 'One batch checks each open window once.');
+  assert.ok(bodies.every(body => f.layout.height(body) === 100 * 44), 'Open windows keep their estimated height.');
+  assert.equal(closed.children[0].style.height, '0px', 'A collapsed window keeps its earlier spacer.');
+  // A reveal straight after adding sees every reserved spacer.
+  const g = fixture();
+  const gBodies = Array.from({ length: 50 }, () => { const body = g.document.createElement('div'); g.host.append(body); return body; });
+  gBodies.forEach((body, group) => g.list.window(body, { render: item => { const row = g.document.createElement('div'); row.className = 'task-row'; row.dataset.index = String(item.index); return row; }, keyOf: item => item.id })
+    .add(g.items.slice(group * 100, group * 100 + 100)));
+  const row = g.list.reveal('task-4500');
+  assert.equal(row?.dataset.index, '4500');
+  assert.ok(row.getBoundingClientRect().top >= 0 && row.getBoundingClientRect().bottom <= 600);
+  proto.getClientRects = rects;
+});
+
 test('a render superseded before it settles mounts no further rows; a settled list keeps scrolling', () => {
   let current = true;
   const f = fixture({ live: () => current });
