@@ -106,8 +106,8 @@ export function createWarmResults(data, options = {}) {
       } catch { /* Invalid serialization is a miss. */ }
     },
     put(key, value, options) {
-      if (!warmStoreAllowed() || !key || value.error || value.cancelled || value.result?.cancelled) return;
-      try { store.put(key, serialize(packet(value, false)), options); } catch { /* Recompute after a write miss. */ }
+      if (!warmStoreAllowed() || !key || value.error || value.cancelled || value.result?.cancelled) return false;
+      try { return Boolean(store.put(key, serialize(packet(value, false)), options)); } catch { return false; /* Recompute after a write miss. */ }
     },
   };
 }

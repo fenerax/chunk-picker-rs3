@@ -779,6 +779,19 @@ function serializedState({ stateJSON, stateJSONBytes, stateRevision, stateMember
   return state;
 }
 let flushingBookkeeping = false;
+// Bounded retry set for deferred warm writes skipped by transient write-lock
+// contention on the background timer; retried on explicit flush-bookkeeping
+// and pruned immediately when a newer revision supersedes the picker.
+const pendingWarmRetries = new Map();
+function pruneWarmRetries(pickerId) {
+  const latest = pickerRevision(pickerId);
+  for (const [key, entry] of pendingWarmRetries) if (entry.pickerId === pickerId && entry.targetRevision < latest) pendingWarmRetries.delete(key);
+}
+function rememberWarmRetry(key, entry) {
+  pendingWarmRetries.delete(key);
+  pendingWarmRetries.set(key, entry);
+  while (pendingWarmRetries.size > 4) pendingWarmRetries.delete(pendingWarmRetries.keys().next().value);
+}
 const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate', state, memberId, chunkId, draft, chunkIds = [], revision, input, snapshotKey, resultTransport, resultView = 'full', cancellation, predictionProgress = false, previewProgress = false,
   stateTransport, stateJSON, stateJSONBytes, stateRevision, stateMemberIds, duoProjection = false, duoSidebarProjection = false, stateSnapshotInput, reportProgress = false, residentOnly = false, seedEligibility = false, proof, ownedDocument, ownedBase, playV2Deadline, stateStatic }) => {
   if (type === 'eligibility-seed') {
@@ -789,7 +802,13 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
   if (type === 'cancel') { if (requests.get(id)?.pickerId === pickerId) requests.get(id).cancelled = true; return; }
   if (type === 'flush-bookkeeping') {
     flushingBookkeeping = true;
-    try { bookkeeping.drain(); } finally { flushingBookkeeping = false; }
+    try {
+      bookkeeping.drain();
+      for (const [key, entry] of [...pendingWarmRetries]) {
+        pendingWarmRetries.delete(key);
+        if (entry.targetRevision >= pickerRevision(entry.pickerId)) warmResults?.put(key, entry.reply, { retryMs: 500 });
+      }
+    } finally { flushingBookkeeping = false; }
     parentPort.postMessage({ id, type: 'bookkeeping-flushed' });
     return;
   }
@@ -802,7 +821,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     catch (failure) { error = { name: failure.name, message: String(failure.message).slice(0, 200) }; }
     parentPort.postMessage({ id, ...(error ? { error } : { result }) }); return;
   }
-  if (type === 'supersede') { latestRevisions.set(pickerId, Math.max(pickerRevision(pickerId), revision)); return; }
+  if (type === 'supersede') { latestRevisions.set(pickerId, Math.max(pickerRevision(pickerId), revision)); pruneWarmRetries(pickerId); return; }
   if (type === 'eligibility-proof-export') {
     // A resident-only lookup never enters snapshotFor or computes a miss.
     let result;
@@ -862,7 +881,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     if (reportProgress && (evictedStateInputs.size || evictedOwnedBases.size)) parentPort.postMessage({ id, type: 'progress',
       evictedStateInputs: [...evictedStateInputs], evictedOwnedBases: [...evictedOwnedBases] });
     evictedStateInputs.clear(); evictedOwnedBases.clear();
-    if (type !== 'roll-pool') latestRevisions.set(pickerId, Math.max(pickerRevision(pickerId), state.revision));
+    if (type !== 'roll-pool') { latestRevisions.set(pickerId, Math.max(pickerRevision(pickerId), state.revision)); pruneWarmRetries(pickerId); }
     // Calculation caches receive an opaque picker-scoped input. Legacy callers
     // keep their previous cache keys, including revision-only inputs.
     if (pickerId !== 'legacy-shared') input = JSON.stringify([pickerId, input ?? state.revision]);
@@ -1070,7 +1089,10 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     if (deferWarmPut) {
       const targetRevision = state.revision;
       bookkeeping.defer(() => {
-        if (targetRevision >= pickerRevision(pickerId)) warmResults.put(warmKey, reply, flushingBookkeeping ? { retryMs: 250 } : undefined);
+        if (targetRevision < pickerRevision(pickerId)) { pendingWarmRetries.delete(warmKey); return; }
+        const written = warmResults.put(warmKey, reply, flushingBookkeeping ? { retryMs: 500 } : undefined);
+        if (written) pendingWarmRetries.delete(warmKey);
+        else if (!flushingBookkeeping) rememberWarmRetry(warmKey, { reply, targetRevision, pickerId });
       });
     }
     // The next play reply can carry compact bytes; never delay this one.
