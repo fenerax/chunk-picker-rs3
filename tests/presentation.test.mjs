@@ -310,6 +310,28 @@ test('playOnly presentation preserves diary alias shadowing and handles duplicat
   const playDup = selectPresentedTasks(playDupIn, saved, 'a');
   assert.deepEqual(names(playDup), []);
   assert.equal(playDup.suppressed['rs3:task:dup-id'].every(r => r === 'Challenge already satisfied.'), false);
+
+  // An available, hidden Diary parent still suppresses its visible same-family child.
+  const hiddenParent = { ...task('Diary', 'Hidden parent', 1, { BaseQuest: 'Demo2', ManualShow: true, Tasks: { 'Visible child': 'Diary' } }), hidden: true };
+  const visibleChild = task('Diary', 'Visible child', 1, { BaseQuest: 'Demo2' });
+  const fullHiddenParent = selectPresentedTasks(result([hiddenParent, visibleChild]), saved, 'a');
+  const playHiddenParentIn = { ...result([hiddenParent, visibleChild]), metrics: {} };
+  Object.defineProperty(playHiddenParentIn.metrics, 'playOnly', { value: true, configurable: true });
+  const playHiddenParent = selectPresentedTasks(playHiddenParentIn, saved, 'a');
+  assert.deepEqual(names(playHiddenParent), names(fullHiddenParent));
+  assert.deepEqual(names(playHiddenParent), []);
+
+  // A blocked level-1 alternative gate followed by a completed level-50 row with the same ID
+  // preserves the first-row level-1 lookup so an unrelated level-25 goal stays active.
+  const dupSkillGate = { ...task('Mining', 'Gate', 1, { RequirementAlternatives: [['A']], Primary: true }, { id: 'rs3:task:dup-skill' }), status: 'blocked', hidden: true, personalCompleted: true, challengeSatisfied: true };
+  const dupSkillHigh = { ...task('Mining', 'High', 50, { Primary: true }, { id: 'rs3:task:dup-skill' }), personalCompleted: true, challengeSatisfied: true };
+  const midGoal = task('Mining', 'Mid goal', 25, { Primary: true });
+  const fullDupSkill = selectPresentedTasks(result([dupSkillGate, dupSkillHigh, midGoal]), saved, 'a');
+  const playDupSkillIn = { ...result([dupSkillGate, dupSkillHigh, midGoal]), metrics: {} };
+  Object.defineProperty(playDupSkillIn.metrics, 'playOnly', { value: true, configurable: true });
+  const playDupSkill = selectPresentedTasks(playDupSkillIn, saved, 'a');
+  assert.deepEqual(names(playDupSkill), names(fullDupSkill));
+  assert.deepEqual(names(playDupSkill), ['Mid goal']);
 });
 
 test('selectProcessingSources preserves last-row lookup for duplicate producer IDs', () => {

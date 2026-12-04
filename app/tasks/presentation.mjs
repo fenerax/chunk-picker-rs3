@@ -126,7 +126,7 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   };
   // Generated task IDs are not interned property keys. Look rows up in Maps
   // and write each serializable record key once; count keys as they appear.
-  const suppressedById = new Map(), levelById = new Map(), playOnlySkipped = new Set();
+  const suppressedById = new Map(), levelById = new Map(), playOnlySkipped = new Map();
   let suppressedCount = 0;
   const hide = (row, reason) => {
     const id = row.id, reasons = suppressedById.get(id);
@@ -193,6 +193,8 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   function level(row) {
     const known = levelById.get(row.id);
     if (known !== undefined) return known;
+    const skipped = playOnlySkipped.get(row.id);
+    if (skipped && skipped !== row && isSkill(skipped)) return level(skipped);
     let boost = 0, saw = 0;
     const data = record(row), requirement = Number(row.level ?? data.Level ?? 1);
     if (rule.boosting && !data.NoBoost) {
@@ -226,18 +228,24 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index];
     if (playOnly && (row.obligation === false || row.status !== 'available' || row.hidden)) {
-      if (row.category === 'Diary') diaryByLabel.set(row.rawLabel, row).set(row.rawLabel?.replace(/#/g, '/'), row);
+      if (row.category === 'Diary') {
+        diaryByLabel.set(row.rawLabel, row).set(row.rawLabel?.replace(/#/g, '/'), row);
+        if (row.status === 'available' && row.obligation !== false) diaryRows.push(row);
+      }
+      const prevSkipped = playOnlySkipped.get(row.id);
+      if (prevSkipped === undefined) {
+        playOnlySkipped.set(row.id, row);
+        const existing = suppressedById.get(row.id);
+        if (existing === undefined) suppressedCount++;
+        else existing.push('Hidden in play view.');
+      } else if (!isSkill(prevSkipped) && isSkill(row)) {
+        playOnlySkipped.set(row.id, row);
+      }
       if (done(row) && isSkill(row)) {
         const data = record(row);
         if (!(data.RequirementAlternatives && Number(row.level ?? data.Level ?? 1) === 1)) {
           completedLevels.set(row.category, Math.max(completedLevels.get(row.category) ?? 0, level(row)));
         }
-      }
-      if (!playOnlySkipped.has(row.id)) {
-        playOnlySkipped.add(row.id);
-        const existing = suppressedById.get(row.id);
-        if (existing === undefined) suppressedCount++;
-        else existing.push('Hidden in play view.');
       }
       continue;
     }
