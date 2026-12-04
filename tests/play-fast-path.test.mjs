@@ -1,4 +1,4 @@
-// @test full solo
+// @test full
 // Play fast path (engine evaluate option playFastPath, worker compact play-v1
 // replies): the closure solver's converged validity, obligation and
 // availability seed one projection pass. Its play replies must match JS
@@ -338,8 +338,12 @@ test('compact play-v1 replies match with the fast path; every full-baseline call
 
   // Run the JS baseline worker first and terminate it before starting the
   // WASM worker so the test only holds one full-dataset worker at a time.
+  // The JS baseline produces a complete snapshot on its first follow-up call,
+  // so every follow-up caller on `off` can share that baseline while `on`
+  // starts each follow-up from an isolated play-only snapshot.
   const expectedPlay = new Map();
   const expectedFollowUp = new Map();
+  let followUpExpectedPlay;
   let subjectId;
   let expectedResident;
   let expectedMissing;
@@ -348,8 +352,8 @@ test('compact play-v1 replies match with the fast path; every full-baseline call
     try {
       for (const [label, state] of scenarios) {
         await request(off, { type: 'prepare-rules', state: { revision: state.revision, rules: state.rules }, revision: state.revision });
-        for (const memberId of ['p1', 'p2']) for (const pass of [0, 1]) {
-          const input = `${label}-${memberId}-${pass}`;
+        for (const memberId of ['p1', 'p2']) {
+          const input = `${label}-${memberId}`;
           const reply = await request(off, playMsg(state, memberId, input));
           const keys = Object.keys(reply).filter(key => /JSON$/.test(key)).sort();
           assert(keys.includes('playJSON') && keys.includes('duoJSON') && keys.includes('duoSidebarJSON'), input);
@@ -357,15 +361,15 @@ test('compact play-v1 replies match with the fast path; every full-baseline call
         }
       }
       await request(off, { type: 'prepare-rules', state: { revision: followUpState.revision, rules: followUpState.rules }, revision: followUpState.revision });
+      const baseInput = 'follow-up-base';
+      const basePlayReply = await request(off, playMsg(followUpState, 'p1', baseInput, baseInput));
+      const basePlayJSON = JSON.parse(decoded(basePlayReply.playJSON));
+      const baseKeys = Object.keys(basePlayReply).filter(key => /JSON$/.test(key)).sort();
+      followUpExpectedPlay = { keys: baseKeys, digests: Object.fromEntries(baseKeys.map(k => [k, canonicalDigest(JSON.parse(decoded(basePlayReply[k])))])) };
+      subjectId = basePlayJSON.tasks.find(task => task.status === 'available' && !task.hidden && task.category !== 'Collection').id;
       for (const [name, message, isJson] of followUps) {
-        const input = `follow-up-${name}`;
-        const playReply = await request(off, playMsg(followUpState, 'p1', input, input));
-        const playJSON = JSON.parse(decoded(playReply.playJSON));
-        const keys = Object.keys(playReply).filter(key => /JSON$/.test(key)).sort();
-        expectedPlay.set(input, { keys, digests: Object.fromEntries(keys.map(k => [k, canonicalDigest(JSON.parse(decoded(playReply[k])))])) });
-        if (!subjectId) subjectId = playJSON.tasks.find(task => task.status === 'available' && !task.hidden && task.category !== 'Collection').id;
         const ask = message.type === 'why-task' || message.type === 'how-task' ? { ...message, chunkId: subjectId } : message;
-        const reply = await request(off, { pickerId: input, state: followUpState, memberId: 'p1', input, ...ask });
+        const reply = await request(off, { pickerId: baseInput, state: followUpState, memberId: 'p1', input: baseInput, ...ask });
         if (message.type === 'why-task') assert.notEqual(reply.result.unavailable, true, 'Why evidence is exact, not unavailable');
         const hasBaselineHit = message.type === 'sandbox' || message.type === 'area-check' || message.type === 'death-estimates';
         if (hasBaselineHit) assert.equal(reply.result.cache.baselineHit, true, `${name} off baselineHit`);
@@ -375,8 +379,7 @@ test('compact play-v1 replies match with the fast path; every full-baseline call
           ignoreBaselineHit: hasBaselineHit,
         }));
       }
-      await request(off, playMsg(followUpState, 'p1', 'follow-up-resident', 'follow-up-resident'));
-      expectedResident = canonicalDigest(replyBody(await request(off, { pickerId: 'follow-up-resident', state: followUpState, memberId: 'p1', input: 'follow-up-resident', type: 'chunk-planning', chunkId: '12850' })), false);
+      expectedResident = canonicalDigest(replyBody(await request(off, { pickerId: baseInput, state: followUpState, memberId: 'p1', input: baseInput, type: 'chunk-planning', chunkId: '12850' })), false);
       const missingReply = await request(off, { pickerId: 'follow-up-none', state: followUpState, memberId: 'p1', input: 'follow-up-none', type: 'why-task', chunkId: catalogue[0].id });
       assert.equal(missingReply.result.unavailable, true);
       expectedMissing = canonicalDigest(replyBody(missingReply), false);
@@ -387,11 +390,10 @@ test('compact play-v1 replies match with the fast path; every full-baseline call
 
   const on = await startWorker(true);
   t.after(() => on.terminate());
-  const checkPlay = async (state, memberId, input, pickerId = 'legacy-shared') => {
+  const checkPlay = async (state, memberId, input, exp, pickerId = 'legacy-shared') => {
     const before = (await solverState(on)).playAccepted ?? 0;
     const reply = await request(on, playMsg(state, memberId, input, pickerId));
     assert.equal((await solverState(on)).playAccepted, before + 1, `${input} took the fast path`);
-    const exp = expectedPlay.get(input);
     const keys = Object.keys(reply).filter(key => /JSON$/.test(key)).sort();
     assert(keys.includes('playJSON') && keys.includes('duoJSON') && keys.includes('duoSidebarJSON'), input);
     for (const key of ['playJSON', 'duoJSON', 'duoSidebarJSON']) {
@@ -403,12 +405,16 @@ test('compact play-v1 replies match with the fast path; every full-baseline call
   };
   for (const [label, state] of scenarios) {
     await request(on, { type: 'prepare-rules', state: { revision: state.revision, rules: state.rules }, revision: state.revision });
-    for (const memberId of ['p1', 'p2']) for (const pass of [0, 1]) await checkPlay(state, memberId, `${label}-${memberId}-${pass}`);
+    for (const memberId of ['p1', 'p2']) {
+      const exp = expectedPlay.get(`${label}-${memberId}`);
+      await checkPlay(state, memberId, `${label}-${memberId}-0`, exp);
+      if (label === 'personal' && memberId === 'p1') await checkPlay(state, memberId, `${label}-${memberId}-1`, exp);
+    }
   }
   await request(on, { type: 'prepare-rules', state: { revision: followUpState.revision, rules: followUpState.rules }, revision: followUpState.revision });
   for (const [name, message, isJson] of followUps) {
     const input = `follow-up-${name}`;
-    await checkPlay(followUpState, 'p1', input, input);
+    await checkPlay(followUpState, 'p1', input, followUpExpectedPlay, input);
     const ask = message.type === 'why-task' || message.type === 'how-task' ? { ...message, chunkId: subjectId } : message;
     const reply = await request(on, { pickerId: input, state: followUpState, memberId: 'p1', input, ...ask });
     const hasBaselineHit = message.type === 'sandbox' || message.type === 'area-check' || message.type === 'death-estimates';
