@@ -376,8 +376,7 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   const f2p = state.rules?.['content.f2p'] !== false, cache = world.cacheWalking;
   const admittedBases = new Set(routes.filter(route => route.available).flatMap(route => [route.from, route.to]).filter(Boolean).map(baseOf));
   const graphCache = evaluationCache(transportMemo, 'graphs', world, state);
-  const extras = graphCache ? [...initial].filter(id => !(cache?.topology ?? world.sectionTopology).get(baseOf(id))?.has(id.split('-')[1] ?? '0')).sort() : [];
-  const graphKey = graphCache && JSON.stringify([memberId, [...owned].sort(), overrides, extras, _physicalUpper, _proofLower]);
+  const graphKey = graphCache && JSON.stringify([memberId, [...owned].sort(), overrides, [...new Set(initial)].sort(), _physicalUpper, _proofLower]);
   const previous = graphCache?.get(graphKey);
   const cached = previous?.routes === routes ? previous : null;
   let graph = cached?.graph ?? new Map();
@@ -403,8 +402,13 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
     for (const route of routes) if (route.available && route.global && eligible(route.to)) for (const from of nodes) edge(from, route.to, route.cost);
   }
   const seeds = [...initial].filter(eligible).map(id => ({ id }));
-  const budget = transportBudgetOverride ?? cached?.budget ?? transportBudget(state, memberId, transportFactsByMember, world);
-  if (!cached) graphCache?.set(graphKey, { graph, nodes, routes, budget });
+  const cachedBudget = cached && cached.facts === transportFactsByMember ? cached.budget : undefined;
+  const defaultBudget = transportBudgetOverride === undefined
+    ? (cachedBudget ?? transportBudget(state, memberId, transportFactsByMember, world))
+    : cachedBudget;
+  const budget = transportBudgetOverride ?? defaultBudget;
+  if (!cached) graphCache?.set(graphKey, { graph, nodes, routes, facts: transportFactsByMember, budget: defaultBudget });
+  else if (cached.budget === undefined && defaultBudget !== undefined) { cached.facts = transportFactsByMember; cached.budget = defaultBudget; }
   const outward = affordableTransportPaths(seeds, graph, budget);
   if (_physicalUpper || !_requireReturn && (!automaticTransportEnabled(state) || !transportAccessEnabled(state))) return outward;
   // The original walking bound remains the only journey root. A typed

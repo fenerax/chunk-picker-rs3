@@ -177,8 +177,11 @@ transport baselines, unbound personal progress). `coldSolverState()` counts
 The result is marked with non-enumerable `metrics.playOnly` and
 `metrics.coldSolver.playFastPath`. Its discovery counters (`passes`, `checks`,
 `dependencyChecks`, `accessPasses`) describe the work done and differ from JS
-discovery; item and row source lists follow the seeded discovery order. Neither
-reaches a play reply. Nothing proves the result, so it is never a full result:
+discovery; `app/play-view.mjs` includes `metrics` (with those counters) in play
+replies, so parity tests exclude them when comparing fast-path play replies
+with JS discovery. Item and row source lists follow the seeded discovery order
+and do not reach a play reply. Nothing proves the result, so it is never a full
+result:
 
 - the eligibility cache keys `playFastPath` away, serves a retained full
   result to a fast request, and never stores a play-only result; `howInputs`

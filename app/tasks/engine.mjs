@@ -520,7 +520,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   }
 
   let evaluationPrepared = false, processingTasks, recipeIds, processingBoostFields,
-    processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, playUnsupportedTasks, playSpecialistTasks;
+    processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, playUnsupportedTasks, playSpecialistTasks, playSourceLocationObjects;
   function includeCapabilityTask(task, tasks, onAdd) {
     if (!task || tasks.has(task)) return;
     tasks.add(task);
@@ -619,6 +619,11 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       return tags.includes('BIS Skilling') || tags.includes('BIS Skilling Relics') || tags.includes('PvM Relics')
         || task.category === 'Extra' && (tags.includes('Permanent Unlockables') || tags.includes('Unlock Abilities') || tags.includes('Unlock Prayers'));
     }));
+    // Producing an object replaces its world locations in access.locations,
+    // while the monotone cold solver keeps both. Decline fastPlay when any
+    // produced object overlaps an explicit Objects SourceLocations selector.
+    playSourceLocationObjects = new Set();
+    for (const task of compiled) for (const selector of task.sourceLocations) if (selector.field === 'Objects') playSourceLocationObjects.add(selector.name);
     processingBoostFields = [...new Set(Object.values(code.boostItems ?? {}).flatMap(entries => Object.keys(entries ?? {})
       .map(source => source.split('~')[1] ?? 'items').filter(field => field !== 'items')))];
     processingTasks = new Set(compiled.filter(task => isProcessingSourceTask(task, definitions)));
@@ -2212,6 +2217,12 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         if (admitted.has(task.id) && !parkedState[task.order] && isTaskEligible(task)) setActive(task.order);
       }
     }
+    if (fastPlay && producedObjects.size) {
+      for (const name of producedObjects.keys()) if (playSourceLocationObjects.has(name)) {
+        if (projectionFast) { obligationCache.release(); ownRootProofs.clear(); }
+        return { fastPlayDeclined: 'produced-object-location' };
+      }
+    }
     let disconnectedDetail;
     function disconnectedExplanationValue() {
       return disconnectedDetail ??= [...new Map(Object.values(connections?.byChunk ?? {}).filter(entry => !entry.connected).map(entry => [entry.ownerId, entry])).values()]
@@ -2935,7 +2946,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const seen = new Map();
     let evaluation, processing, retainedClosure = false;
     const proposal = proposeClosure(state, memberId, options);
-    if (proposal && options?.playFastPath) {
+    if (proposal && options?.playFastPath === true) {
       const fast = evaluatePlayFastPath(state, memberId, options, proposal, replay.membership, started);
       if (fast) return fast;
     }
@@ -3127,7 +3138,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     retentionRoots: () => [definitions, accessBranches, accessIndex, entrances, compiled, byKey, byId, compileDiagnostics,
       usefulGates, nexusDestinations, slayerGates, slayerEntranceTasks, catalogue, processingSetFields, emptyProcessingAccess,
       outputGates, producers, declaredOutputRoots, processingTasks, recipeIds, processingBoostFields,
-      processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, playUnsupportedTasks, playSpecialistTasks, accessRetentionRoots(definitions),
+      processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, playUnsupportedTasks, playSpecialistTasks, playSourceLocationObjects, accessRetentionRoots(definitions),
       ...(coldSolver ? coldSolver.retentionRoots() : [])],
     release() { pendingDependencyBases.length = 0; eligibilityCache.clear(); clearClosureSeeds(); for (const key of dependencyBases.keys()) forgetDependencyBase(key); releaseAccessRetention(definitions); releaseColdSolver('released'); },
     eligibilityProofKey: (state, memberId, options) => eligibilityInputKey(projectedState(state), memberId, options, ownedCatalogueSemantics),

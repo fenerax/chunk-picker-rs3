@@ -8,7 +8,7 @@ import { buildWorld } from '../app/data/world.mjs';
 import { createTaskEngine, taskId } from '../app/tasks/engine.mjs';
 import { createRuleRegistry, evaluateRollPool, reachableSections } from '../app/core/rules.mjs';
 import { evaluatePartnerConnections } from '../app/core/territory.mjs';
-import { resolveTransportStation, evaluateTransportRoutes, expandTransportReachability, validateTransportFacts } from '../app/core/transport-access.mjs';
+import { resolveTransportStation, evaluateTransportRoutes, expandTransportReachability, transportReachabilityPaths, validateTransportFacts } from '../app/core/transport-access.mjs';
 import { buildTransportPreview, renderTransportPreview } from '../scripts/preview-transport-access.mjs';
 import { TRANSPORT_ROUTES } from '../app/data/transport-routes.mjs';
 
@@ -250,4 +250,50 @@ test('state-only CLI exercises the reviewed canoe catalogue and exact copied-cac
   assert.equal(player1.routes.filter(row => row.kind === 'canoe' && row.available).length, 6);
   assert.ok(player1.requirements.some(row => row.unknown.some(reason => reason.requirement === 'pending-route')));
   assert.deepEqual(readFileSync(statePath), bytes);
+});
+
+test('explicit transport memo preserves distinct initial node forms and never caches per-call budget overrides', () => {
+  const definitions = {
+    chunks: { '12854': {}, '12855': {} },
+    sections: { '12854': { '0': [] }, '12855': { '0': [] } },
+    walkableChunks: ['12854', '12855'], walkableChunksF2P: ['12854', '12855'],
+    challenges: {}, codeItems: {},
+  };
+  const world = buildWorld(definitions, { cacheWalking: false });
+  const state = createGroupState([{ id: 'player1', name: 'Player 1' }]);
+  state.rules = { ...state.rules, 'content.f2p': false, 'access.transport': true, 'travel.automatic': false };
+  state.members[0].unlocked = ['12854', '12855'];
+  state.members[0].transportFacts = { currencies: { coins: 100 }, confirmations: { 'global-hop': true } };
+
+  // Global route: initial ['12854'] vs ['12854-0'] must not share a graph key.
+  const globalRoutes = {
+    stations: [station('dest', '12855', '12855-0')],
+    routes: [route('global-hop', null, 'dest', { kind: 'teleport', bidirectional: false, global: true })],
+  };
+  const memoGlobal = {};
+  const firstGlobal = transportReachabilityPaths(world, state, 'player1', ['12854'], { transportRoutes: globalRoutes, transportMemo: memoGlobal });
+  const cachedGlobal = transportReachabilityPaths(world, state, 'player1', ['12854-0'], { transportRoutes: globalRoutes, transportMemo: memoGlobal });
+  const freshGlobal = transportReachabilityPaths(world, state, 'player1', ['12854-0'], { transportRoutes: globalRoutes });
+  assert.equal(firstGlobal.has('12855'), true);
+  assert.equal(freshGlobal.has('12855'), true);
+  assert.equal(cachedGlobal.has('12855'), true, 'cached explicit transport reaches 12855 from 12854-0');
+
+  // Paid route: a prior empty transportBudgetOverride must not pollute the cached default budget.
+  const paidRoutes = {
+    stations: [station('start', '12854', '12854-0'), station('dest', '12855', '12855-0')],
+    routes: [route('paid-hop', 'start', 'dest', { requirements: requirement({ fare: { currency: 'coins', amount: 30 } }) })],
+  };
+  const memoPaid = {};
+  const emptyBudget = transportReachabilityPaths(world, state, 'player1', ['12854'], {
+    transportRoutes: paidRoutes, transportMemo: memoPaid, transportBudgetOverride: {},
+  });
+  const cachedPaid = transportReachabilityPaths(world, state, 'player1', ['12854'], {
+    transportRoutes: paidRoutes, transportMemo: memoPaid,
+  });
+  const freshPaid = transportReachabilityPaths(world, state, 'player1', ['12854'], {
+    transportRoutes: paidRoutes,
+  });
+  assert.equal(emptyBudget.has('12855'), false);
+  assert.equal(freshPaid.has('12855'), true);
+  assert.equal(cachedPaid.has('12855'), true, 'default player budget reaches 12855 after an empty override call');
 });

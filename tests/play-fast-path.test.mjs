@@ -14,6 +14,7 @@ import { loadDatasetInputs } from '../app/dataset-bootstrap.mjs';
 import { prepareServerDefinitions, preparedDefinitionStages } from '../app/dataset-pipeline.mjs';
 import { buildWorld } from '../app/data/world.mjs';
 import { createTaskEngine } from '../app/tasks/engine.mjs';
+import { createEligibilityCache } from '../app/tasks/eligibility-cache.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { projectPlayTask } from '../app/play-view.mjs';
 import { PLAY_V2_FIELDS, PLAY_V2_DIGEST } from '../app/play-v2-fields.mjs';
@@ -148,6 +149,30 @@ test('the play fast path matches JS discovery on empty and personal saves and ne
   assert.equal(reused.metrics.eligibilityCacheHit, true, 'the fast option shares the full cache key');
   assert.equal(wasm.eligibilityProofKey(state, 'p1', { playFastPath: true }), wasm.eligibilityProofKey(state, 'p1', {}));
   assert.equal(wasm.eligibilityProofKey(state, 'p1', { playFastPath: true }), wasm.eligibilityProofKey(state, 'p1'));
+
+  // Non-boolean truthy playFastPath never takes the fast path, and the
+  // eligibility cache refuses to retain or export any playOnly result directly.
+  const otherState = personal(catalogue, { size: 42 });
+  const nonBoolean = withSolver(true, () => wasm.evaluate(otherState, 'p1', { playFastPath: 1 }));
+  assert.equal(nonBoolean.metrics.playOnly, undefined, 'non-boolean playFastPath is ignored');
+  const follow = withSolver(true, () => wasm.evaluate(otherState, 'p1'));
+  assert.equal(follow.metrics.playOnly, undefined);
+  assert.equal(follow.metrics.eligibilityCacheHit, true);
+
+  const cache = createEligibilityCache();
+  let calls = 0;
+  const fakePlayOnly = () => {
+    calls++;
+    const metrics = { elapsedMs: 1 };
+    Object.defineProperty(metrics, 'playOnly', { value: true, configurable: true });
+    return { tasks: [], metrics };
+  };
+  const firstDirect = cache.evaluate(otherState, 'p1', undefined, fakePlayOnly);
+  assert.equal(firstDirect.metrics.playOnly, true);
+  assert.equal(firstDirect.metrics.eligibilityCacheHit, false);
+  const secondDirect = cache.evaluate(otherState, 'p1', undefined, fakePlayOnly);
+  assert.equal(secondDirect.metrics.eligibilityCacheHit, false, 'playOnly result was never retained');
+  assert.equal(calls, 2);
 });
 
 test('the play fast path fails closed to the full JS result', { skip }, () => {
@@ -192,6 +217,35 @@ test('the play fast path fails closed to the full JS result', { skip }, () => {
     const exact = result => JSON.parse(JSON.stringify({ ...result, metrics: { ...result.metrics, elapsedMs: 0 } }));
     assert.deepEqual(exact(actual), exact(expected), label);
   }
+
+  // Produced object replacing an explicit SourceLocations location: the full
+  // engine replaces Object:Bench's location with 12855, blocking and hiding
+  // the later task that requires Bench at 12854. Fast play must decline.
+  const benchDefs = {
+    chunks: { '12854': { Object: { Bench: 1 }, Spawn: { Plank: 1 } }, '12855': {} },
+    walkableChunks: ['12854', '12855'], walkableChunksF2P: ['12854', '12855'], equipment: {},
+    challenges: {
+      Cooking: { 'Make token': { Level: 1, Items: ['Material'], Output: ['Token'], Chunks: ['12854'] } },
+      Extra: {
+        'Build bench': { Items: ['Plank'], Chunks: ['12855'], 'Output Object': 'Bench', Output: ['Material'] },
+        'Use old bench': { Items: ['Token'], Objects: ['Bench'], SourceLocations: [{ field: 'Objects', name: 'Bench', locations: ['12854'] }] },
+      },
+    },
+  };
+  const benchState = createGroupState([{ id: 'p1', name: 'P1' }, { id: 'p2', name: 'P2' }]);
+  benchState.members[0].unlocked = ['12854', '12855']; benchState.members[1].unlocked = []; benchState.rules['content.f2p'] = false;
+  const plainBench = createTaskEngine(benchDefs, engineOptions), solvedBench = createTaskEngine(benchDefs, engineOptions);
+  const expectedBench = withSolver(false, () => plainBench.evaluate(benchState, 'p1'));
+  const actualBench = withSolver(true, () => solvedBench.evaluate(benchState, 'p1', { playFastPath: true }));
+  assert.equal(actualBench.metrics.playOnly, undefined, 'produced-object-location declines fast play');
+  assert.equal(counts(solvedBench).playDeclineReason, 'produced-object-location');
+  const expectedOld = expectedBench.tasks.find(row => row.label === 'Use old bench');
+  const actualOld = actualBench.tasks.find(row => row.label === 'Use old bench');
+  assert.equal(expectedOld.status, 'blocked');
+  assert.equal(actualOld.status, 'blocked');
+  assert.equal(actualOld.obligation, expectedOld.obligation);
+  const exact = result => JSON.parse(JSON.stringify({ ...result, metrics: { ...result.metrics, elapsedMs: 0 } }));
+  assert.deepEqual(exact(actualBench), exact(expectedBench), 'produced-object-location matches JS discovery');
 });
 
 // ---- worker replies -----------------------------------------------------

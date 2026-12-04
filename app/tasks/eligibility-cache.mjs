@@ -366,17 +366,15 @@ export function createEligibilityCache({ limit = 2, byteLimit = 128 * 1024 * 102
         try { result = copyResult(cached, budget.measuringResult); }
         catch { discard(key, cached); cached = undefined; }
       }
-      if (!cached && playFastPath) {
+      if (!cached) {
+        // Release the oldest retained proof before computing a full replacement.
+        if (!playFastPath && entries.size >= limit) evict();
         result = compute();
-        if (result.metrics.playOnly) {
+        if (result.metrics?.playOnly) {
           Object.defineProperty(result.metrics, 'eligibilityCacheHit', { value: false });
           return applyCompletionOverlay(result, state, memberId);
         }
-      }
-      if (!cached) {
-        // Release the oldest retained proof before computing its replacement.
         if (entries.size >= limit) evict();
-        result ??= compute();
         let bytes = retainResult(result, budget.measuringResult);
         // An oversized raw proof is compacted before it can displace peers.
         // A single picker reserves half its proof quota for the hot raw proof.
