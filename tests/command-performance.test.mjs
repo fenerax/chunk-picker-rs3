@@ -10,6 +10,7 @@ import { gunzipSync } from 'node:zlib';
 import { createServer } from '../app/server.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { mergeCommandState } from '../app/web/command-state.mjs';
+import { JOURNAL_FILE, applyOps, assembleParts, documentParts, parseJournal } from '../app/storage/store-journal.mjs';
 
 const TASKS = 24_000;
 const ALIASES = 90_000;
@@ -180,7 +181,16 @@ test('large retained state saves preferences and chunk selection promptly withou
     assert.ok(mergedState, 'The exact command baseline must reconstruct browser state');
     responseBaseline = mergedState;
     assertRetained(mergedState, true);
-    const durable = JSON.parse(await readFile(path.join(dataDir, 'state.json'), 'utf8'));
+    const checkpointText = await readFile(path.join(dataDir, 'state.json'), 'utf8');
+    let journalBytes;
+    try { journalBytes = await readFile(path.join(dataDir, JOURNAL_FILE)); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    let durable = JSON.parse(checkpointText);
+    if (journalBytes) {
+      let parts = documentParts(durable);
+      for (const { payload } of parseJournal(journalBytes).records) if (payload.kind === 'commit') parts = applyOps(parts, payload.ops);
+      durable = JSON.parse(assembleParts(parts));
+    }
     assert.equal(durable.storage.schemaVersion, 1);
     const referenceFields = Object.keys(durable.storage.fields);
     assert.deepEqual(referenceFields.sort(), ['identityRegistry', 'legacy', 'provenance', 'tasks']);
@@ -208,10 +218,12 @@ test('large retained state saves preferences and chunk selection promptly withou
   }, 'Clearing selection must retain its exact undo delta');
 
   const savedBytes = await readFile(path.join(dataDir, 'state.json'));
+  const savedJournal = await readFile(path.join(dataDir, JOURNAL_FILE)).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
   const conflict = await post({ type: 'set-preference', memberId: 'synthetic-a', preferenceId: 'ids', value: false }, HISTORY, 409);
   assert.equal(conflict.revision, state.revision);
   assert.equal(conflict.members[0].preferences.ids, true);
   assert.deepEqual(await readFile(path.join(dataDir, 'state.json')), savedBytes, 'A stale save must not alter durable bytes');
+  assert.deepEqual(await readFile(path.join(dataDir, JOURNAL_FILE)).catch(error => { if (error.code === 'ENOENT') return null; throw error; }), savedJournal, 'A stale save must not alter durable journal bytes');
 
   const durableState = application.store.getState();
   assertRetained(durableState);

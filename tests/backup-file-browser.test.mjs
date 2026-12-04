@@ -127,9 +127,10 @@ for (const activation of ['Enter', 'pointer', 'Space']) test(`backup file purpos
     await transition(page, 'close', dialog, () => activate(page, button('Skip setup')));
     assert.equal(await page.evaluate("document.getElementById('save-status').dataset.status"), 'saved');
     const persistedRevision = application.store.getInfo().revision;
-    const persistedBytes = await readFile(path.join(dataDir, 'state.json'));
     const persistedState = structuredClone(application.store.getState());
-    await handle.close(); await start();
+    await handle.close();
+    const persistedBytes = await readFile(path.join(dataDir, 'state.json'));
+    await start();
     assert.equal(application.store.getInfo().revision, persistedRevision, 'Restart retains the saved revision');
     assert.deepEqual(application.store.getState(), persistedState, 'Restart retains the complete synthetic save');
     assert.deepEqual(await readFile(path.join(dataDir, 'state.json')), persistedBytes, 'Restart retains exact state bytes');
