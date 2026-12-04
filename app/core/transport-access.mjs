@@ -375,16 +375,23 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   const routes = typedRoutes ?? evaluateTransportRoutes(world, state, memberId, { transportRoutes, transportFactsByMember, sectionOverrides: overrides, transportMemo });
   const f2p = state.rules?.['content.f2p'] !== false, cache = world.cacheWalking;
   const admittedBases = new Set(routes.filter(route => route.available).flatMap(route => [route.from, route.to]).filter(Boolean).map(baseOf));
-  const graphCache = evaluationCache(transportMemo, 'graphs', world, state);
-  const graphKey = graphCache && JSON.stringify([memberId, [...owned].sort(), overrides, [...new Set(initial)].sort(), _physicalUpper, _proofLower]);
-  const previous = graphCache?.get(graphKey);
-  const cached = previous?.routes === routes ? previous : null;
-  let graph = cached?.graph ?? new Map();
-  const nodes = cached?.nodes ?? new Set(initial);
   const eligible = id => typeof id === 'string' && owned.has(baseOf(id)) && (cache ? !componentBlocked(world, id, overrides)
     && (!cache.blockedRegions?.has(baseOf(id)) || admittedBases.has(baseOf(id)))
     && (!f2p || (cache.components.has(id) ? cache.components.get(id).free === true : sectionIsFree(world, baseOf(id), id.split('-')[1] ?? '0')))
     : overrides[`${baseOf(id)}-${id.split('-')[1] ?? '0'}`] !== false && (!f2p || sectionIsFree(world, baseOf(id), id.split('-')[1] ?? '0')));
+  const topology = cache?.topology ?? world.sectionTopology;
+  const inTopology = id => {
+    const base = baseOf(id), part = id.split('-')[1] ?? '0';
+    const canonical = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
+    return id === canonical && Boolean(topology?.get(base)?.has(part));
+  };
+  const graphCache = evaluationCache(transportMemo, 'graphs', world, state);
+  const extras = graphCache ? [...new Set(initial)].filter(id => eligible(id) && !inTopology(id)).sort() : [];
+  const graphKey = graphCache && JSON.stringify([memberId, [...owned].sort(), overrides, extras, _physicalUpper, _proofLower]);
+  const previous = graphCache?.get(graphKey);
+  const cached = previous?.routes === routes ? previous : null;
+  let graph = cached?.graph ?? new Map();
+  const nodes = cached?.nodes ?? new Set(initial);
   const edge = (from, to, cost = {}) => {
     if (!eligible(from) || !eligible(to)) return;
     nodes.add(from); nodes.add(to);
