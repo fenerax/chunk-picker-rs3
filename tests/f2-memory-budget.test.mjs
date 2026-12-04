@@ -23,6 +23,7 @@ import { openStore } from '../app/storage/store.mjs';
 import { capProjection, inspectLedgers } from '../scripts/perf/owned-acceptance/steady-state.mjs';
 import { createSnapshotHotSet } from '../app/tasks/snapshot-hot-set.mjs';
 import { createSerializedSnapshotCache } from '../app/tasks/serialized-snapshot-cache.mjs';
+import { createWorkerCacheBudget } from '../app/tasks/snapshot-cache.mjs';
 
 const charge = ledger => ledger.dimensions.find(d => d.unit === 'chargeBytes');
 const semantic = value => JSON.stringify(value);
@@ -346,4 +347,23 @@ test('retainedDataBytes fast path matches reference recursive traversal exactly'
     return Math.ceil(bytes / 8) * 8;
   };
   assert.equal(retainedDataBytes([graph]), reference([graph]));
+});
+
+test('play-only markers stay cold and never evict a reusable full snapshot from the hot slot', () => {
+  const budget = createWorkerCacheBudget(256 * 1024);
+  const hotSet = createSnapshotHotSet({ entryLimit: 1, byteLimit: 8192 });
+  const cache = createSerializedSnapshotCache(budget, { hotSet });
+  const full = { revision: 1, includeViews: false, estimates: new Map(), baseline: { tasks: [{ id: 't1' }], metrics: {} } };
+  assert.equal(cache.set('full-key', full, undefined, 'p1'), true);
+  assert.equal(cache.entries.get('full-key'), full, 'full snapshot stays hot on admission');
+
+  const marker = { playOnly: true, revision: 2 };
+  assert.equal(cache.set('play-marker', marker, undefined, 'p1'), true);
+  assert.equal(cache.entries.get('full-key'), full, 'admitting a play-only marker never demotes the hot full snapshot');
+
+  const readMarker = cache.entries.get('play-marker');
+  assert.equal(readMarker.playOnly, true);
+  assert.equal(readMarker.revision, 2);
+  assert.equal(readMarker.baseline, undefined);
+  assert.equal(cache.entries.get('full-key'), full, 'reading a play-only marker never promotes it or demotes the hot full snapshot');
 });

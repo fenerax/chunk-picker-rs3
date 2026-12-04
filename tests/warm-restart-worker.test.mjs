@@ -151,11 +151,11 @@ test('scheduler startup/task warm queues restore exact list bytes and revision c
   assert.deepEqual(canonical(changed.result), canonical(first.result));
 });
 
-test('deferred compact play-v1 and roll-pool warm writes persist after bookkeeping settles', async t => {
+for (const maxCalculators of [undefined, 1]) test(`graceful shutdown flushes deferred play-v1 and roll-pool warm writes (${maxCalculators ? 'pool' : 'lane'})`, async t => {
   const { createTaskScheduler } = await import('../app/tasks/scheduler.mjs');
-  const directory = await mkdtemp(path.join(tmpdir(), 'warm-deferred-play-'));
+  const directory = await mkdtemp(path.join(tmpdir(), 'warm-deferred-close-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const open = () => createTaskScheduler({ workerData: data(), warmStoreDirectory: directory, maxCalculators: 1 });
+  const open = () => createTaskScheduler({ workerData: data(), warmStoreDirectory: directory, ...(maxCalculators ? { maxCalculators } : {}) });
   const buf = Buffer.from(JSON.stringify(state));
   const shared = new SharedArrayBuffer(buf.length);
   Buffer.from(shared).set(buf);
@@ -165,20 +165,16 @@ test('deferred compact play-v1 and roll-pool warm writes persist after bookkeepi
   const poolReply = await scheduler.evaluate(state, 'a', 'roll-pool', undefined, 'roll-pool-key', 'input', undefined, [], 'full', stateInput);
   assert.ok(playReply.playJSON);
   assert.ok(poolReply.result);
-  // Allow deferred bookkeeping grace window to flush warm-store artifacts before closing.
-  const resultsDir = path.join(directory, 'results');
-  const deadline = Date.now() + 5000;
-  let warmFiles = [];
-  while (Date.now() < deadline) {
-    try { warmFiles = (await readdir(resultsDir)).filter(name => name.endsWith('.warm')); } catch {}
-    if (warmFiles.length >= 2) break;
-    await new Promise(resolve => setTimeout(resolve, 15));
-  }
-  assert.ok(warmFiles.length >= 2, `expected deferred play-v1 and roll-pool warm files, got ${warmFiles.length}`);
+  // Close immediately without waiting for the deferred bookkeeping grace timer.
   await scheduler.close();
+  const warmFiles = (await readdir(path.join(directory, 'results'))).filter(name => name.endsWith('.warm'));
+  assert.ok(warmFiles.length >= 2, `expected immediate close to flush play-v1 and roll-pool warm files, got ${warmFiles.length}`);
   scheduler = await open();
   t.after(() => scheduler.close());
-  const restored = await scheduler.evaluate(state, 'a', 'evaluate', undefined, 'play-list-2', 'input', undefined, [], 'play-v1', stateInput);
-  assert.deepEqual(restored.playJSON, playReply.playJSON);
-  assert.equal(restored.timingMs.engineMs, 0, 'restored compact play-v1 reply came from warm store');
+  const restoredPlay = await scheduler.evaluate(state, 'a', 'evaluate', undefined, 'play-list-2', 'input', undefined, [], 'play-v1', stateInput);
+  assert.deepEqual(restoredPlay.playJSON, playReply.playJSON);
+  assert.equal(restoredPlay.timingMs.engineMs, 0, 'restored compact play-v1 reply came from warm store');
+  const restoredPool = await scheduler.evaluate(state, 'a', 'roll-pool', undefined, 'roll-pool-key-2', 'input', undefined, [], 'full', stateInput);
+  assert.deepEqual(restoredPool.result, poolReply.result);
+  assert.equal(restoredPool.timingMs.rollPoolMs, undefined, 'restored roll-pool reply came from warm store without recomputing');
 });

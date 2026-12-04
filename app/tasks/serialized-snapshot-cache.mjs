@@ -70,7 +70,7 @@ export function createSerializedSnapshotCache(budget, { context = () => undefine
       }
       remember(value, { key, owner: record.owner, record, retainedRecord: record, admittedCost: record.cost,
         version: version(value), heapCost: record.heapCost });
-      if (hotSet.entryLimit) set(key, value, undefined, record.owner);
+      if (hotSet.entryLimit && !value.playOnly) set(key, value, undefined, record.owner);
       return value;
     }
     clear() { for (const record of this.values()) { budget.forget(record); hotSet.forget(record); record.value = undefined; } super.clear(); }
@@ -116,12 +116,12 @@ export function createSerializedSnapshotCache(budget, { context = () => undefine
       // A cold record already owns the canonical bytes and measured heap cost
       // for this revision. Promotion changes representation, never content.
       const record = entry.record, cost = entry.heapCost + (record.bytes?.buffer.byteLength ?? 0);
-      if (!record.value && hotSet.canHold(cost) && budget.canAdmit({ cost, owner: 'picker:' + entry.owner }))
+      if (!record.value && !value.playOnly && hotSet.canHold(cost) && budget.canAdmit({ cost, owner: 'picker:' + entry.owner }))
         entry.record = { value, bytes: record.bytes, heapCost: entry.heapCost, owner: entry.owner, cost };
       return entry.record.cost;
     }
     try {
-      if (hotSet.entryLimit) {
+      if (hotSet.entryLimit && !value.playOnly) {
         // Keep the producer's index identity: cancellation rolls an uncharged
         // index back by identity. Its canonicalizer is no longer needed here.
         if (value.planningIndex?.canonical) delete value.planningIndex.canonical;

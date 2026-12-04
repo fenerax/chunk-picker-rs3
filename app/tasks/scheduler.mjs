@@ -1868,7 +1868,10 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     close(timeoutMs = 10000) {
       if (closePromise) return closePromise;
       signal?.removeEventListener('abort', abortInitial);
+      let flushAndTerminate;
       if (!closed) {
+        const old = worker;
+        const flushable = !calculatorPool && old && !active && status === 'ready' && supported.has('flush-bookkeeping');
         observeLifecycle('retirement', 'shutdown', 'scheduler-close');
         clearCancelledGrace();
         closed = true; status = 'closed'; generation++;
@@ -1879,11 +1882,40 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         clearImmediate(idleTimer); scheduler.cancelPrewarm(); sentSnapshots.clear();
         for (const entry of [...pending.values()]) settle(entry, unavailable('The task server is closing.'));
         if (active) { deadlineClock.clearTimeout(active.timer); settleReuse(active, unavailable('The task server is closing.')); active = undefined; }
-        terminate(worker); worker = undefined; cache.clear();
+        worker = undefined; cache.clear();
+        if (flushable) {
+          flushAndTerminate = new Promise(resolve => {
+            const id = ++sequence;
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              old.off?.('message', onMessage);
+              old.off?.('exit', done);
+              old.off?.('error', done);
+              terminate(old);
+              resolve();
+            };
+            const onMessage = message => { if (message?.type === 'bookkeeping-flushed' && message.id === id) done(); };
+            const timer = setTimeout(done, Math.min(2000, timeoutMs));
+            timer.unref?.();
+            old.on?.('message', onMessage);
+            old.once?.('exit', done);
+            old.once?.('error', done);
+            try { old.postMessage({ id, type: 'flush-bookkeeping' }); } catch { done(); }
+          });
+        } else {
+          terminate(old);
+        }
       }
       closePromise = (async () => {
         let timer;
-        await Promise.race([Promise.allSettled([...terminating]), new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); })]);
+        const finish = (async () => {
+          if (flushAndTerminate) await flushAndTerminate;
+          await Promise.allSettled([...terminating]);
+        })();
+        await Promise.race([finish, new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); })]);
         clearTimeout(timer);
       })();
       return closePromise;

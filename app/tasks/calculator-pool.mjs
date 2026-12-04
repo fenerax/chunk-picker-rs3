@@ -117,6 +117,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         // logical lane endpoint that borrows it for individual jobs.
         if (PROFILE_ENABLED) profile.attach(slot.worker);
         clearTimeout(slot.startupTimer); slot.pendingOwner = undefined; slot.ready = true;
+        slot.supportsFlush = Array.isArray(message.supports) && message.supports.includes('flush-bookkeeping');
         ready ??= message;
         slot.resolve(ready);
         if (slot.worker.profileRetiring) void retire(slot, false, 'profile-retirement', 'profile-retired'); else idle(slot);
@@ -124,6 +125,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
       }
       // A calculator publishes its static task catalogue once, outside any job.
       if (message.type === 'task-catalogue') { onTaskCatalogue?.(message); return; }
+      if (message.type === 'bookkeeping-flushed') { slot.onFlushed?.(message.id); return; }
       const owner = slot.owner;
       if (!owner || message.id !== slot.id || message.pickerId !== undefined && message.pickerId !== slot.pickerId) { releaseEligibilityChunk(message); return; }
       if (message.type === 'progress' && message.ownedBaseInstalled) slot.ownedBases.add(message.ownedBaseInstalled);
@@ -420,9 +422,34 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
       for (const cancel of [...maintenanceCancels]) cancel('Calculator pool is closing.');
       for (const endpoint of endpoints) endpoint.stopped = true;
       endpoints.clear();
-      // Shutdown cancels all calculator work. Do not queue a graceful IPC
-      // request behind a warm calculation or wait for a residency lease.
-      const exits = [...slots].map(slot => { slot.worker.unref?.(); return retire(slot, true, 'shutdown', 'pool-close'); });
+      // Shutdown cancels active calculator work immediately, but idle workers
+      // drain deferred post-reply bookkeeping (such as warm-store writes) first.
+      const flushSlot = (slot, budgetMs) => new Promise(resolve => {
+        const id = ++sequence;
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          slot.onFlushed = undefined;
+          slot.worker.off?.('exit', done);
+          slot.worker.off?.('error', done);
+          resolve();
+        };
+        const timer = setTimeout(done, budgetMs);
+        timer.unref?.();
+        slot.onFlushed = replyId => { if (replyId === id) done(); };
+        slot.worker.once?.('exit', done);
+        slot.worker.once?.('error', done);
+        try { slot.worker.postMessage({ id, type: 'flush-bookkeeping' }); } catch { done(); }
+      });
+      const exits = [...slots].map(slot => {
+        slot.worker.unref?.();
+        if (slot.ready && !slot.owner && !slot.stopping && slot.supportsFlush) {
+          return flushSlot(slot, Math.min(2000, timeoutMs)).finally(() => retire(slot, true, 'shutdown', 'pool-close'));
+        }
+        return retire(slot, true, 'shutdown', 'pool-close');
+      });
       closePromise = (async () => {
         let timer;
         try {

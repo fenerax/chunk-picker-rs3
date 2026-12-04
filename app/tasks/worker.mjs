@@ -786,6 +786,11 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     return;
   }
   if (type === 'cancel') { if (requests.get(id)?.pickerId === pickerId) requests.get(id).cancelled = true; return; }
+  if (type === 'flush-bookkeeping') {
+    bookkeeping.drain();
+    parentPort.postMessage({ id, type: 'bookkeeping-flushed' });
+    return;
+  }
   if (type === 'cold-solver-pack') {
     // Scheduler pack publication (cold-solver/pack-publication.mjs) runs in a
     // calculator of its own; lanes never receive this request.
@@ -1085,7 +1090,7 @@ else parentPort.on('message', handleMessage);
 // Module dependencies include top-level await. Let ESM finish its fulfillment
 // callbacks before the scheduler can retire this isolate, even with idleMs=1.
 // Terminating during that fulfillment can abort the host in V8 on Linux.
-const supports = ['evaluate', 'predict', 'death-estimates', 'chunk-planning', 'resident-chunk-planning', 'sandbox', 'area-check', 'how-task', 'why-task', 'prepare-rules', 'roll-pool', 'eligibility-proof-export'];
+const supports = ['evaluate', 'predict', 'death-estimates', 'chunk-planning', 'resident-chunk-planning', 'sandbox', 'area-check', 'how-task', 'why-task', 'prepare-rules', 'roll-pool', 'eligibility-proof-export', 'flush-bookkeeping'];
 // The generated catalogue is large and shares completion families between rows.
 // One structured-clone byte string crosses thread and process boundaries as a
 // copy; a graph would be cloned, walked and cloned again on every hop.
