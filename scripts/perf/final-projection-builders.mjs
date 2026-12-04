@@ -7,13 +7,16 @@ export function instrumentProjection(source) {
   replace('    let disconnectedDetail;', "    const __fp = globalThis[Symbol.for('rs3.final.projection')].start();\n    let disconnectedDetail;");
   replace('    const rows = (proofSubject ? [proofSubject] : compiled).map(task => {', "    const rows = (proofSubject ? [proofSubject] : compiled).map(task => {\n      __fp.mark('checksMs');");
   for (const [anchor,phase] of [
-    ['      const taskSources = [];','sourcesMs'], ['      let sourcePolicyRejections;','sourcePoliciesMs'],
-    ['      const filters = [];','obligationsMs'], ['      let partnerTraining, partnerSupplies, partnerItemNeeds;','partnersMs'],
+    ['\n      const taskSources = projectTaskSources(task);','sourcesMs'], ['      let sourcePolicyRejections;','sourcePoliciesMs'],
+    ['      const filters = [];\n      const own = obligation(task);','obligationsMs'], ['      let partnerTraining, partnerSupplies, partnerItemNeeds;','partnersMs'],
     ['      let explanation = blockers.length', 'rowMs'], ['      if (sourcePolicyRejections) {','rewardsAndEvidenceMs'],
-    ["      Object.defineProperty(row, 'processingPrimary',",'primaryMs'],
+    ["      Object.defineProperty(row, 'processingPrimary', { value: procPrimary });\n      return row;\n    });",'primaryMs'],
     ['    const equipment = [];','equipmentAndStorageMs'], ['    const diagnostics = [...compileDiagnostics,','processingAndSerializationMs'],
-    ['    addUnknownDropWarnings(rows,','unknownDropsMs'],
-  ]) replace(anchor, `${anchor.startsWith('      ') ? '      ' : '    '}__fp.mark('${phase}');\n${anchor}`);
+    ['    if (!fastPlay) addUnknownDropWarnings(rows,','unknownDropsMs'],
+  ]) {
+    const leading = anchor.startsWith('\n') ? '\n' : '', body = anchor.slice(leading.length);
+    replace(anchor, `${leading}${body.startsWith('      ') ? '      ' : '    '}__fp.mark('${phase}');\n${body}`);
+  }
   replace('    if (proofSubject) return { howProof:', "    if (proofSubject) { __fp.finish(); return { howProof:");
   replace('proof.finish(howRequest.taskId, { tasks: rows }, howRequest.context) };', 'proof.finish(howRequest.taskId, { tasks: rows }, howRequest.context) }; }');
   // Close the same final-pass window without depending on which declarations

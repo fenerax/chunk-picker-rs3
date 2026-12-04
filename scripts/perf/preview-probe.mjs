@@ -5,7 +5,7 @@ registerHooks({ load(url, context, next) {
   if (!url.endsWith('/tasks/worker.mjs')) return result;
   let source = String(result.source);
   const replace = (from, to) => { if (!source.includes(from)) throw Error('ProbeAnchorError'); source = source.replace(from, to); };
-  const baseline = "snapshotFor(state, memberId, timingMs, input, type !== 'predict' && type !== 'chunk-planning' && !compact, pickerId,\n        type === 'evaluate' && resultTransport === 'json-shared-v1')";
+  const baseline = "snapshotFor(state, memberId, timingMs, input, type !== 'predict' && type !== 'chunk-planning' && !compact, pickerId,\n        type === 'evaluate' && resultTransport === 'json-shared-v1', compact)";
   replace(`const { snapshot } = ${baseline};`, `const { snapshot } = timed(timingMs, 'baselineMs', () => ${baseline});`);
   replace('evaluateFull(input, member, { includeViews: false, timingMs, pickerId })', "timed(timingMs, 'hypotheticalMs', () => evaluateFull(input, member, { includeViews: false, timingMs, pickerId }))");
   replace('evaluateFull(prediction.state, partner.id, { includeViews: false, timingMs, pickerId })', "timed(timingMs, 'partnerMs', () => evaluateFull(prediction.state, partner.id, { includeViews: false, timingMs, pickerId }))");
