@@ -48,7 +48,7 @@ export function selectProcessingSources(rows, itemRows, training, rules, definit
   const activeById = new Map();
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
-    if (row.status === 'available' || row.personalCompleted) activeById.set(row.id, row);
+    if (row.status === 'available' || row.personalCompleted || activeById.has(row.id)) activeById.set(row.id, row);
   }
   let allById;
   const rowById = id => {

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTaskEngine, taskId } from '../app/tasks/engine.mjs';
 import { selectPresentedTasks, selectEquipmentRecommendations, buildEquipmentCatalogue } from '../app/tasks/presentation.mjs';
+import { selectProcessingSources } from '../app/tasks/processing.mjs';
 import { migrateGameplay } from '../app/tasks/migration.mjs';
 
 const task = (category, name, level = 1, record = {}, extras = {}) => ({ id: taskId(category, name), category, rawLabel: name, label: name, level, status: 'available', record: { Level: level, ...record }, ...extras });
@@ -280,4 +281,49 @@ test('playOnly presentation keeps exact active tasks, completed tasks, and hidde
   assert.deepEqual(playPres.suppressed[ownCompleted.id], ['Challenge already satisfied.']);
   assert.equal(playPres.suppressed[highCompletedHidden.id], undefined);
   assert.equal(playPres.suppressed[blockedQuest.id], undefined);
+});
+
+test('playOnly presentation preserves diary alias shadowing and handles duplicate IDs without throwing', () => {
+  const parent = task('Diary', 'Parent tier', 1, { BaseQuest: 'Demo', ManualShow: true, Tasks: { 'Child/1': 'Diary' } });
+  const childAvailable = task('Diary', 'Child/1', 1, { BaseQuest: 'Demo' }, { id: 'rs3:task:child-avail' });
+  const childBlockedAlias = { ...task('Diary', 'Child#1', 1, { BaseQuest: 'Demo' }, { id: 'rs3:task:child-blocked' }), status: 'blocked', hidden: true };
+  const saved = state();
+  const fullActive = selectPresentedTasks(result([parent, childAvailable, childBlockedAlias]), saved, 'a');
+  const playActiveIn = { ...result([parent, childAvailable, childBlockedAlias]), metrics: {} };
+  Object.defineProperty(playActiveIn.metrics, 'playOnly', { value: true, configurable: true });
+  const playActive = selectPresentedTasks(playActiveIn, saved, 'a');
+  assert.deepEqual(names(playActive), names(fullActive));
+  assert.deepEqual(names(playActive), ['Parent tier', 'Child/1']);
+
+  const childDone = { ...childAvailable, personalCompleted: true, challengeSatisfied: true };
+  const fullDone = selectPresentedTasks(result([parent, childDone, childBlockedAlias]), saved, 'a');
+  const playDoneIn = { ...result([parent, childDone, childBlockedAlias]), metrics: {} };
+  Object.defineProperty(playDoneIn.metrics, 'playOnly', { value: true, configurable: true });
+  const playDone = selectPresentedTasks(playDoneIn, saved, 'a');
+  assert.deepEqual(playDone.suppressed[childDone.id], fullDone.suppressed[childDone.id]);
+  assert.deepEqual(playDone.suppressed[childDone.id], ['Challenge already satisfied.']);
+
+  const dupBlocked = { ...task('Quest', 'Dup blocked', 1, { QuestPoints: 1 }, { id: 'rs3:task:dup-id' }), status: 'blocked', hidden: true };
+  const dupCompleted = { ...task('Quest', 'Dup done', 1, { QuestPoints: 1 }, { id: 'rs3:task:dup-id' }), personalCompleted: true, challengeSatisfied: true };
+  const playDupIn = { ...result([dupBlocked, dupCompleted]), metrics: {} };
+  Object.defineProperty(playDupIn.metrics, 'playOnly', { value: true, configurable: true });
+  const playDup = selectPresentedTasks(playDupIn, saved, 'a');
+  assert.deepEqual(names(playDup), []);
+  assert.equal(playDup.suppressed['rs3:task:dup-id'].every(r => r === 'Challenge already satisfied.'), false);
+});
+
+test('selectProcessingSources preserves last-row lookup for duplicate producer IDs', () => {
+  const sharedId = 'rs3:task:dup-producer';
+  const availProd = { id: sharedId, category: 'Nonskill', rawLabel: 'Gather A', level: 1, status: 'available', record: { Items: ['Root A'], Output: ['Mid'] } };
+  const blockedProd = { id: sharedId, category: 'Nonskill', rawLabel: 'Gather B', level: 1, status: 'blocked', record: { Items: ['Root B'], Output: ['Mid'] } };
+  const lowCook = { id: 'rs3:task:cook-low', category: 'Cooking', rawLabel: 'Cook low', level: 1, status: 'available', record: { Level: 1, Items: ['Mid'], Output: ['Low out'] } };
+  const highCook = { id: 'rs3:task:cook-high', category: 'Cooking', rawLabel: 'Cook high', level: 50, status: 'available', record: { Level: 50, Items: ['Root A'], Output: ['High out'] } };
+  const items = [
+    { name: 'Root A', sources: [{ kind: 'spawn', source: '100' }] },
+    { name: 'Root B', sources: [{ kind: 'spawn', source: '100' }] },
+    { name: 'Mid', sources: [{ kind: 'task', category: 'Nonskill', taskId: sharedId, name: 'Gather A' }] },
+  ];
+  const selected = selectProcessingSources([availProd, blockedProd, lowCook, highCook], items, { Cooking: { primary: true, passiveLevel: 1 } }, {});
+  assert.equal(selected.eligibleTaskIds.includes('rs3:task:cook-low'), true);
+  assert.equal(selected.eligibleTaskIds.includes('rs3:task:cook-high'), true);
 });

@@ -126,13 +126,15 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   };
   // Generated task IDs are not interned property keys. Look rows up in Maps
   // and write each serializable record key once; count keys as they appear.
-  const suppressedById = new Map(), levelById = new Map();
+  const suppressedById = new Map(), levelById = new Map(), playOnlySkipped = new Set();
   let suppressedCount = 0;
   const hide = (row, reason) => {
     const id = row.id, reasons = suppressedById.get(id);
     if (reasons === undefined) {
-      const created = [reason];
-      suppressedById.set(id, created); setOwn(suppressed, id, created); suppressedCount++;
+      const skipped = playOnlySkipped.has(id);
+      const created = skipped ? ['Hidden in play view.', reason] : [reason];
+      suppressedById.set(id, created); setOwn(suppressed, id, created);
+      if (!skipped) suppressedCount++;
     } else reasons.push(reason);
   };
   const items = new Map((result.items ?? []).map(item => [item.name, item]));
@@ -221,19 +223,22 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   // Engine results carry the admitted source frontier; every other row's ID is
   // in that frontier, so only its own rejected rows need a later reason.
   const engineSources = result.metrics?.processingPasses != null, sourceRejected = [];
-  const playOnlySuppressed = Object.freeze(['Hidden in play view.']);
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index];
     if (playOnly && (row.obligation === false || row.status !== 'available' || row.hidden)) {
+      if (row.category === 'Diary') diaryByLabel.set(row.rawLabel, row).set(row.rawLabel?.replace(/#/g, '/'), row);
       if (done(row) && isSkill(row)) {
         const data = record(row);
         if (!(data.RequirementAlternatives && Number(row.level ?? data.Level ?? 1) === 1)) {
           completedLevels.set(row.category, Math.max(completedLevels.get(row.category) ?? 0, level(row)));
         }
       }
-      const existing = suppressedById.get(row.id);
-      if (existing === undefined) { suppressedById.set(row.id, playOnlySuppressed); suppressedCount++; }
-      else if (existing !== playOnlySuppressed) existing.push(playOnlySuppressed[0]);
+      if (!playOnlySkipped.has(row.id)) {
+        playOnlySkipped.add(row.id);
+        const existing = suppressedById.get(row.id);
+        if (existing === undefined) suppressedCount++;
+        else existing.push('Hidden in play view.');
+      }
       continue;
     }
     if (row.obligation === false) hide(row, row.sourcePolicyRejections?.some(reason => reason.local)
@@ -349,7 +354,7 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index], id = row.id;
     order.set(id, index);
-    if (suppressedById.has(id)) continue;
+    if (suppressedById.has(id) || playOnlySkipped.has(id)) continue;
     if (!goalRows[index]) { selected.push(row); continue; }
     if (level(row) <= (completedLevels.get(row.category) ?? 0)) { hide(row, 'A goal at this skill level or higher is already satisfied.'); continue; }
     if (level(row) <= 1 && !primary(row)) { hide(row, 'A level-one prerequisite is not a primary training goal.'); continue; }

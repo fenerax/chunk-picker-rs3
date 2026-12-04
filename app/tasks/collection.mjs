@@ -280,10 +280,24 @@ export function createCollectionEngine(definitions, { dataset, cacheShops = data
     if (!result?.access || !Array.isArray(result.items) || !Array.isArray(result.tasks)) throw new TypeError('Collection evaluation needs a final task engine result');
     const rules = collectionRules(state, memberId);
     const anyRule = enabled(rules, 'Kill X') || enabled(rules, 'Every Drop') || enabled(rules, 'All Droptables') || enabled(rules, 'All Droptables Nest') || enabled(rules, 'All Shops');
-    const queryIds = new Set();
-    for (const id of obligationQueries) if (catalogue.has(id)) queryIds.add(id);
-    if (!anyRule && !queryIds.size) {
-      return { tasks: [], obligationIds: [], alternatives: {}, completionGroups: {}, diagnostics: [], coverage: { generators: [...emptyCoverage.generators], limitations: [...emptyCoverage.limitations] } };
+    const queryIds = new Set(obligationQueries);
+    if (!anyRule) {
+      const obligationIds = new Set();
+      if (queryIds.size) {
+        const access = result.obligationAccess ?? result.access, reachableMonsters = new Set(access.monsters ?? []);
+        const retainOwn = id => { if (queryIds.has(id)) obligationIds.add(id); };
+        for (const name of reachableMonsters) retainOwn(killId(name));
+        let hasChannelQuery = false;
+        for (const id of queryIds) if (catalogue.has(id)) { hasChannelQuery = true; break; }
+        if (hasChannelQuery) {
+          const ownTasks = new Set(result.tasks.filter(task => task.obligation !== false).map(task => task.id));
+          for (const channel of channels) {
+            const own = channel.kind === 'drop' ? reachableMonsters.has(channel.name) : channel.kind === 'shop' ? access.shops?.includes(channel.name) : ownTasks.has(channel.taskId);
+            if (own) { retainOwn(channel.id); for (const drop of channel.drops ?? []) { retainOwn(drop.everyId); retainOwn(drop.allId); } }
+          }
+        }
+      }
+      return { tasks: [], obligationIds: [...obligationIds], alternatives: {}, completionGroups: {}, diagnostics: [], coverage: { generators: [...emptyCoverage.generators], limitations: [...emptyCoverage.limitations] } };
     }
     const facts = new Map(state.members.map(owner => [owner.id, projectMemberTaskFacts(state, owner, catalogueRows)]));
     const member = facts.get(memberId);

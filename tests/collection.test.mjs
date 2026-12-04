@@ -324,6 +324,13 @@ test('collection early exits keep obligation queries, input validation, and non-
   const queried = collection.evaluate(current, memberId, result, { obligationQueries: [killGoblin.id] });
   assert.deepEqual(queried.tasks, []);
   assert.deepEqual(queried.obligationIds, [killGoblin.id]);
+  const unlockOnlyMonster = 'TaskUnlockedBeast';
+  const unlockKillId = extraId(`Kill X ~|${unlockOnlyMonster}|~`);
+  assert.equal(collection.catalogue.some(row => row.id === unlockKillId), false);
+  const unlockResult = { ...result, obligationAccess: { ...result.obligationAccess, monsters: [...(result.obligationAccess?.monsters ?? []), unlockOnlyMonster] } };
+  const unlockQueried = collection.evaluate(current, memberId, unlockResult, { obligationQueries: [unlockKillId] });
+  assert.deepEqual(unlockQueried.tasks, []);
+  assert.deepEqual(unlockQueried.obligationIds, [unlockKillId]);
   assert.throws(() => collection.evaluate(current, 'missing', result), /Unknown member/);
   assert.throws(() => collection.evaluate(current, memberId, {}), /final task engine result/);
 
