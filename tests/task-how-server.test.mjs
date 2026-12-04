@@ -11,7 +11,8 @@ import { pathDefinitions, pathState, caveDefinitions } from './task-how-fixture.
 test('How HTTP uses its worker job, revision guards, read-only semantics and no normal payload growth', async t => {
   await mkdir(new URL('../.local/how-tests/', import.meta.url), { recursive: true });
   const dataDir = await mkdtemp(new URL('../.local/how-tests/server-', import.meta.url));
-  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  let app;
+  t.after(async () => { try { await app?.close(); } finally { await rm(dataDir, { recursive: true, force: true }); } });
   const messages = []; let mutateDuringProof, mutation;
   const workerFactory = workerData => {
     const worker = new Worker(new URL('../app/tasks/worker.mjs', import.meta.url), { workerData });
@@ -20,9 +21,8 @@ test('How HTTP uses its worker job, revision guards, read-only semantics and no 
   };
   const initialState = createGroupState([{ id: 'one', name: 'Explorer', unlocked: ['12593'] }]);
   initialState.rules['content.f2p'] = false; initialState.rules['access.shared'] = false;
-  const app = await createServer({ dataDir, dataset: fixtureDataset, definitions: caveDefinitions(), initialState, port: Number(process.env.RS3_HOW_TEST_PORT ?? 0),
+  app = await createServer({ dataDir, dataset: fixtureDataset, definitions: caveDefinitions(), initialState, port: Number(process.env.RS3_HOW_TEST_PORT ?? 0),
     predictionPrewarm: false, taskWorkerOptions: { workerFactory, serializedStateInput: true } });
-  t.after(async () => { await app.close(); await rm(dataDir, { recursive: true, force: true }); });
   await app.listen();
   const origin = `http://127.0.0.1:${app.address().port}`, headers = { Authorization: `Bearer ${app.store.getAccessToken()}` };
   const revision = app.store.getInfo().revision, id = taskId('Extra', 'Defeat a cave bug');
