@@ -162,9 +162,9 @@ test('a reusable startup migration keeps unchanged retention segments and reopen
   const state = app.store.getState();
   assert(state.provenance.historyArchive.length > 0);
   const complete = await app.store.backup();
-  const bytes = await readFile(path.join(dataDir, 'state.json'), 'utf8');
   const backupCount = (await app.store.listBackups()).length;
   await app.close();
+  const bytes = await readFile(path.join(dataDir, 'state.json'), 'utf8');
   for (let reopen = 0; reopen < 2; reopen++) {
     const restarted = await application(t, dataDir, { retention });
     assert.deepEqual(restarted.store.getState(), state);

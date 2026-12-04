@@ -212,8 +212,8 @@ test('server startup upgrades a canonical save once and reopens without resurrec
   app = await start(true);
   assert.equal(await readFile(path.join(dataDir, 'state.json'), 'utf8'), upgraded);
   await app.store.command({ type: 'set-task-status', memberId: 'synthetic', taskId: aliases[0][0], challengeCompleted: false }, app.store.getState().revision);
-  const cleared = await readFile(path.join(dataDir, 'state.json'), 'utf8');
   await app.close();
+  const cleared = await readFile(path.join(dataDir, 'state.json'), 'utf8');
   app = await start(true);
   assert.equal(app.store.getState().members[0].taskStatus[aliases[0][0]].challengeCompleted, false);
   assert.equal(await readFile(path.join(dataDir, 'state.json'), 'utf8'), cleared);
