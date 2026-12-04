@@ -132,6 +132,8 @@ test('application freeze validates save caps before admission and keeps an overs
   const response = await request('/api/command', { expectedRevision: 0,
     command: { type: 'set-note', memberId: 'one', chunkId: '12341', note: 'é'.repeat(512) } });
   assert.equal(response.status, 200); await response.arrayBuffer();
+  // Trigger journal compaction into state.json while verifying the writer stays available on refusal.
+  await assert.rejects(app.freeze({ requireIdle: true, maxSaveBytes: 1 }), { code: 'LIVE_SWAP_BUSY' });
   const bytes = await readFile(path.join(dataDir, 'state.json'));
   assert.ok(bytes.length > bytes.toString('utf8').length);
   await assert.rejects(app.freeze({ maxSaveBytes: bytes.toString('utf8').length }), { code: 'LIVE_SWAP_BUSY' });

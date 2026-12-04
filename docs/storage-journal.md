@@ -1,7 +1,9 @@
 # Journaled saves
 
-`openStore({ journaledSave })` is opt-in. The server enables it with
-`RS3_JOURNALED_SAVE=1`. `true` uses the defaults; an object may set any of
+`openStore({ journaledSave })` is opt-in programmatically. The server
+(`app/picker-context.mjs`) enables it by default; set `RS3_JOURNALED_SAVE=0`
+to disable it and write full checkpoints on every command. `true` uses the
+defaults; an object may set any of
 `{ idleMs: 30000, maxRecords: 256, maxBytes: 16 MiB }`.
 
 Without the journal, every ordinary command writes two full files before it is

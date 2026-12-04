@@ -212,8 +212,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     })) : undefined,
     readOnly: liveSwap?.standby === true, liveSwapStrict: liveSwap?.strict === true, expectedCheckpoint: liveSwap?.checkpoint, onActivationTiming: liveSwap?.onActivationTiming,
     startupDiagnostics: openDiagnostics?.timingMs, ownedFormat2, ownedCatalogueSemantics,
-    // Opt-in append-only save journal (docs/storage-journal.md).
-    journaledSave: process.env.RS3_JOURNALED_SAVE === '1' });
+    // Append-only save journal enabled by default; set RS3_JOURNALED_SAVE=0 to disable (docs/storage-journal.md).
+    journaledSave: process.env.RS3_JOURNALED_SAVE !== '0' });
   if (PROFILE_ENABLED) profile.wrapMethods(store, ['command', 'commandSerialized', 'getStateSnapshot'], 'store');
   try {
     startupSignal?.throwIfAborted();

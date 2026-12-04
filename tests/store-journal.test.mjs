@@ -672,9 +672,39 @@ test('one failing deferred backup does not block backup listing, reads or export
 test('the managed Linux runtime passes RS3_JOURNALED_SAVE through to serving and probes', t => {
   const previous = process.env.RS3_JOURNALED_SAVE;
   t.after(() => { if (previous === undefined) delete process.env.RS3_JOURNALED_SAVE; else process.env.RS3_JOURNALED_SAVE = previous; });
-  process.env.RS3_JOURNALED_SAVE = '1';
-  assert.equal(runtimeEnvironment({ datasetId: 'open-f2p' }).RS3_JOURNALED_SAVE, '1');
-  assert.equal(runtimeEnvironment({ datasetId: 'open-f2p' }, { probe: true }).RS3_JOURNALED_SAVE, '1');
+  for (const value of ['1', '0']) {
+    process.env.RS3_JOURNALED_SAVE = value;
+    assert.equal(runtimeEnvironment({ datasetId: 'open-f2p' }).RS3_JOURNALED_SAVE, value);
+    assert.equal(runtimeEnvironment({ datasetId: 'open-f2p' }, { probe: true }).RS3_JOURNALED_SAVE, value);
+  }
+});
+
+test('server app enables journaled saves by default and disables them when RS3_JOURNALED_SAVE=0', async t => {
+  const { createServer } = await import('../app/server.mjs');
+  const { emptyMetadataDataset } = await import('./helpers/server-dataset.mjs');
+  const previous = process.env.RS3_JOURNALED_SAVE;
+  t.after(() => { if (previous === undefined) delete process.env.RS3_JOURNALED_SAVE; else process.env.RS3_JOURNALED_SAVE = previous; });
+  const root = await directory(t), dataset = await emptyMetadataDataset();
+  const definitions = { chunks: { '12341': {}, '12342': {} }, walkableChunks: ['12341', '12342'], walkableChunksF2P: ['12341', '12342'] };
+  for (const [label, envValue, expectJournal] of [['default', undefined, true], ['disabled', '0', false]]) {
+    if (envValue === undefined) delete process.env.RS3_JOURNALED_SAVE;
+    else process.env.RS3_JOURNALED_SAVE = envValue;
+    const dataDir = path.join(root, label);
+    const app = await createServer({
+      dataset, dataDir, definitions, taskMap: {},
+      initialState: createGroupState([{ id: 'one', name: 'One', unlocked: ['12341'] }, { id: 'two', name: 'Two', unlocked: ['12342'] }]),
+      port: 0, loopbackPort: undefined, predictionPrewarm: false, retention: false,
+      mapAssetsDir: path.join(dataDir, 'absent-map'), gameDataDir: path.join(dataDir, 'absent-game'),
+    });
+    try {
+      await app.store.command({ type: 'set-note', memberId: 'one', chunkId: '12341', note: `Mode ${label}` }, 0);
+      assert.equal(await exists(path.join(dataDir, JOURNAL_FILE)), expectJournal, `journal presence for ${label}`);
+    } finally {
+      await app.close();
+    }
+    assert.equal(await exists(path.join(dataDir, JOURNAL_FILE)), false, `clean close compacts ${label}`);
+    assert.equal(JSON.parse(await readFile(path.join(dataDir, 'state.json'), 'utf8')).state.revision, 1);
+  }
 });
 
 test('commit syncs the newline boundary before acknowledgement; freeze compaction errors normalize and recover', async t => {
