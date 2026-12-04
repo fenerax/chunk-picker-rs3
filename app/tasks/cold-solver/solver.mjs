@@ -347,7 +347,9 @@ export function openColdSolver(entry, roots, { module = solverModule(), source =
     timings,
     hasDuplicateTaskIds,
     scopeProblems,
-    /** { admitted, multiAdmitted, stats } from the pack, or throws; the caller checks scope first. */
+    /** { admitted, multiAdmitted, status, taskIds, stats, views } from the pack, or throws; the caller checks scope first.
+     * views holds copies of the converged levels, passive levels, trained flags and XP per pack skill
+     * (views.skills order) and the threshold variables. */
     solve(state, memberId) {
       if (!instance) throw new Error('cold solver: released');
       const blob = bindState(binding, bindNames, state, memberId, personal);
@@ -360,7 +362,12 @@ export function openColdSolver(entry, roots, { module = solverModule(), source =
         if (status[t] & ST.ADMITTED) admitted.add(taskIds[t]);
         if (status[t] & ST.MULTI) multiAdmitted.add(taskIds[t]);
       }
-      return { admitted, multiAdmitted, status, taskIds, stats: solved.stats };
+      // Copy the converged skill state now: the views alias linear memory that
+      // the next solve overwrites (or grows, detaching them).
+      const view = instance.views();
+      const views = { skills: bindNames.skills, levels: view.levels.slice(), passive: view.passive.slice(),
+        trained: view.trained.slice(), xp: view.xp.slice(), vars: view.vars.slice() };
+      return { admitted, multiAdmitted, status, taskIds, stats: solved.stats, views };
     },
     // Linear memory holds the parsed pack and solver state; names, binding
     // tables and personal-binder indexes stay in JS.

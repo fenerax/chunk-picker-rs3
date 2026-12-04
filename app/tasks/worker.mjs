@@ -313,10 +313,13 @@ function eligibilityOptions(state, memberId, pickerId = 'legacy-shared') {
   const savedIds = [...new Set([...Object.keys(member?.taskStatus ?? {}), ...member?.completedTasks ?? []])];
   return { ownItemQueries: savedIds.filter(id => equipmentById.has(id)).map(id => equipmentById.get(id)), eligibilityScope: pickerId };
 }
-function evaluateCore(state, memberId, timingMs, cacheSizing = false, pickerId) {
+function evaluateCore(state, memberId, timingMs, cacheSizing = false, pickerId, playFastPath = false) {
   const collectionEngine = getCollectionEngine();
   const member = state.members.find(owner => owner.id === memberId), savedIds = [...new Set([...Object.keys(member?.taskStatus ?? {}), ...member?.completedTasks ?? []])];
-  const evaluate = () => engine.evaluate(state, memberId, eligibilityOptions(state, memberId, pickerId));
+  // A compact play reply may take the engine's play-only fast path (see
+  // docs/cold-solver.md). Its result is never a baseline for other callers.
+  const options = playFastPath ? { ...eligibilityOptions(state, memberId, pickerId), playFastPath: true } : eligibilityOptions(state, memberId, pickerId);
+  const evaluate = () => engine.evaluate(state, memberId, options);
   const result = timed(timingMs, 'engineMs', () => cacheSizing ? snapshotBudget.measureResult(evaluate) : evaluate());
   if (cacheSizing) trackSnapshotCore(result);
   const collection = timed(timingMs, 'collectionMs', () => collectionEngine.evaluate(state, memberId, result, { obligationQueries: savedIds }));
@@ -380,8 +383,8 @@ function appendViews(result, timingMs) {
   viewContexts.delete(result);
   return result;
 }
-function evaluateFull(state, memberId, { includeViews = true, timingMs, cacheSizing = false, pickerId } = {}) {
-  const result = evaluateCore(state, memberId, timingMs, cacheSizing, pickerId);
+function evaluateFull(state, memberId, { includeViews = true, timingMs, cacheSizing = false, pickerId, playFastPath = false } = {}) {
+  const result = evaluateCore(state, memberId, timingMs, cacheSizing, pickerId, playFastPath);
   const equipment = timed(timingMs, 'equipmentMs', () => evaluateEquipment(result, state, memberId, definitions));
   const member = state.members.find(owner => owner.id === memberId);
   const legacyRules = hasGameplayMigration(state, member) ? {} : Object.fromEntries(Object.entries(state.legacy?.maps?.[member.sourceMapId]?.rules ?? {}).map(([key, value]) => [decodeLegacyText(key), value]));
@@ -481,11 +484,17 @@ const pickerSnapshotKey = (pickerId, input) => JSON.stringify([pickerId, input])
 // one key the revision, and rules still separate states at an unchanged revision.
 const calculationKey = (state, memberId, input) => [typeof input === 'string' ? null : state.revision, memberId, input ?? null, state.rules, state.taskRules,
   state.members.map(owner => [owner.id, owner.taskRules, state.legacy?.maps?.[owner.sourceMapId]?.rules])];
-function snapshotFor(state, memberId, timingMs, input, includeViews = true, pickerId = 'legacy-shared', httpEvaluation = false) {
+function snapshotFor(state, memberId, timingMs, input, includeViews = true, pickerId = 'legacy-shared', httpEvaluation = false, playFastPath = false) {
   const key = JSON.stringify(calculationKey(state, memberId, input));
   let snapshot = snapshots.get(key), hit = !!snapshot;
+  // A play-only snapshot answers compact play replies only. Every other caller
+  // replaces it under the same key with a full baseline; set() below swaps
+  // the cache record and its charge.
+  if (snapshot?.playOnly && !playFastPath) { snapshot = undefined; hit = false; }
   if (!snapshot) {
-    snapshot = { baseline: evaluateFull(state, memberId, { includeViews, timingMs, pickerId }), includeViews, estimates: new Map() };
+    const baseline = evaluateFull(state, memberId, { includeViews, timingMs, pickerId, playFastPath });
+    snapshot = { baseline, includeViews, estimates: new Map() };
+    if (baseline.metrics.playOnly) snapshot.playOnly = true;
   }
   else if (includeViews && !snapshot.includeViews) {
     // Advisory lanes need the complete obligations, but not the separate BiS
@@ -561,7 +570,8 @@ function chunkPlanningFor(snapshot, chunkId) {
 }
 async function residentChunkPlanningFor(state, memberId, chunkId, input, abandoned, pickerId) {
   const key = JSON.stringify(calculationKey(state, memberId, input)), snapshot = snapshots.get(key);
-  if (!snapshot || snapshot.revision !== state.revision) return;
+  // A play-only baseline is a miss: the ordinary path upgrades it.
+  if (!snapshot || snapshot.playOnly || snapshot.revision !== state.revision) return;
   const isCurrent = () => !abandoned() && state.revision >= pickerRevision(pickerId) && completeCache.isCurrent(key, snapshot);
   const checkpoint = () => {
     if (abandoned() || state.revision < pickerRevision(pickerId)) throw new Error('Resident planning cancelled.');
@@ -614,7 +624,7 @@ function sandboxFor(state, memberId, draft, timingMs, input, pickerId = 'legacy-
     if (empty) draftSnapshot = snapshot;
   } else {
     snapshot = snapshots.get(JSON.stringify(calculationKey(state, memberId, input)));
-    hit = !!snapshot;
+    hit = Boolean(snapshot && !snapshot.playOnly);
   }
   const priorDraft = draftSnapshot, hypotheticalHit = !!draftSnapshot;
   const detailed = normalized.previewChunkId !== undefined || normalized.planningChunkId !== undefined;
@@ -868,7 +878,11 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
       if (typeof chunkId !== 'string' || !chunkId || chunkId.length > 512) throw new TypeError('Invalid Why task subject.');
       // A miss must not calculate a new full result. Let the caller use its
       // existing full-detail path. No new worker cache or snapshot is created.
-      const key = JSON.stringify(calculationKey(state, memberId, input)), snapshot = snapshots.get(key);
+      const key = JSON.stringify(calculationKey(state, memberId, input));
+      let snapshot = snapshots.get(key);
+      // Why evidence needs the full baseline. A play-only snapshot is upgraded
+      // in place (same key, full evaluation); a missing one stays unavailable.
+      if (snapshot?.playOnly) snapshot = snapshotFor(state, memberId, timingMs, input, false, pickerId).snapshot;
       if (snapshot?.baseline && snapshot.whyIndex === undefined) {
         snapshot.whyIndex = createTaskWhyIndex(snapshot.baseline, { cancelled: abandoned }) ?? false;
         // The complete native index graph (including conservative duplicate row
@@ -885,7 +899,9 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
       const key = JSON.stringify([pickerId, selectedDataset.digest, input, state.revision, memberId, chunkId, 1]);
       result = howCache.get(key);
       if (!result) {
-        const baseline = snapshots.get(JSON.stringify(calculationKey(state, memberId, input)))?.baseline;
+        // A play-only baseline lacks the full rows How replays; How evaluates itself.
+        const cached = snapshots.get(JSON.stringify(calculationKey(state, memberId, input)));
+        const baseline = cached?.playOnly ? undefined : cached?.baseline;
         result = timed(timingMs, 'howMs', () => engine.how(state, memberId, chunkId, { cancelled: abandoned, baseline, context: { datasetDigest: selectedDataset.digest } }));
         if (!abandoned()) howCache.set(key, result);
       }
@@ -911,8 +927,9 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
       }
     }
     else {
+      const cachedSnapshot = type === 'predict' ? snapshots.get(JSON.stringify(calculationKey(state, memberId, input))) : undefined;
       if (type === 'predict' && seedEligibility && proofNamespace && !abandoned()
-        && !snapshots.has(JSON.stringify(calculationKey(state, memberId, input)))) {
+        && (!cachedSnapshot || cachedSnapshot.playOnly)) {
         const key = engine.eligibilityProofKey(state, memberId, eligibilityOptions(state, memberId, pickerId));
         const reservation = engine.exportEligibilityProof(key, Number.MAX_SAFE_INTEGER) ? undefined : snapshotBudget.reserveHandoff();
         let importer;
@@ -945,7 +962,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
       }
       const compact = type === 'evaluate' && resultTransport === 'json-shared-v1' && resultView === 'play-v1';
       const { snapshot } = snapshotFor(state, memberId, timingMs, input, type !== 'predict' && type !== 'chunk-planning' && !compact, pickerId,
-        type === 'evaluate' && resultTransport === 'json-shared-v1');
+        type === 'evaluate' && resultTransport === 'json-shared-v1', compact);
       eligibilitySeeded &&= snapshot.baseline.metrics.eligibilityCacheHit === true;
       if (type === 'predict') {
         // Let panel closure cancel a completed baseline before starting the

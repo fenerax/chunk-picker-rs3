@@ -16,8 +16,10 @@ export const transportAccessEnabled = state => state.rules?.[TRANSPORT_ACCESS_RU
 
 // Only the task evaluator supplies this memo, with a fresh lifetime for each
 // immutable evaluation. Actual and hypothetical saves never share entries.
+// Explicit and automatic transport both read only the state, the member's
+// overrides and the identity-checked catalogue and facts, so both reuse it.
 function evaluationCache(memo, field, world, state) {
-  if (!memo || !automaticTransportEnabled(state)) return null;
+  if (!memo) return null;
   const worlds = memo[field] ??= new WeakMap();
   let states = worlds.get(world);
   if (!states) { states = new WeakMap(); worlds.set(world, states); }
@@ -390,7 +392,9 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
     if (!graph.has(from)) graph.set(from, []); graph.get(from).push({ to, cost });
   };
   if (!cached) {
-    for (const [base, parts] of cache?.topology ?? world.sectionTopology ?? []) for (const [part, incoming] of parts) {
+    // Every node and edge target must be eligible, which requires an owned
+    // base: other bases add nothing, so skip them without changing the order.
+    for (const [base, parts] of cache?.topology ?? world.sectionTopology ?? []) if (owned.has(base)) for (const [part, incoming] of parts) {
       const to = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
       if (eligible(to)) nodes.add(to);
       for (const source of incoming) if (cache || isWalkingSectionEdge(world, base, part, source)) edge(!cache && source.endsWith('-0') ? baseOf(source) : source, to);

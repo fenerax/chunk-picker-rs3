@@ -145,40 +145,78 @@ walks of about 1.1 s each from the first preparation and evaluation of an
 uncapped engine. With a cap, every growth is still checked against it, solvers
 are released first and variants evicted after, as before.
 
-## Direct projection (not implemented)
+## Play fast path
 
-The proposal replaces the discovery passes only. Every accepted evaluation still
-runs the JS final pass, which proves the proposal and builds every view, NoXp,
-How, complete-task and Why caches and Show Blocked output. On the native
-dataset, with a synthetic two-member save, the median warm engine `evaluate`
-of an unprepared roll is about 700 ms with an accepted proposal against
-1,450 ms for JS discovery (empty progress), and about 990 ms against 2,700 ms
-with personal progress and explicit transport. Binding and solving take 9-21 ms
-of it; the final `evaluatePass` takes the rest, with personal transport access
-(`refreshAccess`, about 450 ms) dominating the personal save. A play view
-within 100 ms with exact parity needs those stages, with their safety
-invariants, computed in the module; that is the remaining work.
+`engine.evaluate(state, memberId, { playFastPath: true })` lets a compact play
+reply skip the proving final pass. After `proposeClosure`,
+`evaluatePlayFastPath` runs one `evaluatePass` seeded with the solver's status
+bits instead of discovering them:
 
-What the module already proves per task, for every catalogue row:
+- `ST.VALID` seeds task validity, so the pass publishes sources without the
+  discovery scan;
+- `ST.OBL` answers every own-origin `obligation` root;
+- rows hidden from the member's play view (`fastHiddenRow`) keep only the
+  fields the worker's collection, equipment, presentation and map stages read.
+  Their status comes from validity and `ST.AVAILABLE`; a row that can name an
+  unsupported blocker or a capped skill still runs `check`. Skilling, relic and
+  unlock specialist rows keep their full projection;
+- `addUnknownDropWarnings` is skipped: it only extends explanations, which the
+  play view omits.
 
-- availability (`ST.AVAILABLE`, checked on every accepted proposal);
-- own-origin obligation (`ST.OBL`). It matched the JS row on all 20,436 rows of
-  the empty and the personal-progress synthetic duo saves.
+Visible rows, access, items, equipment, training and `processing`
+(`selectProcessingSources`) are built as in the full pass. The engine then
+checks that the projection reproduces the solver's admitted and Multi Step
+sets, has no `sourceExclusions` and has the solver's converged levels, passive
+levels and trained flags (`solve().views`). Any mismatch falls back to the
+ordinary proposal path, as do duplicate task ids, a catalogue that differs
+from the pack, custom tasks, unsupported rules, and everything outside the
+proposal scope above (cycles, limits, restarts, `noxpDup`, How requests,
+transport baselines, unbound personal progress). `coldSolverState()` counts
+`playAccepted` and `playDeclined` with the last `playDeclineReason`.
 
-Rule-free `hidden` follows from obligation, so the solver alone decides the
-minimal fields of the roughly 17,500 hidden rows. It does not decide the
-visible ones. On the same saves, 2,915 rows are visible and about 2,090 of
-those are blocked. Each blocked visible row shows `blockers[0].detail`, which
-is the first failing requirement in `check(task, true)` order, worded from the
-shared access sets, item source lists, levels, boosts and points.
+The result is marked with non-enumerable `metrics.playOnly` and
+`metrics.coldSolver.playFastPath`. Its discovery counters (`passes`, `checks`,
+`dependencyChecks`, `accessPasses`) describe the work done and differ from JS
+discovery; item and row source lists follow the seeded discovery order. Neither
+reaches a play reply. Nothing proves the result, so it is never a full result:
 
-The worker also reads `items[].sources`, `access` and the rows' `sources` for
-collection, equipment, presentation and map locations, so those must be
-rebuilt as well. The pack holds source and access *presence* as gates. It has
-none of the source objects (rates, placements, processing outputs) or their
-JS insertion order. `instantiateSolver(...).views()` exposes the final fired
-gates, levels, passive levels, trained flags, XP and threshold variables
-without copying, for that decoding.
+- the eligibility cache keys `playFastPath` away, serves a retained full
+  result to a fast request, and never stores a play-only result; `howInputs`
+  skips it too;
+- the worker asks for it only for compact play-v1 evaluations
+  (`json-shared-v1` with `resultView: 'play-v1'`) and tags the snapshot
+  `playOnly`. Every full-baseline caller (full evaluation, predict, sandbox,
+  chunk planning, area check, death estimates) replaces a play-only snapshot
+  under the same key with a full evaluation, and the cache swaps the record and
+  its charge. Why upgrades it in place and returns exact evidence (with no
+  snapshot it stays unavailable); How evaluates without the baseline; resident
+  planning treats it as a miss.
+
+Transport access also got cheaper for every mode: the per-evaluation
+transport memo now serves explicit transport as well as automatic travel, and
+`transportReachabilityPaths` skips topology bases the member does not own
+(no node or edge on them is eligible).
+
+`tests/play-fast-path.test.mjs` compares the play facts of the fast path with
+JS discovery on empty and personal-progress duo saves (completion scopes any,
+all and personal, Best in Slot shown and hidden), checks the fail-closed cases,
+compares every compact play reply of a worker in each mode, and checks that
+each follow-up request after a play roll matches a JS worker.
+
+Warm engine `evaluate` on the native dataset, two-member 40-chunk BFS save,
+BelowNormal priority (minimum / median of 10 runs, ms):
+
+| Save / Member | JS discovery | WASM proposal | Play fast path | WASM bind + solve |
+|---|---:|---:|---:|---:|
+| Empty (`p1`) | 934 / 1,004 | 621 / 651 | 246 / 289 | 15.5 |
+| Empty (`p2`) | 1,037 / 1,135 | 680 / 737 | 291 / 330 | 10.7 |
+| Personal + explicit transport (`p1`) | 926 / 1,257 | 512 / 647 | 251 / 328 | 15.7 |
+| Personal + explicit transport (`p2`) | 660 / 721 | 481 / 520 | 209 / 230 | 8.7 |
+
+The 100 ms target is not reached. The remaining cost is spread over stages the
+seeded pass still runs in JS: personal transport access, item source
+collection, visible-row projection, access serialization with processing
+selection, membership and the pre-loop setup.
 
 ## Building the module
 

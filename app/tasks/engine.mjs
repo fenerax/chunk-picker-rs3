@@ -520,7 +520,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   }
 
   let evaluationPrepared = false, processingTasks, recipeIds, processingBoostFields,
-    processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks;
+    processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, playUnsupportedTasks, playSpecialistTasks;
   function includeCapabilityTask(task, tasks, onAdd) {
     if (!task || tasks.has(task)) return;
     tasks.add(task);
@@ -606,6 +606,19 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     for (const target of unsupportedTasks) for (const task of completionDependents.get(target.id) ?? []) unsupportedTasks.add(task);
     for (const task of compiled) task.unsupportedCompletedDependencies = task.completedDependencies
       .map(id => byId.get(id)).filter(target => target && unsupportedTasks.has(target));
+    // Play fast path (evaluatePass): rows whose explanation can name an
+    // unsupported blocker, apart from capped skills, which depend on the state.
+    playUnsupportedTasks = new Set(compiled.filter(task => unsupportedTasks.has(task) || task.unsupportedCompletedDependencies.length
+      || Object.hasOwn(task.record, 'PersonalQuestProgress')
+      || task.requirements.some(requirement => requirement.alias && !requirement.alternatives && requirement.clean !== 'Monster[+]')
+      || task.dependencies.some(dependency => dependency.alias && !dependency.alternatives || dependency.allUnknown)));
+    // Rows equipment.mjs summarizes as skilling, relic and unlock specialists
+    // keep their full projection even when hidden.
+    playSpecialistTasks = new Set(compiled.filter(task => {
+      const tags = array(task.record.Category);
+      return tags.includes('BIS Skilling') || tags.includes('BIS Skilling Relics') || tags.includes('PvM Relics')
+        || task.category === 'Extra' && (tags.includes('Permanent Unlockables') || tags.includes('Unlock Abilities') || tags.includes('Unlock Prayers'));
+    }));
     processingBoostFields = [...new Set(Object.values(code.boostItems ?? {}).flatMap(entries => Object.keys(entries ?? {})
       .map(source => source.split('~')[1] ?? 'items').filter(field => field !== 'items')))];
     processingTasks = new Set(compiled.filter(task => isProcessingSourceTask(task, definitions)));
@@ -895,6 +908,15 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     // is neutral in the retained proof and applied only by the final overlay.
     const challengeSatisfied = () => false;
     for (const task of compiled) if (completedTask(task)) { valid.add(task.key); validRows.push(task); }
+    // Play fast path (computeEligibility): the closure solver's converged task
+    // validity replaces discovery. Only the catalogue prefix compiled into the
+    // pack is seeded; the passes below then publish sources without scanning.
+    const fastPlay = replay.fastPlay, fastStatus = fastPlay?.status;
+    if (fastPlay && UNSUPPORTED_RULES.some(rule => on(rules, rule, false))) return { fastPlayDeclined: 'unsupported-rule' };
+    if (fastPlay) for (let t = 0; t < fastStatus.length; t++) if (fastStatus[t] & ST.VALID) {
+      const task = compiled[t];
+      if (!valid.has(task.key)) { valid.add(task.key); validRows.push(task); validRowsDirty = true; }
+    }
     if (proof) for (const task of compiled) if (completedTask(task)) proof.task(task);
     const discoveryRows = uniqueTaskKeys && discoveryTasks
       ? processingRowsForDiscovery.filter(task => !staticBlocked.has(task) || completedTask(task))
@@ -1337,6 +1359,9 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     }
     function obligation(task, visiting = projectionFast ? undefined : new Set(), copyOnMiss = false) {
       if (ownedCatalogueSemantics && hasResidentIdentities(state) && state.provenance?.ownedCatalogue?.retiredIds?.includes(task.id)) return false;
+      // The solver's own-origin obligation bit (ST.OBL) is the converged value of
+      // this predicate; with every root answered here, nothing recurses.
+      if (fastStatus && task.order < fastStatus.length) return (fastStatus[task.order] & ST.OBL) !== 0;
       const root = visiting === undefined || visiting.size === 0;
       if (root && ownRootProofs.has(task)) return true;
       // Cache lookup only reads the caller's path. The shared evaluator copies
@@ -2003,7 +2028,9 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         if (uniqueTaskKeys && validRowsDirty) { validRows.sort((a, b) => a.order - b.order); validRowsDirty = false; }
         for (const task of uniqueTaskKeys ? validRows : compiled) if (!settledNormal[task.order] && (uniqueTaskKeys || valid.has(task.key)) && (task.hasOutputs || !ownTaskKeys.has(task.key))) changed = materialize(task) || changed;
         counters.checks += blockedCheckCount;
-        if (useWatchers) {
+        if (fastPlay) {
+          // Seeded validity: no discovery scan.
+        } else if (useWatchers) {
           counters.checks += parkedChecks;
           counters.dependencyChecks += parkedDepChecks;
           inScanLoop = true;
@@ -2312,7 +2339,82 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       ? "Outside your own chunks — only reachable through your partner's map, so it isn't required."
       : "Outside your own chunks — only reachable through another group member's map, so it isn't required.";
     const hasPartnerTraining = trained.size > ownTraining.size;
+    // Play fast path: rows hidden from this member's play view keep only the
+    // fields the worker's collection, equipment, presentation and map stages
+    // read. Their status comes from validity and the solver's availability bit.
+    const fastRows = !!fastPlay && !proofSubject;
+    const ruleHidden = task => caps[task.category] && hideSkills || task.category === 'Quest'
+      && (hideQuests || wholeQuests && task.record.QuestPoints === undefined && !task.record.ManualShow) || task.category === 'Diary' && hideDiaries;
+    function hasEarlyBlocker(task) {
+      if (task.record.UnlocksArea && access.blockedAreas?.has(task.rawLabel)) return true;
+      if (!staticBlocked.has(task)) return false;
+      if (!task.manualChecks.length) return true;
+      const record = task.record;
+      return task.unknown.length > 0 || Boolean(record.Categories) || Boolean(record.OutputVar)
+        || task.invalidRequirements.length > 0 || task.invalidDependencies.length > 0
+        || task.invalidCompletedDependencies.length > 0 || task.unsupportedCompletedDependencies.length > 0
+        || (f2p && Boolean(record['Not F2P'])) || membershipByTask.get(task).length > 0
+        || (Boolean(record['Not Skiller']) && on(rules, 'Skiller', false))
+        || task.tags.some(tag => !PRESENTATION_RULES.has(tag) && !MAYBE_PRIMARY.has(tag) && !on(rules, tag))
+        || (task.level > 1 && task.tags.includes('InsidePOH Primary') && !on(rules, 'InsidePOH', true))
+        || Boolean(member.taskStatus?.[task.id]?.backlogged);
+    }
+    function hasLocalSourcePolicyRejection(task) {
+      if (!task.itemRequirements.length || hasEarlyBlocker(task)) return false;
+      const record = task.record;
+      for (let r = 0; r < task.itemRequirements.length; r++) {
+        const requirement = task.itemRequirements[r];
+        if (requirement.alias && !requirement.alternatives) continue;
+        const names = requirement.alternatives ?? [requirement.clean];
+        let present = false;
+        for (let i = 0; i < names.length; i++) if (items.has(names[i])) { present = true; break; }
+        if (!present || requirementAvailable(requirement, task)) continue;
+        for (let i = 0; i < names.length; i++) {
+          const name = names[i];
+          if (!items.has(name)) continue;
+          const supplies = sourceList(name);
+          if (!supplies.length || !supplies.some(ownSource)) continue;
+          const conditions = [];
+          if (!matchesItemSources(supplies, record, task.category, name, conditions) && conditions.length) return true;
+        }
+      }
+      return false;
+    }
+    function fastHiddenRow(task) {
+      const own = obligation(task);
+      if (own && !ruleHidden(task) || playSpecialistTasks.has(task)) return null;
+      const record = task.record, isValid = valid.has(task.key);
+      let blockers;
+      if (isValid) {
+        blockers = membershipByTask.get(task).slice();
+        if (f2p && record['Not F2P']) blockers.push(canonicalBlocker('membership', 'This activity requires membership.'));
+        const winner = record.Set ? setWinners.get(record.Set) : undefined;
+        if (task.category === 'Extra' && winner && winner.key !== task.key) blockers.push(canonicalBlocker('outclassed', `${winner.label} is the preferred reachable task in ${record.Set}.`));
+      } else if (fastStatus[task.order] & ST.AVAILABLE) blockers = [];
+      else if (playUnsupportedTasks.has(task) || task.needs.some(([skill]) => !caps[skill])) blockers = check(task, true);
+      const status = !blockers ? 'blocked' : !blockers.length ? 'available' : blockers.some(blocker => blocker.kind === 'unsupported') ? 'unsupported' : 'blocked';
+      const localPolicyRejected = !own && !isValid && status !== 'available' && hasLocalSourcePolicyRejection(task);
+      const filters = [];
+      if (!own) filters.push(localPolicyRejected ? 'Local supplies do not meet this task’s source conditions.' : status !== 'available' || !sharedAccessEnabled ? 'Outside your unlocked chunks.' : outsideSharedReason);
+      if (caps[task.category] && hideSkills) filters.push('Skills are hidden by the task rule.');
+      if (task.category === 'Quest') {
+        if (hideQuests) filters.push('Quests are hidden by the task rule.');
+        if (wholeQuests && record.QuestPoints === undefined && !record.ManualShow) filters.push('Quest tasks are configured to show whole completion tasks.');
+      } else if (task.category === 'Diary' && hideDiaries) filters.push('Achievement tasks are hidden by the task rule.');
+      const sourceEligible = !processingTasks.has(task) || admitted.has(task.id) || completedTask(task);
+      const excludedRecipe = !sourceEligible && status === 'available';
+      const procPrimary = !!primaryEligible(task, true);
+      const row = { id: task.id, label: task.label, rawLabel: task.rawLabel, category: task.category, obligation: own, level: task.level, primary: !!record.Primary,
+        ...(excludedRecipe ? { sourceEligible: false } : {}), primaryMethod: (status !== 'available' || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary),
+        status, blockers: blockers ?? [], sources: isValid ? projectTaskSources(task) : [], explanation: '', personalCompleted: recordedCompleted.has(task.id),
+        challengeSatisfied: challengeSatisfied(task.id), hidden: true, hiddenReasons: filters.length === 1 ? canonicalFilter(filters[0]) : filters, wiki: task.wiki, baseQuest: record.BaseQuest, record };
+      if (localPolicyRejected) row.sourcePolicyRejections = [{ local: true }];
+      if (task.questDependencyTaskIds) row.dependencyTaskIds = task.questDependencyTaskIds.slice();
+      Object.defineProperty(row, 'processingPrimary', { value: procPrimary });
+      return row;
+    }
     const rows = (proofSubject ? [proofSubject] : compiled).map(task => {
+      if (fastRows) { const row = fastHiddenRow(task); if (row) return row; }
       const blockers = valid.has(task.key) ? membershipByTask.get(task).slice() : check(task, true);
       const isValid = valid.has(task.key);
       const record = task.record;
@@ -2436,7 +2538,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       row.explanation = row.explanation.replace('You can make this recipe, but your processing rules exclude its products from available supplies and training.', row.sourceExclusion.detail);
     }
     const result = { tasks: rows, houseStorage: { ...houseStorage, tasks: undefined }, playerControls, effectiveSlayerLock, slayerLockRelease, bossGates, access: serializedAccess, obligationAccess: serializeAccess(ownAccess), ownItems: [...ownItems].sort(), ownItemOrigins, partnerConnections: connections ?? { regions: [], byChunk: {} }, items: [...items].sort().map(name => ({ name, sources: sourceList(name) })), equipment, training: Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, { level: levels[skill], cap: caps[skill], primary: trained.has(skill), passiveLevel: passive[skill], viaPartners: ownTraining.has(skill) ? [] : [...(trainingVia.get(skill) ?? [])], primaryOverride: playerControls.primaryOverrides[skill] ?? null, manualPrimary: playerControls.primaryOverrides[skill] === true, passiveOverride: playerControls.passiveLevels[skill] ?? null, maxOverride: playerControls.maxLevels[skill] ?? null, observedLevel: observedProgress[skill]?.level ?? null, observedXp: observedProgress[skill]?.xp ?? null, observedSource: observedProgress[skill]?.source ?? null, observedFetchedAt: observedProgress[skill]?.fetchedAt ?? null, observedRunescapeName: observedProgress[skill]?.runescapeName ?? null, observedCapabilityLevel: observedProgress[skill] ? Math.min(observedProgress[skill].level, caps[skill]) : null }])), points, metrics: { ...counters, elapsedMs: performance.now() - started, catalogueCount: compiled.length, availableCount: rows.filter(row => row.status === 'available' && row.obligation).length, unsupportedCount: unsupported }, diagnostics, coverage: { declaredTasks: compiled.length, supportedTasks: compiled.length - unsupported, unsupportedTasks: unsupported, supportedFields: [...KNOWN].filter(field => !['Categories', 'OutputVar'].includes(field)), unsupportedFields: ['Categories', 'OutputVar'], unsupportedRules: UNSUPPORTED_RULES, limitations: ['Some original highest-level task links and Best in Slot comparisons are still incomplete.', 'Some optional XP choices and special item sources are still incomplete. Tasks with unsupported requirements or unidentified sources are excluded.'] } };
-    addUnknownDropWarnings(rows, unknownDropContext(result, definitions, (source, row, name) => matchesSingleItemSource(source, row.record, row.category, name), rules, { itemPolicy: warningItemPolicy }), rules);
+    // Unknown-drop warnings only extend explanations, which the play view omits.
+    if (!fastPlay) addUnknownDropWarnings(rows, unknownDropContext(result, definitions, (source, row, name) => matchesSingleItemSource(source, row.record, row.category, name), rules, { itemPolicy: warningItemPolicy }), rules);
     if (proof) Object.defineProperty(result, 'howProof', { value: proof.finish(howRequest.taskId, result, howRequest.context) });
     Object.defineProperty(result, 'processing', { value: processing });
     result.finiteRewards = rows.flatMap(row => row.finiteRewards ?? []);
@@ -2581,7 +2684,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   // admitted and Multi Step recipe sets; computeEligibility accepts them when
   // the ordinary final pass reproduces them, otherwise JS discovery runs.
   let coldSolver = null, coldSolverStatus = coldSolverAdmission ? 'idle' : 'unavailable', coldSolverCheckedAt = -Infinity;
-  const coldSolverCounts = { proposed: 0, accepted: 0, rejected: 0, outOfScope: 0, failed: 0 };
+  const coldSolverCounts = { proposed: 0, accepted: 0, rejected: 0, outOfScope: 0, failed: 0, playAccepted: 0, playDeclined: 0, playDeclineReason: null };
   const coldSolverRoots = () => ({ definitions, accessIndex, compiled, byKey, byId, usefulGates, nexusDestinations, slayerGates, slayerEntranceTasks,
     outputGates, processingTasks, processingRowsForDiscovery, primarySkillTasks, pointTasks, unsupportedTasks, producers, skillCaps, f2pCap, plainLabel });
   function releaseColdSolver(reason) {
@@ -2695,7 +2798,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     if (stats.cycle || stats.limit || stats.restarts || (stats.noxpDup && !coldSolver.hasDuplicateTaskIds)) { coldSolverCounts.rejected++; return null; }
     coldSolverCounts.proposed++;
     return { admitted: new Set([...solved.admitted].filter(id => recipeIds.has(id))), multiAdmitted: new Set([...solved.multiAdmitted].filter(id => recipeIds.has(id))),
-      status: solved.status, taskIds: solved.taskIds, stats, solveMs: performance.now() - started };
+      status: solved.status, taskIds: solved.taskIds, views: solved.views, duplicateTaskIds: coldSolver.hasDuplicateTaskIds, stats, solveMs: performance.now() - started };
   }
   const sameIds = (left, right) => left.size === right.size && [...left].every(id => right.has(id));
   // Availability must match exactly. Obligation is not part of the proposal;
@@ -2711,6 +2814,41 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (row.obligation !== ((status[t] & ST.OBL) !== 0)) obligationMismatches++;
     }
     return { obligationMismatches };
+  }
+  const customTaskId = id => typeof id === 'string' && (id.startsWith('custom:') || id.startsWith('rs3:task:custom:'));
+  // Play fast path (evaluate option playFastPath): the solver's converged
+  // validity, obligation and availability seed one projection pass that keeps
+  // only the play view's fields (evaluatePass fastPlay). Nothing proves the
+  // proposal by JS discovery, so the result is marked metrics.playOnly and is
+  // never retained or reused as a full result. Returns null to fall back.
+  function evaluatePlayFastPath(state, memberId, options, proposal, membership, started) {
+    const decline = reason => { coldSolverCounts.playDeclined++; coldSolverCounts.playDeclineReason = reason; return null; };
+    if (!uniqueTaskKeys || proposal.duplicateTaskIds) return decline('duplicate-ids');
+    if (proposal.status.length !== compiled.length || proposal.taskIds.some((id, t) => compiled[t].id !== id)) return decline('catalogue');
+    if (state.tasks?.some(task => customTaskId(task?.id))) return decline('custom-tasks');
+    const replay = { dependencyMemo: undefined, access: [], rawAccess: new Map(), transportMemo: {}, surfaceEligibility: new WeakMap(), spatialFailures: new WeakMap(), base: new Map(), baseOwnership: new WeakMap(), expansions: new Map(), entitySources: new Map(), accessEvaluations: 0, rawAccessEvaluations: 0, baseCollections: 0,
+      incrementalPasses: 0, finalizations: 0, membership, fastPlay: { status: proposal.status } };
+    const result = evaluatePass(state, memberId, options, proposal.admitted, proposal.multiAdmitted, replay, true).next().value;
+    if (result.fastPlayDeclined) return decline(result.fastPlayDeclined);
+    // The projection's own selection and skill state must reproduce the solver's.
+    const { processing } = result;
+    const finalAdmitted = new Set(processing.eligibleTaskIds.filter(id => recipeIds.has(id)));
+    const finalMulti = new Set(processing.multiTaskIds.filter(id => recipeIds.has(id)));
+    if (!sameIds(finalAdmitted, proposal.admitted) || !sameIds(finalMulti, proposal.multiAdmitted)) return decline('selection');
+    if (Object.keys(processing.sourceExclusions ?? {}).length) return decline('source-exclusions');
+    const { views } = proposal;
+    if (views && !views.skills.every((skill, s) => {
+      const training = result.training[skill];
+      return training && training.level === views.levels[s] && training.passiveLevel === views.passive[s] && training.primary === (views.trained[s] !== 0);
+    })) return decline('skills');
+    coldSolverCounts.playAccepted++;
+    Object.defineProperty(result.metrics, 'processingPasses', { value: 1, configurable: true });
+    Object.defineProperty(result.metrics, 'playOnly', { value: true, configurable: true });
+    Object.defineProperty(result.metrics, 'coldSolver', { value: { solveMs: proposal.solveMs, ...proposal.stats, playFastPath: true }, configurable: true });
+    Object.defineProperty(result.metrics, 'unlockCalculation', { value: { path: 'full', reason: 'play-fast-path', reusedChecks: 0, calculatedChecks: 0 } });
+    result.metrics.elapsedMs = performance.now() - started;
+    result.diagnostics.push(...processing.diagnostics);
+    return result;
   }
   function computeEligibility(state, memberId, options) {
     const started = performance.now();
@@ -2797,6 +2935,10 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const seen = new Map();
     let evaluation, processing, retainedClosure = false;
     const proposal = proposeClosure(state, memberId, options);
+    if (proposal && options?.playFastPath) {
+      const fast = evaluatePlayFastPath(state, memberId, options, proposal, replay.membership, started);
+      if (fast) return fast;
+    }
     if (proposal) {
       // Run the speculative final pass with isolated replay counters and an
       // isolated dependency memo so a rejected proposal cannot contaminate
@@ -2954,7 +3096,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     state = projectedState(state);
     const result = eligibilityCache.evaluate(state, memberId, options, () => computeProfiledEligibility(state, memberId, options));
     if (wasmSolverMode() === 'off' && Object.hasOwn(result.metrics, 'coldSolver')) delete result.metrics.coldSolver;
-    if (result.metrics.processingFallbacks === 0) howInputs.set(result.processing, eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics));
+    // A play-only result is never a How baseline.
+    if (result.metrics.processingFallbacks === 0 && !result.metrics.playOnly) howInputs.set(result.processing, eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics));
     return result;
   }
   function how(state, memberId, taskId, { limits, context, cancelled, baseline } = {}) {
@@ -2984,7 +3127,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     retentionRoots: () => [definitions, accessBranches, accessIndex, entrances, compiled, byKey, byId, compileDiagnostics,
       usefulGates, nexusDestinations, slayerGates, slayerEntranceTasks, catalogue, processingSetFields, emptyProcessingAccess,
       outputGates, producers, declaredOutputRoots, processingTasks, recipeIds, processingBoostFields,
-      processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, accessRetentionRoots(definitions),
+      processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, playUnsupportedTasks, playSpecialistTasks, accessRetentionRoots(definitions),
       ...(coldSolver ? coldSolver.retentionRoots() : [])],
     release() { pendingDependencyBases.length = 0; eligibilityCache.clear(); clearClosureSeeds(); for (const key of dependencyBases.keys()) forgetDependencyBase(key); releaseAccessRetention(definitions); releaseColdSolver('released'); },
     eligibilityProofKey: (state, memberId, options) => eligibilityInputKey(projectedState(state), memberId, options, ownedCatalogueSemantics),

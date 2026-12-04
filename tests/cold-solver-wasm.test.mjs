@@ -558,6 +558,9 @@ async function request(worker, message) {
   }
 }
 const decoded = value => value instanceof SharedArrayBuffer || ArrayBuffer.isView(value) || value instanceof ArrayBuffer ? Buffer.from(value).toString('utf8') : value;
+const FAST_PLAY_COUNTERS = new Set(['passes', 'checks', 'dependencyChecks', 'accessPasses']);
+const withoutPlayCounters = value => JSON.parse(JSON.stringify(value, (key, field) =>
+  /(^|[a-z])(Ms|elapsedMs)$/.test(key) || FAST_PLAY_COUNTERS.has(key) ? undefined : field));
 const withoutTimings = value => JSON.parse(JSON.stringify(value, (key, field) => /(^|[a-z])(Ms|elapsedMs)$/.test(key) ? undefined : field));
 
 test('full worker evaluations (engine, collection, equipment, presentation, play-v2) match with the solver on and off', { skip }, async t => {
@@ -1155,7 +1158,8 @@ test('a cached-mode worker reports a missing pack; a calculator publishes it and
       const [expected, actual] = await Promise.all([request(off, message), request(cached, message)]);
       const keys = Object.keys(expected).filter(key => /JSON$/.test(key) && !/V2/.test(key));
       assert(keys.includes('playJSON'), view);
-      for (const key of keys) assert.deepEqual(withoutTimings(JSON.parse(decoded(actual[key]))), withoutTimings(JSON.parse(decoded(expected[key]))), `${label} ${view} ${key}`);
+      const normalize = view === 'play-v1' ? withoutPlayCounters : withoutTimings;
+      for (const key of keys) assert.deepEqual(normalize(JSON.parse(decoded(actual[key]))), normalize(JSON.parse(decoded(expected[key]))), `${label} ${view} ${key}`);
       available ??= JSON.parse(decoded(expected.playJSON)).tasks.find(task => task.status === 'available' && !task.hidden && task.category !== 'Collection');
       if (label === 'neutral' || label === 'personal any') {
         // Why and How read the snapshot this evaluation left behind.
@@ -1173,6 +1177,7 @@ test('a cached-mode worker reports a missing pack; a calculator publishes it and
   assert.equal(solver.status, 'ready');
   assert.equal(solver.timings.source, 'cache');
   assert(solver.accepted >= 2, JSON.stringify(solver));
+  assert(solver.playAccepted >= 2, JSON.stringify(solver));
   assert.equal(solver.outOfScope, 0, 'the personal save binds');
   assert.equal(status.state.compiles, 0, 'the lane never compiled');
 });

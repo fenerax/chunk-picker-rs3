@@ -1,0 +1,384 @@
+// @test full solo
+// Play fast path (engine evaluate option playFastPath, worker compact play-v1
+// replies): the closure solver's converged validity, obligation and
+// availability seed one projection pass. Its play replies must match JS
+// discovery exactly, its result must never become a full baseline, and every
+// full-baseline worker caller must upgrade a play-only snapshot in place.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createHash } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
+import { selectedDataset } from '../app/dataset-runtime.mjs';
+import { loadDatasetInputs } from '../app/dataset-bootstrap.mjs';
+import { prepareServerDefinitions, preparedDefinitionStages } from '../app/dataset-pipeline.mjs';
+import { buildWorld } from '../app/data/world.mjs';
+import { createTaskEngine } from '../app/tasks/engine.mjs';
+import { createGroupState } from '../app/core/state.mjs';
+import { projectPlayTask } from '../app/play-view.mjs';
+import { PLAY_V2_FIELDS, PLAY_V2_DIGEST } from '../app/play-v2-fields.mjs';
+import { TASK_WORKER_RESOURCE_LIMITS } from '../app/tasks/worker-limits.mjs';
+
+const native = await (async () => {
+  if (!selectedDataset.capabilities?.cacheWalking) return null;
+  try {
+    const loaded = await loadDatasetInputs(selectedDataset, { loadTaskMap: false });
+    const definitions = prepareServerDefinitions(JSON.parse(loaded.definitionBytes), selectedDataset, { reviewedOverlays: true });
+    return { definitions, world: buildWorld(definitions, { dataset: selectedDataset, reviewedOverlays: true }) };
+  } catch (error) {
+    if (process.env.RS3_COLD_SOLVER_REQUIRE_NATIVE === '1') throw error;
+    return null;
+  }
+})();
+const skip = native ? false : 'needs the native cache-walking dataset';
+
+const withMode = (value, run) => {
+  const before = process.env.RS3_WASM_SOLVER;
+  if (value === undefined) delete process.env.RS3_WASM_SOLVER; else process.env.RS3_WASM_SOLVER = value;
+  try { return run(); } finally { if (before === undefined) delete process.env.RS3_WASM_SOLVER; else process.env.RS3_WASM_SOLVER = before; }
+};
+const withSolver = (enabled, run) => withMode(enabled ? '1' : '0', run);
+const counts = engine => ({ ...engine.coldSolverState().variants['false:false:false:false'] });
+
+function region(start, size) {
+  const { world } = native, queue = [start], found = new Set();
+  while (queue.length && found.size < size) {
+    const chunk = queue.shift();
+    if (found.has(chunk) || !world.surface.has(chunk)) continue;
+    found.add(chunk); queue.push(...[...world.neighbors.get(chunk) ?? []].sort((a, b) => a - b));
+  }
+  return [...found];
+}
+function duo(size = 40) {
+  const state = createGroupState([{ id: 'p1', name: 'P1' }, { id: 'p2', name: 'P2' }]);
+  state.members[0].unlocked = region('12850', size); state.members[1].unlocked = region('12854', size);
+  return state;
+}
+const observed = (memberId, level, xp) => ({ level, xp, source: 'game-plugin', memberId, fetchedAt: '2026-01-01T00:00:00.000Z' });
+// Synthetic personal progress the pack binds: completions, backlog and
+// challenge statuses, skill and quest progress, obtained equipment, explicit
+// transport, Boosting, Multi Step and the Best in Slot display switch.
+function personal(catalogue, { size = 40, scope = 'any', bis = true, automatic = false } = {}) {
+  const state = duo(size);
+  state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': automatic, 'tasks.completion': scope };
+  const quests = catalogue.filter(task => task.category === 'Quest').slice(0, 4);
+  const miningRows = catalogue.filter(task => task.category === 'Mining').slice(0, 3);
+  const smithingRows = catalogue.filter(task => task.category === 'Smithing').slice(0, 3);
+  const mining = miningRows.map(task => task.id);
+  const smithing = smithingRows.map(task => task.id);
+  state.tasks = [...quests, ...miningRows, ...smithingRows].map(({ id, label, category }) => ({ id, label, category }));
+  state.members[0].taskRules = { 'Multi Step Processing': true, Boosting: true, 'Show Best in Slot Tasks': bis };
+  state.members[0].completedTasks = [quests[0].id, quests[1].id, ...mining, ...smithing.slice(0, 2)];
+  state.members[0].taskStatus = { [smithing[2]]: { backlogged: true }, [quests[3].id]: { challengeCompleted: true } };
+  state.members[0].skillProgress = { Mining: observed('p1', 30, 13363), Fishing: observed('p1', 25, 7842), Magic: observed('p1', 20, 4470) };
+  state.members[0].questProgress = { [quests[0].id]: { title: quests[0].label, source: 'game-plugin', memberId: 'p1', fetchedAt: '2026-01-01T00:00:00.000Z' } };
+  state.members[0].obtainedEquipment = ['Bronze pickaxe', 'Iron pickaxe'];
+  state.members[1].completedTasks = [quests[2].id];
+  return state;
+}
+
+// Everything the play view and its worker stages read from an engine result.
+// Source lists are compared as sets: a seeded pass discovers them in another
+// order, and no play reply depends on that order (the worker test below
+// compares the replies byte for byte).
+const sourceSet = sources => (sources ?? []).map(source => JSON.stringify(source, Object.keys(source).sort())).sort();
+function playFacts(result) {
+  return {
+    rows: result.tasks.map(row => ({ ...projectPlayTask(row), detail: row.hidden ? null : row.blockers?.[0]?.detail ?? null, primaryMethod: row.primaryMethod,
+      sourceEligible: row.sourceEligible, personalCompleted: row.personalCompleted, challengeSatisfied: row.challengeSatisfied,
+      hiddenReasons: row.hiddenReasons, sources: row.hidden ? undefined : sourceSet(row.sources) })),
+    items: result.items.map(item => [item.name, sourceSet(item.sources)]),
+    access: result.access, obligationAccess: result.obligationAccess, bossGates: result.bossGates, partnerConnections: result.partnerConnections,
+    ownItems: result.ownItems, ownItemOrigins: result.ownItemOrigins, training: result.training, points: result.points,
+    houseStorage: result.houseStorage, effectiveSlayerLock: result.effectiveSlayerLock,
+    processing: { ...result.processing, diagnostics: undefined },
+    metrics: { availableCount: result.metrics.availableCount, unsupportedCount: result.metrics.unsupportedCount, catalogueCount: result.metrics.catalogueCount },
+  };
+}
+
+const sharedPacks = new Map();
+const sharedPackCache = { namespace: '1'.repeat(64), get: key => sharedPacks.get(key), put: (key, bytes) => { sharedPacks.set(key, bytes); return true; } };
+let cachedCatalogue;
+function nativeCatalogue() {
+  if (!cachedCatalogue) cachedCatalogue = createTaskEngine(native.definitions, { dataset: selectedDataset }).catalogue;
+  return cachedCatalogue;
+}
+
+test('the play fast path matches JS discovery on empty and personal saves and never enters the eligibility cache', { skip }, () => {
+  const js = createTaskEngine(native.definitions, { dataset: selectedDataset });
+  const wasm = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: sharedPackCache });
+  withSolver(true, () => wasm.prepare({}));
+  assert.equal(counts(wasm).status, 'ready');
+  const catalogue = js.catalogue;
+  const scenarios = {
+    empty: duo(40),
+    'personal any': personal(catalogue),
+    'personal all, Best in Slot hidden': personal(catalogue, { scope: 'all', bis: false }),
+    'personal personal': personal(catalogue, { scope: 'personal' }),
+  };
+  for (const [label, state] of Object.entries(scenarios)) for (const memberId of ['p1', 'p2']) {
+    const before = counts(wasm).playAccepted;
+    const fast = withSolver(true, () => wasm.evaluate(state, memberId, { reuseEligibility: false, playFastPath: true }));
+    const expected = withSolver(false, () => js.evaluate(state, memberId, { reuseEligibility: false }));
+    assert.equal(counts(wasm).playAccepted, before + 1, `${label} ${memberId}: ${counts(wasm).playDeclineReason}`);
+    assert.equal(fast.metrics.playOnly, true);
+    assert.equal(Object.keys(fast.metrics).includes('playOnly'), false, 'playOnly is non-enumerable');
+    assert.equal(fast.metrics.coldSolver.playFastPath, true);
+    assert.equal(fast.tasks.length, expected.tasks.length);
+    const actualFacts = playFacts(fast), expectedFacts = playFacts(expected);
+    for (let i = 0; i < expectedFacts.rows.length; i++) {
+      assert.deepEqual(actualFacts.rows[i], expectedFacts.rows[i], `${label} ${memberId} row ${i} (${expectedFacts.rows[i].id})`);
+    }
+    for (const key of Object.keys(expectedFacts)) {
+      if (key === 'rows') continue;
+      assert.deepEqual(actualFacts[key], expectedFacts[key], `${label} ${memberId} ${key}`);
+    }
+  }
+
+  // Cache separation: a play-only result is never stored or returned to a
+  // full caller; a full result already cached answers a later fast request.
+  const state = personal(catalogue, { size: 41 });
+  const first = withSolver(true, () => wasm.evaluate(state, 'p1', { playFastPath: true }));
+  assert.equal(first.metrics.playOnly, true);
+  const full = withSolver(true, () => wasm.evaluate(state, 'p1'));
+  assert.equal(full.metrics.playOnly, undefined, 'a full caller never receives the play-only result');
+  assert.equal(full.metrics.eligibilityCacheHit, false);
+  const reused = withSolver(true, () => wasm.evaluate(state, 'p1', { playFastPath: true }));
+  assert.equal(reused.metrics.playOnly, undefined);
+  assert.equal(reused.metrics.eligibilityCacheHit, true, 'the fast option shares the full cache key');
+  assert.equal(wasm.eligibilityProofKey(state, 'p1', { playFastPath: true }), wasm.eligibilityProofKey(state, 'p1', {}));
+  assert.equal(wasm.eligibilityProofKey(state, 'p1', { playFastPath: true }), wasm.eligibilityProofKey(state, 'p1'));
+});
+
+test('the play fast path fails closed to the full JS result', { skip }, () => {
+  const js = createTaskEngine(native.definitions, { dataset: selectedDataset });
+  const wasm = createTaskEngine(native.definitions, { dataset: selectedDataset, coldSolverCache: sharedPackCache });
+  withSolver(true, () => wasm.prepare({}));
+  const check = (label, state, reason) => {
+    const before = counts(wasm);
+    const actual = withSolver(true, () => wasm.evaluate(state, 'p1', { reuseEligibility: false, playFastPath: true }));
+    const expected = withSolver(false, () => js.evaluate(state, 'p1', { reuseEligibility: false }));
+    assert.equal(actual.metrics.playOnly, undefined, label);
+    assert.equal(counts(wasm).playAccepted, before.playAccepted, label);
+    if (reason) assert.equal(counts(wasm).playDeclineReason, reason, label);
+    const exact = result => JSON.parse(JSON.stringify({ ...result, metrics: { ...result.metrics, elapsedMs: 0 } }));
+    assert.deepEqual(exact(actual), exact(expected), label);
+  };
+  // Automatic transport with personal progress is outside the pack scope.
+  check('automatic transport with personal progress', personal(js.catalogue, { size: 30, automatic: true }));
+  // Custom tasks are not catalogue rows; the full path owns them.
+  const custom = duo(30);
+  custom.tasks = [{ id: 'custom:synthetic', label: 'Synthetic custom task', category: 'Custom' }];
+  check('custom tasks', custom, 'custom-tasks');
+
+  // Small synthetic catalogues: a NoXp duplicate output with unique ids is
+  // never proposed; duplicate PickerIds decline the fast path.
+  const engineOptions = { dataset: selectedDataset, cacheWalking: true, reviewedOverlays: false, retainedTaskCorrections: false, retainedUnsupportedCorrections: false, divinationTraining: false };
+  const definitions = cooking => ({ chunks: { '12854': { Spawn: { Flour: 1 } }, '12855': {} }, walkableChunks: ['12854', '12855'],
+    walkableChunksF2P: ['12854', '12855'], equipment: {}, challenges: { Cooking: cooking } });
+  const small = createGroupState([{ id: 'p1', name: 'P1' }, { id: 'p2', name: 'P2' }]);
+  small.members[0].unlocked = ['12854']; small.members[1].unlocked = ['12855']; small.rules['content.f2p'] = false;
+  for (const [label, cooking, reason] of [
+    ['NoXp duplicate output', { 'Cook A': { Level: 1, Items: ['Flour'], Output: ['Bread'], Chunks: ['12854'] },
+      'Cook B': { Level: 1, NoXp: true, Items: ['Flour'], Output: ['Bread'], Chunks: ['12854'] } }],
+    ['duplicate PickerId', { 'Cook A': { PickerId: 'rs3:task:dup-cook', Level: 1, Items: ['Flour'], Output: ['Bread'], Chunks: ['12854'] },
+      'Cook B': { PickerId: 'rs3:task:dup-cook', Level: 1, NoXp: true, Items: ['Flour'], Output: ['Bread'], Chunks: ['12854'] } }, 'duplicate-ids'],
+  ]) {
+    const plain = createTaskEngine(definitions(cooking), engineOptions), solved = createTaskEngine(definitions(cooking), engineOptions);
+    const expected = withSolver(false, () => plain.evaluate(small, 'p1'));
+    const actual = withSolver(true, () => solved.evaluate(small, 'p1', { playFastPath: true }));
+    assert.equal(actual.metrics.playOnly, undefined, label);
+    if (reason) assert.equal(counts(solved).playDeclineReason, reason, label);
+    const exact = result => JSON.parse(JSON.stringify({ ...result, metrics: { ...result.metrics, elapsedMs: 0 } }));
+    assert.deepEqual(exact(actual), exact(expected), label);
+  }
+});
+
+// ---- worker replies -----------------------------------------------------
+
+async function startWorker(enabled) {
+  const { definitions, world } = native;
+  const env = { ...process.env, RS3_WASM_SOLVER: enabled ? '1' : '0' };
+  const worker = new Worker(new URL('../app/tasks/worker.mjs', import.meta.url), {
+    env,
+    resourceLimits: TASK_WORKER_RESOURCE_LIMITS,
+    workerData: { definitions, datasetSelection: selectedDataset.workerSelection(), datasetDigest: selectedDataset.digest,
+      playV2: true, datasetOptions: { reviewedOverlays: true }, preparedDatasetStages: preparedDefinitionStages(definitions),
+      world: { chunks: world.chunks, areas: world.areas, surface: world.surface }, extraRules: [] },
+  });
+  for (;;) { const [message] = await once(worker, 'message'); if (message.type === 'ready') break; }
+  return worker;
+}
+let sequence = 0;
+async function request(worker, message) {
+  const id = ++sequence;
+  worker.postMessage({ id, ...message });
+  for (;;) {
+    const [reply] = await once(worker, 'message');
+    if (reply.id !== id || reply.type) continue;
+    assert.equal(reply.error, undefined, reply.error?.message);
+    return reply;
+  }
+}
+const decoded = value => value instanceof SharedArrayBuffer || ArrayBuffer.isView(value) || value instanceof ArrayBuffer ? Buffer.from(value).toString('utf8') : value;
+// Timings differ by run. The four discovery counters (passes, checks,
+// dependencyChecks, accessPasses) describe the work done, which the fast
+// path skips; no view reads them.
+const COUNTERS = new Set(['passes', 'checks', 'dependencyChecks', 'accessPasses']);
+const OPTIONAL_COMPACT_KEYS = new Set([...Object.values(PLAY_V2_FIELDS), PLAY_V2_DIGEST, 'gzipJSONPrefixes', 'gzipJSONPrefixMetadata']);
+function canonicalDigest(value, counters = true, { ignoreCompact = false, ignoreBaselineHit = false } = {}) {
+  const hash = createHash('sha256');
+  const write = node => {
+    if (node instanceof SharedArrayBuffer || ArrayBuffer.isView(node) || node instanceof ArrayBuffer) {
+      const text = decoded(node);
+      try { write(JSON.parse(text)); return; } catch { hash.update(JSON.stringify(Buffer.from(node).toString('base64'))); return; }
+    }
+    if (node === null || typeof node !== 'object') { hash.update(JSON.stringify(node) ?? 'null'); return; }
+    if (Array.isArray(node)) {
+      hash.update('[');
+      for (let i = 0; i < node.length; i++) { if (i) hash.update(','); write(node[i]); }
+      hash.update(']');
+      return;
+    }
+    hash.update('{');
+    const keys = Object.keys(node).sort();
+    let first = true;
+    for (const key of keys) {
+      if (/(^|[a-z])(Ms|elapsedMs)$/.test(key) || (ignoreCompact && OPTIONAL_COMPACT_KEYS.has(key)) || (ignoreBaselineHit && (key === 'baselineHit' || key === 'baselineEvaluations')) || counters && COUNTERS.has(key)) continue;
+      const v = node[key];
+      if (v === undefined) continue;
+      if (!first) hash.update(',');
+      first = false;
+      hash.update(JSON.stringify(key)); hash.update(':'); write(v);
+    }
+    hash.update('}');
+  };
+  write(value);
+  return hash.digest('hex');
+}
+const solverState = async worker => (await request(worker, { type: 'cold-solver-pack' })).result.state.variants['false:false:false:false'];
+
+test('compact play-v1 replies match with the fast path; every full-baseline caller upgrades the play-only snapshot', { skip }, async t => {
+  const catalogue = nativeCatalogue();
+  const replyBody = ({ id: _id, ...rest }) => rest;
+  const decodeJSON = reply => Object.fromEntries(Object.entries(reply).filter(([key]) => /JSON$/.test(key)).map(([key, value]) => [key, JSON.parse(decoded(value))]));
+  const scenarios = [
+    ['empty', { ...duo(40), revision: 0 }],
+    ['personal', { ...personal(catalogue), revision: 1 }],
+    ['personal all, Best in Slot hidden', { ...personal(catalogue, { scope: 'all', bis: false }), revision: 2 }],
+    ['personal personal', { ...personal(catalogue, { scope: 'personal' }), revision: 3 }],
+  ];
+  const followUpState = { ...personal(catalogue), revision: 4 };
+  const neighbour = region('12850', 41).at(-1);
+  const followUps = [
+    ['why', { type: 'why-task' }, false],
+    ['how', { type: 'how-task' }, false],
+    ['full', { type: 'evaluate', resultTransport: 'json-shared-v1', resultView: 'full', duoProjection: true }, true],
+    ['predict', { type: 'predict', chunkId: neighbour }, false],
+    ['sandbox', { type: 'sandbox', chunkId: { changes: { unlockChunks: [neighbour] }, planningChunkId: neighbour } }, false],
+    ['planning', { type: 'chunk-planning', chunkId: '12850' }, false],
+    ['area', { type: 'area-check', chunkId: { chunkIds: [neighbour], asMembers: false } }, false],
+    ['death', { type: 'death-estimates', chunkIds: [neighbour] }, false],
+  ];
+  const playMsg = (state, memberId, input, pickerId = 'legacy-shared') => ({ type: 'evaluate', pickerId, state, memberId, input, resultTransport: 'json-shared-v1', resultView: 'play-v1', duoProjection: true, duoSidebarProjection: true });
+
+  // Run the JS baseline worker first and terminate it before starting the
+  // WASM worker so the test only holds one full-dataset worker at a time.
+  const expectedPlay = new Map();
+  const expectedFollowUp = new Map();
+  let subjectId;
+  let expectedResident;
+  let expectedMissing;
+  {
+    const off = await startWorker(false);
+    try {
+      for (const [label, state] of scenarios) {
+        await request(off, { type: 'prepare-rules', state: { revision: state.revision, rules: state.rules }, revision: state.revision });
+        for (const memberId of ['p1', 'p2']) for (const pass of [0, 1]) {
+          const input = `${label}-${memberId}-${pass}`;
+          const reply = await request(off, playMsg(state, memberId, input));
+          const keys = Object.keys(reply).filter(key => /JSON$/.test(key)).sort();
+          assert(keys.includes('playJSON') && keys.includes('duoJSON') && keys.includes('duoSidebarJSON'), input);
+          expectedPlay.set(input, { keys, digests: Object.fromEntries(keys.map(k => [k, canonicalDigest(JSON.parse(decoded(reply[k])))])) });
+        }
+      }
+      await request(off, { type: 'prepare-rules', state: { revision: followUpState.revision, rules: followUpState.rules }, revision: followUpState.revision });
+      for (const [name, message, isJson] of followUps) {
+        const input = `follow-up-${name}`;
+        const playReply = await request(off, playMsg(followUpState, 'p1', input, input));
+        const playJSON = JSON.parse(decoded(playReply.playJSON));
+        const keys = Object.keys(playReply).filter(key => /JSON$/.test(key)).sort();
+        expectedPlay.set(input, { keys, digests: Object.fromEntries(keys.map(k => [k, canonicalDigest(JSON.parse(decoded(playReply[k])))])) });
+        if (!subjectId) subjectId = playJSON.tasks.find(task => task.status === 'available' && !task.hidden && task.category !== 'Collection').id;
+        const ask = message.type === 'why-task' || message.type === 'how-task' ? { ...message, chunkId: subjectId } : message;
+        const reply = await request(off, { pickerId: input, state: followUpState, memberId: 'p1', input, ...ask });
+        if (message.type === 'why-task') assert.notEqual(reply.result.unavailable, true, 'Why evidence is exact, not unavailable');
+        const hasBaselineHit = message.type === 'sandbox' || message.type === 'area-check' || message.type === 'death-estimates';
+        if (hasBaselineHit) assert.equal(reply.result.cache.baselineHit, true, `${name} off baselineHit`);
+        if (message.type === 'death-estimates') assert.equal(reply.result.cache.baselineEvaluations, 0, `${name} off baselineEvaluations`);
+        expectedFollowUp.set(name, canonicalDigest(isJson ? decodeJSON(reply) : replyBody(reply), false, {
+          ignoreCompact: message.type === 'predict',
+          ignoreBaselineHit: hasBaselineHit,
+        }));
+      }
+      await request(off, playMsg(followUpState, 'p1', 'follow-up-resident', 'follow-up-resident'));
+      expectedResident = canonicalDigest(replyBody(await request(off, { pickerId: 'follow-up-resident', state: followUpState, memberId: 'p1', input: 'follow-up-resident', type: 'chunk-planning', chunkId: '12850' })), false);
+      const missingReply = await request(off, { pickerId: 'follow-up-none', state: followUpState, memberId: 'p1', input: 'follow-up-none', type: 'why-task', chunkId: catalogue[0].id });
+      assert.equal(missingReply.result.unavailable, true);
+      expectedMissing = canonicalDigest(replyBody(missingReply), false);
+    } finally {
+      await off.terminate();
+    }
+  }
+
+  const on = await startWorker(true);
+  t.after(() => on.terminate());
+  const checkPlay = async (state, memberId, input, pickerId = 'legacy-shared') => {
+    const before = (await solverState(on)).playAccepted ?? 0;
+    const reply = await request(on, playMsg(state, memberId, input, pickerId));
+    assert.equal((await solverState(on)).playAccepted, before + 1, `${input} took the fast path`);
+    const exp = expectedPlay.get(input);
+    const keys = Object.keys(reply).filter(key => /JSON$/.test(key)).sort();
+    assert(keys.includes('playJSON') && keys.includes('duoJSON') && keys.includes('duoSidebarJSON'), input);
+    for (const key of ['playJSON', 'duoJSON', 'duoSidebarJSON']) {
+      assert.equal(canonicalDigest(JSON.parse(decoded(reply[key]))), exp.digests[key], `${input} ${key}`);
+    }
+    for (const key of keys) if (key in exp.digests && !['playJSON', 'duoJSON', 'duoSidebarJSON'].includes(key)) {
+      assert.equal(canonicalDigest(JSON.parse(decoded(reply[key]))), exp.digests[key], `${input} ${key}`);
+    }
+  };
+  for (const [label, state] of scenarios) {
+    await request(on, { type: 'prepare-rules', state: { revision: state.revision, rules: state.rules }, revision: state.revision });
+    for (const memberId of ['p1', 'p2']) for (const pass of [0, 1]) await checkPlay(state, memberId, `${label}-${memberId}-${pass}`);
+  }
+  await request(on, { type: 'prepare-rules', state: { revision: followUpState.revision, rules: followUpState.rules }, revision: followUpState.revision });
+  for (const [name, message, isJson] of followUps) {
+    const input = `follow-up-${name}`;
+    await checkPlay(followUpState, 'p1', input, input);
+    const ask = message.type === 'why-task' || message.type === 'how-task' ? { ...message, chunkId: subjectId } : message;
+    const reply = await request(on, { pickerId: input, state: followUpState, memberId: 'p1', input, ...ask });
+    const hasBaselineHit = message.type === 'sandbox' || message.type === 'area-check' || message.type === 'death-estimates';
+    if (hasBaselineHit) assert.equal(reply.result.cache.baselineHit, false, `${name} upgraded play-only snapshot`);
+    if (message.type === 'death-estimates') assert.equal(reply.result.cache.baselineEvaluations, 1, `${name} upgraded baselineEvaluations`);
+    assert.equal(canonicalDigest(isJson ? decodeJSON(reply) : replyBody(reply), false, {
+      ignoreCompact: message.type === 'predict',
+      ignoreBaselineHit: hasBaselineHit,
+    }), expectedFollowUp.get(name), `${input} ${message.type}`);
+  }
+
+  // Resident planning never projects a play-only snapshot; the ordinary
+  // request upgrades it and matches.
+  const residentInput = 'follow-up-resident';
+  await request(on, playMsg(followUpState, 'p1', residentInput, residentInput));
+  const resident = await new Promise(resolve => {
+    const id = ++sequence;
+    const listener = reply => { if (reply.id === id && !reply.type) { on.off('message', listener); resolve(reply); } };
+    on.on('message', listener);
+    on.postMessage({ id, pickerId: residentInput, type: 'chunk-planning', residentOnly: true, state: followUpState, memberId: 'p1', input: residentInput, chunkId: '12850' });
+  });
+  assert.equal(resident.residentPlanningMiss, true);
+  assert.equal(canonicalDigest(replyBody(await request(on, { pickerId: residentInput, state: followUpState, memberId: 'p1', input: residentInput, type: 'chunk-planning', chunkId: '12850' })), false), expectedResident, 'resident upgrade');
+
+  // A Why request without any snapshot stays unavailable on both workers.
+  assert.equal(canonicalDigest(replyBody(await request(on, { pickerId: 'follow-up-none', state: followUpState, memberId: 'p1', input: 'follow-up-none', type: 'why-task', chunkId: catalogue[0].id })), false), expectedMissing, 'missing why');
+});
