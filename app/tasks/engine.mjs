@@ -2847,6 +2847,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     coldSolverAdmission.compiles++;
     const entry = compileColdSolverPack(coldSolverRoots(), { skillCaps, f2pCap });
     const stored = storeColdSolverPack(entry);
+    if (stored) coldSolverCheckedAt = -Infinity;
     return { published: !!stored, reason: stored ? 'compiled' : 'store-refused', packMs: entry.packMs, packBytes: entry.bytes.length, gates: entry.gates };
   }
   function proposeClosure(state, memberId, options) {

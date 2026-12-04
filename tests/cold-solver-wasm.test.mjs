@@ -846,6 +846,67 @@ test('pack publication runs once, after its delay, in a calculator of its own, a
   await pooled.clear();
   await pool.close();
 
+  // Transient interactive preemption on a 1-slot pool reschedules publication instead of disabling it permanently.
+  let yieldAttempts = 0;
+  let releaseYieldedPack;
+  const yieldPool = createCalculatorPool({
+    limit: 1,
+    workerFactory: () => {
+      const w = new EventEmitter();
+      w.postMessage = msg => {
+        if (msg.type === 'cold-solver-pack') {
+          yieldAttempts++;
+          if (yieldAttempts === 1) { releaseYieldedPack = () => w.emit('message', { id: msg.id, result: { published: true, reason: 'compiled' } }); return; }
+          setImmediate(() => w.emit('message', { id: msg.id, result: { published: true, reason: 'compiled' } }));
+          return;
+        }
+        setImmediate(() => w.emit('message', { id: msg.id, result: { ok: true } }));
+      };
+      w.terminate = () => { w.emit('exit', 0); return Promise.resolve(0); };
+      setImmediate(() => w.emit('message', { type: 'ready', datasetDigest: 'd' }));
+      return w;
+    },
+    workerData: () => ({}),
+  });
+  const fgYield = yieldPool.createEndpoint(true);
+  await once(fgYield, 'message');
+  let yieldSettledValue;
+  const yieldSettled = new Promise(resolve => { yieldSettledValue = resolve; });
+  const yieldPub = createColdSolverPublication({ semantic: true }, {
+    persistentDirectory: directory, delayMs: 5, deadlineMs: 5000, maxYieldRetries: 2, onSettled: yieldSettledValue,
+    run: (msg, opts) => yieldPool.runMaintenance(msg, opts),
+  });
+  withMode(undefined, () => yieldPub.accept({ type: 'ready', coldSolverPack: 'missing' }));
+  // Wait for first pack attempt to occupy the single slot, then preempt with interactive work.
+  while (!releaseYieldedPack) await new Promise(resolve => setTimeout(resolve, 5));
+  const fgYieldDone = once(fgYield, 'message');
+  fgYield.schedule(() => ({ interactive: true, pickerId: 'p1', priority: 0 }), () => fgYield.postMessage({ id: 1, type: 'evaluate', pickerId: 'p1' }));
+  await fgYieldDone;
+  assert.deepEqual(await yieldSettled, { published: true, reason: 'compiled' });
+  assert.equal(yieldAttempts, 2, 'yielded publication retried and succeeded after interactive preemption');
+  assert.equal(yieldPub.status, 'done');
+  await yieldPub.clear();
+  await yieldPool.close();
+
+  // Persistent transient yields are bounded by maxYieldRetries and then disable cleanly.
+  const warnYield = console.warn; console.warn = () => {};
+  try {
+    let exhaustedRuns = 0, exhaustedResolve;
+    const exhaustedDone = new Promise(resolve => { exhaustedResolve = resolve; });
+    const exhaustedPub = createColdSolverPublication({ semantic: true }, {
+      persistentDirectory: directory, delayMs: 2, deadlineMs: 5000, maxYieldRetries: 2, onSettled: exhaustedResolve,
+      run: () => {
+        exhaustedRuns++;
+        return { promise: Promise.reject(Object.assign(new Error('yielded'), { code: 'MAINTENANCE_YIELDED' })), cancel() {} };
+      },
+    });
+    withMode(undefined, () => exhaustedPub.accept({ type: 'ready', coldSolverPack: 'missing' }));
+    await exhaustedDone;
+    assert.equal(exhaustedRuns, 3, '1 initial attempt + 2 retries');
+    assert.equal(exhaustedPub.status, 'disabled');
+    await exhaustedPub.clear();
+  } finally { console.warn = warnYield; }
+
   // In a two-slot pool, maintenance preserves a pre-existing warm advisory
   // calculator instead of retiring it, and retires only a slot created for maintenance.
   const twoSlotWorkers = [];

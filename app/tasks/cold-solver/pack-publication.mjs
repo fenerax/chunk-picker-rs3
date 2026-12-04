@@ -15,16 +15,19 @@ import { wasmSolverMode } from './solver.mjs';
 export const COLD_SOLVER_PUBLISH_DELAY_MS = 30000;
 export const COLD_SOLVER_PUBLISH_DEADLINE_MS = 120000;
 export const COLD_SOLVER_REARM_COOLDOWN_MS = 60000;
+export const COLD_SOLVER_MAX_YIELD_RETRIES = 5;
 
 export function createColdSolverPublication(workerData, { persistentDirectory, enabled = true, start, run: runTask,
   delayMs = Number(process.env.RS3_COLD_SOLVER_PUBLISH_DELAY_MS ?? COLD_SOLVER_PUBLISH_DELAY_MS),
   deadlineMs = COLD_SOLVER_PUBLISH_DEADLINE_MS, rearmCooldownMs = COLD_SOLVER_REARM_COOLDOWN_MS,
+  maxYieldRetries = COLD_SOLVER_MAX_YIELD_RETRIES,
   now = () => Date.now(), onSettled } = {}) {
   let status = enabled && typeof persistentDirectory === 'string' && (typeof runTask === 'function' || typeof start === 'function') ? 'idle' : 'disabled';
-  let timer, worker, pending, result, cancelCurrent, lastPublishedAt = -Infinity;
+  let timer, worker, pending, result, cancelCurrent, lastPublishedAt = -Infinity, yieldRetries = 0;
   if (!Number.isSafeInteger(delayMs) || delayMs < 0) delayMs = COLD_SOLVER_PUBLISH_DELAY_MS;
   if (!Number.isSafeInteger(deadlineMs) || deadlineMs <= 0) deadlineMs = COLD_SOLVER_PUBLISH_DEADLINE_MS;
   if (!Number.isSafeInteger(rearmCooldownMs) || rearmCooldownMs < 0) rearmCooldownMs = COLD_SOLVER_REARM_COOLDOWN_MS;
+  if (!Number.isSafeInteger(maxYieldRetries) || maxYieldRetries < 0) maxYieldRetries = COLD_SOLVER_MAX_YIELD_RETRIES;
   async function publish() {
     if (typeof runTask === 'function') {
       const handle = runTask({ type: 'cold-solver-pack' }, { deadlineMs });
@@ -70,14 +73,20 @@ export function createColdSolverPublication(workerData, { persistentDirectory, e
     timer = undefined;
     if (status !== 'scheduled') return;
     status = 'running';
+    let reschedule = false;
     pending = publish().then(value => {
       result = value;
       if (status !== 'running') return;
-      if (value?.published || value?.reason === 'cached') { status = 'done'; lastPublishedAt = now(); }
+      if (value?.published || value?.reason === 'cached') { yieldRetries = 0; status = 'done'; lastPublishedAt = now(); }
       else status = 'disabled';
     })
       .catch(error => {
         if (status !== 'running') return;
+        if (error?.code === 'MAINTENANCE_YIELDED' && yieldRetries < maxYieldRetries) {
+          yieldRetries++;
+          reschedule = true;
+          return;
+        }
         status = 'disabled';
         console.warn(`[tasks] Closure-solver pack publication failed (${error?.code ?? error?.name ?? 'error'}); calculators keep JS discovery.`);
       })
@@ -85,6 +94,11 @@ export function createColdSolverPublication(workerData, { persistentDirectory, e
         const retiring = worker; worker = undefined;
         try { await retiring?.terminate(); } catch { /* Already exited. */ }
         pending = undefined;
+        if (reschedule && status === 'running') {
+          status = 'scheduled';
+          timer = setTimeout(run, delayMs); timer.unref?.();
+          return;
+        }
         onSettled?.(result);
       });
   }

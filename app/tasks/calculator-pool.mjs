@@ -371,9 +371,10 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
   let maintenance = memoryTimer;
   maintenance?.unref?.();
   const maintenanceCancels = new Set();
+  const maintenanceYield = message => Object.assign(new Error(message), { code: 'MAINTENANCE_YIELDED' });
   function runMaintenance(message, { deadlineMs = 120000 } = {}) {
     if (closed) return { promise: Promise.reject(new Error('Calculator pool is closing.')), cancel() {} };
-    if (!canMaintenance()) return { promise: Promise.reject(new Error('Calculator pool has no maintenance capacity.')), cancel() {} };
+    if (!canMaintenance()) return { promise: Promise.reject(maintenanceYield('Calculator pool has no maintenance capacity.')), cancel() {} };
     const endpoint = new Endpoint(false);
     endpoint.maintenance = true;
     let settled = false, timer, cancel;
@@ -405,10 +406,10 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
               try { endpoint.postMessage({ ...message, id: 1 }); }
               catch (error) { fail(error, true); }
             },
-            () => { fail(new Error('Calculator maintenance yielded to interactive work.'), true); return true; },
+            () => { fail(maintenanceYield('Calculator maintenance yielded to interactive work.'), true); return true; },
             () => true,
             () => { fail(new Error('Calculator maintenance stopped by memory pressure.'), true); return true; },
-            () => { fail(new Error('Calculator maintenance yielded during startup.'), true); return true; },
+            () => { fail(maintenanceYield('Calculator maintenance yielded during startup.'), true); return true; },
           );
           return;
         }
