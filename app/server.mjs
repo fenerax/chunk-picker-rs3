@@ -693,9 +693,14 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
       if (closePromise) return closePromise;
       closed = true;
       const guestsClosed = guestMode?.close();
-      const contextClosed = pickerRouter
-        ? pickerRouter.close().then(() => context.close()).then(() => pickerRegistry.close())
-        : context.close();
+      const contextClosed = (async () => {
+        let primary;
+        const step = async fn => { try { await fn(); } catch (error) { primary ??= error; } };
+        if (pickerRouter) await step(() => pickerRouter.close());
+        await step(() => context.close());
+        if (pickerRegistry) await step(() => pickerRegistry.close());
+        if (primary) throw primary;
+      })();
       closePromise = (async () => {
         let timer, saveResponseTimer;
         const listeners = [server, loopbackServer].filter(listener => listener?.listening);
@@ -709,11 +714,21 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
             for (const socket of connections) if (!transport.savingConnections.has(socket)) socket.destroy();
           }, shutdownDeadlineMs);
         }) : Promise.resolve();
-        const boundedResponses = contextClosed.then(() => {
+        const boundedResponses = contextClosed.finally(() => {
           saveResponseTimer = setTimeout(() => { for (const socket of connections) socket.destroy(); }, shutdownDeadlineMs);
         });
-        try { await deepProfiles.close(); await Promise.all([guestsClosed, connectionsClosed, taskWorker?.close(shutdownDeadlineMs), boundedResponses]); await timings.close(); }
-        finally { clearTimeout(timer); clearTimeout(saveResponseTimer); runtime.staticCache.clear(); }
+        try {
+          const results = await Promise.allSettled([
+            deepProfiles.close(),
+            guestsClosed,
+            connectionsClosed,
+            taskWorker?.close(shutdownDeadlineMs),
+            boundedResponses,
+          ]);
+          const timingsResult = await Promise.allSettled([timings.close()]);
+          const rejected = [...results, ...timingsResult].find(result => result.status === 'rejected');
+          if (rejected) throw rejected.reason;
+        } finally { clearTimeout(timer); clearTimeout(saveResponseTimer); runtime.staticCache.clear(); }
       })();
       return closePromise;
     },

@@ -747,6 +747,34 @@ test('release-pack-check and quick-build snapshots include state.journal and det
   assert.equal(probedRevision, 1, 'quick-build probeChain saw journaled revision 1');
 });
 
+test('server close drains listeners and teardown even when journal compaction fails on close', async t => {
+  const { createServer } = await import('../app/server.mjs');
+  const { emptyMetadataDataset } = await import('./helpers/server-dataset.mjs');
+  const root = await directory(t), dataDir = path.join(root, 'compaction-fail');
+  const definitions = { chunks: { '12341': {}, '12342': {} }, walkableChunks: ['12341', '12342'], walkableChunksF2P: ['12341', '12342'] };
+  const app = await createServer({
+    dataset: await emptyMetadataDataset(), dataDir, definitions, taskMap: {},
+    initialState: createGroupState([{ id: 'one', name: 'One', unlocked: ['12341'] }, { id: 'two', name: 'Two', unlocked: ['12342'] }]),
+    port: 0, loopbackPort: undefined, predictionPrewarm: false, retention: false, shutdownDeadlineMs: 250,
+    mapAssetsDir: path.join(dataDir, 'absent-map'), gameDataDir: path.join(dataDir, 'absent-game'),
+  });
+  await app.listen();
+  const origin = `http://127.0.0.1:${app.address().port}`;
+  await app.store.command({ type: 'set-note', memberId: 'one', chunkId: '12341', note: 'Compaction failure test' }, 0);
+  assert.equal(await exists(path.join(dataDir, JOURNAL_FILE)), true);
+  // Inject EIO on the state.json checkpoint write during close() so store.close() rejects with STORE_JOURNAL_NOT_COMPACTED.
+  const restore = patchFs(t, 'open', original => async function (file, ...rest) {
+    if (String(file).includes('state.json.') && String(file).endsWith('.tmp')) throw failure('EIO');
+    return original.call(this, file, ...rest);
+  });
+  try {
+    await assert.rejects(app.close(), { code: 'STORE_JOURNAL_NOT_COMPACTED' });
+  } finally { restore(); }
+  // The HTTP listener must be closed (no hanging server socket left open).
+  assert.equal(app.address(), null, 'HTTP listener closed despite compaction refusal');
+  await assert.rejects(fetch(`${origin}/api/health`), /fetch failed|ECONNREFUSED/);
+});
+
 test('commit syncs the newline boundary before acknowledgement; freeze compaction errors normalize and recover', async t => {
   const root = await directory(t), open = opener(t), dataDir = path.join(root, 'sync-order'), journalPath = path.join(dataDir, JOURNAL_FILE);
   const syncTails = [];

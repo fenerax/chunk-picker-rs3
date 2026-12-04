@@ -63,7 +63,11 @@ function pipeOrSocket(dir) {
 
 test('multi-picker createServer supports standby boot alongside active writer and sub-second freeze -> activate handover', { timeout: 30000 }, async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'mp-liveswap-core-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  let serverA, serverB;
+  t.after(async () => {
+    try { await serverA?.close().catch(() => {}); await serverB?.close().catch(() => {}); }
+    finally { await rm(dir, { recursive: true, force: true }); }
+  });
   const dataDir = path.join(dir, 'game');
   const multiPicker = {
     admission: 'invite-only',
@@ -76,13 +80,12 @@ test('multi-picker createServer supports standby boot alongside active writer an
     { id: 'actor2', name: 'Player Two', unlocked: ['11569'] },
   ]);
 
-  const serverA = await createServer({
+  serverA = await createServer({
     dataset: selectedDataset, dataDir, initialState, definitions, taskMap: {},
     host: '127.0.0.1', port: 0, loopbackPort: 0, loopbackRole: 'public',
     publicOrigin: 'https://picker.example', multiPicker, predictionPrewarm: false,
     liveSwap: { standby: false, strict: false, version: 'rel-a' },
   });
-  t.after(() => serverA.close().catch(() => {}));
   await serverA.listen();
   const originA = `http://127.0.0.1:${serverA.address().port}`;
   const auth = { Authorization: `Bearer ${serverA.store.getAccessToken()}` };
@@ -96,13 +99,12 @@ test('multi-picker createServer supports standby boot alongside active writer an
   assert.equal(write1.json().state.revision, 1);
 
   // Boot standby B right beside live A with ZERO lock conflict.
-  const serverB = await createServer({
+  serverB = await createServer({
     dataset: selectedDataset, dataDir, definitions, taskMap: {},
     host: '127.0.0.1', port: 0, loopbackPort: 0, loopbackRole: 'public',
     publicOrigin: 'https://picker.example', multiPicker, predictionPrewarm: false,
     liveSwap: { standby: true, strict: true, version: 'rel-b' },
   });
-  t.after(() => serverB.close().catch(() => {}));
   await serverB.listen();
   const originB = `http://127.0.0.1:${serverB.address().port}`;
 
@@ -151,7 +153,14 @@ test('multi-picker createServer supports standby boot alongside active writer an
 
 test('supervisor hot-swap holds concurrent requests across handover with zero 503s and updates current.json atomically', { timeout: 60000 }, async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'mp-liveswap-sup-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const childInstances = new Set();
+  let supervisor;
+  t.after(async () => {
+    try {
+      await supervisor?.close().catch(() => {});
+      for (const s of childInstances) await s.close().catch(() => {});
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
   const dataDir = path.join(dir, 'game');
   const controlDir = path.join(dir, 'control');
   const scratchRoot = path.join(dir, 'scratch');
@@ -231,7 +240,6 @@ test('supervisor hot-swap holds concurrent requests across handover with zero 50
   // Use lightweight in-process child handles backed by real createServer instances
   // so this test stays fast and low-RAM while exercising the real supervisor proxy,
   // hold queue, Unix/pipe control RPC, and multi-picker standby -> handover -> resume flow.
-  const childInstances = new Set();
   function spawnInProcessChild() {
     let server, exited = false, releaseExit;
     const exitListeners = [];
@@ -282,19 +290,16 @@ test('supervisor hot-swap holds concurrent requests across handover with zero 50
     };
     return handle;
   }
-  t.after(async () => { for (const s of childInstances) await s.close().catch(() => {}); });
-
   const initialRelease = await readRelease(currentPointer, dataDir);
   const candidateRelease = await readRelease(relB.pointerPath, dataDir);
   let simulatedFreeBytes = 8 * 1024 ** 3;
-  const supervisor = await createLiveSwapSupervisor({
+  supervisor = await createLiveSwapSupervisor({
     settings,
     initialRelease,
     socketPath,
     spawnChild: spawnInProcessChild,
     memoryAvailable: async () => simulatedFreeBytes,
   });
-  t.after(() => supervisor.close());
 
   const privateOrigin = `http://127.0.0.1:${supervisor.address().port}`;
   const auth = { Authorization: `Bearer ${token}` };
@@ -475,7 +480,14 @@ test('unexpected active-child exit during standby warming closes supervisor and 
 
 test('runServiceOperator deploy records previous-release.json and rollback hot-swaps back and forth while preserving saves', { timeout: 60000 }, async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'mp-liveswap-rollback-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const childInstances = new Set();
+  let supervisor;
+  t.after(async () => {
+    try {
+      await supervisor?.close().catch(() => {});
+      for (const s of childInstances) await s.close().catch(() => {});
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
   const dataDir = path.join(dir, 'game');
   const controlDir = path.join(dir, 'control');
   const scratchRoot = path.join(dir, 'scratch');
@@ -548,7 +560,6 @@ test('runServiceOperator deploy records previous-release.json and rollback hot-s
     multiPicker,
   };
 
-  const childInstances = new Set();
   function spawnInProcessChild() {
     let server, exited = false, releaseExit;
     const exitListeners = [];
@@ -598,18 +609,15 @@ test('runServiceOperator deploy records previous-release.json and rollback hot-s
       },
     };
   }
-  t.after(async () => { for (const s of childInstances) await s.close().catch(() => {}); });
-
   const initialRelease = await readRelease(currentPointer, dataDir);
   const candidateRelease = await readRelease(relB.pointerPath, dataDir);
-  const supervisor = await createLiveSwapSupervisor({
+  supervisor = await createLiveSwapSupervisor({
     settings,
     initialRelease,
     socketPath,
     spawnChild: spawnInProcessChild,
     memoryAvailable: async () => 8 * 1024 ** 3,
   });
-  t.after(() => supervisor.close());
 
   const privateOrigin = `http://127.0.0.1:${supervisor.address().port}`;
   const auth = { Authorization: `Bearer ${token}` };
