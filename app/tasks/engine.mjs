@@ -343,12 +343,12 @@ export function createTaskEngine(definitions, options = {}) {
       if (evaluateOptions?.cancelled?.()) throw createEvaluationCancelledError();
       const prevCancelled = activeCancelled;
       if (evaluateOptions?.cancelled) activeCancelled = evaluateOptions.cancelled;
-      const effectiveOptions = !evaluateOptions?.cancelled && activeCancelled
-        ? (evaluateOptions?.[TRANSPORT_BASELINE]
+      if (!evaluateOptions?.cancelled && activeCancelled) {
+        evaluateOptions = evaluateOptions?.[TRANSPORT_BASELINE]
           ? Object.defineProperty({ ...evaluateOptions, cancelled: activeCancelled }, TRANSPORT_BASELINE, { value: true })
-          : { ...evaluateOptions, cancelled: activeCancelled })
-        : evaluateOptions;
-      try { return use(variantForMember(state, memberId), compiled => compiled.evaluate(state, memberId, effectiveOptions)); }
+          : { ...evaluateOptions, cancelled: activeCancelled };
+      }
+      try { return use(variantForMember(state, memberId), compiled => compiled.evaluate(state, memberId, evaluateOptions)); }
       finally { activeCancelled = prevCancelled; }
     },
     eligibilityProofKey(state, memberId, evaluateOptions) {
@@ -2505,8 +2505,10 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     }
     let rowIndex = 0;
     const rows = (proofSubject ? [proofSubject] : compiled).map(task => {
-      if ((rowIndex++ & 255) === 0 && cancelled?.()) throw createEvaluationCancelledError();
-      if (fastRows) { const row = fastHiddenRow(task); if (row) return row; }
+      if (fastRows) {
+        if ((rowIndex++ & 255) === 0 && cancelled?.()) throw createEvaluationCancelledError();
+        const row = fastHiddenRow(task); if (row) return row;
+      } else if ((rowIndex++ & 255) === 0 && cancelled?.()) throw createEvaluationCancelledError();
       const blockers = valid.has(task.key) ? membershipByTask.get(task).slice() : check(task, true);
       const isValid = valid.has(task.key);
       const record = task.record;
