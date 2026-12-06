@@ -775,17 +775,17 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   let activePreviews = 0;
   const foregroundWaiters = new Set();
   function notifyForeground() { for (const notify of [...foregroundWaiters]) notify(); }
-  function listPending(revision) {
-    return revision === store.getInfo().revision && (activePreviews > 0
+  function listPending(revision, { includePreviews = true } = {}) {
+    return revision === store.getInfo().revision && ((includePreviews && activePreviews > 0)
       || [...requiredTaskMembers].some(id => activeTaskMembers.get(JSON.stringify([revision, id])) > 0)
       || requiredTaskMembers.size > 0 && [...requiredTaskMembers].some(id => !settledTaskMembers.has(id))
       || awaitingForeground && awaitingForeground.revision === revision && schedulingClock.now() < awaitingForeground.until);
   }
-  async function waitForList(revision, signal, taskInput) {
+  async function waitForList(revision, signal, taskInput, { includePreviews = true } = {}) {
     // Panel preparation can follow identical task inputs across display saves;
     // keep the original gate deadline and quiet window while rebinding guards.
     if (revision !== store.getInfo().revision && taskInput !== undefined && taskInput === taskFingerprint()) revision = store.getInfo().revision;
-    if (!requiredTaskMembers.size || !listPending(revision)) return;
+    if (!requiredTaskMembers.size || !listPending(revision, { includePreviews })) return;
     await new Promise((resolve, reject) => {
       let timer;
       const deadline = schedulingClock.now() + 30000;
@@ -798,7 +798,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
           if (taskInput === undefined || taskInput !== taskFingerprint()) { finish(httpError(409, 'The saved map changed. Request the current list.')); return; }
           revision = store.getInfo().revision;
         }
-        if (!listPending(revision)) { finish(); return; }
+        if (!listPending(revision, { includePreviews })) { finish(); return; }
         if (schedulingClock.now() >= deadline) { finish(httpError(503, 'The task list is still loading. Try again when the current tasks are shown.')); return; }
         timer = schedulingClock.setTimeout(check, 250); timer.unref?.();
       };
@@ -907,7 +907,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     // pending offers and blacklists cannot change these calculation results.
     // Read it with the caller's state: workers reuse baselines by this input.
     const input = stateInput?.inputKey ?? calculationState().input;
-    if (side) await waitForList(state.revision, signal);
+    if (side) await waitForList(state.revision, signal, undefined, { includePreviews: type !== 'chunk-planning' });
     // Explicit Preview needs the same quiet window as the current task list:
     // queued bulk predictions must not start between its answer and Unlock.
     const foreground = type === 'evaluate' && !side || type === 'predict' || type === 'how-task' || type === 'why-task';
@@ -934,7 +934,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         ? taskWorker.preparedEvaluation?.(() => stateInput.taskInputKey, memberId, state.revision) : undefined;
       const evaluation = reused ?? await taskWorker.evaluate(state, memberId, type, chunkId, key, input, signal, chunkIds, resultView, stateInput,
         side && type !== 'death-estimates' ? 'side' : evaluationLane, duoSidebarProjection, ...(Number.isFinite(playV2Deadline) ? [playV2Deadline] : []));
-      noteTiming({ source: evaluation.hit && !evaluation.coalesced ? 'cache' : 'computed', coalesced: evaluation.coalesced, calculatorStarted: evaluation.calculatorStarted, eligibilitySeeded: evaluation.eligibilitySeeded, timingMs: evaluation.timingMs });
+      noteTiming({ source: evaluation.hit && !evaluation.coalesced ? 'cache' : 'computed', coalesced: evaluation.coalesced, calculatorStarted: evaluation.calculatorStarted, eligibilitySeeded: evaluation.eligibilitySeeded, coldSolverHit: evaluation.coldSolverHit, timingMs: evaluation.timingMs });
       completed = !evaluation.cancelled;
       // Compress off the response path. Current lists survive retirement within
       // the existing quota, so reading them need not compile another worker.

@@ -7,6 +7,8 @@ const integer = (value, name) => {
 };
 // Reserve room for the server, the OS and a calculator's transient allocations.
 // Reservations include starting/retiring workers; RSS can only raise them.
+// On Linux, os.freemem() already reports MemAvailable (reclaimable page cache
+// included); availableMemory() adds cgroup headroom. Keep the smaller bound.
 export function residencyDefaults({ total = totalmem(), free = Math.min(freemem(), process.availableMemory?.() ?? Infinity), constrained = process.constrainedMemory?.() || total,
   env = process.env } = {}) {
   const available = Math.min(total, constrained);

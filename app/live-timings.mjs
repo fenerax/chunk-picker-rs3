@@ -5,7 +5,7 @@ import path from 'node:path';
 const requests = new AsyncLocalStorage();
 export const actions = Object.freeze(['tasks-full', 'tasks-play', 'tasks-duo', 'tasks-sidebar', 'tasks-inspection', 'preview-first', 'preview-partner', 'how', 'why', 'roll-pool', 'pool-ranking', 'chunk-planning', 'sandbox', 'command', 'state-full', 'state-play', 'calculator-wake', 'worker-start']);
 const actionSet = new Set(actions);
-const flags = ['cached', 'coalesced', 'calculatorStarted', 'eligibilitySeeded', 'failed'];
+const flags = ['cached', 'coalesced', 'calculatorStarted', 'eligibilitySeeded', 'coldSolverHit', 'failed'];
 const stages = new Set(['engineMs', 'collectionMs', 'equipmentMs', 'presentationMs', 'currentBiSMs', 'activityMs', 'predictionMs', 'deathMs', 'totalMs', 'sandboxInputMs', 'sandboxProjectionMs', 'sandboxDeltaMs', 'sandboxSerializationMs', 'preparationMs', 'rollPoolMs', 'howMs', 'areaCheckMs', 'sandboxValidationMs', 'sandboxPoolMs']);
 const HOUR = 3600000, HOURS = 168, RECENT = 2048;
 export const TIMING_FILE_CAP = 8 * 1024 * 1024;
@@ -19,6 +19,8 @@ export function noteTiming(metadata) {
   current.coalesced ||= !!metadata.coalesced;
   current.calculatorStarted ||= !!metadata.calculatorStarted;
   current.eligibilitySeeded ||= metadata.eligibilitySeeded === true;
+  // A cache reply ran no solver, whatever its stored value observed.
+  current.coldSolverHit ||= metadata.source !== 'cache' && metadata.coldSolverHit === true;
   if (metadata.timingMs && metadata.source !== 'cache') {
     for (const [key, value] of Object.entries(metadata.timingMs.stages ?? metadata.timingMs)) {
       if (stages.has(key) && Number.isFinite(value)) current.stages[key] = (current.stages[key] ?? 0) + duration(value);
@@ -50,7 +52,7 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
     if (!hours.has(hour)) prune();
     const event = { action, durationMs: Math.round(duration(ms) * 1000) / 1000, time,
       cached: metadata.source === 'cache', coalesced: !!metadata.coalesced, calculatorStarted: !!metadata.calculatorStarted,
-      eligibilitySeeded: metadata.eligibilitySeeded === true, failed: !!metadata.failed, stages: {} };
+      eligibilitySeeded: metadata.eligibilitySeeded === true, coldSolverHit: metadata.source !== 'cache' && metadata.coldSolverHit === true, failed: !!metadata.failed, stages: {} };
     for (const [key, value] of Object.entries(metadata.source === 'cache' ? {} : metadata.stages ?? {})) if (stages.has(key) && Number.isFinite(value)) event.stages[key] = duration(value);
     let row = hours.get(hour); if (!row) hours.set(hour, row = {});
     const cell = row[action] ??= { count: 0, ...Object.fromEntries(flags.map(flag => [flag, 0])), max: 0, histogram: {}, stages: {} };

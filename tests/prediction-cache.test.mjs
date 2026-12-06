@@ -13,7 +13,8 @@ function factory({ ready = true } = {}) {
     const worker = new EventEmitter(); worker.messages = []; worker.terminated = false;
     worker.postMessage = message => worker.messages.push(message);
     worker.terminate = async () => { worker.terminated = true; };
-    worker.requests = () => worker.messages.filter(message => message.id && message.type !== 'cancel');
+    // Cancel and skip-partner are control messages for an existing request.
+    worker.requests = () => worker.messages.filter(message => message.id && message.type !== 'cancel' && message.type !== 'skip-partner');
     worker.finish = (result = { delta: { tasks: [] } }, id = worker.requests().at(-1).id) => worker.emit('message', { id, result, evaluationMs: 2, timingMs: { predictionMs: 1, totalMs: 2 } });
     workers.push(worker);
     if (ready) queueMicrotask(() => worker.emit('message', { type: 'ready', catalogue: [], compileMs: 1 }));
@@ -489,6 +490,9 @@ test('an early Preview retains its physical calculator lease until the final par
   worker.emit('message', { id: worker.requests()[0].id, type: 'prediction-prepared', result, evaluationMs: 1 });
   assert.deepEqual((await operation).result, result);
   const foreground = scheduler.evaluate(state(), 'reed', 'evaluate', undefined, 'peer', 'gameplay');
+  // The waiting lane asks only the optional partner pair to yield.
+  await until(() => worker.messages.some(message => message.type === 'skip-partner'));
+  assert.equal(worker.terminated, false);
   assert.equal(worker.requests().length, 1);
   assert.equal(scheduler.getDiagnostics().calculators.active, 1);
   worker.finish(result);

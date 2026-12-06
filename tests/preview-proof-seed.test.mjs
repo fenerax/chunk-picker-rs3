@@ -13,7 +13,7 @@ import { requestsFor } from '../scripts/experiments/y03-fuzz-ci/generator.mjs';
 import { createEligibilityCache, createEligibilityBudget, eligibilityInputKey } from '../app/tasks/eligibility-cache.mjs';
 import { createWorkerCacheBudget, DEFAULT_CACHE_BYTES } from '../app/tasks/snapshot-cache.mjs';
 import { createTaskEngine } from '../app/tasks/engine.mjs';
-import { createTaskScheduler } from '../app/tasks/scheduler.mjs';
+import { createTaskScheduler, RESIDENT_CANCELLED_GRACE_MS } from '../app/tasks/scheduler.mjs';
 import { openLiveTimings, noteTiming } from '../app/live-timings.mjs';
 import { previewProofFixture } from '../scripts/perf/preview-proof-fixture.mjs';
 import { proofWorker } from './helpers/preview-proof-worker.mjs';
@@ -322,7 +322,8 @@ test('exact Preview eligibility proof handoff', { timeout: 600000 }, async t => 
           source.emit('message', { id: held.id, result: { proof: { offset: 0, bytes } } });
           assert.equal(bytes.byteLength, 0, 'discarded late bytes released before source drain acknowledgement');
         } else {
-          await clock.advance(25); await terminating.promise;
+          // The cancelled job is the source's resident proof export, not the Preview.
+          await clock.advance(RESIDENT_CANCELLED_GRACE_MS); await terminating.promise;
           assert.ok((await inspectProof(receiver)).ledger.some(row => row.cost === ELIGIBILITY_HANDOFF_BYTES), 'termination requested is not confirmed exit');
           exit.resolve();
         }

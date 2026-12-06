@@ -302,7 +302,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         return;
       }
       const slot = this.slot;
-      if (message.type === 'cancel' || message.type === 'eligibility-seed') {
+      if (message.type === 'cancel' || message.type === 'skip-partner' || message.type === 'eligibility-seed') {
         if (slot?.originalId === message.id && slot.pickerId === message.pickerId) slot.worker.postMessage({ ...message, id: slot.id }, transferList);
         else releaseEligibilityChunk(message);
         return;
@@ -448,6 +448,12 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
       for (const slot of slots) {
         for (const key of slot.snapshots.keys()) if (JSON.parse(key)[0] === pickerId) slot.snapshots.set(key, {});
       }
+    },
+    hasInteractiveWaiter() {
+      for (const [endpoint, request] of waiting) {
+        if (!endpoint.stopped && request.peek()?.interactive) return true;
+      }
+      return false;
     },
     close(timeoutMs = 10000) {
       if (closePromise) return closePromise;

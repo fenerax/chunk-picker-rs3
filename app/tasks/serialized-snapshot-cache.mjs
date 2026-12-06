@@ -82,6 +82,8 @@ export function createSerializedSnapshotCache(budget, { context = () => undefine
     return entry;
   };
   const wire = (value, checkpoint = noCheckpoint) => {
+      // serialize() is one native segment: a cancelled caller must stop before it.
+      checkpoint();
       const baseline = value.baseline;
       const raw = serialize({ snapshot: { ...value, predict: undefined,
         planningIndex: value.planningIndex && { byLocation: value.planningIndex.byLocation, clueLocations: value.planningIndex.clueLocations } }, deferred: context(baseline),
@@ -189,7 +191,11 @@ export function createSerializedSnapshotCache(budget, { context = () => undefine
     if (!entry) return;
     const previous = Map.prototype.get.call(entries, entry.key);
     const cost = measure(value, force, checkpoint);
-    if (!measureOnly && previous && previous === entry.retainedRecord) set(entry.key, value, undefined, entry.owner);
+    if (!measureOnly && previous && previous === entry.retainedRecord) {
+      // Admission can demote other snapshots through native serialization.
+      checkpoint();
+      set(entry.key, value, undefined, entry.owner);
+    }
     return cost;
   };
   return Object.freeze({ entries, stage, set, refresh, measure,

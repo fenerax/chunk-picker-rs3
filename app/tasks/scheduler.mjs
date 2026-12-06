@@ -72,7 +72,11 @@ export const predictionCacheKey = (state, memberId, chunkId, input) => JSON.stri
 // Preserve lazy result access when adding per-waiter metadata. Object spread
 // would parse the full task result even for callers that only send its bytes.
 const evaluationWith = (value, metadata) => {
-  const result = Object.defineProperties({ ...metadata }, Object.getOwnPropertyDescriptors(value));
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  // A scheduler cache hit ran no solver for this request; coalesced waiters
+  // share the computation and keep its observation.
+  if (metadata.hit && !metadata.coalesced && descriptors.coldSolverHit) descriptors.coldSolverHit = { value: false };
+  const result = Object.defineProperties({ ...metadata }, descriptors);
   // Observability must not change serialized scheduler replies or cache sizes.
   for (const key of ['coalesced', 'calculatorStarted']) if (Object.hasOwn(result, key)) Object.defineProperty(result, key, { enumerable: false });
   return result;
@@ -95,7 +99,10 @@ function cachedPlayValue(value) {
 }
 function workerEvaluation(message, entry) {
   const metadata = { evaluationMs: message.evaluationMs, timingMs: message.timingMs };
-  const observed = value => Object.defineProperty(value, 'eligibilitySeeded', { value: entry.eligibilitySeeded === true });
+  const observed = value => Object.defineProperties(value, {
+    eligibilitySeeded: { value: entry.eligibilitySeeded === true },
+    coldSolverHit: { value: entry.coldSolverHit === true },
+  });
   if (message.sandboxJSON instanceof SharedArrayBuffer) {
     const sandboxJSON = Buffer.from(message.sandboxJSON);
     return observed({ sandboxJSON, resultCache: message.resultCache, ...metadata,
@@ -700,12 +707,27 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
   return scheduler;
 }
 
+// A cancelled job that never replies keeps its calculator until a watchdog
+// retires it. Cooperative calculators reply well inside these limits; only a
+// stuck native segment reaches them. Interactive work queued behind either
+// kind waits for this grace, so both stay short.
+// - CANCELLED_GRACE_MS: an abandoned pooled job another lane needs.
+// - RESIDENT_CANCELLED_GRACE_MS: an optional resident read (chunk planning,
+//   proof export) preempted by foreground work.
+// - PREDICT_CANCELLED_GRACE_MS: a measured advisory Preview. Rapid chunk
+//   clicks cancel it repeatedly; a cooperative reply arrives well inside this
+//   window, so killing the worker early only forces a cold restart.
+export const CANCELLED_GRACE_MS = 25;
+export const RESIDENT_CANCELLED_GRACE_MS = 25;
+export const PREDICT_CANCELLED_GRACE_MS = 4000;
+
 /** One worker, bounded snapshots, and a bounded lifetime restart budget. */
 async function createWorkerLane({ workerData, workerPreparation, workerFactory = nativeWorker, includeReadyCatalogue = true, onCreated, onEvaluation, onSleep, onEligibilitySeedRequest, onTaskCatalogue,
   maxQueue = 128, waitDeadlineMs = 240000, maxQueuedInputBytes = 64 * 1024 * 1024, coalesceQueued = true,
   deadlineMs = 30000, firstCalculationDeadlineMs = Math.max(120000, deadlineMs), startupDeadlineMs = 30000, maxRestarts = 3, backoffMs = 250, maxBackoffMs = 5000, cacheLimit = 8,
   cacheByteLimit = 128 * 1024 * 1024, maxPrewarmQueue = 256, strictRevision = false, shareSnapshots = false, duoResults = false,
   idleMs = Number(process.env.RS3_WORKER_IDLE_MS ?? 600000), idleClock = { now: () => performance.now(), setTimeout, clearTimeout }, retainActivePrediction = false,
+  cancelledGraceMs = CANCELLED_GRACE_MS, residentCancelledGraceMs = RESIDENT_CANCELLED_GRACE_MS, predictCancelledGraceMs = PREDICT_CANCELLED_GRACE_MS,
   stuckMs = 120000, signal, fairness, calculatorPool, sessions, timings: liveTimings, onWorker, onCalculatorLifecycle, deadlineClock = { setTimeout, clearTimeout },
   serializeFlush = work => Promise.resolve().then(work),
 } = {}) {
@@ -811,11 +833,14 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
   }
   function armCancelledGrace(entry) {
     if (closed || active !== entry || cancelledGrace) return;
+    const resident = !!entry.residentOnly;
+    const graceMs = entry.residentOnly ? residentCancelledGraceMs : entry.type === 'predict' ? predictCancelledGraceMs : cancelledGraceMs;
     const timer = deadlineClock.setTimeout(() => {
       if (cancelledGrace?.entry !== entry) return;
       cancelledGrace = undefined;
-      if (!closed && active === entry && entry.discarded && !entry.waiters.size && !entry.reuseWaiters?.size) retireWithDiagnostics(undefined, 'generation-retirement', 'cancelled-grace');
-    }, 25);
+      if (!closed && active === entry && entry.discarded && !entry.waiters.size && !entry.reuseWaiters?.size)
+        retireWithDiagnostics(undefined, 'generation-retirement', resident ? 'resident-cancelled-grace' : 'cancelled-grace');
+    }, graceMs);
     timer?.unref?.(); cancelledGrace = { entry, timer };
   }
   function abortInitial() {
@@ -1129,10 +1154,23 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     return !closed && !closedPickers.has(pickerId) && status === 'ready' && worker && !worker.profileRetiring
       && !active && !queue.length && !warmQueue.length && supported.has(type);
   }
+  // A served Preview's partner pair is optional pre-caching. Interactive work
+  // queued here, or another lane needing this pooled calculator, asks only that
+  // phase to yield (flag 2); cancellation (1) still wins and the host is kept.
+  // Saved followers (reuseRevision) need the pair, so they never skip it.
+  function skipServedPartner() {
+    if (!active?.previewServed || active.discarded || active.reuseRevision || active.skipPartnerSent || !worker) return false;
+    active.skipPartnerSent = true;
+    if (active.cancellation) Atomics.compareExchange(new Int32Array(active.cancellation), 0, 0, 2);
+    try { worker.postMessage({ id: active.id, type: 'skip-partner', pickerId: active.pickerId }); } catch {}
+    return true;
+  }
+  function skipPartnerIfWaiting() { if (queue.length || calculatorPool?.hasInteractiveWaiter?.()) skipServedPartner(); }
   function pump() {
     if (closed || status !== 'ready') return;
     if (!active && worker.profileRetiring) { retireWithDiagnostics(undefined, 'profile-retirement', 'profile-retired'); return; }
     if (active) {
+      skipPartnerIfWaiting();
       if (calculatorPool && queue.length) scheduler.yieldForInteractive();
       return;
     }
@@ -1379,6 +1417,10 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         // Control metadata belongs only to this request and never reaches UI
         // observers, result payloads or the numeric timing-stage accumulator.
         if (active.type === 'predict' && typeof message.eligibilitySeeded === 'boolean') active.eligibilitySeeded = message.eligibilitySeeded === true;
+        if (typeof message.coldSolverHit === 'boolean') active.coldSolverHit = message.coldSolverHit === true;
+        if (typeof message.partnerColdSolverHit === 'boolean') active.partnerColdSolverHit = message.partnerColdSolverHit === true;
+        if (message.partnerStarted === true) { active.partnerStarted = true; active.partnerStartedAt = idleClock.now(); }
+        if (message.partnerSkipped === true) active.partnerSkipped = true;
         return;
       }
       // A display save can advance admission metadata while the immutable
@@ -1391,7 +1433,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       }
       if (message.type === 'prediction-prepared') {
         if (!active.discarded || active.reuseRevision) {
-          if (message.unlockReuse) active.preparedReuse = message.unlockReuse;
+          if (message.unlockReuse) { active.preparedReuse = message.unlockReuse; active.partnerStartedAt = idleClock.now(); }
           onEvaluation?.(message, active);
           if (active.reuseRevision) settleReuse(active, null, message.unlockReuse, true);
           if (!active.discarded && active.type === 'predict' && !active.previewValue
@@ -1407,14 +1449,19 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
             }
             // Served early: refill, sleep and interactive yield must not mistake the
             // waiter-less producer for abandoned warm work while its partner runs.
-            if (active.waiters.size) { lastRequestAt = idleClock.now(); active.previewServed = true; }
+            if (active.waiters.size) { lastRequestAt = idleClock.now(); active.previewServed = true; active.partnerStartedAt ??= idleClock.now(); }
             active.waiters.clear();
+            skipPartnerIfWaiting();
           }
         }
         return;
       }
       const entry = active; active = undefined; deadlineClock.clearTimeout(entry.timer);
-      if (entry.previewServed) liveTimings?.record('preview-partner', idleClock.now() - entry.queuedAt, { source: 'computed', calculatorStarted: entry.calculatorStarted, eligibilitySeeded: entry.eligibilitySeeded === true, failed: !!message.error, stages: message.timingMs?.stages ?? message.timingMs });
+      // Partner timing starts when the served owner's work ends and reports only
+      // the partner's own solver use. A skipped pair was never produced.
+      if (entry.previewServed && !entry.partnerSkipped && !(entry.skipPartnerSent && !message.partnerUnlockReuse && !message.error))
+        liveTimings?.record('preview-partner', idleClock.now() - (entry.partnerStartedAt ?? entry.queuedAt), { source: 'computed', calculatorStarted: entry.calculatorStarted,
+          eligibilitySeeded: entry.eligibilitySeeded === true, coldSolverHit: entry.partnerColdSolverHit === true, failed: !!message.error, stages: message.timingMs?.stages ?? message.timingMs });
       if (PROFILE_ENABLED) profile.completed(entry, message);
       clearCancelledGrace(entry);
       if (entry.waiters.size || entry.reuseWaiters?.size) lastRequestAt = idleClock.now();
@@ -1478,6 +1525,9 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         if (!active.discarded) cancel(active, residentPlanningUnavailable());
         return false;
       }
+      // The pool asks on behalf of another lane. A served Preview keeps its
+      // calculator, but its optional partner pair yields cooperatively.
+      if (!closed && status === 'ready') skipServedPartner();
       if (closed || status !== 'ready' || !active || !(active.warm || active.discarded)
         || active.waiters.size || served(active) || active.reuseWaiters?.size) return false;
       if (calculatorPool && active.discarded) {
@@ -1529,6 +1579,8 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       if (!entry || entry.pickerId !== pickerId || entry.reuseRevision !== revision || closed || signal?.aborted) return;
       touch();
       if (entry.preparedReuse?.memberId === memberId) return Promise.resolve(entry.preparedReuse);
+      // A skipped partner pair never arrives: the peer takes ordinary evaluation.
+      if (entry.skipPartnerSent) return;
       if (fairness && (entry.reuseWaiters?.size ?? 0) >= fairness.maxWaitersPerJob) return;
       return new Promise((resolve, reject) => {
         const waiter = { resolve, reject, signal, memberId };

@@ -227,7 +227,7 @@ export function createTaskEngine(definitions, options = {}) {
   // The closure pack is compiled from the default catalogue with a cache-surface
   // retained index and the built-in transport tables only.
   const coldSolverCapable = !!dataset && baseOptions.cacheWalking === true && !baseOptions.transportRoutes && !baseOptions.lodestones && !baseOptions.transportFactsByMember;
-  let engine, baselineProvider;
+  let engine, baselineProvider, activeCancelled;
   const configureProviders = () => {
     if (!baselineProvider) return;
     for (const { index } of accessIndexes) {
@@ -340,7 +340,16 @@ export function createTaskEngine(definitions, options = {}) {
     },
     how(state, memberId, taskId, options) { return use(variantForMember(state, memberId), compiled => compiled.how(state, memberId, taskId, options)); },
     evaluate(state, memberId, evaluateOptions) {
-      return use(variantForMember(state, memberId), compiled => compiled.evaluate(state, memberId, evaluateOptions));
+      if (evaluateOptions?.cancelled?.()) throw createEvaluationCancelledError();
+      const prevCancelled = activeCancelled;
+      if (evaluateOptions?.cancelled) activeCancelled = evaluateOptions.cancelled;
+      const effectiveOptions = !evaluateOptions?.cancelled && activeCancelled
+        ? (evaluateOptions?.[TRANSPORT_BASELINE]
+          ? Object.defineProperty({ ...evaluateOptions, cancelled: activeCancelled }, TRANSPORT_BASELINE, { value: true })
+          : { ...evaluateOptions, cancelled: activeCancelled })
+        : evaluateOptions;
+      try { return use(variantForMember(state, memberId), compiled => compiled.evaluate(state, memberId, effectiveOptions)); }
+      finally { activeCancelled = prevCancelled; }
     },
     eligibilityProofKey(state, memberId, evaluateOptions) {
       const compiled = variantForMember(state, memberId);
@@ -367,6 +376,8 @@ export function createTaskEngine(definitions, options = {}) {
   configureProviders();
   return engine;
 }
+
+const createEvaluationCancelledError = () => Object.assign(new Error('Task evaluation cancelled.'), { code: 'TASK_EVALUATION_CANCELLED' });
 
 function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, cacheResources = false, resourceCatalogue, resourceSelectors,
   cacheArchaeology = false, archaeologyCatalogue, metadataCorrections = false, equipmentCorrections = false, cacheShops = false, shopCatalogue,
@@ -651,7 +662,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     }
     evaluationPrepared = true;
   }
-  function* evaluatePass(state, memberId, { ownItemQueries = [], reuseObligations = true, howRequest, [TRANSPORT_BASELINE]: transportBaseline = false } = {}, admitted = new Set(), multiAdmitted = new Set(), replay, projectOnly = false, expectedClosure = null) {
+  function* evaluatePass(state, memberId, { ownItemQueries = [], reuseObligations = true, howRequest, cancelled, [TRANSPORT_BASELINE]: transportBaseline = false } = {}, admitted = new Set(), multiAdmitted = new Set(), replay, projectOnly = false, expectedClosure = null) {
     const started = performance.now();
     const sourceMembershipBlocker = replay.membership.source, itemMembershipBlocker = replay.membership.item;
     const member = state.members.find(value => value.id === memberId);
@@ -1974,6 +1985,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
           const error = new Error('Proof replay budget exceeded.');
           error.proof = proof.finish(howRequest.taskId, { tasks: [] }, howRequest.context); throw error;
         }
+        if (cancelled?.()) throw createEvaluationCancelledError();
         counters.passes++; changed = false;
         memo?.nextPass();
         obligationCache.clear();
@@ -2052,6 +2064,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
           counters.dependencyChecks += parkedDepChecks;
           inScanLoop = true;
           for (let w = 0; w < activeMask.length; w++) {
+            if ((w & 7) === 0 && cancelled?.()) throw createEvaluationCancelledError();
             let word = activeMask[w];
             while (word !== 0) {
               const bit = 31 - Math.clz32(word & -word);
@@ -2490,7 +2503,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (isProcessing) Object.defineProperty(row, 'processingPrimary', { value: procPrimary });
       return row;
     }
-    const rows = (proofSubject ? [proofSubject] : compiled).map(task => {
+    const rows = (proofSubject ? [proofSubject] : compiled).map((task, rowIndex) => {
+      if ((rowIndex & 255) === 0 && cancelled?.()) throw createEvaluationCancelledError();
       if (fastRows) { const row = fastHiddenRow(task); if (row) return row; }
       const blockers = valid.has(task.key) ? membershipByTask.get(task).slice() : check(task, true);
       const isValid = valid.has(task.key);
@@ -2929,6 +2943,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     return result;
   }
   function computeEligibility(state, memberId, options) {
+    if (options?.cancelled?.()) throw createEvaluationCancelledError();
     const started = performance.now();
     prepareEvaluation();
     // Immutable replay caches are confined to one evaluation. Ordinary growth
@@ -3090,6 +3105,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       processing = evaluation.next().value;
     }
     for (let pass = 0; pass <= recipeIds.size + 2; pass++) {
+      if (options?.cancelled?.()) throw createEvaluationCancelledError();
       const next = new Set(processing.eligibleTaskIds.filter(id => recipeIds.has(id)));
       const nextMulti = new Set(processing.multiTaskIds.filter(id => recipeIds.has(id)));
       const signature = JSON.stringify([[...next].sort(), [...nextMulti].sort()]);

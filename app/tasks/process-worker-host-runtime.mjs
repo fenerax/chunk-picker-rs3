@@ -134,8 +134,11 @@ export function createProcessWorkerHost({ parent = process, WorkerClass = Worker
         if (request.type === 'cancel') {
           const cancellation = cancellations.get(request.id);
           if (cancellation) Atomics.store(new Int32Array(cancellation), 0, 1);
+        } else if (request.type === 'skip-partner') {
+          const cancellation = cancellations.get(request.id);
+          if (cancellation) Atomics.compareExchange(new Int32Array(cancellation), 0, 0, 2);
         } else if (request.cancellation instanceof SharedArrayBuffer) cancellations.set(request.id, request.cancellation);
-        if (request.id !== undefined && !['cancel', 'supersede'].includes(request.type)) requests.add(request.id);
+        if (request.id !== undefined && !['cancel', 'skip-partner', 'supersede'].includes(request.type)) requests.add(request.id);
         worker.postMessage(request, eligibilityTransferList(request));
       }
     } catch (error) { fail(error); }

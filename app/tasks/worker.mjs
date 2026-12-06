@@ -296,6 +296,8 @@ function withPlayV2(value, budget, options) {
 }
 const sandboxTaskIndexes = new WeakMap();
 const progressRequests = new WeakMap();
+const coldSolverHitRequests = new WeakSet();
+const cancelledRequests = new WeakMap();
 // Keep this head byte-identical: scripts/perf/unlock-calc.mjs patches it for heap sampling.
 function timed(timingMs, stage, operation) {
   const started = performance.now();
@@ -318,9 +320,13 @@ function evaluateCore(state, memberId, timingMs, cacheSizing = false, pickerId, 
   const member = state.members.find(owner => owner.id === memberId), savedIds = [...new Set([...Object.keys(member?.taskStatus ?? {}), ...member?.completedTasks ?? []])];
   // A compact play reply may take the engine's play-only fast path (see
   // docs/cold-solver.md). Its result is never a baseline for other callers.
-  const options = playFastPath ? { ...eligibilityOptions(state, memberId, pickerId), playFastPath: true } : eligibilityOptions(state, memberId, pickerId);
+  const baseOptions = eligibilityOptions(state, memberId, pickerId);
+  const cancelled = timingMs ? cancelledRequests.get(timingMs) : undefined;
+  const options = { ...baseOptions, ...(playFastPath ? { playFastPath: true } : {}), ...(cancelled ? { cancelled } : {}) };
   const evaluate = () => engine.evaluate(state, memberId, options);
   const result = timed(timingMs, 'engineMs', () => cacheSizing ? snapshotBudget.measureResult(evaluate) : evaluate());
+  // Count only a fresh solver acceptance; an eligibility-cache replay did not run it.
+  if (timingMs && result.metrics?.coldSolver && result.metrics?.eligibilityCacheHit !== true) coldSolverHitRequests.add(timingMs);
   if (cacheSizing) trackSnapshotCore(result);
   const collection = timed(timingMs, 'collectionMs', () => collectionEngine.evaluate(state, memberId, result, { obligationQueries: savedIds }));
   result.tasks.push(...collection.tasks);
@@ -596,6 +602,8 @@ async function residentChunkPlanningFor(state, memberId, chunkId, input, abandon
     await yieldToRequests(); checkpoint();
     if (!isCurrent()) return;
     if (newIndex) snapshot.planningIndex = trackPlanningIndex(newIndex, snapshot.baseline);
+    // Native measurement and serialization cannot observe cancellation; stop first.
+    checkpoint();
     completeCache.refresh(snapshot, false, false, checkpoint);
     charged = true;
     await yieldToRequests(); checkpoint();
@@ -800,6 +808,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     return;
   }
   if (type === 'cancel') { if (requests.get(id)?.pickerId === pickerId) requests.get(id).cancelled = true; return; }
+  if (type === 'skip-partner') { if (requests.get(id)?.pickerId === pickerId) requests.get(id).skipPartner = true; return; }
   if (type === 'flush-bookkeeping') {
     flushingBookkeeping = true;
     try {
@@ -845,13 +854,23 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
   const timingMs = { engineMs: 0, collectionMs: 0, equipmentMs: 0, presentationMs: 0, currentBiSMs: 0, activityMs: 0, predictionMs: 0, deathMs: 0, totalMs: 0 };
   if (reportProgress) progressRequests.set(timingMs, { id, at: started });
   const compactBudget = playV2Budget(timingMs, started, playV2Deadline);
-  const request = { pickerId, cancelled: false, get latestRevision() { return pickerRevision(pickerId); } };
-  const abandoned = () => request.cancelled || cancellation instanceof SharedArrayBuffer && Atomics.load(new Int32Array(cancellation), 0) !== 0;
-  let eligibilitySeeded = false;
+  const request = { pickerId, cancelled: false, skipPartner: false, get latestRevision() { return pickerRevision(pickerId); } };
+  const cancelFlag = () => cancellation instanceof SharedArrayBuffer ? Atomics.load(new Int32Array(cancellation), 0) : 0;
+  const abandoned = () => request.cancelled || cancelFlag() === 1;
+  const partnerSkipped = () => request.skipPartner || cancelFlag() === 2;
+  if (cancellation instanceof SharedArrayBuffer) cancelledRequests.set(timingMs, abandoned);
+  let eligibilitySeeded = false, coldSolverNotified = false, partnerWorkStarted = false;
+  const notifyColdSolverHit = () => {
+    if (!coldSolverNotified && reportProgress && coldSolverHitRequests.has(timingMs)) {
+      coldSolverNotified = true;
+      parentPort.postMessage({ id, type: 'progress', coldSolverHit: true });
+    }
+  };
   // Native Preview observes this control message; final result envelopes and
   // numeric stage durations keep the established calculator contract.
   const notifyPredictionMetadata = () => {
     if (eligibilitySeeded && type === 'predict' && (predictionProgress || seedEligibility)) parentPort.postMessage({ id, type: 'progress', eligibilitySeeded });
+    notifyColdSolverHit();
   };
   requests.set(id, request);
   try {
@@ -885,8 +904,12 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     // Calculation caches receive an opaque picker-scoped input. Legacy callers
     // keep their previous cache keys, including revision-only inputs.
     if (pickerId !== 'legacy-shared') input = JSON.stringify([pickerId, input ?? state.revision]);
+    // Multi-member Previews persist only with a complete partner pair.
+    const incompletePreviewPair = value => type === 'predict' && state.members.length > 1 && !value?.partnerUnlockReuse;
     const warmKey = warmResults?.key({ type, state, memberId, chunkId, draft, chunkIds, input, pickerId, resultTransport, resultView, duoProjection, duoSidebarProjection });
     let restored = warmResults?.get(warmKey);
+    // An owner-only Preview (partner skipped) is never a complete pair; rebuild it.
+    if (restored && incompletePreviewPair(restored)) restored = undefined;
     if (restored && !abandoned() && state.revision >= pickerRevision(pickerId)) {
       if (resultView === 'play-v1') restored = withPlayV2(restored, compactBudget);
       else for (const key of ['unlockReuse', 'partnerUnlockReuse']) if (restored[key]) restored = { ...restored, [key]: withPlayV2(restored[key], compactBudget, { gzip: true }) };
@@ -898,6 +921,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
         }
         if (restored.unlockReuse) parentPort.postMessage({ id, type: 'prediction-prepared', unlockReuse: restored.unlockReuse });
       }
+      if (type === 'predict' && reportProgress) parentPort.postMessage({ id, type: 'progress', partnerSkipped: true });
       notifyPredictionMetadata();
       parentPort.postMessage({ id, ...restored, evaluationMs: timingMs.totalMs, timingMs });
       if (restored.playJSON || restored.unlockReuse) queuePlayV2Catalogue();
@@ -1038,16 +1062,36 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
         // may reuse these exact bytes while the same worker finishes the pair.
         if (predictionProgress) parentPort.postMessage({ id, type: 'prediction-prepared', unlockReuse });
         await yieldToRequests();
-        if (!abandoned()) {
+        if (!abandoned() && !partnerSkipped()) {
           const partner = prediction.state.members.find(owner => owner.id !== memberId);
           if (partner) {
-            const peer = evaluateFull(prediction.state, partner.id, { includeViews: false, timingMs, pickerId });
-            const peerPlay = mapPlayResult(peer);
-            const peerSidebar = projectDuoSidebarResult(peerPlay, prediction.state, registry, partner.id);
-            const peerPlayJSON = sharedJSON(peerPlay), peerSidebarJSON = sharedJSON(peerSidebar);
-            partnerUnlockReuse = { taskInputKey: unlockReuse.taskInputKey, memberId: partner.id, sourceRevision: state.revision,
-              priority: unlockReuse.priority, playJSON: peerPlayJSON, duoJSON: peerSidebarJSON, duoSidebarJSON: peerSidebarJSON,
-              ...playV2Projections({ playJSON: [peerPlay, peerPlayJSON], duoJSON: [peerSidebar, peerSidebarJSON], duoSidebarJSON: [peerSidebar, peerSidebarJSON] }, compactBudget, { gzip: true }) };
+            const prevCancelled = cancelledRequests.get(timingMs);
+            const partnerCancelled = () => abandoned() || partnerSkipped();
+            cancelledRequests.set(timingMs, partnerCancelled);
+            // The owner's solver observation is settled before the partner runs;
+            // the partner reports its own separately.
+            notifyColdSolverHit();
+            partnerWorkStarted = true;
+            if (reportProgress) parentPort.postMessage({ id, type: 'progress', partnerStarted: true });
+            const ownerColdSolverHit = coldSolverHitRequests.has(timingMs);
+            coldSolverHitRequests.delete(timingMs);
+            let peer;
+            try { peer = evaluateFull(prediction.state, partner.id, { includeViews: false, timingMs, pickerId }); }
+            catch (error) { if (error?.code !== 'TASK_EVALUATION_CANCELLED') throw error; }
+            finally {
+              if (prevCancelled) cancelledRequests.set(timingMs, prevCancelled); else cancelledRequests.delete(timingMs);
+              const partnerColdSolverHit = coldSolverHitRequests.has(timingMs);
+              if (ownerColdSolverHit) coldSolverHitRequests.add(timingMs); else coldSolverHitRequests.delete(timingMs);
+              if (partnerColdSolverHit && reportProgress) parentPort.postMessage({ id, type: 'progress', partnerColdSolverHit: true });
+            }
+            if (peer && !partnerCancelled()) {
+              const peerPlay = mapPlayResult(peer);
+              const peerSidebar = projectDuoSidebarResult(peerPlay, prediction.state, registry, partner.id);
+              const peerPlayJSON = sharedJSON(peerPlay), peerSidebarJSON = sharedJSON(peerSidebar);
+              partnerUnlockReuse = { taskInputKey: unlockReuse.taskInputKey, memberId: partner.id, sourceRevision: state.revision,
+                priority: unlockReuse.priority, playJSON: peerPlayJSON, duoJSON: peerSidebarJSON, duoSidebarJSON: peerSidebarJSON,
+                ...playV2Projections({ playJSON: [peerPlay, peerPlayJSON], duoJSON: [peerSidebar, peerSidebarJSON], duoSidebarJSON: [peerSidebar, peerSidebarJSON] }, compactBudget, { gzip: true }) };
+            }
           }
         }
       }
@@ -1077,13 +1121,14 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
       : { result };
     timingMs.totalMs = performance.now() - started;
     const reply = { ...payload, ...(unlockReuse ? { unlockReuse } : {}), ...(partnerUnlockReuse ? { partnerUnlockReuse } : {}) };
-    const shouldPersistWarm = Boolean(warmResults && warmKey && !abandoned() && state.revision >= pickerRevision(pickerId));
+    const shouldPersistWarm = Boolean(warmResults && warmKey && !abandoned() && state.revision >= pickerRevision(pickerId) && !incompletePreviewPair(reply));
     // Compact HTTP play replies and their companion roll-pool jobs persist to
     // the disposable warm store behind the reply via deferred bookkeeping so
     // synchronous disk I/O stays off the interactive roll path.
     const deferWarmPut = shouldPersistWarm && stateTransport !== undefined
       && (type === 'roll-pool' || type === 'evaluate' && resultTransport === 'json-shared-v1' && resultView === 'play-v1');
     if (shouldPersistWarm && !deferWarmPut) warmResults.put(warmKey, reply);
+    if (type === 'predict' && reportProgress && !partnerWorkStarted) parentPort.postMessage({ id, type: 'progress', partnerSkipped: true });
     notifyPredictionMetadata();
     parentPort.postMessage({ id, ...reply, evaluationMs: timingMs.totalMs, timingMs });
     if (deferWarmPut) {
@@ -1100,6 +1145,10 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
   } catch (error) {
     timingMs.totalMs = performance.now() - started;
     notifyPredictionMetadata();
+    if (error?.code === 'TASK_EVALUATION_CANCELLED') {
+      parentPort.postMessage({ id, result: { cancelled: true }, evaluationMs: timingMs.totalMs, timingMs });
+      return;
+    }
     parentPort.postMessage({ id, error: { name: error.name, message: error.message,
       ...(error.code === 'OWNED_CALCULATOR_BASE_REFUSED' ? { code: error.code } : {}) }, evaluationMs: timingMs.totalMs, timingMs });
   } finally {

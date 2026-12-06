@@ -12,8 +12,8 @@ import { hasResidentIdentities } from '../core/resident-copy.mjs';
 // row is harmless: it can seed training, processing, items or access elsewhere.
 function normalizeKeyOptions(options) {
   if (!options) return null;
-  if (!Object.hasOwn(options, 'playFastPath')) return Object.keys(options).length ? options : null;
-  const { playFastPath: _, ...rest } = options;
+  if (!Object.hasOwn(options, 'playFastPath') && !Object.hasOwn(options, 'cancelled')) return Object.keys(options).length ? options : null;
+  const { playFastPath: _, cancelled: __, ...rest } = options;
   return Object.keys(rest).length ? rest : null;
 }
 
