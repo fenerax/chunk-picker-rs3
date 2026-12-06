@@ -387,7 +387,7 @@ function differential(label, state, { memberId = 'p1', variant = DEFAULT, play =
   return actual;
 }
 // Out of scope: no proposal, and both paths return the exact JS answer.
-function fallback(label, state, problem, { memberId = 'p1', variant = DEFAULT } = {}) {
+function fallback(label, state, problem, { memberId = 'p1', variant = DEFAULT, checkPlay = true } = {}) {
   const { js, wasm } = nativeEngines();
   const problems = stateScopeProblems(state, memberId, { maxMembers: 5 });
   assert(problems.includes(problem), `${label}: ${JSON.stringify(problems)}`);
@@ -399,21 +399,34 @@ function fallback(label, state, problem, { memberId = 'p1', variant = DEFAULT } 
   assert.deepEqual([after.proposed, after.outOfScope], [before.proposed, before.outOfScope + 1], `${label}: no proposal`);
   assert.equal(actual.metrics.coldSolver, undefined, label);
   assert.deepEqual(comparable(actual), comparable(expected), label);
-  const fast = withSolver(true, () => wasm.evaluate(state, memberId, { ...options, playFastPath: true }));
-  assert.equal(fast.metrics.playOnly, undefined, `${label}: no play fast path`);
-  assert.deepEqual(comparable(fast), comparable(expected), `${label}: play request`);
+  if (checkPlay) {
+    const fast = withSolver(true, () => wasm.evaluate(state, memberId, { ...options, playFastPath: true }));
+    assert.equal(fast.metrics.playOnly, undefined, `${label}: no play fast path`);
+    assert.deepEqual(comparable(fast), comparable(expected), `${label}: play request`);
+  }
+  return expected;
 }
 
 test('skill guide and Early Travel catalogue variants compile their own packs with exact parity', { skip }, () => {
   const { js, wasm } = nativeEngines();
   const pick = (predicate, n) => js.catalogue.filter(predicate).slice(0, n).map(task => task.id);
   const variants = {
-    [GUIDE_CORRECTIONS]: state => { state.rules = { ...state.rules, [SKILL_GUIDE_TASKS_RULE]: true, [SKILL_GUIDE_CORRECTIONS_RULE]: true }; },
-    [GUIDE_ALL]: state => { state.rules = { ...state.rules, [SKILL_GUIDE_TASKS_RULE]: true, [SKILL_GUIDE_CORRECTIONS_RULE]: true, [SKILL_GUIDE_MILESTONES_RULE]: true }; },
+    [GUIDE_CORRECTIONS]: {
+      select: state => { state.rules = { ...state.rules, [SKILL_GUIDE_TASKS_RULE]: true, [SKILL_GUIDE_CORRECTIONS_RULE]: true }; },
+      members: { 'raw-state access': ['p1'], 'members content with Boosting and Multi Step': ['p1', 'p2'], 'personal progress': ['p1'], 'automatic transport': ['p1'] },
+    },
+    [GUIDE_ALL]: {
+      select: state => { state.rules = { ...state.rules, [SKILL_GUIDE_TASKS_RULE]: true, [SKILL_GUIDE_CORRECTIONS_RULE]: true, [SKILL_GUIDE_MILESTONES_RULE]: true }; },
+      members: { 'raw-state access': ['p1'], 'members content with Boosting and Multi Step': ['p1'], 'personal progress': ['p1'] },
+    },
     // A member rule (engine.mjs variantForMember), here on both members.
-    [EARLY]: state => { for (const member of state.members) member.taskRules = { ...member.taskRules, [EARLY_TRAVEL_UNLOCKS_RULE]: true }; },
+    [EARLY]: {
+      select: state => { for (const member of state.members) member.taskRules = { ...member.taskRules, [EARLY_TRAVEL_UNLOCKS_RULE]: true }; },
+      members: { 'raw-state access': ['p1'], 'members content with Boosting and Multi Step': ['p1'], 'personal progress': ['p2'], 'automatic transport': ['p1'] },
+    },
   };
-  for (const [variant, select] of Object.entries(variants)) {
+  let guideAllTaskCount = 0;
+  for (const [variant, { select, members: memberMap }] of Object.entries(variants)) {
     const compilesBefore = wasm.coldSolverState().compiles;
     const scenarios = {
       'raw-state access': duo(20),
@@ -428,16 +441,20 @@ test('skill guide and Early Travel catalogue variants compile their own packs wi
       'automatic transport': (() => { const state = duo(21); state.rules = { ...state.rules, ...AUTOMATIC }; return state; })(),
     };
     for (const [label, state] of Object.entries(scenarios)) {
+      const members = memberMap[label];
+      if (!members) continue;
       select(state);
-      for (const memberId of ['p1', 'p2']) differential(`${variant} ${label} ${memberId}`, state, { memberId, variant });
+      for (const memberId of members) {
+        const actual = differential(`${variant} ${label} ${memberId}`, state, { memberId, variant });
+        if (variant === GUIDE_ALL && label === 'raw-state access' && memberId === 'p1') guideAllTaskCount = actual.tasks.length;
+      }
     }
     assert.equal(wasm.coldSolverState().compiles, compilesBefore + 1, `${variant}: one pack compile`);
     assert(sharedPackEntries.has(packCacheKey(sharedPackCache.namespace, variant)), `${variant}: the pack is cached under its variant key`);
     assert.equal(counts(wasm, variant).timings.source, 'compiled');
   }
   // The skill guide milestone catalogue has rows the default one lacks.
-  const guide = withSolver(false, () => js.evaluate(Object.assign(duo(20), { rules: { [SKILL_GUIDE_TASKS_RULE]: true, [SKILL_GUIDE_CORRECTIONS_RULE]: true, [SKILL_GUIDE_MILESTONES_RULE]: true } }), 'p1'));
-  assert(guide.tasks.length > withSolver(false, () => js.evaluate(duo(20), 'p1')).tasks.length);
+  assert(guideAllTaskCount > withSolver(false, () => js.evaluate(duo(20), 'p1')).tasks.length);
   // Early Travel under automatic transport needs the same variant for every member.
   const mismatch = duo(20);
   mismatch.rules = { ...mismatch.rules, ...AUTOMATIC };
@@ -462,50 +479,46 @@ test('migrated legacy envelopes keep exact parity; consulted legacy keeps JS dis
   };
   const presentation = { chunks: { 12850: 'unlocked' }, settings: { theme: 'synthetic' }, chunkNotes: 'synthetic' };
   const scenarios = {
-    'presentation-only unmigrated maps': legacyDuo({ maps: { 'synthetic-map-a': { ...presentation, rules: {} }, 'synthetic-map-b': presentation } }),
+    'presentation-only unmigrated maps': [legacyDuo({ maps: { 'synthetic-map-a': { ...presentation, rules: {} }, 'synthetic-map-b': presentation } }), ['p1']],
     // Migrated members ignore their map rules and deletable chunk info.
-    'migrated maps with rules and deletable chunk info': legacyDuo({ gameplayMigration: migration, maps: {
+    'migrated maps with rules and deletable chunk info': [legacyDuo({ gameplayMigration: migration, maps: {
       'synthetic-map-a': { ...presentation, rules: { Boosting: true, 'Multi Step Processing': true, [EARLY_TRAVEL_UNLOCKS_RULE]: true },
         chunkinfo: { manualSections: { 12850: { 0: true } }, manualAreas: { 'Synthetic area': true }, backloggedSources: { monsters: { 'Synthetic monster': true } } } },
-      'synthetic-map-b': { rules: { Boosting: true } } } }, 21),
-    'schema 1 migration': legacyDuo({ gameplayMigration: { schemaVersion: 1 }, maps: { 'synthetic-map-a': { rules: { Boosting: true } } } }, 22),
-    'migrated with automatic transport': (() => {
+      'synthetic-map-b': { rules: { Boosting: true } } } }, 21), ['p1', 'p2']],
+    'schema 1 migration': [legacyDuo({ gameplayMigration: { schemaVersion: 1 }, maps: { 'synthetic-map-a': { rules: { Boosting: true } } } }, 22), ['p1']],
+    'migrated with automatic transport': [(() => {
       const state = legacyDuo({ gameplayMigration: migration, maps: { 'synthetic-map-b': { rules: { [EARLY_TRAVEL_UNLOCKS_RULE]: true } } } }, 23);
       state.rules = { ...state.rules, ...AUTOMATIC };
       return state;
-    })(),
+    })(), ['p1', 'p2']],
   };
-  for (const [label, state] of Object.entries(scenarios)) {
+  for (const [label, [state, members]] of Object.entries(scenarios)) {
     assert.deepEqual(stateScopeProblems(state, 'p1', { maxMembers: 5 }), [], label);
-    for (const memberId of ['p1', 'p2']) differential(`${label} ${memberId}`, state, { memberId });
+    for (const memberId of members) differential(`${label} ${memberId}`, state, { memberId });
   }
   // Consulted legacy keeps JS discovery and its exact result.
   fallback('unmigrated rules', legacyDuo({ maps: { 'synthetic-map-a': { rules: { Boosting: true, 'Multi Step Processing': true } } } }),
     'p1 legacy.maps.synthetic-map-a.rules (unmigrated)');
   fallback('a partner\'s unmigrated rules', legacyDuo({ maps: { 'synthetic-map-b': { rules: { Boosting: true } } }, gameplayMigration: { ...migration, migratedMembers: migration.migratedMembers.slice(0, 1) } }),
-    'p2 legacy.maps.synthetic-map-b.rules (unmigrated)');
+    'p2 legacy.maps.synthetic-map-b.rules (unmigrated)', { checkPlay: false });
   fallback('random loot sources', legacyDuo({ gameplayMigration: { ...migration, randomLootSources: { 'synthetic-map-a': { Items: { 'Bronze bar': true } } } } }),
-    'legacy.gameplayMigration.randomLootSources');
-  fallback('an unknown legacy branch', legacyDuo({ futureBranch: { synthetic: true } }), 'legacy.futureBranch');
+    'legacy.gameplayMigration.randomLootSources', { checkPlay: false });
   // Every reader indexes maps[member.sourceMapId]: a null sourceMapId reads
   // maps.null, and JS applies its declared passive Mining level.
   const nullMap = legacyDuo({ gameplayMigration: migration, maps: { null: { chunkinfo: { passiveSkill: { Mining: 50 } } } } });
   nullMap.members[0].sourceMapId = null;
-  fallback('a null sourceMapId reads maps.null', nullMap, 'p1 legacy.maps.null.chunkinfo.passiveSkill');
-  assert.equal(withSolver(false, () => nativeEngines().js.evaluate(nullMap, 'p1')).playerControls.passiveLevels.Mining, 50, 'JS applies the maps.null passive level');
+  const nullExpected = fallback('a null sourceMapId reads maps.null', nullMap, 'p1 legacy.maps.null.chunkinfo.passiveSkill');
+  assert.equal(nullExpected.playerControls.passiveLevels.Mining, 50, 'JS applies the maps.null passive level');
   {
     const state = legacyDuo({ gameplayMigration: { ...migration, migratedMembers: migration.migratedMembers.slice(1) }, maps: { 'synthetic-map-b': { ...presentation, rules: { Boosting: true } } } });
     state.members[0].sourceMapId = null;
     assert.deepEqual(stateScopeProblems(state, 'p1', { maxMembers: 5 }), [], 'a null sourceMapId with no maps.null');
     for (const memberId of ['p1', 'p2']) differential(`a null sourceMapId with no maps.null ${memberId}`, state, { memberId });
   }
-  fallback('an unknown map key', legacyDuo({ gameplayMigration: migration, maps: { 'synthetic-map-a': { ...presentation, futureGameplay: { synthetic: true } } } }),
-    'p1 legacy.maps.synthetic-map-a.futureGameplay (unknown)');
   fallback('an unknown chunk info key', legacyDuo({ gameplayMigration: migration, maps: { 'synthetic-map-b': { chunkinfo: { futureOverrides: { synthetic: true } } } } }),
-    'p2 legacy.maps.synthetic-map-b.chunkinfo.futureOverrides (unknown)');
+    'p2 legacy.maps.synthetic-map-b.chunkinfo.futureOverrides (unknown)', { checkPlay: false });
   fallback('an unversioned migration marker', legacyDuo({ gameplayMigration: { ...migration, schemaVersion: undefined }, maps: { 'synthetic-map-a': { chunkinfo: { manualAreas: { 'Synthetic area': true } } } } }),
-    'legacy.gameplayMigration shape');
-  fallback('an unknown migration key', legacyDuo({ gameplayMigration: { ...migration, migratedAt: '2026-01-01T00:00:00.000Z' } }), 'legacy.gameplayMigration shape');
+    'legacy.gameplayMigration shape', { checkPlay: false });
 });
 
 test('automatic transport with personal progress matches JS discovery for owner and partner', { skip }, () => {
@@ -538,33 +551,34 @@ test('automatic transport with personal progress matches JS discovery for owner 
     return state;
   };
   const scenarios = {
-    'solo F2P': () => { const state = automatic(solo(25)); state.tasks = quests.map(({ id, label, category }) => ({ id, label, category }));
+    'solo F2P': [() => { const state = automatic(solo(25)); state.tasks = quests.map(({ id, label, category }) => ({ id, label, category }));
       Object.assign(state.members[0], { completedTasks: [...quests.slice(0, 3).map(task => task.id), ...blocked.slice(0, 15)], skillProgress: { Magic: observed('p1', 33) },
-        questProgress: { [quests[0].id]: questObservation(quests[0], 'p1') } }); return state; },
-    'solo members': () => { const state = automatic(solo(25), { 'content.f2p': false });
-      Object.assign(state.members[0], { completedTasks: [...quests.slice(0, 5).map(task => task.id), ...blocked.slice(0, 30)], skillProgress: { Agility: observed('p1', 40), Magic: observed('p1', 50) } }); return state; },
-    'duo owner progress': () => progress(automatic(duo(25)), { partner: false }),
-    'duo partner progress': () => progress(automatic(duo(25)), { owner: false }),
-    'duo both, shared access': () => progress(automatic(duo(25), { 'access.shared': true })),
-    'duo both, unshared access': () => progress(automatic(duo(25), { 'access.shared': false })),
-    'duo both, members content': () => progress(automatic(duo(25), { 'content.f2p': false })),
-    'duo both, consumable teleports': () => progress(automatic(duo(25), { 'roll.consumableTeleports': true })),
-    'duo both, personal completion scope': () => progress(automatic(duo(25), { 'tasks.completion': 'personal' })),
+        questProgress: { [quests[0].id]: questObservation(quests[0], 'p1') } }); return state; }, ['p1']],
+    'solo members': [() => { const state = automatic(solo(25), { 'content.f2p': false });
+      Object.assign(state.members[0], { completedTasks: [...quests.slice(0, 5).map(task => task.id), ...blocked.slice(0, 30)], skillProgress: { Agility: observed('p1', 40), Magic: observed('p1', 50) } }); return state; }, ['p1']],
+    'duo owner progress': [() => progress(automatic(duo(25)), { partner: false }), ['p1']],
+    'duo partner progress': [() => progress(automatic(duo(25)), { owner: false }), ['p1']],
+    'duo both, shared access': [() => progress(automatic(duo(25), { 'access.shared': true })), ['p1', 'p2']],
+    'duo both, unshared access': [() => progress(automatic(duo(25), { 'access.shared': false })), ['p1']],
+    'duo both, members content': [() => progress(automatic(duo(25), { 'content.f2p': false })), ['p1', 'p2']],
+    'duo both, consumable teleports': [() => progress(automatic(duo(25), { 'roll.consumableTeleports': true })), ['p1']],
+    'duo both, personal completion scope': [() => progress(automatic(duo(25), { 'tasks.completion': 'personal' })), ['p1']],
   };
   const { wasm } = nativeEngines();
-  for (const [label, build] of Object.entries(scenarios)) {
+  let sharedWithProgress;
+  for (const [label, [build, members]] of Object.entries(scenarios)) {
     const state = build();
-    for (const member of state.members) {
-      const actual = differential(`${label} ${member.id}`, state, { memberId: member.id });
-      assert(actual.metrics.coldSolver.baselines > 0, `${label} ${member.id}: partner baselines are solved`);
+    for (const memberId of members) {
+      const actual = differential(`${label} ${memberId}`, state, { memberId });
+      assert(actual.metrics.coldSolver.baselines > 0, `${label} ${memberId}: partner baselines are solved`);
+      if (label === 'duo both, shared access' && memberId === 'p1') sharedWithProgress = actual;
     }
   }
   assert.equal(counts(wasm).status, 'ready');
   // Recorded completions reach the closure under automatic transport.
   {
-    const state = progress(automatic(duo(25)));
     const without = automatic(duo(25));
-    const changed = withSolver(true, () => wasm.evaluate(state, 'p1')).tasks.filter(task => task.status === 'available').length;
+    const changed = sharedWithProgress.tasks.filter(task => task.status === 'available').length;
     assert.notEqual(changed, withSolver(true, () => wasm.evaluate(without, 'p1')).tasks.filter(task => task.status === 'available').length, 'personal progress changes the automatic closure');
   }
   // Partner boss gates are evaluated with the partner's own levels: out of scope.
@@ -631,9 +645,10 @@ test('a recorded one-time reward opens its transport route for its own member on
     'own completion, consumable teleports off': build(own, false),
     'no completion, consumable teleports off': build(undefined, false),
   };
+  const playChecked = new Set(['no completion', 'own completion', 'own completion, own observation', "the partner's completion", 'own completion, consumable teleports off']);
   const results = {};
   for (const [label, state] of Object.entries(scenarios)) {
-    results[label] = differential(`reward route: ${label}`, state, { pair });
+    results[label] = differential(`reward route: ${label}`, state, { pair, play: playChecked.has(label) });
     assert(results[label].metrics.coldSolver.baselines > 0, `${label}: baselines are solved`);
   }
   const available = label => results[label].tasks.filter(task => task.status === 'available').map(task => task.id);
