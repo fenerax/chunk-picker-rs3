@@ -7,20 +7,25 @@
 // Blob = Int32 header[9] | Int32 fire[0] | Int32 passive[header[8]] (skills: the focused member's
 //        initial passive levels) | Uint8 litTrue[lits] | Uint8 baseHas[items] (all 0)
 //        | pad to 8 | transport payload (header[7] = byte offset, 0 = none):
-//          Int32 [mode, members, baselines, A, NB, 0] | Float64 facts[members * A] (NaN unknown)
-//          | Uint8 owned[members * NB] | pad to 8 | per baseline: Int32 byteLength, pad to 8, blob
+//          Int32 [mode, members, baselines, A, NB, R] | Float64 facts[members * A] (NaN unknown)
+//          | Uint8 owned[members * NB] | Uint8 reward[members * R] (R = 0, or the task count when automatic)
+//          | pad to 8 | per baseline: Int32 byteLength, pad to 8, blob
 //        mode bits: 1 access.transport, 2 travel.automatic, 4 f2p, 8 roll.consumableTeleports, 16 access.shared rule,
 //          32 shared access (partner connections evaluated: rule on and a partner owns chunks)
 // Automatic transport appends one transport-off baseline blob per member (that
 // member as focus): deriveAutomaticTransport's engine.evaluate(baselineState).
+// Its facts start from automaticSeedFacts (explicit facts overridden by the
+// member's own observed levels and quest completions, as deriveAutomaticTransport
+// does) and reward[m * T + t] marks a task whose one-time reward counts as an
+// item source for member m (a recorded completion with its own quest progress).
 import { taskRuleEnabled, resolveTaskRules } from '../../tasks/rule-defaults.mjs';
 import { compileRateCutoff } from '../../tasks/rates.mjs';
-import { SKILL_GUIDE_TASKS_RULE, SKILL_GUIDE_MILESTONES_RULE, SKILL_GUIDE_CORRECTIONS_RULE } from '../../data/skill-guide-rules.mjs';
 import { EARLY_TRAVEL_UNLOCKS_RULE, taskRuleCutoffDefaults, taskRuleDiagnostics } from '../../data/settings.mjs';
 import { LK, HEADER_INTS } from './pack-format.mjs';
 import { progressBelongsToMember, observedSkills } from '../../core/game-progress.mjs';
 import { combatLevelFromSkills } from '../../core/combat-level.mjs';
 import { personalFacts } from '../../core/transport-access.mjs';
+import { hasGameplayMigration } from '../gameplay-compat.mjs';
 import { personalQuestProgressBlocker } from '../../tasks/personal-quest-progress.mjs';
 import { personalAlternativesBlocker } from '../../tasks/reviewed-supplies.mjs';
 import { equipmentTaskIdentity } from '../../tasks/presentation.mjs';
@@ -28,10 +33,11 @@ import { itemMembershipBlocker } from '../../tasks/membership.mjs';
 import { evaluateBossGates, closedBossMonsters, bossGearCatalogue, bestBossGear } from '../../tasks/boss-gates.mjs';
 import { bossGates as bossGateData } from '../../data/boss-gates.mjs';
 
-/** Same rule resolution as evaluatePass for non-migrated states. */
+/** Same rule resolution as evaluatePass (engine.mjs), including an unmigrated member's legacy map rules. */
 export function resolveRules(state, memberId) {
   const member = state.members.find(m => m.id === memberId);
-  const rules = resolveTaskRules({}, state.taskRules, member.taskRules);
+  const legacyMap = state.legacy?.maps?.[member.sourceMapId] ?? {};
+  const rules = resolveTaskRules(!hasGameplayMigration(state, member) ? legacyMap.rules : {}, state.taskRules, member.taskRules);
   for (const { ruleId } of taskRuleDiagnostics(rules, { memberId })) {
     if (Object.hasOwn(taskRuleCutoffDefaults, ruleId)) rules[ruleId] = taskRuleCutoffDefaults[ruleId];
     else delete rules[ruleId];
@@ -41,9 +47,13 @@ export function resolveRules(state, memberId) {
   return { rules, f2p };
 }
 
-// Group rules that select another compiled catalogue variant (engine.mjs
-// variantForRules). The pack is compiled from the default variant only.
-export const VARIANT_GROUP_RULES = [SKILL_GUIDE_TASKS_RULE, SKILL_GUIDE_CORRECTIONS_RULE, SKILL_GUIDE_MILESTONES_RULE];
+// The group skill guide rules (engine.mjs variantForRules) select a compiled
+// catalogue variant with its own pack; they apply to every member alike.
+/** engine.mjs variantForMember's Early Travel Unlocks choice for one member. */
+export const earlyTravelVariant = (state, memberId) => {
+  const { rules } = resolveRules(state, memberId);
+  return rules[EARLY_TRAVEL_UNLOCKS_RULE] === true && taskRuleEnabled(rules, EARLY_TRAVEL_UNLOCKS_RULE);
+};
 
 const processingEnabled = (rules, name, fallback = false) => rules[name] === undefined ? fallback : ![false, 'false', 0].includes(rules[name]);
 const nonEmpty = value => Array.isArray(value) ? value.length > 0 : value && typeof value === 'object' ? Object.keys(value).length > 0 : value != null && value !== false;
@@ -59,6 +69,72 @@ export const PERSONAL_FIELDS = ['teleports', 'teleportOverrides', 'sectionOverri
 // (evaluatePass challengeSatisfied is false; only the final overlay applies it).
 export const BOUND_PERSONAL_FIELDS = ['completedTasks', 'obtainedEquipment', 'skillProgress', 'questProgress'];
 const plainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// Legacy (original-picker) map fields the closure reads. ALWAYS: read whether
+// or not the member's gameplay migration ran (player-controls, xp-choices,
+// access manualMonsters, engine manualItems), so any non-empty value is out of
+// scope. UNMIGRATED: read only until hasGameplayMigration(state, member, field)
+// holds (rules and manualSections; manualAreas and backloggedSources need
+// schema 2). PRESENTATION: the task-check, backlog, pin, alternative and forced
+// task records, read only by presentation, collection rows and migration, the
+// same on both paths. Every other key of a map or its chunkinfo is unknown and
+// out of scope, so a new reader cannot be bypassed silently.
+const ALWAYS_CHUNKINFO = ['manualMonsters', 'manualEquipment', 'manualPrimary', 'passiveSkill', 'maxSkill', 'slayerLocked', 'assignedXpRewards'];
+const UNMIGRATED_CHUNKINFO = [['manualSections'], ['manualAreas', 'areaOverrides'], ['backloggedSources', 'sourceBacklogs']];
+const PRESENTATION_CHUNKINFO = ['checkedAllTasks', 'checkedChallenges', 'completedChallenges', 'backlog', 'favoriteTasks', 'altChallenges', 'manualTasks'];
+const CHUNKINFO_KEYS = new Set([...ALWAYS_CHUNKINFO, ...UNMIGRATED_CHUNKINFO.map(([field]) => field), ...PRESENTATION_CHUNKINFO]);
+// The map branches the original-picker import keeps (core/state.mjs
+// GAMEPLAY_KEYS). rules, chunkinfo and manualPrimary are checked below; the
+// others are read by presentation, roll statistics, markers or import code.
+const MAP_KEYS = new Set(['rules', 'chunkOrder', 'settings', 'chunkinfo', 'chunks', 'activeSubTabs', 'topbarSelection', 'manualPrimary',
+  'recentFancyRollTime', 'recent', 'recentTime', 'randomLoot', 'chunkNotes', 'userTasks', 'friends', 'friendsAlt']);
+// Top-level legacy branches the pack understands; any other non-empty one is out of scope.
+const LEGACY_KEYS = new Set(['maps', 'gameplayMigration']);
+// The marker tasks/migration.mjs writes (schema 2; schema 1 predates the
+// per-owner lists). hasGameplayMigration reads schemaVersion and
+// migratedMembers; any other shape or key is out of scope.
+const MIGRATION_KEYS = new Set(['schemaVersion', 'progressAliasesVersion', 'migratedMembers', 'journalMigratedMembers', 'randomLootSources',
+  'imported', 'unresolved', 'taskStatusProvenance', 'warnings', 'report']);
+const ownerMarkers = value => Array.isArray(value) && value.every(entry => plainObject(entry)
+  && typeof entry.memberId === 'string' && typeof entry.sourceMapId === 'string');
+const migrationMarker = migration => plainObject(migration) && (migration.schemaVersion === 1 || migration.schemaVersion === 2)
+  && Object.keys(migration).every(key => MIGRATION_KEYS.has(key))
+  && (migration.schemaVersion === 1 && migration.migratedMembers === undefined || ownerMarkers(migration.migratedMembers))
+  && (migration.journalMigratedMembers === undefined || ownerMarkers(migration.journalMigratedMembers))
+  && (migration.progressAliasesVersion === undefined || Number.isSafeInteger(migration.progressAliasesVersion) && migration.progressAliasesVersion >= 0);
+function legacyScopeProblems(state, problems) {
+  const legacy = state.legacy;
+  if (legacy === undefined || legacy === null) return;
+  if (!plainObject(legacy)) { problems.push('legacy shape'); return; }
+  for (const [key, value] of Object.entries(legacy)) if (!LEGACY_KEYS.has(key) && nonEmpty(value)) problems.push(`legacy.${key}`);
+  const migration = legacy.gameplayMigration;
+  if (migration !== undefined && migration !== null) {
+    if (!migrationMarker(migration)) problems.push('legacy.gameplayMigration shape');
+    // engine.mjs manualItems imports these as primary/manual item sources.
+    else if (migration.randomLootSources !== undefined && migration.randomLootSources !== null
+      && (!plainObject(migration.randomLootSources) || Object.values(migration.randomLootSources).some(nonEmpty))) problems.push('legacy.gameplayMigration.randomLootSources');
+  }
+  const maps = legacy.maps;
+  if (maps === undefined || maps === null) return;
+  if (!plainObject(maps)) { problems.push('legacy.maps shape'); return; }
+  for (const member of state.members) {
+    // Every reader indexes maps[member.sourceMapId], which coerces the key: a
+    // null or absent sourceMapId reads maps.null or maps.undefined.
+    const key = String(member.sourceMapId), map = maps[key], at = `${member.id} legacy.maps.${key}`;
+    if (map === undefined || map === null) continue;
+    if (!Object.hasOwn(maps, key) || !plainObject(map) || (map.chunkinfo !== undefined && map.chunkinfo !== null && !plainObject(map.chunkinfo))
+      || (map.rules !== undefined && map.rules !== null && !plainObject(map.rules))) { problems.push(`${at} shape`); continue; }
+    const chunkinfo = map.chunkinfo ?? {};
+    for (const [field, value] of Object.entries(map)) if (!MAP_KEYS.has(field) && value !== undefined && value !== null) problems.push(`${at}.${field} (unknown)`);
+    for (const [field, value] of Object.entries(chunkinfo)) if (!CHUNKINFO_KEYS.has(field) && value !== undefined && value !== null) problems.push(`${at}.chunkinfo.${field} (unknown)`);
+    if (nonEmpty(map.manualPrimary)) problems.push(`${at}.manualPrimary`);
+    for (const field of ALWAYS_CHUNKINFO) if (nonEmpty(chunkinfo[field])) problems.push(`${at}.chunkinfo.${field}`);
+    const migrated = hasGameplayMigration(state, member);
+    if (!migrated && nonEmpty(map.rules)) problems.push(`${at}.rules (unmigrated)`);
+    for (const [field, migratedField] of UNMIGRATED_CHUNKINFO) if (nonEmpty(chunkinfo[field])
+      && !(migratedField ? hasGameplayMigration(state, member, migratedField) : migrated)) problems.push(`${at}.chunkinfo.${field} (unmigrated)`);
+  }
+}
 const denseStrings = value => {
   if (!Array.isArray(value)) return false;
   for (let i = 0; i < value.length; i++) if (!Object.hasOwn(value, i) || typeof value[i] !== 'string') return false;
@@ -67,8 +143,7 @@ const denseStrings = value => {
 const optionalString = value => value === undefined || typeof value === 'string';
 const validProvenance = entry => optionalString(entry.source) && optionalString(entry.memberId)
   && optionalString(entry.runescapeName) && optionalString(entry.fetchedAt);
-const hasPersonalProgress = member => BOUND_PERSONAL_FIELDS.some(field => nonEmpty(member[field]))
-  || Object.values(member.taskStatus ?? {}).some(status => status?.backlogged === true);
+const automaticTransport = state => state.rules?.['access.transport'] === true && state.rules?.['travel.automatic'] === true;
 // Personal fields the task engine's closure never reads, so any value leaves
 // the processing closure unchanged. Achievement and item progress, and the
 // RuneMetrics and original-picker sync records, are read only by the browser
@@ -91,17 +166,17 @@ export function stateScopeProblems(state, memberId, { maxMembers }) {
   const problems = [];
   if (!state.members.some(member => member.id === memberId)) problems.push(`unknown member ${memberId}`);
   if (state.members.length > maxMembers) problems.push(`${state.members.length} members > ${maxMembers} compiled slots`);
-  if (state.legacy !== undefined && state.legacy !== null) {
-    if (typeof state.legacy !== 'object' || Array.isArray(state.legacy)) problems.push('legacy shape');
-    else for (const [key, value] of Object.entries(state.legacy)) if (nonEmpty(value)) problems.push(`legacy.${key}`);
-  }
-  // Catalogue variants (engine.mjs variantForRules / variantForMember): skill
-  // guide tasks, corrections and milestones, and the focused member's resolved
-  // Early Travel Unlocks rule.
-  for (const rule of VARIANT_GROUP_RULES) if (state.rules?.[rule] === true) problems.push(`rules.${rule} (catalogue variant is not compiled)`);
-  if (state.members.some(member => member.id === memberId) && !state.legacy?.maps?.[state.members.find(member => member.id === memberId).sourceMapId]) {
-    const { rules } = resolveRules(state, memberId);
-    if (rules[EARLY_TRAVEL_UNLOCKS_RULE] === true && taskRuleEnabled(rules, EARLY_TRAVEL_UNLOCKS_RULE)) problems.push(`taskRules.${EARLY_TRAVEL_UNLOCKS_RULE} (catalogue variant is not compiled)`);
+  legacyScopeProblems(state, problems);
+  // Catalogue variants (engine.mjs variantForRules / variantForMember) each
+  // carry their own pack, selected by the group skill guide rules and the
+  // focused member's Early Travel Unlocks rule. An automatic-transport baseline
+  // evaluates each partner with that partner's own variant, which this pack
+  // models only when it is the same one.
+  if (automaticTransport(state) && state.members.some(member => member.id === memberId)) {
+    const focused = earlyTravelVariant(state, memberId);
+    for (const member of state.members) if (member.id !== memberId && earlyTravelVariant(state, member.id) !== focused) {
+      problems.push(`${member.id} taskRules.${EARLY_TRAVEL_UNLOCKS_RULE} differs from ${memberId} under automatic transport (another catalogue variant)`);
+    }
   }
   if (state.provenance?.ownedCatalogue?.retiredIds?.length) problems.push('retired owned-catalogue ids');
   for (const member of state.members) {
@@ -134,10 +209,6 @@ export function stateScopeProblems(state, memberId, { maxMembers }) {
         }
       }
     }
-    // deriveAutomaticTransport reads every member's progress and backlog through
-    // its own baselines and renewable facts: not compiled.
-    if (state.rules?.['access.transport'] === true && state.rules?.['travel.automatic'] === true && hasPersonalProgress(member)) problems.push(`${member.id} personal progress with automatic transport`);
-    if (member.sourceMapId && state.legacy?.maps?.[member.sourceMapId]) problems.push(`${member.id}.sourceMapId`);
     const facts = member.transportFacts;
     if (facts !== undefined && (facts === null || typeof facts !== 'object' || Array.isArray(facts))) problems.push(`${member.id}.transportFacts shape`);
     else for (const [field, values] of Object.entries(facts ?? {})) {
@@ -150,6 +221,29 @@ export function stateScopeProblems(state, memberId, { maxMembers }) {
 
 const TRANSPORT_FIELDS = ['levels', 'quests', 'items', 'currencies', 'conditions', 'confirmations'];
 const MEMBERSHIP_FIELD = 6;
+
+/**
+ * deriveAutomaticTransport (core/automatic-transport.mjs) facts before its
+ * baseline fills: the explicit facts, then the member's own observed levels
+ * and quest completions, which override explicit values (personalFacts does
+ * the reverse). The solver then fills unknown levels from the baseline's
+ * training and items, coins and conditions from the baseline closure.
+ * passiveLevels are out of scope (PERSONAL_FIELDS). Physical travel ignores
+ * levels and quests, so the same facts serve both transport passes.
+ */
+export function automaticSeedFacts(state, member) {
+  const explicit = member.transportFacts ?? {};
+  const facts = Object.fromEntries(TRANSPORT_FIELDS.map(field => [field, { ...explicit[field] }]));
+  for (const [skill, observation] of Object.entries(member.skillProgress ?? {})) if (progressBelongsToMember(observation, member)
+    && Number.isSafeInteger(observation.level) && observation.level >= 1) facts.levels[skill] = observation.level;
+  for (const [id, observation] of Object.entries(member.questProgress ?? {})) if (progressBelongsToMember(observation, member)
+    && member.completedTasks?.includes(id)) facts.quests[observation.title] = true;
+  for (const task of state.tasks ?? []) if (task.category === 'Quest' && member.completedTasks?.includes(task.id)) {
+    const observation = member.questProgress?.[task.id];
+    if (!observation || progressBelongsToMember(observation, member)) facts.quests[task.label] = true;
+  }
+  return facts;
+}
 
 /** Members in compiled slot order: focused member first. */
 const slotMembers = (state, memberId) => [state.members.find(m => m.id === memberId), ...state.members.filter(m => m.id !== memberId)];
@@ -233,12 +327,20 @@ export function createPersonalBinder(roots, names) {
     const { f2p } = resolveRules(state, memberId);
     scoped = null;
     const bound = bind(state, memberId, f2p);
-    if (!bound.passiveExact) problems.push(`${memberId} passive levels are not integers`);
     // Boss gates open with observed levels and the best gettable gear. The pack
     // compiles the static closed set, so a gate the levels could open is out of scope.
-    const levels = Object.fromEntries(Object.entries(bound.progress).map(([skill, observation]) => [skill, observation.level]));
-    if (Object.keys(levels).length && closedKey(evaluateBossGates(levels, {}, bossGateData, bestBossGear(gearCatalogue, () => true))) !== staticClosed) {
-      problems.push(`${memberId}.skillProgress can open a boss gate`);
+    const memberProblems = (id, binding) => {
+      if (!binding.passiveExact) problems.push(`${id} passive levels are not integers`);
+      const levels = Object.fromEntries(Object.entries(binding.progress).map(([skill, observation]) => [skill, observation.level]));
+      if (Object.keys(levels).length && closedKey(evaluateBossGates(levels, {}, bossGateData, bestBossGear(gearCatalogue, () => true))) !== staticClosed) {
+        problems.push(`${id}.skillProgress can open a boss gate`);
+      }
+    };
+    memberProblems(memberId, bound);
+    // Automatic transport solves every partner's transport-off baseline with
+    // that partner as the focus (bindState), binding its own progress.
+    if (automaticTransport(state)) for (const other of state.members) if (other.id !== memberId) {
+      memberProblems(other.id, bind(state, other.id, resolveRules(state, other.id).f2p));
     }
     // Transport facts merged from personal progress (transport-access personalFacts).
     if (state.rules?.['access.transport'] === true) for (const other of state.members) {
@@ -252,7 +354,18 @@ export function createPersonalBinder(roots, names) {
     if (!problems.length) scoped = { state, memberId, f2p, bound };
     return problems;
   }
-  return { bind, scopeProblems,
+  // deriveAutomaticTransport counts a reward item source only for a task the
+  // member recorded as completed, with no quest progress or its own.
+  function rewardMask(member) {
+    const mask = new Uint8Array(T);
+    for (const id of new Set(member.completedTasks ?? [])) {
+      const observation = member.questProgress?.[id];
+      if (observation && !progressBelongsToMember(observation, member)) continue;
+      for (const task of tasksById.get(id) ?? []) mask[task.order] = 1;
+    }
+    return mask;
+  }
+  return { bind, scopeProblems, rewardMask,
     retentionRoots: () => [gearCatalogue, recordedTask, personalTasks, tasksById, scoped],
     release: () => { scoped = null; } };
 }
@@ -296,9 +409,11 @@ export function bindState(pack, names, state, memberId, personalBinder) {
   let payload = null;
   if (transport) {
     const atoms = names.transportAtoms, A = atoms.length, M = members.length;
-    const facts = new Float64Array(M * A).fill(NaN), owned = new Uint8Array(M * NB), baseIndex = new Map(names.bases.map((b, i) => [b, i]));
+    const R = automatic ? personal.completed.length : 0;
+    const facts = new Float64Array(M * A).fill(NaN), owned = new Uint8Array(M * NB), reward = new Uint8Array(M * R), baseIndex = new Map(names.bases.map((b, i) => [b, i]));
     members.forEach((member, m) => {
-      const merged = personalFacts(state, member);
+      const merged = automatic ? automaticSeedFacts(state, member) : personalFacts(state, member);
+      if (automatic) reward.set(personalBinder.rewardMask(member), m * R);
       atoms.forEach(([field, key], a) => {
         if (field === MEMBERSHIP_FIELD) return;
         const x = merged[TRANSPORT_FIELDS[field]]?.[key];
@@ -310,13 +425,14 @@ export function bindState(pack, names, state, memberId, personalBinder) {
       { ...state, rules: { ...state.rules, 'travel.automatic': false, 'access.transport': false } }, member.id, personalBinder)) : [];
     const mode = 1 | (automatic ? 2 : 0) | (state.rules?.['content.f2p'] !== false ? 4 : 0) | (state.rules?.['roll.consumableTeleports'] === true ? 8 : 0)
       | (state.rules?.['access.shared'] !== false ? 16 : 0) | (shared ? 32 : 0);
-    const head = 24, factsAt = head, ownedAt = factsAt + facts.byteLength;
-    let size = align(ownedAt + owned.byteLength);
+    const head = 24, factsAt = head, ownedAt = factsAt + facts.byteLength, rewardAt = ownedAt + owned.byteLength;
+    let size = align(rewardAt + reward.byteLength);
     const at = baselines.map(b => { const start = size; size = align(start + 8 + b.length); return start; });
     payload = new Uint8Array(size);
-    new Int32Array(payload.buffer, 0, 6).set([mode, M, baselines.length, A, NB, 0]);
+    new Int32Array(payload.buffer, 0, 6).set([mode, M, baselines.length, A, NB, R]);
     new Float64Array(payload.buffer, factsAt, facts.length).set(facts);
     payload.set(owned, ownedAt);
+    payload.set(reward, rewardAt);
     baselines.forEach((b, k) => { new Int32Array(payload.buffer, at[k], 1)[0] = b.length; payload.set(b, at[k] + 8); });
   }
   const blob = new ArrayBuffer(payload ? align(core) + payload.length : core + 8);

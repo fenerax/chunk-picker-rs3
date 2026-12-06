@@ -313,7 +313,7 @@ test('duplicate PickerIds defer early NoXp rejection, compare obligations in ord
   assert.equal(validatePackBinary(decodedTampered, decodedTampered.taskIds.length), false, 'mismatched gates metadata is rejected');
 });
 
-// The default catalogue variant carries the solver.
+// Solver counters of the default catalogue variant (other variants: tests/cold-solver-phase2a.test.mjs).
 const counts = engine => ({ ...engine.coldSolverState().variants['false:false:false:false'] });
 function region(start, size) {
   const { world } = native, queue = [start], found = new Set();
@@ -374,6 +374,7 @@ test('the WASM closure matches JS discovery on raw-state, transport, Boosting an
   }
 
   // Inputs outside the compiled scope keep JS discovery and its exact result.
+  // Other catalogue variants carry their own packs (tests/cold-solver-phase2a.test.mjs).
   const outOfScope = {
     'six members': (() => {
       const state = createGroupState(Array.from({ length: 6 }, (_, k) => ({ id: `p${k + 1}`, name: `P${k + 1}` })));
@@ -381,7 +382,6 @@ test('the WASM closure matches JS discovery on raw-state, transport, Boosting an
       return state;
     })(),
     'a primary override': (() => { const state = duo(12); state.members[0].primaryOverrides = { Mining: true }; return state; })(),
-    'a skill guide catalogue variant': (() => { const state = duo(12); state.rules = { ...state.rules, [SKILL_GUIDE_TASKS_RULE]: true }; return state; })(),
     'a base outside the compiled universe': (() => { const state = duo(12); state.members[1].unlocked = [...state.members[1].unlocked, '99999999']; return state; })(),
   };
   for (const [label, state] of Object.entries(outOfScope)) {
@@ -463,6 +463,9 @@ test('personal progress binds into the pack with exact parity; unsupported progr
       state.members[0].completedTasks = [...new Set([...quests.map(task => task.id), treeGnome.id])];
       state.members[0].questProgress = { [treeGnome.id]: { title: 'Tree Gnome Village', source: 'game-plugin', memberId: 'p1', fetchedAt: '2026-01-01T00:00:00.000Z' } };
     },
+    // deriveAutomaticTransport: seed facts, reward evidence and partner baselines.
+    'automatic transport with personal progress': state => { state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': true }; state.members[0].completedTasks = pick(task => task.category === 'Quest', 2); },
+    'automatic transport with a backlog': state => { state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': true }; state.members[1].taskStatus = { [available[0]]: { backlogged: true } }; },
     'realistic two-member save': state => {
       neutralProgress(state);
       state.members[0].taskRules = { 'Multi Step Processing': true, Boosting: true };
@@ -490,11 +493,14 @@ test('personal progress binds into the pack with exact parity; unsupported progr
   }
 
   const outOfScope = {
-    'automatic transport with personal progress': state => { state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': true }; state.members[0].completedTasks = pick(task => task.category === 'Quest', 2); },
-    'automatic transport with a backlog': state => { state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': true }; state.members[1].taskStatus = { [available[0]]: { backlogged: true } }; },
     'passive levels': state => { state.members[0].passiveLevels = { Mining: 20 }; },
     'skill levels that open a boss gate': state => {
       state.members[0].skillProgress = Object.fromEntries(['Attack', 'Strength', 'Defence', 'Constitution', 'Ranged', 'Magic', 'Prayer'].map(skill => [skill, observed('p1', 99)]));
+    },
+    // The partner baseline evaluates boss gates with the partner's own levels.
+    'partner levels that open a boss gate under automatic transport': state => {
+      state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': true };
+      state.members[1].skillProgress = Object.fromEntries(['Attack', 'Strength', 'Defence', 'Constitution', 'Ranged', 'Magic', 'Prayer'].map(skill => [skill, observed('p2', 99)]));
     },
   };
   for (const [label, mutate] of Object.entries(outOfScope)) {
@@ -658,8 +664,8 @@ test('the scope admits closure-neutral personal fields and keeps closure inputs 
     scoped.members[1][field] = field === 'slayerLock' ? { level: 50 } : { x: 1 };
     assert(stateScopeProblems(scoped, 'p1', { maxMembers: 5 }).includes(`p2.${field}`), field);
   }
-  // Bound personal progress is in scope unless malformed or combined with
-  // automatic transport (deriveAutomaticTransport is not compiled).
+  // Bound personal progress is in scope unless malformed, also with automatic
+  // transport (automaticSeedFacts and the reward mask bind deriveAutomaticTransport).
   const bound = structuredClone(state);
   Object.assign(bound.members[1], { completedTasks: ['x'], obtainedEquipment: ['Bronze pickaxe'],
     skillProgress: { Mining: { level: 30, xp: 13363, source: 'game-plugin', memberId: 'p2', fetchedAt: '2026-01-01T00:00:00.000Z' } },
@@ -690,7 +696,7 @@ test('the scope admits closure-neutral personal fields and keeps closure inputs 
     const automatic = structuredClone(state);
     automatic.rules = { ...automatic.rules, 'access.transport': true, 'travel.automatic': true };
     Object.assign(automatic.members[1], member);
-    assert(stateScopeProblems(automatic, 'p1', { maxMembers: 5 }).includes('p2 personal progress with automatic transport'), JSON.stringify(member));
+    assert.deepEqual(stateScopeProblems(automatic, 'p1', { maxMembers: 5 }), [], `automatic transport binds ${JSON.stringify(member)}`);
     automatic.rules['travel.automatic'] = false;
     assert.deepEqual(stateScopeProblems(automatic, 'p1', { maxMembers: 5 }), [], 'explicit transport binds personal facts');
   }
@@ -749,11 +755,13 @@ test('pack publication runs once, after its delay, in a calculator of its own, a
   withMode(undefined, () => once1.accept({ type: 'ready', coldSolverPack: 'missing' }));
   assert.equal(once1.status, 'done');
   assert.equal(started.length, 1, 'no immediate second publication');
+  assert.deepEqual(once1.coolingDown, ['false:false:false:false'], 'the miss waits for the cooldown');
   // After cooldown (e.g. normal 7-day warm-store expiry), a fresh missing signal re-arms.
   clock += 60000;
   finished = new Promise(resolve => { done = resolve; });
   withMode(undefined, () => once1.accept({ type: 'ready', coldSolverPack: 'missing' }));
   assert.equal(once1.status, 'scheduled');
+  assert.deepEqual(once1.coolingDown, [], 'the elapsed cooldown timer is dropped');
   assert.deepEqual(await finished, { published: true, reason: 'compiled' });
   assert.equal(once1.status, 'done');
   assert.equal(started.length, 2, 'republished after expiry cooldown');
@@ -996,8 +1004,7 @@ function neutralProgress(state) {
 }
 // A realistic synthetic two-member save with personal progress: completed
 // tasks, skill and quest progress, obtained equipment, a backlog, transport,
-// Boosting and Multi Step. The pack binds them; with automatic travel the
-// same progress stays outside the compiled scope and keeps the JS answer.
+// Boosting and Multi Step. The pack binds them, with or without automatic travel.
 function personalProgress(catalogue, size = 25, automatic = false, completionScope = 'any') {
   const state = neutralProgress(duo(size));
   state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': automatic, 'tasks.completion': completionScope };
@@ -1066,13 +1073,13 @@ test('compiled packs persist in the warm store and load in cached mode without c
     assert.equal(counts(cached).accepted, before.accepted + 1, 'personal progress: proposal accepted');
     assert.deepEqual(comparable(actual), comparable(expected), 'personal progress');
   }
-  // With automatic travel it is out of scope: no proposal, exact JS answer.
+  // With automatic travel it binds too (automaticSeedFacts, reward mask).
   {
     const state = personalProgress(js.catalogue, 25, true), before = counts(cached);
     const expected = withMode('0', () => js.evaluate(state, 'p1'));
     const actual = withMode(undefined, () => cached.evaluate(state, 'p1'));
-    assert.equal(counts(cached).proposed, before.proposed, 'automatic personal progress: no proposal');
-    assert.equal(counts(cached).outOfScope, before.outOfScope + 1);
+    assert.equal(counts(cached).accepted, before.accepted + 1, 'automatic personal progress: proposal accepted');
+    assert.equal(counts(cached).outOfScope, before.outOfScope);
     assert.deepEqual(comparable(actual), comparable(expected), 'automatic personal progress');
   }
 

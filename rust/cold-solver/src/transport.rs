@@ -261,7 +261,9 @@ fn keys(res: &[Vec<u32>]) -> Vec<u8> { res.iter().map(|c| (!c.is_empty()) as u8)
 
 // ---- solve-time context ---------------------------------------------------------------
 pub struct Auto { facts: [Vec<f64>; 3], reach_loc: [Vec<u8>; 3], reach_bases: [Vec<u8>; 3] }
-pub struct Member { owned: Vec<u8>, pub facts: Vec<f64>, pub auto: Option<Auto> }
+/// reward: per task, 1 when a fired reward edge counts as this member's item
+/// evidence (automatic transport; empty otherwise).
+pub struct Member { owned: Vec<u8>, pub facts: Vec<f64>, pub reward: Vec<u8>, pub auto: Option<Auto> }
 pub struct Ctx { pub f2p: bool, consumable: bool, pub automatic: bool, shared: bool, pub members: Vec<Member> }
 impl Ctx {
     fn facts(&self, m: usize, w: usize) -> &[f64] {
@@ -272,7 +274,7 @@ impl Ctx {
 /// A blob's transport payload (state-bind.mjs): context + baseline blob ranges.
 pub struct Tin { pub ctx: Ctx, pub baselines: Vec<(usize, usize)>, shared_access: bool }
 
-pub fn payload(t: &Tk, b: &[u8], at: usize) -> Result<Tin, Error> {
+pub fn payload(t: &Tk, b: &[u8], at: usize, tasks: usize) -> Result<Tin, Error> {
     let e = Error::Payload;
     let rd_i = |o: usize| -> Result<i32, Error> {
         let s = at.checked_add(o).ok_or(e)?;
@@ -285,18 +287,25 @@ pub fn payload(t: &Tk, b: &[u8], at: usize) -> Result<Tin, Error> {
     let (m, n_base) = (m as usize, n_base as usize);
     let automatic = mode & TMODE_AUTO != 0;
     if if automatic { n_base != m } else { n_base != 0 } { return Err(e); }
+    // h[5]: reward mask width, the task count with automatic transport, else 0.
+    let r = h[5];
+    if r != 0 && (!automatic || r < 0 || r as usize != tasks) { return Err(e); }
+    let r = r as usize;
     let facts_at = 24usize;
     let facts_bytes = m.checked_mul(t.a).and_then(|x| x.checked_mul(8)).ok_or(e)?;
     let owned_at = facts_at.checked_add(facts_bytes).ok_or(e)?;
     let owned_bytes = m.checked_mul(t.nb).ok_or(e)?;
-    let end = owned_at.checked_add(owned_bytes).ok_or(e)?;
+    let reward_at = owned_at.checked_add(owned_bytes).ok_or(e)?;
+    let end = reward_at.checked_add(m.checked_mul(r).ok_or(e)?).ok_or(e)?;
     if at.checked_add(end).map_or(true, |x| x > b.len()) { return Err(e); }
     let mut members = Vec::with_capacity(m);
     for k in 0..m {
         let facts = (0..t.a).map(|x| { let s = at + facts_at + 8 * (k * t.a + x); f64::from_le_bytes(b[s..s + 8].try_into().unwrap_or([0; 8])) }).collect();
         let owned: Vec<u8> = b[at + owned_at + k * t.nb..at + owned_at + (k + 1) * t.nb].to_vec();
         if owned.iter().any(|&x| x > 1) { return Err(e); }
-        members.push(Member { owned, facts, auto: None });
+        let reward: Vec<u8> = b[at + reward_at + k * r..at + reward_at + (k + 1) * r].to_vec();
+        if reward.iter().any(|&x| x > 1) { return Err(e); }
+        members.push(Member { owned, facts, reward, auto: None });
     }
     let mut off = end.checked_add(7).ok_or(e)? & !7; let mut baselines = Vec::with_capacity(n_base);
     for _ in 0..n_base {
@@ -313,7 +322,8 @@ pub fn payload(t: &Tk, b: &[u8], at: usize) -> Result<Tin, Error> {
 
 impl Tk {
     /// deriveAutomaticTransport for one member from its solved baseline closure.
-    pub fn auto_facts(&self, p: &Pack, explicit: &[f64], f2p_world: bool, fired: &[u8], levels: &[i32], base_has_blob: &[u8]) -> Auto {
+    /// reward: the member's reward mask (empty: no reward edge counts).
+    pub fn auto_facts(&self, p: &Pack, explicit: &[f64], reward: &[u8], f2p_world: bool, fired: &[u8], levels: &[i32], base_has_blob: &[u8]) -> Auto {
         let base_has = |i: usize| base_has_blob[i] == 1 || (p.item_base[i] >= 0 && fired[p.item_base[i] as usize] == 1);
         let edges = |i: usize| (p.item_edge_off[i] as usize..p.item_edge_off[i + 1] as usize).map(|k| p.item_edge[k] as usize);
         let mut ren = vec![0u8; p.t];
@@ -343,7 +353,9 @@ impl Tk {
             if non_shop_base.unwrap_or_else(|| base_has(i)) { has = true; renewable = true; }
             for x in edges(i) {
                 if renewable { break; }
-                if p.edge_flags[x] & EF_REWARD != 0 || fired[p.edge_pub[x] as usize] == 0 { continue; }
+                if fired[p.edge_pub[x] as usize] == 0 { continue; }
+                // A completed task's one-time reward is evidence, never renewable.
+                if p.edge_flags[x] & EF_REWARD != 0 { if reward.get(p.edge_task[x] as usize) == Some(&1) { has = true; } continue; }
                 has = true; if ren[p.edge_task[x] as usize] != 0 { renewable = true; }
             }
             if renewable_only { renewable as u8 } else if has { if renewable { 2 } else { 1 } } else { 0 }
@@ -1017,6 +1029,6 @@ mod tests {
     fn payload_rejects_checked_add_overflow() {
         let tk = synthetic_tk(1, 1, vec![0], vec![], vec![], vec![], vec![], vec![]);
         let bytes = [0u8; 32];
-        assert!(matches!(payload(&tk, &bytes, usize::MAX - 2), Err(Error::Payload)));
+        assert!(matches!(payload(&tk, &bytes, usize::MAX - 2, 0), Err(Error::Payload)));
     }
 }

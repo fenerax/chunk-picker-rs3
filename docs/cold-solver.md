@@ -8,11 +8,14 @@ proposed sets.
 
 ## How a proposal is used
 
-- `app/tasks/cold-solver/pack-compiler.mjs` compiles the default catalogue
-  variant's prepared tables into a binary pack (about 10 MB and 600,000 gates
-  on the native dataset, 5 s to compile). The pack is loaded into its own WASM
-  instance at worker `prepare-rules` or on the first in-scope evaluation.
-  How it is obtained depends on the mode below.
+- `app/tasks/cold-solver/pack-compiler.mjs` compiles a catalogue variant's
+  prepared tables into a binary pack (about 10 MB and 600,000 gates on the
+  native dataset, 5 s to compile). Every variant of `engine.mjs` `variant()`
+  (skill guide tasks, corrections and milestones, Early Travel Unlocks; key
+  `tasks:corrections:milestones:early`) has its own pack, cache key and
+  status. A pack is loaded into its own WASM instance at worker
+  `prepare-rules` or on the variant's first in-scope evaluation. How it is
+  obtained depends on the mode below.
 - `app/tasks/engine.mjs` (`proposeClosure`) binds the state to the pack and
   solves it. The admitted and Multi Step sets it returns are only a proposal.
   The engine runs the final `evaluatePass` with them and accepts the result only
@@ -44,12 +47,17 @@ It does not affect acceptance; the parity tests require it to be 0.
   synchronously on preparation (the C2a behaviour, plus the cache).
 - unset (any other value): cached. A calculator only loads a pack that is
   already in the warm store and never compiles. Without one, it keeps JS
-  discovery, reports `coldSolverPack: 'missing'` in its ready message and
-  rechecks the store at most every 2 s on later evaluations.
+  discovery and rechecks the store at most every 2 s on later evaluations. A
+  missing default pack is reported as `coldSolverPack: 'missing'` in the ready
+  message; any other variant the worker evaluates is reported after the
+  evaluation in a progress message `{ coldSolverPack: 'missing',
+  coldSolverVariant }` (`engine.coldSolverMissingVariants()`), rate-limited to
+  at most once per re-arm cooldown while the pack stays missing so an eviction
+  before the lane loads it can still trigger re-publication.
 
-Packs live in `<warm store>/cold-solver` (`WARM_COLD_SOLVER_LIMITS`: two
-entries, 96 MiB, separate from calculator results so result churn never evicts
-them). An entry holds the pack bytes, the bind-name tables, the literal binding
+Packs live in `<warm store>/cold-solver` (`WARM_COLD_SOLVER_LIMITS`: 96 MiB,
+about eight packs, at most eight entries, separate from calculator results so
+result churn never evicts them). An entry holds the pack bytes, the bind-name tables, the literal binding
 and the catalogue task ids. Its key (`packCacheKey`) is the SHA-256 of the
 cache version, the worker's warm-result namespace (dataset digest, all semantic
 worker inputs, application sources and runtime), the variant key, the WASM
@@ -61,19 +69,26 @@ about 25 ms to read and verify plus 45-60 ms to instantiate on the native
 dataset.
 
 Publication (`app/tasks/cold-solver/pack-publication.mjs`) is non-blocking. On
-the first `missing` ready message in cached mode, the scheduler waits
+a `missing` ready or progress message in cached mode, the scheduler queues that
+variant (deduplicated, first in first out, one publication at a time). Before
+each publication it waits
 `RS3_COLD_SOLVER_PUBLISH_DELAY_MS` (default 30 s, also forwarded by
 `scripts/linux/runtime.mjs`), then runs `cold-solver-pack` (never routed from
-HTTP) through the calculator pool (`calculatorPool.runMaintenance`) when
+HTTP; `coldSolverVariant` names a non-default variant) through the calculator pool (`calculatorPool.runMaintenance`) when
 pooled — respecting `maxCalculators`, pool RSS accounting, interactive yielding
 and a publication deadline — or in one temporary calculator when unpooled, then
 retires temporary advisory workers. Lanes pick the pack up on a later
 evaluation without a restart. A successful publication can re-arm after a short
-cooldown if the cached entry later expires or is invalidated; publication is
-skipped under an enforced service memory budget or a custom worker factory, is
-cancelled immediately when `scheduler.close()` begins, and is disabled for the
-scheduler's lifetime after any failure or refusal, including the calculator's
-memory ceiling or deadline. Calculations are unaffected either way.
+cooldown if the cached entry later expires or is invalidated; a miss reported
+during the cooldown waits on a timer and queues the variant once it ends, and
+cancellation, `clear()` or a failure drops the wait. A publication
+that yields to interactive work keeps its place at the head of the queue.
+Publication is skipped under an enforced service memory budget or a custom
+worker factory, is cancelled immediately when `scheduler.close()` begins, and
+is disabled for the scheduler's lifetime after any failure, including the
+calculator's memory ceiling or deadline. A publication that reports it could
+not store a pack (memory cap, store refusal) disables only that variant.
+Calculations are unaffected either way.
 
 ## Scope and fallback
 
@@ -81,10 +96,24 @@ The solver proposes nothing, and JS discovery runs, for:
 
 - the kill switch, and cached mode before a pack is published;
 - How requests and transport baselines;
-- catalogue variants (skill guide tasks, corrections, milestones, Early Travel
-  Unlocks), custom transport routes, lodestones or transport facts in the
-  engine options, and datasets without a retained cache-surface index;
-- more than five members, unknown bases, legacy map migration, and members with
+- custom transport routes, lodestones or transport facts in the engine
+  options, and datasets without a retained cache-surface index;
+- with automatic transport, a partner whose Early Travel Unlocks rule selects
+  another catalogue variant than the focused member's (its baseline would
+  evaluate another catalogue);
+- legacy (original-picker) inputs the closure consults (`legacyScopeProblems`
+  in `state-bind.mjs`): unmigrated map rules or manual sections, area overrides
+  and source backlogs before migration schema 2, the always-read manual
+  monsters, equipment and primary, passive and maximum skills, Slayer locks and
+  assigned XP rewards, non-empty `gameplayMigration.randomLootSources`,
+  malformed legacy shapes, a migration marker without a known schema version
+  or with unknown keys, unknown non-empty map or chunk info keys, and any
+  unknown non-empty `legacy` branch. Readers index
+  `maps[String(sourceMapId)]`, so a null `sourceMapId` reads `maps.null`. Migrated
+  members' map rules and deletable chunk info, and presentation-only map
+  branches (chunks, order, settings, notes), are admitted, and `resolveRules`
+  resolves rules as `evaluatePass` does;
+- more than five members, unknown bases, and members with
   overrides or progress the pack does not bind (`PERSONAL_FIELDS` in
   `state-bind.mjs`: teleports and teleport, section, area and primary
   overrides, source backlogs, passive and maximum levels, Slayer lock, XP
@@ -92,11 +121,9 @@ The solver proposes nothing, and JS discovery runs, for:
   (`CLOSURE_NEUTRAL_FIELDS`: achievement and item progress, RuneMetrics and
   original-picker sync records, task alternatives) are admitted, and the
   personal progress below is bound; everything else stays fail-closed;
-- personal progress the binding cannot reproduce: any member's completions,
-  skill or quest progress, obtained equipment or backlog together with
-  automatic transport (`deriveAutomaticTransport` reads them through its own
-  baselines), observed levels that could open a boss gate with the best
-  gettable gear, non-integer passive levels, malformed progress shapes, and
+- personal progress the binding cannot reproduce: observed levels of the
+  focused member, or with automatic transport of any member, that could open a
+  boss gate with the best gettable gear, non-integer passive levels, malformed progress shapes, and
   personal transport facts that are neither booleans nor finite numbers;
 - a missing, malformed or import-requiring module, a rejected pack or input, or
   a trap (the instance is then released);
@@ -127,9 +154,22 @@ the way `evaluatePass` reads it (`BOUND_PERSONAL_FIELDS`):
   recordable item: a primary, own, non-shop source, unless item membership
   blocks it.
 
+With automatic transport every member, owner and partner, is bound the same way
+for its transport-off baseline (`deriveAutomaticTransport`). Its facts start
+from `automaticSeedFacts`: the explicit facts, overridden by the member's own
+observed levels and by its completed quests (own quest progress, or completed
+`Quest` rows of `state.tasks` without another member's progress). The solver
+fills the remaining levels from the baseline's training and items, coins and
+conditions from the baseline closure. A completed task's one-time reward counts
+as non-renewable item evidence for that member (transport payload word 5,
+`R`: one reward-mask byte per task and member, the task count with automatic
+transport, 0 otherwise).
+
 Boosting, Multi Step, F2P and members content, explicit transport and the
 completion scopes above are compared byte for byte against JS discovery in
-`tests/cold-solver-wasm.test.mjs`. The pack format is version 3 (69
+`tests/cold-solver-wasm.test.mjs`; catalogue variants, legacy envelopes,
+automatic transport with owner and partner progress, and per-variant
+publication in `tests/cold-solver-phase2a.test.mjs`. The pack format is version 3 (69
 sections, nine-word input header) and the pack-cache version is 3 (obligation
 status bit, `noxpDup` stat and final-state views), so older cached packs are
 misses.
@@ -235,5 +275,6 @@ node scripts/build-cold-solver-wasm.mjs --check  # compare with the committed mo
 ```
 
 Commit the rebuilt module with any crate change. The `cold-solver` CI job runs
-the crate tests, the byte check and `tests/cold-solver-wasm.test.mjs`, which
-compares WASM and JS results on the native packs.
+the crate tests, the byte check, `tests/cold-solver-wasm.test.mjs` and
+`tests/cold-solver-phase2a.test.mjs`, which compare WASM and JS results on the
+native packs.

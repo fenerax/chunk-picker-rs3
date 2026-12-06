@@ -45,10 +45,12 @@ const nativeWorker = data => process.env.RS3_TASK_WORKER_MODE === 'thread'
   ? new WarmStoreWorker(new URL('./worker.mjs', import.meta.url), { workerData: { ...data, enforceMemoryLimit: true }, resourceLimits: TASK_WORKER_RESOURCE_LIMITS },
     typeof data?.warmStoreDirectory === 'string' ? [path.join(data.warmStoreDirectory, 'results'), path.join(data.warmStoreDirectory, COLD_SOLVER_STORE)] : []) : new ProcessWorker(data);
 // Native ready messages feed both the collection preparation and the
-// closure-solver pack publication; the remaining preparation API is unchanged.
+// closure-solver pack publication; progress messages report a missing pack
+// for any other catalogue variant. The remaining preparation API is unchanged.
 const withColdSolverPublication = (preparation, publication) => Object.assign(Object.create(preparation), {
   persistent: preparation.persistent,
   accept(message) { publication.accept(message); return preparation.accept(message); },
+  acceptColdSolverMissing(coldSolverVariant) { publication.accept({ coldSolverPack: 'missing', coldSolverVariant }); },
   cancelPublication() { publication.cancel(); },
   async clear() { await publication.clear(); return preparation.clear(); },
 });
@@ -1418,6 +1420,8 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         // observers, result payloads or the numeric timing-stage accumulator.
         if (active.type === 'predict' && typeof message.eligibilitySeeded === 'boolean') active.eligibilitySeeded = message.eligibilitySeeded === true;
         if (typeof message.coldSolverHit === 'boolean') active.coldSolverHit = message.coldSolverHit === true;
+        // A cached-mode miss for a catalogue variant evaluated after startup.
+        if (message.coldSolverPack === 'missing') workerPreparation?.acceptColdSolverMissing?.(message.coldSolverVariant);
         if (typeof message.partnerColdSolverHit === 'boolean') active.partnerColdSolverHit = message.partnerColdSolverHit === true;
         if (message.partnerStarted === true) { active.partnerStarted = true; active.partnerStartedAt = idleClock.now(); }
         if (message.partnerSkipped === true) active.partnerSkipped = true;

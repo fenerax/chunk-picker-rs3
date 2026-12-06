@@ -1,7 +1,9 @@
 const PROFILE_ENABLED = process.env.RS3_PROFILE === '1';
 const TRANSPORT_BASELINE = Symbol.for('rs3.transportBaseline');
-// The default catalogue variant is the only one that carries the closure solver.
+// Every catalogue variant carries its own closure-solver pack (cache key per
+// variant). The default variant is the one a worker's ready message reports.
 const COLD_SOLVER_VARIANT = 'false:false:false:false', COLD_SOLVER_RECHECK_MS = 2000;
+const COLD_SOLVER_VARIANT_KEY = /^(true|false):(true|false):(true|false):(true|false)$/;
 const profile = PROFILE_ENABLED ? await import('../profile-spans.mjs') : undefined;
 import { unknownDropContext, addUnknownDropWarnings } from './unknown-drop-warnings.mjs';
 import { EARLY_TRAVEL_UNLOCKS_RULE, travelRewardKind, usefulTravelRecord, furnitureWorkbenches, nexusDestinationClauses, unlockLabel } from '../data/travel-reward-gates.mjs';
@@ -245,8 +247,8 @@ export function createTaskEngine(definitions, options = {}) {
         data = applyMetadataCorrections(data, { corrections: catalogue.metadataCorrections ?? [] });
       }
       if (tasks) data = applySkillGuideTasks(data, { catalogue, includeInformationalMilestones: milestones });
-      const coldSolver = key === COLD_SOLVER_VARIANT && coldSolverCapable ? coldSolverAdmission : null;
-      const coldSolverPack = coldSolver && coldSolverCache ? { cache: coldSolverCache, key: packCacheKey(coldSolverCache.namespace, key) } : null;
+      const coldSolver = coldSolverCapable ? coldSolverAdmission : null;
+      const coldSolverPack = coldSolver && coldSolverCache ? { cache: coldSolverCache, key: packCacheKey(coldSolverCache.namespace, key), variant: key } : null;
       variants.set(key, createCompiledTaskEngine(data, { ...baseOptions, metadataCorrections: false, equipmentCorrections: false, eligibilityBudget, earlyTravelUnlocks: early, coldSolver, coldSolverPack }, accessIndexes, configureProviders));
       configureProviders();
     }
@@ -318,12 +320,14 @@ export function createTaskEngine(definitions, options = {}) {
       return { open: coldSolverAdmission.open, compiles: coldSolverAdmission.compiles,
         variants: Object.fromEntries([...variants].map(([key, value]) => [key, value.coldSolverState()])) };
     },
-    /** True when cached mode would use a pack that the configured cache lacks or cannot validate. */
-    coldSolverPackMissing() {
+    /** True when cached mode would use a pack for this variant (default: the
+     * default catalogue) that the configured cache lacks or cannot validate. */
+    coldSolverPackMissing(variantKey = COLD_SOLVER_VARIANT) {
       if (wasmSolverMode() !== 'cached' || !coldSolverCache || !coldSolverCapable || !coldSolverAdmission.open) return false;
-      const compiled = variants.get(COLD_SOLVER_VARIANT);
+      if (!COLD_SOLVER_VARIANT_KEY.test(variantKey)) return false;
+      const compiled = variants.get(variantKey);
       if (compiled) return compiled.coldSolverPackMissing();
-      const key = packCacheKey(coldSolverCache.namespace, COLD_SOLVER_VARIANT);
+      const key = packCacheKey(coldSolverCache.namespace, variantKey);
       if (!key) return false;
       let module;
       try { module = solverModule(); } catch { return false; }
@@ -333,10 +337,20 @@ export function createTaskEngine(definitions, options = {}) {
         return !entry || !validatePackBinary(entry, entry.taskIds.length, { module });
       } catch { return true; }
     },
-    /** Compiles the default variant's pack into the configured cache (scheduler pack publication). */
-    publishColdSolverPack() {
+    /** Resident variants whose cached-mode pack lookup missed (cheap: no cache read).
+     * Workers report them so the scheduler publishes those packs. */
+    coldSolverMissingVariants() {
+      if (wasmSolverMode() !== 'cached' || !coldSolverCache || !coldSolverCapable || !coldSolverAdmission.open) return [];
+      return [...variants].filter(([, compiled]) => compiled.coldSolverStatus() === 'missing').map(([key]) => key).sort();
+    },
+    /** Compiles one variant's pack (default: the default catalogue) into the
+     * configured cache (scheduler pack publication). */
+    publishColdSolverPack(variantKey = COLD_SOLVER_VARIANT) {
       if (!coldSolverCapable || !coldSolverCache || wasmSolverMode() === 'off') return { published: false, reason: 'unavailable' };
-      return use(variant(false, false, false), compiled => compiled.publishColdSolverPack());
+      const parsed = COLD_SOLVER_VARIANT_KEY.exec(String(variantKey));
+      if (!parsed) return { published: false, reason: 'unknown-variant' };
+      const [tasks, corrections, milestones, early] = parsed.slice(1).map(value => value === 'true');
+      return use(variant(tasks, corrections, milestones, early), compiled => ({ ...compiled.publishColdSolverPack(), variant: variantKey }));
     },
     how(state, memberId, taskId, options) { return use(variantForMember(state, memberId), compiled => compiled.how(state, memberId, taskId, options)); },
     evaluate(state, memberId, evaluateOptions) {
@@ -3212,7 +3226,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const mode = wasmSolverMode();
     if (coldSolverAdmission && mode !== 'off' && (mode === 'force' || coldSolverPack)) ensureColdSolver(mode);
   }
-  return Object.freeze({ catalogue, prepare, evaluate, how, coldSolverPackMissing, publishColdSolverPack,
+  return Object.freeze({ catalogue, prepare, evaluate, how, coldSolverPackMissing, publishColdSolverPack, coldSolverStatus: () => coldSolverStatus,
     accessIndex: () => accessIndex,
     retentionVersion: () => `${evaluationPrepared}:${!!accessIndex}:${accessRetentionVersion(definitions)}`,
     retentionState: () => {

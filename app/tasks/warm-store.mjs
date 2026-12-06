@@ -25,9 +25,12 @@ export const warmHash = bytes => createHash('sha256').update(bytes).digest('hex'
 export const WARM_COLLECTION_LIMITS = Object.freeze({ ...WARM_STORE_LIMITS, bytes: 256 * 1024 * 1024, entries: 2 });
 export const WARM_RESULT_LIMITS = Object.freeze({ ...WARM_STORE_LIMITS, bytes: 256 * 1024 * 1024, entries: 254 });
 // Compiled closure-solver packs (cold-solver/solver.mjs): about 11 MB each on
-// the native dataset, one per dataset, source and runtime. A separate budget,
-// so result churn never evicts the pack.
-export const WARM_COLD_SOLVER_LIMITS = Object.freeze({ ...WARM_STORE_LIMITS, bytes: 96 * 1024 * 1024, entries: 2, entryBytes: 48 * 1024 * 1024 });
+// the native dataset, one per catalogue variant in use, dataset, source and
+// runtime. A separate budget, so result churn never evicts a pack. The byte cap
+// binds first (about eight packs); the entry cap leaves room for the default
+// and the few skill guide or Early Travel variants a group selects, so their
+// publications do not evict each other.
+export const WARM_COLD_SOLVER_LIMITS = Object.freeze({ ...WARM_STORE_LIMITS, bytes: 96 * 1024 * 1024, entries: 8, entryBytes: 48 * 1024 * 1024 });
 export const COLD_SOLVER_STORE = 'cold-solver';
 const magic = Buffer.from('RS3WARM1'), headerBytes = 76, digest = /^[a-f0-9]{64}$/;
 const retrySleep = new Int32Array(new SharedArrayBuffer(4));

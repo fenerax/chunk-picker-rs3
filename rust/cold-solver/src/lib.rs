@@ -604,7 +604,7 @@ impl Solver {
         let at = rd_u32(blob, 28).ok_or(Error::BlobHeader)? as usize;
         if at == 0 { self.solve_one(blob, None)?; return Ok(&self.status); }
         let tk = self.p.tk.clone().ok_or(Error::Payload)?;
-        let mut tin = transport::payload(&tk, blob, at)?;
+        let mut tin = transport::payload(&tk, blob, at, self.p.t)?;
         let mut base_cycle = 0u32;
         let mut base_limit = 0u32;
         let mut base_restarts = 0u32;
@@ -616,7 +616,7 @@ impl Solver {
                 base_limit |= self.stats.limit;
                 base_restarts += self.stats.restarts;
                 let input = Input::decode(base, &self.p)?;
-                let auto = tk.auto_facts(&self.p, &tin.ctx.members[m].facts, tin.ctx.f2p, &self.fired, &self.levels, input.base_has);
+                let auto = tk.auto_facts(&self.p, &tin.ctx.members[m].facts, &tin.ctx.members[m].reward, tin.ctx.f2p, &self.fired, &self.levels, input.base_has);
                 tin.ctx.members[m].auto = Some(auto);
             }
         }

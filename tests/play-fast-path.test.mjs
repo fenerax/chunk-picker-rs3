@@ -116,6 +116,8 @@ test('the play fast path matches JS discovery on empty and personal saves and ne
     'personal any': personal(catalogue),
     'personal all, Best in Slot hidden': personal(catalogue, { scope: 'all', bis: false }),
     'personal personal': personal(catalogue, { scope: 'personal' }),
+    // deriveAutomaticTransport binds too (automaticSeedFacts, reward mask).
+    'personal any, automatic transport': personal(catalogue, { size: 30, automatic: true }),
   };
   for (const [label, state] of Object.entries(scenarios)) for (const memberId of ['p1', 'p2']) {
     const before = counts(wasm).playAccepted;
@@ -189,8 +191,6 @@ test('the play fast path fails closed to the full JS result', { skip }, () => {
     const exact = result => JSON.parse(JSON.stringify({ ...result, metrics: { ...result.metrics, elapsedMs: 0 } }));
     assert.deepEqual(exact(actual), exact(expected), label);
   };
-  // Automatic transport with personal progress is outside the pack scope.
-  check('automatic transport with personal progress', personal(js.catalogue, { size: 30, automatic: true }));
   // Custom tasks are not catalogue rows; the full path owns them.
   const custom = duo(30);
   custom.tasks = [{ id: 'custom:synthetic', label: 'Synthetic custom task', category: 'Custom' }];

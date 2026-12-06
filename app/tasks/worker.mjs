@@ -46,6 +46,7 @@ import { serialize } from 'node:v8';
 import { createWarmResults, warmResultNamespace } from './warm-results.mjs';
 import { createWarmStore, WARM_COLD_SOLVER_LIMITS, COLD_SOLVER_STORE } from './warm-store.mjs';
 import { wasmSolverMode } from './cold-solver/solver.mjs';
+import { COLD_SOLVER_REARM_COOLDOWN_MS } from './cold-solver/pack-publication.mjs';
 import path from 'node:path';
 import { eligibilityTransferList, releaseEligibilityChunk } from './eligibility-transfer.mjs';
 import { preparedCollectionKey, decodePreparedCollection, encodePreparedCollection, readPreparedCollectionFile } from './prepared-collection.mjs';
@@ -297,6 +298,32 @@ function withPlayV2(value, budget, options) {
 const sandboxTaskIndexes = new WeakMap();
 const progressRequests = new WeakMap();
 const coldSolverHitRequests = new WeakSet();
+// Cached-mode variants whose pack lookup missed and were reported to the
+// scheduler (cold-solver/pack-publication.mjs), mapped to the last report
+// timestamp. A variant that loads its pack leaves the map immediately; one
+// that stays missing (for example, published and evicted before this lane
+// loaded it) may report again at most once per cooldown interval.
+const rawMissingReportCooldownMs = process.env.RS3_COLD_SOLVER_REARM_COOLDOWN_MS?.trim();
+const parsedMissingReportCooldownMs = rawMissingReportCooldownMs ? Number(rawMissingReportCooldownMs) : NaN;
+const COLD_SOLVER_MISSING_REPORT_COOLDOWN_MS = Number.isSafeInteger(parsedMissingReportCooldownMs) && parsedMissingReportCooldownMs >= 0
+  ? parsedMissingReportCooldownMs
+  : COLD_SOLVER_REARM_COOLDOWN_MS;
+const reportedMissingColdSolverPacks = new Map();
+function reportMissingColdSolverPacks(id) {
+  let missing;
+  try { missing = engine.coldSolverMissingVariants?.() ?? []; } catch { return; }
+  if (reportedMissingColdSolverPacks.size) {
+    const resident = engine.coldSolverState?.().variants ?? {};
+    for (const key of reportedMissingColdSolverPacks.keys()) if (resident[key]?.status === 'ready') reportedMissingColdSolverPacks.delete(key);
+  }
+  const now = performance.now();
+  for (const key of missing) {
+    const lastReportedAt = reportedMissingColdSolverPacks.get(key);
+    if (lastReportedAt !== undefined && now - lastReportedAt < COLD_SOLVER_MISSING_REPORT_COOLDOWN_MS) continue;
+    reportedMissingColdSolverPacks.set(key, now);
+    parentPort.postMessage({ id, type: 'progress', coldSolverPack: 'missing', coldSolverVariant: key });
+  }
+}
 const cancelledRequests = new WeakMap();
 // Keep this head byte-identical: scripts/perf/unlock-calc.mjs patches it for heap sampling.
 function timed(timingMs, stage, operation) {
@@ -801,7 +828,7 @@ function rememberWarmRetry(key, entry) {
   while (pendingWarmRetries.size > 4) pendingWarmRetries.delete(pendingWarmRetries.keys().next().value);
 }
 const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate', state, memberId, chunkId, draft, chunkIds = [], revision, input, snapshotKey, resultTransport, resultView = 'full', cancellation, predictionProgress = false, previewProgress = false,
-  stateTransport, stateJSON, stateJSONBytes, stateRevision, stateMemberIds, duoProjection = false, duoSidebarProjection = false, stateSnapshotInput, reportProgress = false, residentOnly = false, seedEligibility = false, proof, ownedDocument, ownedBase, playV2Deadline, stateStatic }) => {
+  stateTransport, stateJSON, stateJSONBytes, stateRevision, stateMemberIds, duoProjection = false, duoSidebarProjection = false, stateSnapshotInput, reportProgress = false, residentOnly = false, seedEligibility = false, proof, ownedDocument, ownedBase, playV2Deadline, stateStatic, coldSolverVariant }) => {
   if (type === 'eligibility-seed') {
     const reply = requests.get(id)?.pickerId === pickerId ? requests.get(id).seedReply : undefined;
     if (reply) reply(proof); else releaseEligibilityChunk({ type, proof });
@@ -826,7 +853,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     // calculator of its own; lanes never receive this request.
     // The reply also carries the solver status (diagnostics and tests).
     let result, error;
-    try { result = { ...engine.publishColdSolverPack(), state: engine.coldSolverState() }; }
+    try { result = { ...engine.publishColdSolverPack(coldSolverVariant), state: engine.coldSolverState() }; }
     catch (failure) { error = { name: failure.name, message: String(failure.message).slice(0, 200) }; }
     parentPort.postMessage({ id, ...(error ? { error } : { result }) }); return;
   }
@@ -1129,6 +1156,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
       && (type === 'roll-pool' || type === 'evaluate' && resultTransport === 'json-shared-v1' && resultView === 'play-v1');
     if (shouldPersistWarm && !deferWarmPut) warmResults.put(warmKey, reply);
     if (type === 'predict' && reportProgress && !partnerWorkStarted) parentPort.postMessage({ id, type: 'progress', partnerSkipped: true });
+    if (reportProgress) reportMissingColdSolverPacks(id);
     notifyPredictionMetadata();
     parentPort.postMessage({ id, ...reply, evaluationMs: timingMs.totalMs, timingMs });
     if (deferWarmPut) {
@@ -1175,7 +1203,7 @@ setImmediate(() => {
   collectionPreparation = undefined;
   const compileMs = performance.now() - compileStarted;
   // Cached-mode lanes without a pack ask the scheduler to publish one.
-  if (engine.coldSolverPackMissing()) preparation.coldSolverPack = 'missing';
+  if (engine.coldSolverPackMissing()) { preparation.coldSolverPack = 'missing'; reportedMissingColdSolverPacks.set('false:false:false:false', performance.now()); }
   startupPhase('worker:compiled');
   if (PROFILE_ENABLED) profile.startup('calculator.initialize', profileBodyStarted, profile.now());
   // Omission changes only the handshake. Every operation still obtains the
