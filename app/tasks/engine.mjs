@@ -2503,8 +2503,9 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (isProcessing) Object.defineProperty(row, 'processingPrimary', { value: procPrimary });
       return row;
     }
-    const rows = (proofSubject ? [proofSubject] : compiled).map((task, rowIndex) => {
-      if ((rowIndex & 255) === 0 && cancelled?.()) throw createEvaluationCancelledError();
+    let rowIndex = 0;
+    const rows = (proofSubject ? [proofSubject] : compiled).map(task => {
+      if ((rowIndex++ & 255) === 0 && cancelled?.()) throw createEvaluationCancelledError();
       if (fastRows) { const row = fastHiddenRow(task); if (row) return row; }
       const blockers = valid.has(task.key) ? membershipByTask.get(task).slice() : check(task, true);
       const isValid = valid.has(task.key);
