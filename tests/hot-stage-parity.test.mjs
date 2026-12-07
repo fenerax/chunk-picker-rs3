@@ -12,6 +12,8 @@ import { configureAutomaticTransport, deriveAutomaticTransport } from '../app/co
 import { progressBelongsToMember, isGameProgressSource, sameRuneScapeName } from '../app/core/game-progress.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { buildWorld } from '../app/data/world.mjs';
+import { recordedEquipment } from '../app/tasks/recorded-equipment.mjs';
+import { equipmentTaskIdentity } from '../app/tasks/presentation.mjs';
 
 const same = (actual, expected, message) => {
   assert.deepEqual(actual, expected, message);
@@ -308,4 +310,43 @@ test('cold-solver scope check rejects malformed state.tasks rows before transpor
     const problems = binder.scopeProblems(s, 'actor1');
     assert.ok(problems.includes('state.tasks shape'), `${label}: reported as scope problem`);
   }
+});
+
+test('recordedEquipment uses one enumeration snapshot, tolerates undefined rows and short-circuits PickerId', () => {
+  const swordId = equipmentTaskIdentity('Sword', { slot: 'Weapon' }).id;
+  // 1. Proxy that flips key order between enumerations still attributes Sword to Sword.
+  let reads = 0;
+  const backing = { Sword: { slot: 'Weapon' }, Axe: { slot: 'Weapon' } };
+  const equipment = new Proxy(backing, {
+    ownKeys() { return ++reads % 2 === 1 ? ['Sword', 'Axe'] : ['Axe', 'Sword']; },
+    getOwnPropertyDescriptor(target, prop) { return Reflect.getOwnPropertyDescriptor(target, prop); },
+  });
+  const matched = recordedEquipment({ completedTasks: [swordId], obtainedEquipment: [] }, { equipment });
+  assert.equal(matched.length, 1);
+  assert.equal(matched[0].name, 'Sword');
+  assert.equal(matched[0].taskId, swordId);
+
+  // 2. Undefined equipment value with no completion evidence returns [] without throwing.
+  assert.deepEqual(recordedEquipment({ completedTasks: [], obtainedEquipment: [] }, { equipment: { Sword: undefined } }), []);
+
+  // 3. Explicit PickerEntityId short-circuits PickerId getter on both miss and cache hit.
+  const entry = { slot: 'Weapon', PickerEntityId: 'rs3:entity:item:test-sword' };
+  Object.defineProperty(entry, 'PickerId', {
+    enumerable: true,
+    get() { throw new Error('PickerId must not be read when PickerEntityId is set'); },
+  });
+  const explicitId = equipmentTaskIdentity('Sword', { PickerEntityId: 'rs3:entity:item:test-sword' }).id;
+  const first = recordedEquipment({ completedTasks: [explicitId], obtainedEquipment: [] }, { equipment: { Sword: entry } });
+  const second = recordedEquipment({ completedTasks: [explicitId], obtainedEquipment: [] }, { equipment: { Sword: entry } });
+  assert.equal(first[0].taskId, explicitId);
+  assert.deepEqual(second, first);
+
+  // 4. Mutating PickerEntityId on a cached entry updates the resolved taskId.
+  const mutable = { slot: 'Weapon', PickerEntityId: 'rs3:entity:item:first-sword' };
+  const firstMutId = equipmentTaskIdentity('Sword', mutable).id;
+  assert.equal(recordedEquipment({ completedTasks: [firstMutId], obtainedEquipment: [] }, { equipment: { Sword: mutable } }).length, 1);
+  mutable.PickerEntityId = 'rs3:entity:item:second-sword';
+  const secondMutId = equipmentTaskIdentity('Sword', mutable).id;
+  assert.equal(recordedEquipment({ completedTasks: [firstMutId], obtainedEquipment: [] }, { equipment: { Sword: mutable } }).length, 0);
+  assert.equal(recordedEquipment({ completedTasks: [secondMutId], obtainedEquipment: [] }, { equipment: { Sword: mutable } })[0].taskId, secondMutId);
 });

@@ -1720,13 +1720,23 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       && value.taskId === source.taskId && value.location === source.location && value.rate === source.rate && value.quantity === source.quantity
       && sameTables(value.tables, source.tables);
     const baseSourceKeys = replay.baseSourceKeys ??= new WeakMap();
+    // Most names are probed only a few times per pass. Scanning them is cheaper
+    // than keying every source; the scan and the index both return the first
+    // strict match in list order, so only repeatedly probed names are indexed.
+    const sourceScans = new Map();
+    const scanSources = (name, list) => {
+      if (list.length <= 4) return true;
+      const scans = (sourceScans.get(name) ?? 0) + 1;
+      sourceScans.set(name, scans);
+      return scans <= 16;
+    };
     function addSource(name, source, ownOverride, precomputedKey, cloneOnInsert = false) {
       let list = sources.get(name);
       if (!list) list = [];
       const sName = sourceName(source), sType = sourceType(source);
       let index = sourceIndexes.get(name);
       let existing, key, slot;
-      if (!index && list.length <= 4) {
+      if (!index && scanSources(name, list)) {
         for (let i = 0; i < list.length; i++) {
           if (matchesSource(list[i], source, sName, sType)) { existing = list[i]; break; }
         }
@@ -1936,7 +1946,9 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       const seed = (skill, own = true, task, innate) => {
         if (!trained.has(skill)) { if (proof) proof.seed(skill, own, task, proofEnvironment(), innate); trained.add(skill); levels[skill] = caps[skill]; wakeList(skillWatchers, skill); changed = true; }
         if (own) ownTraining.add(skill);
-        else {
+        // Partner-training attribution is read only for skills without own
+        // training, and ownTraining only grows during the pass.
+        else if (!ownTraining.has(skill)) {
           const locations = task?.requirements.flatMap(requirement => (requirement.alternatives ?? [requirement.clean]).flatMap(name => {
             if (requirement.field === 'Chunks') return [name];
             if (requirement.field === 'Items') return sourceList(name).filter(source => !source.own).map(source => source.location).filter(Boolean);
@@ -2368,10 +2380,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       processing = selectProcessingSources(processingRows, itemsList,
         Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, { passiveLevel: passive[skill], primary: trained.has(skill),
           manualPrimary: playerControls.primaryOverrides[skill] === true }])), rules, definitions, serializedAccess, ordinaryProcessingInput);
-      const producerById = new Map();
-      for (const task of compiled) producerById.set(task.id, task);
       const needed = new Set(), queue = [];
-      const enqueue = id => { if (id && !needed.has(id) && producerById.has(id)) { needed.add(id); queue.push(producerById.get(id)); } };
+      const enqueue = id => { if (id && !needed.has(id) && byId.has(id)) { needed.add(id); queue.push(byId.get(id)); } };
       for (const item of itemsList) for (const source of item.sources) if (source.kind === 'task') enqueue(source.taskId);
       const producerRows = [];
       for (let i = 0; i < queue.length; i++) {
@@ -2457,6 +2467,18 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       for (let i = 0; i < task.needs.length; i++) if (!caps[task.needs[i][0]]) return true;
       return false;
     };
+    // Both fast row kinds share one shape. Two literals, rather than a
+    // conditional spread, keep the key order and skip per-row transitions.
+    const fastRow = (task, obligation, excludedRecipe, primaryMethod, status, blockers, sources, hidden, hiddenReasons) => {
+      const record = task.record;
+      return excludedRecipe
+        ? { id: task.id, label: task.label, rawLabel: task.rawLabel, category: task.category, obligation, level: task.level, primary: !!record.Primary,
+          sourceEligible: false, primaryMethod, status, blockers, sources, explanation: '', personalCompleted: recordedCompleted.has(task.id),
+          challengeSatisfied: challengeSatisfied(task.id), hidden, hiddenReasons, wiki: task.wiki, baseQuest: record.BaseQuest, record }
+        : { id: task.id, label: task.label, rawLabel: task.rawLabel, category: task.category, obligation, level: task.level, primary: !!record.Primary,
+          primaryMethod, status, blockers, sources, explanation: '', personalCompleted: recordedCompleted.has(task.id),
+          challengeSatisfied: challengeSatisfied(task.id), hidden, hiddenReasons, wiki: task.wiki, baseQuest: record.BaseQuest, record };
+    };
     function fastVisibleRow(task) {
       const record = task.record, isValid = valid.has(task.key);
       const firstOnly = !playUnsupportedTasks.has(task) && !hasUncappedNeed(task) && usefulGates.get(task) !== 'furniture';
@@ -2474,10 +2496,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         status = 'blocked';
         for (let i = 0; i < blockers.length; i++) if (blockers[i].kind === 'unsupported') { status = 'unsupported'; break; }
       }
-      const row = { id: task.id, label: task.label, rawLabel: task.rawLabel, category: task.category, obligation: true, level: task.level, primary: !!record.Primary,
-        ...(excludedRecipe ? { sourceEligible: false } : {}), primaryMethod: (blockers.length > 0 || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary),
-        status, blockers, sources: rowSources, explanation: '', personalCompleted: recordedCompleted.has(task.id),
-        challengeSatisfied: challengeSatisfied(task.id), hidden: false, hiddenReasons: emptyFilters, wiki: task.wiki, baseQuest: record.BaseQuest, record };
+      const row = fastRow(task, true, excludedRecipe, (blockers.length > 0 || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary),
+        status, blockers, rowSources, false, emptyFilters);
       if (task.questDependencyTaskIds) row.dependencyTaskIds = task.questDependencyTaskIds.slice();
       if (isProcessing) Object.defineProperty(row, 'processingPrimary', { value: procPrimary });
       return row;
@@ -2518,10 +2538,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       const sourceEligible = !isProcessing || admitted.has(task.id) || completedTask(task);
       const excludedRecipe = !sourceEligible && status === 'available';
       const procPrimary = !!primaryEligible(task, true);
-      const row = { id: task.id, label: task.label, rawLabel: task.rawLabel, category: task.category, obligation: own, level: task.level, primary: !!record.Primary,
-        ...(excludedRecipe ? { sourceEligible: false } : {}), primaryMethod: (status !== 'available' || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary),
-        status, blockers: blockers ?? fastEmptyList, sources: isValid ? projectTaskSources(task) : fastEmptyList, explanation: '', personalCompleted: recordedCompleted.has(task.id),
-        challengeSatisfied: challengeSatisfied(task.id), hidden: true, hiddenReasons, wiki: task.wiki, baseQuest: record.BaseQuest, record };
+      const row = fastRow(task, own, excludedRecipe, (status !== 'available' || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary),
+        status, blockers ?? fastEmptyList, isValid ? projectTaskSources(task) : fastEmptyList, true, hiddenReasons);
       if (localPolicyRejected) row.sourcePolicyRejections = [{ local: true }];
       if (task.questDependencyTaskIds) row.dependencyTaskIds = task.questDependencyTaskIds.slice();
       if (isProcessing) Object.defineProperty(row, 'processingPrimary', { value: procPrimary });
