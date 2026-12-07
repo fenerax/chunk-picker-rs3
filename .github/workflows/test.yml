@@ -379,7 +379,7 @@ jobs:
       - name: WASM and JS parity
         env:
           RS3_COLD_SOLVER_REQUIRE_NATIVE: '1'
-        run: node --test --test-concurrency=1 tests/cold-solver-wasm.test.mjs tests/cold-solver-phase2a.test.mjs tests/cold-solver-phase2a-publication.test.mjs tests/cold-solver-phase2b.test.mjs
+        run: node --test --test-concurrency=1 tests/cold-solver-wasm.test.mjs tests/cold-solver-phase2a.test.mjs tests/cold-solver-phase2a-publication.test.mjs tests/cold-solver-phase2b.test.mjs tests/phase4-end-to-end-perf.test.mjs
 
   coverage:
     needs: [gate, inputs, test, windows, differential, cold-solver]

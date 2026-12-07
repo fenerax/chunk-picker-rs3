@@ -248,7 +248,7 @@ export function createTaskEngine(definitions, options = {}) {
       }
       if (tasks) data = applySkillGuideTasks(data, { catalogue, includeInformationalMilestones: milestones });
       const coldSolver = coldSolverCapable ? coldSolverAdmission : null;
-      const coldSolverPack = coldSolver && coldSolverCache ? { cache: coldSolverCache, key: packCacheKey(coldSolverCache.namespace, key), variant: key } : null;
+      const coldSolverPack = coldSolver && coldSolverCache ? { cache: coldSolverCache, variant: key } : null;
       variants.set(key, createCompiledTaskEngine(data, { ...baseOptions, metadataCorrections: false, equipmentCorrections: false, eligibilityBudget, earlyTravelUnlocks: early, coldSolver, coldSolverPack }, accessIndexes, configureProviders));
       configureProviders();
     }
@@ -2355,6 +2355,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         processingRows.push({ id: task.id, category: task.category, rawLabel: task.rawLabel, level: task.level, record: task.record,
           personalCompleted: recordedCompleted.has(task.id), processingPrimary: !!primaryEligible(task, true), status: unavailable ? 'blocked' : 'available' });
       }
+      if (replay) replay.baselineSkills = { levels, passive, trained };
       processing = selectProcessingSources(processingRows, itemsList,
         Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, { passiveLevel: passive[skill], primary: trained.has(skill),
           manualPrimary: playerControls.primaryOverrides[skill] === true }])), rules, definitions, serializedAccess, ordinaryProcessingInput);
@@ -2792,7 +2793,17 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   // admitted and Multi Step recipe sets; computeEligibility accepts them when
   // the ordinary final pass reproduces them, otherwise JS discovery runs.
   let coldSolver = null, coldSolverStatus = coldSolverAdmission ? 'idle' : 'unavailable', coldSolverCheckedAt = -Infinity;
-  const coldSolverCounts = { proposed: 0, accepted: 0, rejected: 0, outOfScope: 0, failed: 0, playAccepted: 0, playDeclined: 0, playDeclineReason: null };
+  const coldSolverCounts = { proposed: 0, accepted: 0, rejected: 0, outOfScope: 0, failed: 0, playAccepted: 0, playDeclined: 0, playDeclineReason: null,
+    baselineProposed: 0, baselineAccepted: 0, baselineRejected: 0, baselineOutOfScope: 0, baselineFailed: 0 };
+  let coldSolverPackKeyResolved = false, coldSolverPackKeyValue = null;
+  function coldSolverPackKey() {
+    if (!coldSolverPack) return null;
+    if (!coldSolverPackKeyResolved) {
+      coldSolverPackKeyResolved = true;
+      coldSolverPackKeyValue = coldSolverPack.key ?? packCacheKey(coldSolverPack.cache.namespace, coldSolverPack.variant);
+    }
+    return coldSolverPackKeyValue;
+  }
   const coldSolverRoots = () => ({ definitions, accessIndex, compiled, byKey, byId, usefulGates, nexusDestinations, slayerGates, slayerEntranceTasks,
     outputGates, processingTasks, processingRowsForDiscovery, primarySkillTasks, pointTasks, unsupportedTasks, producers, skillCaps, f2pCap, plainLabel });
   function releaseColdSolver(reason) {
@@ -2805,16 +2816,18 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     coldSolver = null; coldSolverStatus = `failed:${String(error?.message ?? error).slice(0, 200)}`; coldSolverAdmission.open = false;
   };
   function cachedColdSolverPack() {
-    if (!coldSolverPack?.key) return;
+    const key = coldSolverPackKey();
+    if (!key) return;
     const started = performance.now();
     let entry;
-    try { const bytes = coldSolverPack.cache.get(coldSolverPack.key); if (bytes) entry = decodePackEntry(coldSolverPack.key, bytes); }
+    try { const bytes = coldSolverPack.cache.get(key); if (bytes) entry = decodePackEntry(key, bytes); }
     catch { /* An unavailable or corrupt cache entry is a miss. */ }
     return entry ? { entry, cacheMs: performance.now() - started } : undefined;
   }
   function storeColdSolverPack(entry) {
-    if (!coldSolverPack?.key) return;
-    try { return coldSolverPack.cache.put(coldSolverPack.key, encodePackEntry(coldSolverPack.key, entry)); }
+    const key = coldSolverPackKey();
+    if (!key) return;
+    try { return coldSolverPack.cache.put(key, encodePackEntry(key, entry)); }
     catch { /* Optional persistence. */ }
   }
   // compile: RS3_WASM_SOLVER=1 compiles a missing pack here; cached mode only
@@ -2861,14 +2874,14 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     return cached && packMatchesCatalogue(cached.entry) && validatePackBinary(cached.entry, compiled.length, { module }) ? cached : undefined;
   }
   function coldSolverPackMissing() {
-    if (!coldSolverAdmission || !coldSolverPack?.key || wasmSolverMode() !== 'cached' || !coldSolverAdmission.open) return false;
+    if (!coldSolverAdmission || !coldSolverPackKey() || wasmSolverMode() !== 'cached' || !coldSolverAdmission.open) return false;
     if (coldSolver) return false;
     let module;
     try { module = solverModule(); } catch { return false; }
     return !validCachedPack(module);
   }
   function publishColdSolverPack() {
-    if (!coldSolverAdmission || !coldSolverPack?.key) return { published: false, reason: 'unavailable' };
+    if (!coldSolverAdmission || !coldSolverPackKey()) return { published: false, reason: 'unavailable' };
     let module;
     try { module = solverModule(); } catch { return { published: false, reason: 'unavailable' }; }
     if (validCachedPack(module)) return { published: false, reason: 'cached' };
@@ -2883,18 +2896,22 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   }
   function proposeClosure(state, memberId, options) {
     const mode = wasmSolverMode();
-    if (!coldSolverAdmission || options?.howRequest || options?.[TRANSPORT_BASELINE] || !recipeIds.size || mode === 'off'
-      || mode === 'cached' && !coldSolverPack && !coldSolver) return null;
+    // A transport baseline (deriveAutomaticTransport) only borrows a solver an
+    // ordinary evaluation or prepare() already loaded: it never compiles or
+    // loads a pack, and it keeps its own counters.
+    const baseline = options?.[TRANSPORT_BASELINE] === true;
+    if (!coldSolverAdmission || options?.howRequest || !recipeIds.size || mode === 'off'
+      || mode === 'cached' && !coldSolverPack && !coldSolver || baseline && !coldSolver) return null;
     prepareEvaluation();
-    if (precompileScopeProblems(definitions, accessIndex, state, memberId).length) { coldSolverCounts.outOfScope++; return null; }
-    ensureColdSolver(mode);
+    if (precompileScopeProblems(definitions, accessIndex, state, memberId).length) { coldSolverCounts[baseline ? 'baselineOutOfScope' : 'outOfScope']++; return null; }
+    if (!baseline) ensureColdSolver(mode);
     if (!coldSolver) return null;
-    if (coldSolver.scopeProblems(state, memberId).length) { coldSolverCounts.outOfScope++; return null; }
+    if (coldSolver.scopeProblems(state, memberId).length) { coldSolverCounts[baseline ? 'baselineOutOfScope' : 'outOfScope']++; return null; }
     const started = performance.now();
     let solved;
     try { solved = coldSolver.solve(state, memberId); }
     catch (error) {
-      coldSolverCounts.failed++; coldSolverAdmission.open = false;
+      coldSolverCounts[baseline ? 'baselineFailed' : 'failed']++; coldSolverAdmission.open = false;
       releaseColdSolver(`trap:${String(error?.message ?? error).slice(0, 200)}`);
       return null;
     }
@@ -2904,9 +2921,9 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     // when task IDs are unique; repeated PickerIds defer to the JS final pass
     // because selectProcessingSources compares canonical task IDs.
     const { stats } = solved;
-    if (stats.cycle || stats.limit || stats.restarts || (stats.noxpDup && !coldSolver.hasDuplicateTaskIds)) { coldSolverCounts.rejected++; return null; }
-    coldSolverCounts.proposed++;
-    return { admitted: new Set([...solved.admitted].filter(id => recipeIds.has(id))), multiAdmitted: new Set([...solved.multiAdmitted].filter(id => recipeIds.has(id))),
+    if (stats.cycle || stats.limit || stats.restarts || (stats.noxpDup && !coldSolver.hasDuplicateTaskIds)) { coldSolverCounts[baseline ? 'baselineRejected' : 'rejected']++; return null; }
+    coldSolverCounts[baseline ? 'baselineProposed' : 'proposed']++;
+    return { baseline, admitted: new Set([...solved.admitted].filter(id => recipeIds.has(id))), multiAdmitted: new Set([...solved.multiAdmitted].filter(id => recipeIds.has(id))),
       status: solved.status, taskIds: solved.taskIds, views: solved.views, duplicateTaskIds: coldSolver.hasDuplicateTaskIds, stats, solveMs: performance.now() - started };
   }
   const sameIds = (left, right) => left.size === right.size && [...left].every(id => right.has(id));
@@ -2966,7 +2983,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     // Immutable replay caches are confined to one evaluation. Ordinary growth
     // resumes discovery; full, retracted and mode-changing closures start fresh.
     const ownershipShape = state.members.every(owner => Array.isArray(owner.unlocked));
-    const reuse = incrementalUnlocks && ownershipShape && options?.reuseEligibility !== false && !options?.howRequest && eligibilityBudget?.byteLimit > 0;
+    const reuse = incrementalUnlocks && ownershipShape && options?.reuseEligibility !== false && !options?.howRequest && !options?.[TRANSPORT_BASELINE] && eligibilityBudget?.byteLimit > 0;
     const baseKey = reuse ? eligibilityInputKey({ ...state, members: state.members.map(owner => ({ ...owner, unlocked: [] })) }, memberId, options, ownedCatalogueSemantics) : undefined;
     let seed, retainedBase, reason = incrementalUnlocks && !ownershipShape ? 'unsupported-ownership' : reuse ? 'missing-base' : 'disabled-or-proof';
     if (reuse) {
@@ -3045,11 +3062,36 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const seen = new Map();
     let evaluation, processing, retainedClosure = false;
     const proposal = proposeClosure(state, memberId, options);
-    if (proposal && options?.playFastPath === true) {
-      const fast = evaluatePlayFastPath(state, memberId, options, proposal, replay.membership, started);
-      if (fast) return fast;
-    }
-    if (proposal) {
+    if (proposal?.baseline) {
+      // A transport baseline publishes only its compact final projection
+      // (producer rows, access, items, training, processing), which is the
+      // same final pass JS discovery runs on its converged sets. Accept the
+      // solver's sets only when that pass reproduces them with no source
+      // exclusions and the solver's converged skill levels, passive levels
+      // and primary flags; otherwise discover in JS.
+      const baselineReplay = { dependencyMemo: undefined, access: [], rawAccess: new Map(), transportMemo: {}, surfaceEligibility: new WeakMap(), spatialFailures: new WeakMap(), base: new Map(), baseOwnership: new WeakMap(), expansions: new Map(), entitySources: new Map(), accessEvaluations: 0, rawAccessEvaluations: 0, baseCollections: 0,
+        incrementalPasses: 0, finalizations: 0, membership: replay.membership };
+      const proposed = evaluatePass(state, memberId, options, proposal.admitted, proposal.multiAdmitted, baselineReplay, true).next().value;
+      const finalAdmitted = new Set(proposed.processing.eligibleTaskIds.filter(id => recipeIds.has(id)));
+      const finalMulti = new Set(proposed.processing.multiTaskIds.filter(id => recipeIds.has(id)));
+      const { views } = proposal, skills = baselineReplay.baselineSkills;
+      if (sameIds(finalAdmitted, proposal.admitted) && sameIds(finalMulti, proposal.multiAdmitted)
+        && Object.keys(proposed.processing.sourceExclusions ?? {}).length === 0
+        && views && skills && views.skills.every((skill, s) => skills.levels[skill] === views.levels[s]
+          && skills.passive[skill] === views.passive[s] && skills.trained.has(skill) === (views.trained[s] !== 0))) {
+        coldSolverCounts.baselineAccepted++;
+        Object.defineProperty(proposed.metrics, 'processingPasses', { value: 1, configurable: true });
+        Object.defineProperty(proposed.metrics, 'coldSolver', { value: { solveMs: proposal.solveMs, ...proposal.stats, transportBaseline: true }, configurable: true });
+        proposed.metrics.elapsedMs = performance.now() - started;
+        proposed.diagnostics.push(...proposed.processing.diagnostics);
+        return finish(proposed);
+      }
+      coldSolverCounts.baselineRejected++;
+    } else if (proposal) {
+      if (options?.playFastPath === true) {
+        const fast = evaluatePlayFastPath(state, memberId, options, proposal, replay.membership, started);
+        if (fast) return fast;
+      }
       // Run the speculative final pass with isolated replay counters and an
       // isolated dependency memo so a rejected proposal cannot contaminate
       // JS fallback metrics or incremental unlock counts.
@@ -3205,10 +3247,13 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   const projectedState = state => ({ ...state, members: state.members.map(owner => projectMemberTaskFacts(state, owner, catalogue)) });
   function evaluate(state, memberId, options) {
     state = projectedState(state);
-    const result = eligibilityCache.evaluate(state, memberId, options, () => computeProfiledEligibility(state, memberId, options));
+    const isBaseline = options?.[TRANSPORT_BASELINE] === true;
+    const result = isBaseline
+      ? computeProfiledEligibility(state, memberId, options)
+      : eligibilityCache.evaluate(state, memberId, options, () => computeProfiledEligibility(state, memberId, options));
     if (wasmSolverMode() === 'off' && Object.hasOwn(result.metrics, 'coldSolver')) delete result.metrics.coldSolver;
-    // A play-only result is never a How baseline.
-    if (result.metrics.processingFallbacks === 0 && !result.metrics.playOnly) howInputs.set(result.processing, eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics));
+    // A play-only or transport-baseline result is never a How baseline.
+    if (result.metrics.processingFallbacks === 0 && !result.metrics.playOnly && !isBaseline) howInputs.set(result.processing, eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics));
     return result;
   }
   function how(state, memberId, taskId, { limits, context, cancelled, baseline } = {}) {

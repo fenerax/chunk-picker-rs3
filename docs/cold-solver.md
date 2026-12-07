@@ -95,7 +95,7 @@ Calculations are unaffected either way.
 The solver proposes nothing, and JS discovery runs, for:
 
 - the kill switch, and cached mode before a pack is published;
-- How requests and transport baselines;
+- How requests, and transport baselines while no pack is loaded (see below);
 - custom transport routes, lodestones or transport facts in the engine
   options, and datasets without a retained cache-surface index;
 - with automatic transport, a partner whose Early Travel Unlocks rule selects
@@ -208,7 +208,8 @@ completion scopes above are compared byte for byte against JS discovery in
 `tests/cold-solver-wasm.test.mjs`; catalogue variants, legacy envelopes,
 automatic transport with owner and partner progress, and per-variant
 publication in `tests/cold-solver-phase2a.test.mjs`; personal controls in
-`tests/cold-solver-phase2b.test.mjs`. The pack format is version 4 (69
+`tests/cold-solver-phase2b.test.mjs`; automatic-transport baselines in
+`tests/phase4-end-to-end-perf.test.mjs`. The pack format is version 4 (69
 sections, twelve-word input header, skill-lock release effect) and the
 pack-cache version is 4 (control literals), so older cached packs are misses.
 A cached entry whose control descriptors are malformed does not decode, and
@@ -224,6 +225,32 @@ a variant byte cap, structural changes no longer walk the graphs either:
 walks of about 1.1 s each from the first preparation and evaluation of an
 uncapped engine. With a cap, every growth is still checked against it, solvers
 are released first and variants evicted after, as before.
+
+## Transport baselines
+
+With automatic transport, `deriveAutomaticTransport`
+(`app/core/automatic-transport.mjs`) evaluates each member once with transport
+off (the transport baseline) before every roll, task toggle and chunk
+prediction that changes its signature. That baseline may take a solver
+proposal, under these rules:
+
+- It only borrows a solver that an ordinary evaluation or worker
+  `prepare-rules` already loaded for the variant. It never compiles, loads or
+  publishes a pack, so a cold engine or a cached-mode miss keeps JS discovery.
+- The final pass is the compact baseline projection (producer rows, access,
+  items, training levels). It is accepted only when it reproduces the proposed
+  admitted and Multi Step sets, reports no `sourceExclusions`, and its training
+  levels, passive levels and primary flags equal the solver's converged views.
+  Otherwise JS discovery runs.
+- It always bypasses the eligibility cache, dependency-base reuse and the play
+  fast path (regardless of caller options), and keeps its own counters
+  (`baselineProposed`, `baselineAccepted`, `baselineRejected`,
+  `baselineOutOfScope`, `baselineFailed`) in the variant's `coldSolverState()`
+  entry, so the ordinary counters keep describing play and sidebar evaluations
+  only. An accepted baseline sets `metrics.coldSolver.transportBaseline`.
+
+Its work counters differ from a JS discovery (one pass); the published rows,
+access, items, training, diagnostics and processing are identical.
 
 ## Play fast path
 
@@ -316,5 +343,5 @@ node scripts/build-cold-solver-wasm.mjs --check  # compare with the committed mo
 
 Commit the rebuilt module with any crate change. The `cold-solver` CI job runs
 the crate tests, the byte check, `tests/cold-solver-wasm.test.mjs`,
-`tests/cold-solver-phase2a.test.mjs` and `tests/cold-solver-phase2b.test.mjs`,
-which compare WASM and JS results on the native packs.
+`tests/cold-solver-phase2a.test.mjs`, `tests/cold-solver-phase2b.test.mjs` and
+`tests/phase4-end-to-end-perf.test.mjs`, which compare WASM and JS results on the native packs.
