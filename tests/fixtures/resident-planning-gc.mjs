@@ -63,6 +63,10 @@ async function materialize() {
   await send({ type: 'evaluate', ...(transfer ? { stateTransport: 'json-shared-v1', stateJSON,
     stateJSONBytes: bytes.length, stateRevision: state.revision, stateMemberIds: state.members.map(({ id }) => id) } : { state }),
     snapshotKey, input: 'input', resultTransport: 'json-shared-v1', resultView: 'play-v1' });
+  // A resident read never drains queued admissions (it misses instead), so
+  // let the deferred admission's grace timer publish the baseline first.
+  for (let attempt = 0; attempt < 50 && probe.read().snapshots < 1; attempt++) await delay(10);
+  assert.equal(probe.read().snapshots, 1, 'deferred baseline admission must run after its grace period');
   const planned = await send({ type: 'chunk-planning', ...(transfer ? {} : { state }), snapshotKey,
     input: 'input', chunkId: '12850', residentOnly: true });
   assert.equal(planned.result.format, 'chunk-planning-v1');
@@ -92,5 +96,5 @@ for (let attempt = 0; attempt < 50 && probe.read().snapshots < 2; attempt++) awa
 assert.equal(probe.read().snapshots, 2, 'deferred replacement admission must run after its grace period');
 await collect();
 assert.equal(probe.baseline.deref(), undefined, 'demotion releases the decoded baseline and its heap-meter metadata');
-assert.equal(probe.read().indexes, 1, 'the completed index remains resident throughout GC');
-console.log('request state collected; planning index retained');
+assert.equal(probe.read().indexes, 0, 'per-chunk planning retains no location index');
+console.log('request state collected; no planning index retained');

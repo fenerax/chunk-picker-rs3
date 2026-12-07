@@ -554,7 +554,7 @@ export async function runRealShapeBench(opts) {
     }
     await sleep(300, runSignal);
 
-    // Action 2: Quiet chunk clicks (click #1 builds planningIndex; click #2 reuses it)
+    // Action 2: Quiet chunk clicks (each click runs a per-chunk planning lookup)
     async function chunkClick(name, chunkId, signal) {
       const started = performance.now();
       const [predictRes, planRes] = await Promise.all([

@@ -11,5 +11,5 @@ for (const mode of ['views', 'transfer']) test(`resident index releases hydrated
   const { stdout } = await promisify(execFile)(process.execPath, ['--expose-gc',
     fileURLToPath(new URL('./fixtures/resident-planning-gc.mjs', import.meta.url)), mode],
   { windowsHide: true, timeout: 30000, maxBuffer: 1024 * 1024 });
-  assert.match(stdout, /request state collected; planning index retained/);
+  assert.match(stdout, /request state collected; no planning index retained/);
 });

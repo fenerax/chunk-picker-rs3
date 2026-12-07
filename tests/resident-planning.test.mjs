@@ -24,7 +24,7 @@ const workerData = genericWorkerData({ definitions, world: { chunks: world.chunk
 const state = () => createGroupState(['one', 'two'].map(id => ({ id, name: 'Explorer', unlocked: ['12850'] })));
 const probeURL = new URL('./fixtures/resident-planning-probe.mjs', import.meta.url);
 
-async function fixture(t, { pool, processWorker = false, pause = false, stuck = false, cacheBytes, deadlineClock, fixedEngineTiming = false } = {}) {
+async function fixture(t, { pool, processWorker = false, pause = false, stuck = false, cacheBytes, deadlineClock, fixedEngineTiming = false, holdBookkeeping = false } = {}) {
   const workers = [], messages = [], sent = [];
   const create = data => {
     const worker = processWorker ? new ProcessWorker(data, { probeImport: probeURL.href })
@@ -38,7 +38,7 @@ async function fixture(t, { pool, processWorker = false, pause = false, stuck = 
     workers.push(worker); return worker;
   };
   const scheduler = await createTaskScheduler({ workerFactory: create, predictionWorkerFactory: create,
-    workerData: { ...workerData, pauseResidentPlanning: pause, stuckResidentPlanning: stuck, fixedEngineTiming }, ...(pool ? { maxCalculators: pool } : {}),
+    workerData: { ...workerData, pauseResidentPlanning: pause, stuckResidentPlanning: stuck, fixedEngineTiming, holdBookkeeping }, ...(pool ? { maxCalculators: pool } : {}),
     ...(deadlineClock ? { deadlineClock } : {}),
     fairness: { maxOutstandingJobsPerPicker: 4 }, deadlineMs: 30000 });
   t.after(() => scheduler.close());
@@ -84,9 +84,10 @@ for (const options of [{}, { pool: 2 }, { pool: 1 }, { processWorker: true, pool
     assert.equal(after.worker, baseline.worker);
     assert.equal(after.message.probe.evaluateFull, 1);
     assert.equal(f.sent.at(-1).message.residentOnly, true);
-    assert.ok(after.message.probe.snapshots.some(row => row.planning && row.planningCharge > 0 && row.owner === 'picker:' + A));
-    assert.ok(after.message.probe.ledger.filter(row => row.owner === 'picker:' + A).reduce((sum, row) => sum + row.cost, 0)
-      > baseline.message.probe.ledger.filter(row => row.owner === 'picker:' + A).reduce((sum, row) => sum + row.cost, 0));
+    // A per-chunk lookup retains no location index, so the owner's charge is unchanged.
+    assert.ok(after.message.probe.snapshots.every(row => !row.planning && row.planningCharge === 0));
+    assert.equal(after.message.probe.ledger.filter(row => row.owner === 'picker:' + A).reduce((sum, row) => sum + row.cost, 0),
+      baseline.message.probe.ledger.filter(row => row.owner === 'picker:' + A).reduce((sum, row) => sum + row.cost, 0));
     balanced(after.message.probe);
     // Use the same cold prediction path as before the change for the oracle.
     const oracle = await fixture(t, options);
@@ -141,9 +142,77 @@ test('cold, changed revision/member/input/rules/picker and evicted snapshots fal
   balanced(finalMessages(evicted).at(-1).message.probe);
 });
 
-test('planning growth demotes the foreground snapshot when its heap charge exceeds the owner share', async t => {
-  // Match the baseline exactly, then grow its planning index beyond that heap
-  // allowance. Wire bytes can still fit without retaining the decoded graph.
+test('a demoted (wire-only) snapshot is a resident miss; the resident read never decodes or promotes it', async t => {
+  const f = await fixture(t);
+  await f.evaluate();
+  // One hot slot: evaluating the other member demotes member one to wire bytes.
+  await f.evaluate({ member: 'two' });
+  const before = finalMessages(f).filter(({ worker }) => worker === f.workers[0]).at(-1).message.probe;
+  assert.equal(before.snapshots.length, 2);
+  assert.equal(before.snapshots.filter(row => row.decoded).length, 1, 'member one is cold');
+  const start = f.messages.length;
+  const planned = await f.planning();
+  assert.equal(planned.result.format, 'chunk-planning-v1');
+  assert.ok(f.sent.some(({ worker, message }) => worker === f.workers[0] && message.residentOnly), 'a resident read was attempted');
+  const miss = finalMessages({ messages: f.messages.slice(start) }).find(({ message }) => message.residentPlanningMiss);
+  assert.ok(miss, 'the resident read missed');
+  assert.equal(miss.worker, f.workers[0]);
+  assert.equal(miss.message.probe.hydrations, before.hydrations, 'no cold snapshot was decoded');
+  assert.deepEqual(miss.message.probe.snapshots.map(row => row.decoded), before.snapshots.map(row => row.decoded), 'nothing was promoted');
+  assert.equal(miss.message.probe.locations, before.locations, 'no lookup ran');
+  assert.equal(miss.message.probe.evaluateFull, before.evaluateFull);
+  balanced(miss.message.probe);
+  const oracle = await fixture(t);
+  await oracle.evaluate();
+  assert.deepEqual(planned.result, (await oracle.planning()).result, 'the ordinary lane answers exactly');
+});
+
+for (const pool of [undefined, 1]) test(`pending deferred bookkeeping skips resident dispatch without settling it or restarting, pool=${pool ?? 'none'}`, async t => {
+  const clock = retirementClock(), f = await fixture(t, { pool, holdBookkeeping: true, deadlineClock: clock });
+  // The repeat is a decoded, admitted hit; each reply leaves a held job queued
+  // and announces bookkeeping-state: { pending: true } before the slot is idle.
+  await f.evaluate(); await f.evaluate();
+  const before = finalMessages(f).filter(({ worker }) => worker === f.workers[0]).at(-1).message.probe;
+  assert.ok(before.bookkeepingPending >= 1, 'bookkeeping is pending');
+  assert.ok(before.heldJobs >= 1, 'an ordinary request drained the earlier held job');
+  assert.ok(before.snapshots.some(row => row.decoded && row.owner === 'picker:' + A), 'the baseline is hot');
+  const sentBefore = f.sent.length;
+  // Run planning and another picker's foreground evaluation concurrently while
+  // bookkeeping is pending: the scheduler skips the resident attempt cleanly,
+  // arms no 25 ms resident-cancelled-grace watchdog, and never restarts.
+  const [planned] = await Promise.all([
+    f.planning(),
+    f.evaluate({ scope: f.scheduler.forPicker(B) }),
+  ]);
+  assert.equal(planned.result.format, 'chunk-planning-v1');
+  assert.equal(f.sent.slice(sentBefore).filter(({ worker, message }) => worker === f.workers[0] && message.residentOnly).length, 0,
+    'scheduler skipped resident dispatch while bookkeeping was pending');
+  assert.equal([...clock.timers].filter(timer => timer.ms === 25).length, 0, 'no 25 ms resident-cancelled-grace timer was armed');
+  assert.equal(f.scheduler.getDiagnostics().counts.retired, 0, 'foreground worker was not retired');
+  assert.equal(f.scheduler.getDiagnostics().worker.restarts, 0, 'foreground worker was not restarted');
+  // Defense in depth: a direct residentOnly message while bookkeeping is still
+  // pending also returns a miss without draining the held queue.
+  const afterEval = finalMessages(f).filter(({ worker }) => worker === f.workers[0]).at(-1).message.probe;
+  assert.ok(afterEval.bookkeepingPending >= 1, 'bookkeeping is still pending after the foreground reply');
+  assert.ok(afterEval.heldJobs > before.heldJobs, 'the ordinary lane drained the earlier held queue');
+  const directId = 99999;
+  const directMiss = new Promise(resolve => {
+    const onMsg = message => { if (message.id === directId) { f.workers[0].off('message', onMsg); resolve(message); } };
+    f.workers[0].on('message', onMsg);
+  });
+  f.workers[0].postMessage({ id: directId, pickerId: A, type: 'chunk-planning', residentOnly: true, state: state(), memberId: 'one', input: 'input', chunkId: '12851' });
+  const miss = await directMiss;
+  assert.equal(miss.residentPlanningMiss, true, 'worker-side guard also misses when bookkeeping is pending');
+  assert.equal(miss.probe.heldJobs, afterEval.heldJobs, 'direct resident miss ran no queued job');
+  assert.equal(miss.probe.locations, afterEval.locations, 'direct resident miss ran no lookup');
+  const oracle = await fixture(t);
+  await oracle.evaluate();
+  assert.deepEqual(planned.result, (await oracle.planning()).result, 'the ordinary lane answers exactly');
+});
+
+test('planning retains no index, so a foreground snapshot sized to the owner share stays decoded', async t => {
+  // Match the baseline exactly. A per-chunk lookup adds no retained bytes, so
+  // the decoded graph keeps fitting the same heap allowance.
   const measure = await fixture(t, { fixedEngineTiming: true });
   await measure.evaluate();
   const charge = finalMessages(measure).at(-1).message.probe.snapshots[0].charge;
@@ -154,8 +223,9 @@ test('planning growth demotes the foreground snapshot when its heap charge excee
   const reply = finalMessages(f).at(-1).message;
   assert.equal(planned.result.format, 'chunk-planning-v1');
   assert.equal(reply.probe.evaluateFull, 1);
-  assert.equal(reply.probe.snapshots.length, 1, 'the smaller wire representation remains reusable');
-  assert.equal(reply.probe.snapshots[0].decoded, false, 'oversized heap charge demotes the decoded graph');
+  assert.equal(reply.probe.snapshots.length, 1);
+  assert.equal(reply.probe.snapshots[0].decoded, true, 'planning does not grow the decoded graph');
+  assert.equal(reply.probe.snapshots[0].charge, charge);
   balanced(reply.probe);
   assert.deepEqual(planned.result, (await measure.planning()).result);
 });
@@ -232,7 +302,8 @@ function retirementClock() {
     clearTimeout(timer) { timers.delete(timer); },
   };
 }
-for (const pool of [undefined, 1]) for (const stage of ['scan', 'charge', 'projection']) {
+// Planning no longer charges a retained index, so there is no charge stage.
+for (const pool of [undefined, 1]) for (const stage of ['scan', 'projection']) {
   for (const stuck of [false, true]) test(`another picker preempts ${stage}, pool=${pool ?? 'none'}, stuck=${stuck}`, async t => {
     const clock = retirementClock(), f = await fixture(t, { pool, pause: stage, stuck, deadlineClock: clock });
     await f.evaluate();
@@ -250,7 +321,7 @@ for (const pool of [undefined, 1]) for (const stage of ['scan', 'charge', 'proje
     } else {
       const reply = await cancelled;
       balanced(reply.probe);
-      assert.equal(reply.probe.snapshots.some(row => row.planning), stage === 'projection', 'only fully charged indexes survive');
+      assert.ok(reply.probe.snapshots.every(row => !row.planning), 'no planning index is retained');
     }
     await next;
     assert.equal((await planning).result.format, 'chunk-planning-v1');
@@ -264,7 +335,7 @@ for (const pool of [undefined, 1]) for (const stage of ['scan', 'charge', 'proje
   });
 }
 
-function fakeFactory() {
+function fakeFactory(extraSupports = []) {
   const workers = [];
   const create = () => {
     const worker = new EventEmitter(); worker.messages = [];
@@ -275,7 +346,7 @@ function fakeFactory() {
       worker.emit('message', { id: message.id, pickerId: message.pickerId, result: { format: 'chunk-planning-v1' } });
     };
     workers.push(worker);
-    queueMicrotask(() => worker.emit('message', { type: 'ready', catalogue: [], supports: ['evaluate', 'chunk-planning', 'resident-chunk-planning'] }));
+    queueMicrotask(() => worker.emit('message', { type: 'ready', catalogue: [], supports: ['evaluate', 'chunk-planning', 'resident-chunk-planning', ...extraSupports] }));
     return worker;
   };
   return { create, workers };
@@ -357,4 +428,68 @@ test('pooled resident attempts never allocate or wait, including a queued foregr
   assert.equal(foreground.tryIdle(A, () => foreground.postMessage({ id: 3, pickerId: A, type: 'chunk-planning' })), true);
   f.workers[0].finish();
   assert.equal(f.workers.length, 1);
+});
+
+test('optional work refused admission does not block a resident read', async t => {
+  // Residency disabled: prewarm admission is refused, so the optional waiter
+  // can never use the idle slot and stays queued.
+  const sessions = { enabled: false, memoryBytes: 1024 ** 4, estimatedBytes: 1, remaining: () => 0, remainingAny: () => 0,
+    lastActive: () => -Infinity, diagnostics: () => ({}) };
+  const f = fakeFactory(), pool = createCalculatorPool({ limit: 1, sessions, workerFactory: f.create, workerData: () => ({}) });
+  t.after(() => pool.close());
+  const foreground = pool.createEndpoint(true), optional = pool.createEndpoint(true);
+  await Promise.all([once(foreground, 'message'), once(optional, 'message')]);
+  foreground.schedule(() => ({ pickerId: A, interactive: true }), () => foreground.postMessage({ id: 1, pickerId: A, type: 'evaluate' }));
+  f.workers[0].finish();
+  optional.schedule(() => ({ pickerId: B, interactive: false }), () => assert.fail('refused optional work never starts'));
+  assert.equal(pool.diagnostics().waiting, 1);
+  assert.equal(foreground.tryIdle(A, () => foreground.postMessage({ id: 2, pickerId: A, type: 'chunk-planning' })), true);
+  f.workers[0].finish();
+  assert.equal(pool.diagnostics().waiting, 1, 'the refused optional waiter is still queued');
+  assert.equal(f.workers.length, 1);
+});
+
+test('bookkeeping-state blocks resident tryIdle for chunk-planning while allowing proof export, and re-enables once idle', async t => {
+  const f = fakeFactory(), pool = createCalculatorPool({ limit: 1, workerFactory: f.create, workerData: () => ({}) });
+  t.after(() => pool.close());
+  const foreground = pool.createEndpoint(true);
+  await once(foreground, 'message');
+  foreground.schedule(() => ({ pickerId: A, interactive: true }), () => foreground.postMessage({ id: 1, pickerId: A, type: 'evaluate' }));
+  f.workers[0].emit('message', { type: 'bookkeeping-state', pending: true });
+  f.workers[0].finish();
+  assert.equal(foreground.tryIdle(A, () => assert.fail('must skip chunk-planning while bookkeeping is pending/draining')), false);
+  // Proof export drains bookkeeping safely and must not be blocked by pending bookkeeping.
+  assert.equal(foreground.tryIdle(A, () => foreground.postMessage({ id: 2, pickerId: A, type: 'eligibility-proof-export' }), { skipBookkeepingPending: false }), true);
+  f.workers[0].finish();
+  f.workers[0].emit('message', { type: 'bookkeeping-state', pending: false });
+  assert.equal(foreground.tryIdle(A, () => foreground.postMessage({ id: 3, pickerId: A, type: 'chunk-planning' })), true);
+  f.workers[0].finish();
+  assert.equal(f.workers.length, 1);
+
+  // Verify the scheduler-level dispatch path (both non-pooled and pooled) allows
+  // eligibility-proof-export while bookkeeping is pending, while skipping chunk-planning.
+  for (const maxCalculators of [undefined, 2]) {
+    const fg = fakeFactory(['predict', 'eligibility-proof-export']), pred = fakeFactory(['predict', 'eligibility-proof-export']);
+    const scheduler = await createTaskScheduler({ workerFactory: fg.create, predictionWorkerFactory: pred.create, maxCalculators });
+    t.after(() => scheduler.close());
+    const init = scheduler.evaluate(state(), 'one', 'evaluate', undefined, 'init', 'input');
+    fg.workers[0].emit('message', { type: 'bookkeeping-state', pending: true });
+    fg.workers[0].finish();
+    await init;
+    // Preview triggers an eligibilitySeedRequest -> scheduler calls exportEligibilityProof on foreground.
+    const fgBefore = fg.workers[0].messages.length;
+    const predict = scheduler.evaluate(state(), 'one', 'predict', '12851', 'pred', 'input');
+    await new Promise(resolve => setImmediate(resolve));
+    const predWorker = maxCalculators ? fg.workers.find(w => w.messages.some(m => m.type === 'predict')) : pred.workers[0];
+    assert.ok(predWorker, `prediction worker started (pool=${maxCalculators ?? 'none'})`);
+    const predMsg = predWorker.messages.findLast(m => m.type === 'predict');
+    predWorker.emit('message', { id: predMsg.id, type: 'progress', eligibilitySeedRequest: { namespace: 'ns', key: 'k', maxBytes: 1024, offset: 0 } });
+    await new Promise(resolve => setImmediate(resolve));
+    const exportMsg = fg.workers[0].messages.slice(fgBefore).find(m => m.type === 'eligibility-proof-export');
+    assert.ok(exportMsg, `eligibility-proof-export dispatched while bookkeeping pending (pool=${maxCalculators ?? 'none'})`);
+    fg.workers[0].finish();
+    await new Promise(resolve => setImmediate(resolve));
+    predWorker.finish();
+    await predict;
+  }
 });

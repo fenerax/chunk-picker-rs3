@@ -218,6 +218,23 @@ test('shared picker workers retain ordinary projections within the same ledger',
 });
 
 
+test('shared picker workers keep a planning draft baseline across a plain request', async t => {
+  const send = await fixture(t, 1024 * 1024, true), draft = { changes: { unlockChunks: ['12852'] } };
+  const planningRequest = { type: 'sandbox', chunkId: { ...draft, planningChunkId: '12852' } };
+  // A second picker on the worker makes ordinary drafts eligible for trimming.
+  await send(1, 'one', { type: 'sandbox', chunkId: draft });
+  const sandboxRows = reply => reply.accounting.measured.filter(row => row.sandbox && row.owner === 'picker:picker-0');
+  const planned = await send(0, 'one', planningRequest);
+  assert.ok(sandboxRows(planned).length > 0 && sandboxRows(planned).every(row => !row.projectionOnly), 'planning keeps its baseline');
+  const plain = await send(0, 'one', { type: 'sandbox', chunkId: draft });
+  assert.equal(plain.cache.hypotheticalHit, true);
+  assert.ok(sandboxRows(plain).every(row => !row.projectionOnly), 'a plain hit does not trim a draft that served planning');
+  const again = await send(0, 'one', planningRequest), control = await send(0, 'one', { ...planningRequest, input: 'uncached-control' });
+  assert.equal(again.cache.hypotheticalHit, true);
+  assert.deepEqual(again.planning, control.planning);
+});
+
+
 test('cached detailed and ordinary drafts stay warm when valid admission evicts the current baseline', async t => {
   const request = { type: 'sandbox', chunkId: { changes: { unlockChunks: ['12852'] }, previewChunkId: '12851', planningChunkId: '12852' } };
   const control = await fixture(t, 1024 * 1024, true), expected = await control(0, 'one', request);

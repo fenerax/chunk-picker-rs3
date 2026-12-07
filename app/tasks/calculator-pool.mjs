@@ -111,7 +111,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     slot.timer?.unref?.();
   }
   function allocate(pendingOwner, cold = true) {
-    const slot = { worker: workerFactory(workerData(!ready, pendingOwner?.group)), ready: false, idleAt: clock.now(), cold: cold && !!pendingOwner, pendingOwner, group: pendingOwner?.group, createdForMaintenance: !!pendingOwner?.maintenance, snapshots: new Map(), ownedBases: new Set() };
+    const slot = { worker: workerFactory(workerData(!ready, pendingOwner?.group)), ready: false, idleAt: clock.now(), cold: cold && !!pendingOwner, pendingOwner, group: pendingOwner?.group, createdForMaintenance: !!pendingOwner?.maintenance, bookkeepingPending: false, snapshots: new Map(), ownedBases: new Set() };
     if (onCalculatorLifecycle && pendingOwner) slot.lastLane = new WeakRef(pendingOwner);
     slot.exit = new Promise(resolve => { slot.resolveExit = resolve; });
     onWorker?.(slot.worker);
@@ -141,7 +141,8 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
       else fail(new Error('Calculator exited.'), 'crash', 'worker-exit');
     });
     slot.worker.on('message', message => {
-      if (message.type === 'bookkeeping-flushed') { slot.onFlushed?.(message.id); return; }
+      if (message.type === 'bookkeeping-state') { slot.bookkeepingPending = !!message.pending; return; }
+      if (message.type === 'bookkeeping-flushed') { slot.bookkeepingPending = false; slot.onFlushed?.(message.id); return; }
       if (slot.stopping) { releaseEligibilityChunk(message); return; }
       if (message.type === 'ready') {
         if (ready?.datasetDigest !== undefined && message.datasetDigest !== ready.datasetDigest) { fail(new Error('Calculator dataset mismatch.')); return; }
@@ -279,11 +280,16 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     }
     // Optional resident work never waits, allocates, or jumps a queued job.
     // A weak hint cannot keep a retired calculator or its graphs alive.
-    tryIdle(pickerId, run) {
-      return this.tryResident(pickerId, run, this.lastSlot?.deref());
+    tryIdle(pickerId, run, { skipBookkeepingPending = true } = {}) {
+      const slot = this.lastSlot?.deref();
+      if (!slot || (skipBookkeepingPending && slot.bookkeepingPending)) return false;
+      return this.tryResident(pickerId, run, slot);
     }
     tryResident(pickerId, run, slot) {
-      if (closed || this.stopped || this.slot || waiting.size || optimizationsSuspended || !slot || !slots.has(slot)
+      // Peeking a lane may settle its expired optional work. Check every slot
+      // and pool condition afterwards, against the state that peek left.
+      if (closed || !slot || residentBlocked(slot)) return false;
+      if (closed || this.stopped || this.slot || optimizationsSuspended || !slots.has(slot)
         || !slot.ready || slot.stopping || slot.worker.profileRetiring || slot.owner
         || sessions && (sessions.memoryBytes === 0 || reserved() > sessions.memoryBytes)) return false;
       clock.clearTimeout(slot.timer);
@@ -319,6 +325,20 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
       pump(); return this.termination;
     }
     unref() { return this; }
+  }
+  // Optional resident work yields to every queued interactive request (it may
+  // reclaim or evict this slot) and to admitted optional work that could run on
+  // this slot now. Optional work refused admission, or confined to another
+  // group, cannot use this slot and does not block a resident read.
+  function residentBlocked(slot) {
+    for (const [endpoint, request] of waiting) {
+      if (endpoint.stopped) continue;
+      const next = request.peek();
+      if (!next) continue;
+      if (next.interactive) return true;
+      if ((limit === 1 || slot.group === endpoint.group) && (next.maintenance ? canMaintenance() : canPrewarm(next.pickerId))) return true;
+    }
+    return false;
   }
   function canPrewarm(pickerId) {
     return !sessions || keepWarm() && sessions.remaining(pickerId) > 0 && reserved() <= sessions.memoryBytes;

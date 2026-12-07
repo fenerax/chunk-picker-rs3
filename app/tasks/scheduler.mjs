@@ -742,6 +742,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
   const latestRevisions = new Map(), prewarmSubscriptions = new Map(), closedPickers = new Set();
   const revisionFor = pickerId => latestRevisions.get(pickerId) ?? -1;
   let firstCalculation = true;
+  let workerBookkeepingPending = false;
   let receivedCatalogue = false, recovering = false;
   let supported = new Set();
   let status = 'starting', restarts = 0, failures = 0, nextRetryAt = null, compileMs = 0, lastFailure = null;
@@ -878,6 +879,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     clearImmediate(idleTimer); idleTimer = undefined;
     const old = worker; worker = undefined; generation++;
     firstCalculation = true;
+    workerBookkeepingPending = false;
     status = 'sleeping'; idleStops++; sentSnapshots.clear(); cache.clear();
     onSleep?.();
     if (wasIdle && !calculatorPool && old && supported.has('flush-bookkeeping')) flushAndTerminate(old, 2000);
@@ -1111,6 +1113,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     clearImmediate(idleTimer); idleTimer = undefined;
     const old = worker; worker = undefined; generation++;
     firstCalculation = true;
+    workerBookkeepingPending = false;
     status = 'sleeping'; counts.retired++; sentSnapshots.clear();
     // Idle sleep clears caches; retirement deliberately does not call onSleep.
     // wake() already waits for termination before allocating a replacement.
@@ -1128,6 +1131,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     recovering = true;
     clearCancelledGrace();
     firstCalculation = true;
+    workerBookkeepingPending = false;
     const profiling = kind === 'profile-retired';
     if (!profiling) failures++;
     if (!profiling) lastFailure = { kind, at: new Date().toISOString() };
@@ -1339,6 +1343,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
   function launch() {
     if (closed) return;
     firstCalculation = true;
+    workerBookkeepingPending = false;
     status = 'starting'; nextRetryAt = null;
     lastProgressAt = idleClock.now();
     const ownGeneration = ++generation;
@@ -1362,6 +1367,8 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     worker.on('profile-retiring', () => { if (ownGeneration === generation && !closed) pump(); });
     worker.on('profile-retired', () => { if (ownGeneration === generation && !closed) failure('profile-retired'); });
     worker.on('message', message => {
+      if (message.type === 'bookkeeping-state') { if (ownGeneration === generation && !closed) workerBookkeepingPending = !!message.pending; return; }
+      if (message.type === 'bookkeeping-flushed') { if (ownGeneration === generation && !closed) workerBookkeepingPending = false; return; }
       if (message.type === 'task-catalogue') { if (ownGeneration === generation && !closed) onTaskCatalogue?.(message); return; }
       const final = !['ready', 'progress', 'prediction-prepared'].includes(message.type);
       if (ownGeneration !== generation || closed || !active || message.id !== active.id) {
@@ -1736,9 +1743,12 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       });
       if (residentOnly) {
         queue.splice(queue.indexOf(entry), 1);
+        const skipBookkeepingPending = type === 'chunk-planning';
         const run = () => { if (calculatorPool) sentSnapshots = worker.snapshotHints; dispatch(entry); };
         if (calculatorPool) {
-          if (!worker.tryIdle(pickerId, run)) settle(entry, residentPlanningUnavailable());
+          if (!worker.tryIdle(pickerId, run, { skipBookkeepingPending })) settle(entry, residentPlanningUnavailable());
+        } else if (skipBookkeepingPending && workerBookkeepingPending) {
+          settle(entry, residentPlanningUnavailable());
         } else run();
       } else {
         wake(); pump();

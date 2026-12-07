@@ -199,6 +199,14 @@ export function createSerializedSnapshotCache(budget, { context = () => undefine
     return cost;
   };
   return Object.freeze({ entries, stage, set, refresh, measure,
+    // An already-decoded value, or undefined. Unlike entries.get(), a cold
+    // (wire-only) record is never decompressed, deserialized or promoted.
+    getHot(key) {
+      const record = Map.prototype.get.call(entries, key);
+      if (!record?.value) return;
+      budget.touch(record); hotSet.touch(record);
+      return record.value;
+    },
     isCurrent(key, value) { const record = metadata.get(value)?.retainedRecord; return !!record && Map.prototype.get.call(entries, key) === record; },
     fits(value, preserve = []) {
       const entry = metadata.get(value), cost = measure(value);

@@ -18,6 +18,7 @@ import { createEligibilityCache } from '../app/tasks/eligibility-cache.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { projectPlayTask } from '../app/play-view.mjs';
 import { PLAY_V2_FIELDS, PLAY_V2_DIGEST } from '../app/play-v2-fields.mjs';
+import { hydratePlayV2 } from '../app/play-v2-hydrate.mjs';
 import { TASK_WORKER_RESOURCE_LIMITS } from '../app/tasks/worker-limits.mjs';
 
 const native = await (async () => {
@@ -255,14 +256,16 @@ test('the play fast path fails closed to the full JS result', { skip }, () => {
 
 async function startWorker(enabled) {
   const { definitions, world } = native;
-  const env = { ...process.env, RS3_WASM_SOLVER: enabled ? '1' : '0' };
+  const env = { ...process.env, RS3_WASM_SOLVER: enabled ? '1' : '0', RS3_PLAY_V2_LATE_MS: '600000' };
   const worker = new Worker(new URL('../app/tasks/worker.mjs', import.meta.url), {
     env,
     resourceLimits: TASK_WORKER_RESOURCE_LIMITS,
     workerData: { definitions, datasetSelection: selectedDataset.workerSelection(), datasetDigest: selectedDataset.digest,
-      playV2: true, datasetOptions: { reviewedOverlays: true }, preparedDatasetStages: preparedDefinitionStages(definitions),
+      playV2: true, publishTaskCatalogue: true, datasetOptions: { reviewedOverlays: true }, preparedDatasetStages: preparedDefinitionStages(definitions),
       world: { chunks: world.chunks, areas: world.areas, surface: world.surface }, extraRules: [] },
   });
+  // The compact catalogue this worker encodes play-v2 twins against.
+  worker.on('message', message => { if (message.type === 'task-catalogue') worker.taskCatalogue = JSON.parse(decoded(message.bytes)); });
   for (;;) { const [message] = await once(worker, 'message'); if (message.type === 'ready') break; }
   return worker;
 }
@@ -318,6 +321,10 @@ const solverState = async worker => (await request(worker, { type: 'cold-solver-
 test('compact play-v1 replies match with the fast path; every full-baseline caller upgrades the play-only snapshot', { skip }, async t => {
   const catalogue = nativeCatalogue();
   const replyBody = ({ id: _id, ...rest }) => rest;
+  // The partner's pre-cached bytes are its compact play reply, computed on the
+  // play fast path like any live play-v1 reply: only work counters may differ.
+  const followUpBody = reply => reply.partnerUnlockReuse
+    ? { ...replyBody(reply), partnerUnlockReuse: canonicalDigest(reply.partnerUnlockReuse, true, { ignoreCompact: true }) } : replyBody(reply);
   const decodeJSON = reply => Object.fromEntries(Object.entries(reply).filter(([key]) => /JSON$/.test(key)).map(([key, value]) => [key, JSON.parse(decoded(value))]));
   const scenarios = [
     ['empty', { ...duo(40), revision: 0 }],
@@ -377,7 +384,7 @@ test('compact play-v1 replies match with the fast path; every full-baseline call
         const hasBaselineHit = message.type === 'sandbox' || message.type === 'area-check' || message.type === 'death-estimates';
         if (hasBaselineHit) assert.equal(reply.result.cache.baselineHit, true, `${name} off baselineHit`);
         if (message.type === 'death-estimates') assert.equal(reply.result.cache.baselineEvaluations, 0, `${name} off baselineEvaluations`);
-        expectedFollowUp.set(name, canonicalDigest(isJson ? decodeJSON(reply) : replyBody(reply), false, {
+        expectedFollowUp.set(name, canonicalDigest(isJson ? decodeJSON(reply) : followUpBody(reply), false, {
           ignoreCompact: message.type === 'predict',
           ignoreBaselineHit: hasBaselineHit,
         }));
@@ -415,6 +422,7 @@ test('compact play-v1 replies match with the fast path; every full-baseline call
     }
   }
   await request(on, { type: 'prepare-rules', state: { revision: followUpState.revision, rules: followUpState.rules }, revision: followUpState.revision });
+  let partnerReply, partnerAccepted;
   for (const [name, message, isJson] of followUps) {
     const input = `follow-up-${name}`;
     await checkPlay(followUpState, 'p1', input, followUpExpectedPlay, input);
@@ -422,15 +430,42 @@ test('compact play-v1 replies match with the fast path; every full-baseline call
     // (no full baseline retained), and why-task below still upgrades in place.
     if (name === 'why') await checkPlay(followUpState, 'p1', input, followUpExpectedPlay, input);
     const ask = message.type === 'why-task' || message.type === 'how-task' ? { ...message, chunkId: subjectId } : message;
+    const acceptedBefore = name === 'predict' ? (await solverState(on)).playAccepted ?? 0 : undefined;
     const reply = await request(on, { pickerId: input, state: followUpState, memberId: 'p1', input, ...ask });
+    // Only the partner pre-cache may take the fast path inside a Preview: the
+    // owner's baseline and hypothetical evaluations are full.
+    if (name === 'predict') { partnerReply = reply; partnerAccepted = (await solverState(on)).playAccepted - acceptedBefore; }
     const hasBaselineHit = message.type === 'sandbox' || message.type === 'area-check' || message.type === 'death-estimates';
     if (hasBaselineHit) assert.equal(reply.result.cache.baselineHit, false, `${name} upgraded play-only snapshot`);
     if (message.type === 'death-estimates') assert.equal(reply.result.cache.baselineEvaluations, 1, `${name} upgraded baselineEvaluations`);
-    assert.equal(canonicalDigest(isJson ? decodeJSON(reply) : replyBody(reply), false, {
+    assert.equal(canonicalDigest(isJson ? decodeJSON(reply) : followUpBody(reply), false, {
       ignoreCompact: message.type === 'predict',
       ignoreBaselineHit: hasBaselineHit,
     }), expectedFollowUp.get(name), `${input} ${message.type}`);
   }
+
+  // The scheduler serves the partner pre-cache as the saved partner's own
+  // compact reply. Compare the actual payload, play-v1 bytes and hydrated
+  // play-v2 twins alike, with a live compact reply for the saved state.
+  assert.equal(partnerAccepted, 1, 'the partner pre-cache took the play fast path');
+  const partner = partnerReply.partnerUnlockReuse;
+  assert.equal(partner?.memberId, 'p2');
+  const saved = { ...followUpState, members: followUpState.members.map(member => member.id === 'p1' ? { ...member, unlocked: [...new Set([...member.unlocked, neighbour])] } : member) };
+  const liveBefore = (await solverState(on)).playAccepted;
+  const live = await request(on, playMsg(saved, 'p2', 'follow-up-saved-partner', 'follow-up-saved-partner'));
+  assert.equal((await solverState(on)).playAccepted, liveBefore + 1, 'the live saved-partner reply took the play fast path');
+  const compactCatalogue = on.taskCatalogue;
+  assert.ok(compactCatalogue, 'the worker published its compact catalogue');
+  for (const [key, twin] of Object.entries(PLAY_V2_FIELDS)) {
+    assert.ok(partner[key] instanceof SharedArrayBuffer && live[key] instanceof SharedArrayBuffer, key);
+    const expected = JSON.parse(decoded(live[key]));
+    assert.equal(canonicalDigest(JSON.parse(decoded(partner[key])), false), canonicalDigest(expected, false), `partner ${key}`);
+    assert.ok(partner[twin] instanceof SharedArrayBuffer && live[twin] instanceof SharedArrayBuffer, `${twin} is carried`);
+    const hydrated = hydratePlayV2(JSON.parse(decoded(partner[twin])), compactCatalogue);
+    assert.equal(canonicalDigest(hydrated, false), canonicalDigest(expected, false), `partner hydrated ${twin}`);
+    assert.equal(canonicalDigest(hydrated, false), canonicalDigest(hydratePlayV2(JSON.parse(decoded(live[twin])), compactCatalogue), false), `live hydrated ${twin}`);
+  }
+  assert.equal(partner[PLAY_V2_DIGEST], live[PLAY_V2_DIGEST]);
 
   // Resident planning never projects a play-only snapshot; the ordinary
   // request upgrades it and matches.

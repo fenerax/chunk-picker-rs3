@@ -101,3 +101,31 @@ The historical scale-400 e2 timings and the resident-index timings in
 [`engine-profile.md`](engine-profile.md#after-ordinary-request-types) explain
 the mechanism; they are not measurements of this change. No live save,
 real-size timing run, RSS comparison or user-facing latency gate was used.
+
+## Per-chunk lookup (supersedes the retained index)
+
+Chunk planning no longer builds, retains or charges the full-world location
+index. `chunkPlanningLookup` and `chunkPlanningLookupSteps` in
+`app/tasks/chunk-planning-index.mjs` answer one location key directly from
+the full baseline. Static reverse maps are cached per declaration index:
+accepted raw location strings by key, declared source names by key, clue
+markers by key, and each record's expanded `Chunks` and named-source
+declarations. A lookup scans the baseline's tasks once, files only evidence
+that reaches the requested key, and returns rows and clues in the full
+index's order. `buildChunkPlanningIndex` and its incremental form remain for
+other callers, such as map task locations.
+
+Resident planning therefore has no charge stage or ledger growth. The worker
+drains the lookup in 8 ms slices, yields between slices and checks the same
+cancellation; nothing needs rolling back. Prediction-lane planning and
+sandbox snapshots use the same lookup. The previous paragraphs on charging,
+`trackPlanningIndex` and owner-share demotion describe the retained index and
+are historical.
+
+A resident read still yields to every queued interactive request. It now
+ignores queued optional work that cannot use its slot: work refused prewarm
+or maintenance admission, or work confined to another calculator group.
+
+`tests/phase3-chunk-clicks.test.mjs` compares the lookup with the full index
+on randomized synthetic worlds and on a full synthetic-dataset evaluation:
+row order, task identity, evidence order and clue markers must match exactly.

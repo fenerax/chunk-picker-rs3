@@ -2,7 +2,7 @@ const PROFILE_ENABLED = process.env.RS3_PROFILE === '1';
 import { assertWorkerHeapLimit } from './worker-limits.mjs';
 if (workerData.enforceMemoryLimit) assertWorkerHeapLimit();
 const profile = PROFILE_ENABLED ? await import('../profile-spans.mjs') : undefined;
-import { createWorkerCacheBudget, trackPlanningIndex, trackSnapshotCore } from './snapshot-cache.mjs';
+import { createWorkerCacheBudget, trackSnapshotCore } from './snapshot-cache.mjs';
 import { createSerializedSnapshotCache } from './serialized-snapshot-cache.mjs';
 import { createSnapshotHotSet } from './snapshot-hot-set.mjs';
 import { createDeferredBookkeeping } from './deferred-bookkeeping.mjs';
@@ -35,7 +35,7 @@ import { projectDuoSidebarResult } from '../duo-play-view.mjs';
 import { buildTaskCatalogue, encodePlayV2JSON } from '../play-v2.mjs';
 import { PLAY_V2_FIELDS, PLAY_V2_DIGEST } from '../play-v2-fields.mjs';
 import { gzipJSONObjectPrefix } from './gzip-prefix.mjs';
-import { buildChunkPlanningIndex, buildChunkPlanningIndexIncremental } from './chunk-planning-index.mjs';
+import { chunkPlanningLookup, chunkPlanningLookupSteps } from './chunk-planning-index.mjs';
 import { projectMapTaskLocations } from './map-task-locations.mjs';
 import { createTaskReuseFingerprint } from './unlock-reuse.mjs';
 import { STATE_SNAPSHOT_LIMIT } from './state-transfer.mjs';
@@ -112,13 +112,28 @@ const inputByteCeiling = memoryBudget.stateBytes === null ? null : Math.floor(me
 // longer than BOOKKEEPING_MAX_DELAY_MS in total. The queue stays bounded by
 // its limit, and every cache reader still drains it synchronously first.
 const BOOKKEEPING_GRACE_MS = 25, BOOKKEEPING_MAX_DELAY_MS = 750;
-let bookkeepingRun, bookkeepingTimer, bookkeepingDeadline = 0;
+let bookkeepingRun, bookkeepingTimer, bookkeepingDeadline = 0, bookkeepingNotified = false, reportBookkeeping = false;
+// Keep the scheduler/pool informed while deferred bookkeeping is queued or
+// draining so optional resident reads never enter a slot mid-drain and trip
+// the 25 ms resident-cancelled-grace watchdog. Enabled only for callers that
+// opt into progress/control messages (the scheduler/pool), never direct-worker
+// callers expecting one reply per request.
+function reportBookkeepingState(pending) {
+  if (!reportBookkeeping) return;
+  const next = !!pending;
+  if (next === bookkeepingNotified) return;
+  bookkeepingNotified = next;
+  parentPort.postMessage({ type: 'bookkeeping-state', pending: next });
+}
 function runBookkeepingNow() {
   clearTimeout(bookkeepingTimer);
   const run = bookkeepingRun;
   bookkeepingRun = bookkeepingTimer = undefined;
   bookkeepingDeadline = 0;
-  run?.();
+  if (!run) return;
+  reportBookkeepingState(true);
+  try { run(); }
+  finally { reportBookkeepingState(bookkeeping.pending); }
 }
 function armBookkeeping() {
   if (!bookkeepingRun) return;
@@ -128,10 +143,20 @@ function armBookkeeping() {
   bookkeepingTimer = setTimeout(runBookkeepingNow, Math.min(BOOKKEEPING_GRACE_MS, remaining));
   bookkeepingTimer.unref?.();
 }
-const bookkeeping = createDeferredBookkeeping({ limit: 8, schedule: run => setImmediate(() => {
+const rawBookkeeping = createDeferredBookkeeping({ limit: 8, schedule: run => setImmediate(() => {
   bookkeepingRun = run; bookkeepingDeadline = performance.now() + BOOKKEEPING_MAX_DELAY_MS;
   armBookkeeping();
 }) });
+const bookkeeping = {
+  get pending() { return rawBookkeeping.pending; },
+  get failures() { return rawBookkeeping.failures; },
+  get lastError() { return rawBookkeeping.lastError; },
+  defer(job) { rawBookkeeping.defer(job); reportBookkeepingState(true); },
+  drain() {
+    try { return rawBookkeeping.drain(); }
+    finally { reportBookkeepingState(rawBookkeeping.pending); }
+  },
+};
 const engineOptions = { eligibilityBudget: snapshotBudget, dataset: selectedDataset, ...workerData.datasetOptions,
   variantByteLimit: boundedMemoryOption(process.env.RS3_ENGINE_VARIANT_BYTES ?? workerData.datasetOptions?.variantByteLimit, memoryBudget.engineBytes),
   skillGuideCatalogue: workerData.skillGuideCatalogue, ownedCatalogueSemantics: workerData.ownedCatalogueSemantics === true,
@@ -184,7 +209,8 @@ const PLAY_V2_ENVELOPE_BYTES = 256;
 // before it, so a play-v1 list never waits behind it and HTTP serves play-v1.
 // A request that has run PLAY_V2_LATE_MS in this worker also skips it: that
 // covers waiters that joined after dispatch, whose deadline was never sent.
-const PLAY_V2_LATE_MS = 6000, PLAY_V2_RESERVE_MS = 1000;
+const envMs = (name, fallback) => { const n = Number(process.env[name]); return Number.isFinite(n) && n >= 0 ? n : fallback; };
+const PLAY_V2_LATE_MS = envMs('RS3_PLAY_V2_LATE_MS', 6000), PLAY_V2_RESERVE_MS = 1000;
 const playV2Budget = (timingMs, started, deadline) => ({ timingMs, started, deadline: Number.isFinite(deadline) ? deadline : undefined });
 const playV2Open = budget => performance.now() - budget.started <= PLAY_V2_LATE_MS
   && (budget.deadline === undefined || Date.now() + PLAY_V2_RESERVE_MS < budget.deadline);
@@ -590,8 +616,8 @@ function predictionFor(state, memberId, chunkId, snapshot, timingMs, source = st
   });
 }
 const noPlanningCheckpoint = () => {};
-function* chunkPlanningRows(index, chunkId, checkpoint = noPlanningCheckpoint) {
-  for (const { task, evidence } of index.byLocation.get(String(chunkId))?.values() ?? []) {
+function* chunkPlanningRows(rows, checkpoint = noPlanningCheckpoint) {
+  for (const { task, evidence } of rows) {
     checkpoint();
     const row = { task: { ...projectPlayTask(task, { retainHiddenDisplay: true }),
       ...(task.record?.ClueTier !== undefined ? { record: { ClueTier: task.record.ClueTier } } : {}) }, evidence };
@@ -599,51 +625,51 @@ function* chunkPlanningRows(index, chunkId, checkpoint = noPlanningCheckpoint) {
     yield row;
   }
 }
-function chunkPlanningResult(snapshot, index, chunkId, rows) {
-  return { format: 'chunk-planning-v1', chunkId, rows,
-    clueLocations: index.clueLocations.get(String(chunkId)) ?? [], access: snapshot.baseline.access };
+function chunkPlanningResult(snapshot, lookup, chunkId, rows) {
+  return { format: 'chunk-planning-v1', chunkId, rows, clueLocations: lookup.clueLocations, access: snapshot.baseline.access };
 }
+// One chunk's rows come straight from the full baseline. The complete
+// full-world location index is never built, retained or charged here.
+// Worker definitions, world and compiled task records never change for this
+// isolate's lifetime, so the lookup may reuse its static maps across calls.
+const PLANNING_LOOKUP = Object.freeze({ immutable: true });
 function chunkPlanningFor(snapshot, chunkId) {
-  const index = snapshot.planningIndex ??= trackPlanningIndex(
-    buildChunkPlanningIndex(definitions, snapshot.baseline, workerData.world), snapshot.baseline);
-  completeCache.refresh(snapshot); sandboxCache.refresh(snapshot);
-  return chunkPlanningResult(snapshot, index, chunkId, [...chunkPlanningRows(index, chunkId)]);
+  const lookup = chunkPlanningLookup(definitions, snapshot.baseline, workerData.world, chunkId, PLANNING_LOOKUP);
+  return chunkPlanningResult(snapshot, lookup, chunkId, [...chunkPlanningRows(lookup.rows)]);
 }
 async function residentChunkPlanningFor(state, memberId, chunkId, input, abandoned, pickerId) {
-  const key = JSON.stringify(calculationKey(state, memberId, input)), snapshot = snapshots.get(key);
-  // A play-only baseline is a miss: the ordinary path upgrades it.
+  if (abandoned() || state.revision < pickerRevision(pickerId)) return;
+  // Only an already-decoded baseline is resident. A cold (wire-only) entry
+  // would need a synchronous decode before any cancellation check, so it is a
+  // miss, as is a play-only baseline or another revision: the ordinary lane
+  // owns decoding, promotion and upgrades.
+  const key = JSON.stringify(calculationKey(state, memberId, input)), snapshot = completeCache.getHot(key);
   if (!snapshot || snapshot.playOnly || snapshot.revision !== state.revision) return;
   const isCurrent = () => !abandoned() && state.revision >= pickerRevision(pickerId) && completeCache.isCurrent(key, snapshot);
   const checkpoint = () => {
     if (abandoned() || state.revision < pickerRevision(pickerId)) throw new Error('Resident planning cancelled.');
   };
-  let newIndex, charged = false;
   try {
-    if (!snapshot.planningIndex) {
-      newIndex = await buildChunkPlanningIndexIncremental(definitions, snapshot.baseline, workerData.world, isCurrent, yieldToRequests);
-      if (!isCurrent()) return;
+    // The lookup retains nothing, so cancellation needs no rollback. Yield in
+    // short slices so a queued interactive request can preempt this read.
+    const steps = chunkPlanningLookupSteps(definitions, snapshot.baseline, workerData.world, chunkId, isCurrent, PLANNING_LOOKUP);
+    let started = performance.now(), next;
+    for (;;) {
+      next = steps.next(); if (next.done) break;
+      if (performance.now() - started >= 8) { await yieldToRequests(); checkpoint(); started = performance.now(); }
     }
-    // Charging is transactional and checks atomic cancellation around native
-    // measurement and throughout its byte scans. The scheduler bounds native
-    // segments that cannot cooperate. Yield before projection as well.
+    const lookup = next.value, rows = [];
     await yieldToRequests(); checkpoint();
     if (!isCurrent()) return;
-    if (newIndex) snapshot.planningIndex = trackPlanningIndex(newIndex, snapshot.baseline);
-    // Native measurement and serialization cannot observe cancellation; stop first.
-    checkpoint();
-    completeCache.refresh(snapshot, false, false, checkpoint);
-    charged = true;
-    await yieldToRequests(); checkpoint();
-    const index = snapshot.planningIndex, rows = [];
-    let started = performance.now();
-    for (const row of chunkPlanningRows(index, chunkId, checkpoint)) {
+    started = performance.now();
+    for (const row of chunkPlanningRows(lookup.rows, checkpoint)) {
       rows.push(row);
       if (performance.now() - started >= 8) { await yieldToRequests(); checkpoint(); started = performance.now(); }
     }
     checkpoint();
-    return chunkPlanningResult(snapshot, index, chunkId, rows);
+    if (!isCurrent()) return;
+    return chunkPlanningResult(snapshot, lookup, chunkId, rows);
   } catch (error) {
-    if (newIndex && !charged && snapshot.planningIndex === newIndex) delete snapshot.planningIndex;
     if (abandoned() || !isCurrent()) return;
     throw error;
   }
@@ -698,7 +724,10 @@ function sandboxFor(state, memberId, draft, timingMs, input, pickerId = 'legacy-
     viewContexts.delete(draftSnapshot.baseline); draftSnapshot.state = undefined;
     // Shared workers keep ordinary drafts small so each picker has room for
     // its own prediction cache. A detailed draft still uses final preflight.
-    if (snapshotBudget.pickerOwners > 1 && !detailed && !draftSnapshot.predictionState && !draftSnapshot.planningIndex) {
+    // A draft that has served planning keeps its baseline for the next
+    // planning request (planning retains no index of its own to mark it).
+    if (normalized.planningChunkId !== undefined) draftSnapshot.usedPlanning = true;
+    if (snapshotBudget.pickerOwners > 1 && !detailed && !draftSnapshot.predictionState && !draftSnapshot.usedPlanning) {
       draftSnapshot.baseline = undefined; draftSnapshot.whyIndex = undefined;
     }
     if (snapshot && !sandboxCache.fits(draftSnapshot, [snapshot])) {
@@ -829,6 +858,7 @@ function rememberWarmRetry(key, entry) {
 }
 const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate', state, memberId, chunkId, draft, chunkIds = [], revision, input, snapshotKey, resultTransport, resultView = 'full', cancellation, predictionProgress = false, previewProgress = false,
   stateTransport, stateJSON, stateJSONBytes, stateRevision, stateMemberIds, duoProjection = false, duoSidebarProjection = false, stateSnapshotInput, reportProgress = false, residentOnly = false, seedEligibility = false, proof, ownedDocument, ownedBase, playV2Deadline, stateStatic, coldSolverVariant }) => {
+  if (reportProgress) reportBookkeeping = true;
   if (type === 'eligibility-seed') {
     const reply = requests.get(id)?.pickerId === pickerId ? requests.get(id).seedReply : undefined;
     if (reply) reply(proof); else releaseEligibilityChunk({ type, proof });
@@ -875,7 +905,11 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
   // A cache reader first settles admissions queued behind earlier replies, so
   // it sees the residency and eviction order a synchronous set() would leave.
   // Roll pools and rule preparation read none of those caches and never wait.
-  if (type !== 'roll-pool' && type !== 'prepare-rules') bookkeeping.drain();
+  // A resident planning read is optional and must answer its cancellation
+  // checks promptly, so it never settles queued admissions (native measurement
+  // and serialization) itself. Pending work makes it a miss below instead.
+  const residentPlanning = type === 'chunk-planning' && residentOnly;
+  if (type !== 'roll-pool' && type !== 'prepare-rules' && !residentPlanning) bookkeeping.drain();
   const started = performance.now();
   // Fixed stage names and durations never expose personal state.
   const timingMs = { engineMs: 0, collectionMs: 0, equipmentMs: 0, presentationMs: 0, currentBiSMs: 0, activityMs: 0, predictionMs: 0, deathMs: 0, totalMs: 0 };
@@ -1003,8 +1037,8 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
       }), cache: { baselineHit: !!baselineTaskIds || cached.hit, baselineSource: baselineTaskIds ? 'current-list' : 'worker' } };
     });
     else if (type === 'death-estimates') result = await deathEstimates(state, memberId, chunkIds, timingMs, request, input, pickerId);
-    else if (type === 'chunk-planning' && residentOnly) {
-      result = await residentChunkPlanningFor(state, memberId, chunkId, input, abandoned, pickerId);
+    else if (residentPlanning) {
+      result = bookkeeping.pending ? undefined : await residentChunkPlanningFor(state, memberId, chunkId, input, abandoned, pickerId);
       if (!result) {
         timingMs.totalMs = performance.now() - started;
         parentPort.postMessage({ id, residentPlanningMiss: true, evaluationMs: timingMs.totalMs, timingMs });
@@ -1103,7 +1137,10 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
             const ownerColdSolverHit = coldSolverHitRequests.has(timingMs);
             coldSolverHitRequests.delete(timingMs);
             let peer;
-            try { peer = evaluateFull(prediction.state, partner.id, { includeViews: false, timingMs, pickerId }); }
+            // The peer graph feeds only its compact play and duo projections,
+            // exactly as the saved partner's compact play-v1 reply would use
+            // the play fast path. Nothing retains it as a baseline.
+            try { peer = evaluateFull(prediction.state, partner.id, { includeViews: false, timingMs, pickerId, playFastPath: true }); }
             catch (error) { if (error?.code !== 'TASK_EVALUATION_CANCELLED') throw error; }
             finally {
               if (prevCancelled) cancelledRequests.set(timingMs, prevCancelled); else cancelledRequests.delete(timingMs);
@@ -1158,6 +1195,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     if (type === 'predict' && reportProgress && !partnerWorkStarted) parentPort.postMessage({ id, type: 'progress', partnerSkipped: true });
     if (reportProgress) reportMissingColdSolverPacks(id);
     notifyPredictionMetadata();
+    if (deferWarmPut) reportBookkeepingState(true);
     parentPort.postMessage({ id, ...reply, evaluationMs: timingMs.totalMs, timingMs });
     if (deferWarmPut) {
       const targetRevision = state.revision;

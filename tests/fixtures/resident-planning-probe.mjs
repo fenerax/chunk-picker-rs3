@@ -8,6 +8,10 @@ const snapshots = [];
 let ledger = () => [], request, locations = 0, paused = false;
 const probe = globalThis.__residentPlanningProbe = {
   evaluateFull: 0,
+  // Cold snapshot decodes (entries.get of a wire-only record), and marker
+  // jobs run from bookkeeping a test holds.
+  hydrations: 0,
+  heldJobs: 0,
   snapshots,
   setLedger: value => { ledger = value; },
   location() {
@@ -62,13 +66,23 @@ registerHooks({ load(url, context, next) {
   } else return result;
   const source = String(result.source);
   if (!source.includes(anchor)) throw new Error('Resident planning probe anchor changed.');
-  let patched = source.replace(anchor, replacement);
+  // Planning has a full builder and a per-chunk lookup; observe both.
+  let patched = url.endsWith('/tasks/chunk-planning-index.mjs') ? source.replaceAll(anchor, replacement) : source.replace(anchor, replacement);
   // Observe settled residency: admissions queued behind a reply run first.
-  if (url.endsWith('/tasks/worker.mjs')) patched = patched.replace('const engineOptions = ',
-    'globalThis.__residentPlanningProbe.settle = () => bookkeeping.drain();\nconst engineOptions = ');
+  const exact = (from, to) => {
+    if (patched.split(from).length !== 2) throw new Error('Resident planning probe anchor changed.');
+    patched = patched.replace(from, to);
+  };
+  if (url.endsWith('/tasks/worker.mjs')) exact('const engineOptions = ',
+    'globalThis.__residentPlanningProbe.settle = () => bookkeeping.drain();\nglobalThis.__residentPlanningProbe.bookkeeping = bookkeeping;\nconst engineOptions = ');
+  // holdBookkeeping: queued admissions run only when a request drains them.
+  if (url.endsWith('/tasks/worker.mjs')) exact('createDeferredBookkeeping({ limit: 8, schedule: run => setImmediate(',
+    'createDeferredBookkeeping({ limit: 8, schedule: run => workerData.holdBookkeeping ? undefined : setImmediate(');
+  if (url.endsWith('/tasks/serialized-snapshot-cache.mjs')) exact('const { snapshot, deferred, mapLocations, processing, primary, metrics } = decode(record.bytes);',
+    'globalThis.__residentPlanningProbe.hydrations++;\n      const { snapshot, deferred, mapLocations, processing, primary, metrics } = decode(record.bytes);');
   if (url.endsWith('/tasks/worker.mjs')) patched = patched.replace('if (cacheSizing) trackSnapshotCore(result);',
     'if (workerData.fixedEngineTiming) result.metrics.elapsedMs = 1.25;\n  if (cacheSizing) trackSnapshotCore(result);');
-  if (url.endsWith('/tasks/chunk-planning-index.mjs')) patched = patched.replace('if (Array.isArray(record.SourceLocations)', "globalThis.__residentPlanningProbe.stage('scan');\n        if (Array.isArray(record.SourceLocations)");
+  if (url.endsWith('/tasks/chunk-planning-index.mjs')) patched = patched.replaceAll('if (Array.isArray(record.SourceLocations)', "globalThis.__residentPlanningProbe.stage('scan');\n        if (Array.isArray(record.SourceLocations)");
   if (url.endsWith('/tasks/serialized-snapshot-cache.mjs')) patched = patched.replace('const raw = serialize(', "globalThis.__residentPlanningProbe.stage('charge');\n      const raw = serialize(")
     .replace('const meter = entry.meter, prior = entry.heapVersion;', "globalThis.__residentPlanningProbe.stage('charge');\n        const meter = entry.meter, prior = entry.heapVersion;");
   if (url.endsWith('/tasks/worker.mjs')) patched = patched.replace('checkpoint();\n    yield row;', "globalThis.__residentPlanningProbe.stage('projection');\n    checkpoint();\n    yield row;");
@@ -86,7 +100,10 @@ probe.hotBytes = (value, context, locations) => {
 const post = parentPort.postMessage.bind(parentPort);
 parentPort.postMessage = (message, ...rest) => {
   if (message.id === undefined || message.type === 'progress') return post(message, ...rest);
-  probe.settle();
-  return post({ ...message, probe: { evaluateFull: probe.evaluateFull, locations,
-    snapshots: snapshots.flatMap(read => read()), ledger: ledger() } }, ...rest);
+  // Held bookkeeping stays queued: every ordinary reply leaves one marker job
+  // that only a later cache reader's drain can run.
+  if (workerData.holdBookkeeping) { if (!message.residentPlanningMiss) probe.bookkeeping.defer(() => { probe.heldJobs++; }); }
+  else probe.settle();
+  return post({ ...message, probe: { evaluateFull: probe.evaluateFull, locations, hydrations: probe.hydrations, heldJobs: probe.heldJobs,
+    bookkeepingPending: probe.bookkeeping.pending, snapshots: snapshots.flatMap(read => read()), ledger: ledger() } }, ...rest);
 };
