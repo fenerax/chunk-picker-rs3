@@ -180,6 +180,50 @@ function* chunkPlanningIndexSteps(definitions, result, world, isCurrent = () => 
   return index;
 }
 
+const NO_CHECKPOINT = () => {};
+/** Location keys each task row would occupy in the full index's byLocation,
+ * in a Map per task ID (insertion order follows `tasks`). Same rule as
+ * chunkPlanningIndexSteps: canonical known location, then its key set. No
+ * evidence, clues, size accounting or yields, so map badges skip that work. */
+export function chunkPlanningTaskKeys(definitions, tasks, world) {
+  const steps = declarationIndexSteps(definitions, world, NO_CHECKPOINT, true);
+  let next; do { next = steps.next(); } while (!next.done);
+  const declarations = next.value, canonical = canonicalFor(declarations.aliases), locationKeys = new Map();
+  const keys = location => {
+    const id = canonical(location);
+    if (!locationKeys.has(id)) locationKeys.set(id, [...new Set([id, baseLocationId(id), ...(declarations.reverseAliases.get(id) ?? [])])]);
+    return locationKeys.get(id);
+  };
+  const expand = (kind, token) => {
+    const clean = String(token).replace(/\*/g, '');
+    return values(definitions.codeItems?.[`${kind}Plus`]?.[clean] ?? clean);
+  };
+  const byTask = new Map();
+  for (const task of tasks ?? []) {
+    let found = byTask.get(task.id);
+    const add = location => {
+      const id = canonical(location);
+      if (!declarations.locations.has(id)) return;
+      if (!found) byTask.set(task.id, found = new Set());
+      for (const key of keys(id)) found.add(key);
+    };
+    const record = task.record ?? {};
+    for (const token of values(record.Chunks)) for (const location of expand('chunks', token)) add(location);
+    for (const [field, kind, aliasKind] of NAMED_FIELDS) {
+      for (const token of values(record[field])) for (const name of expand(aliasKind, token)) for (const location of declarations.sources.get(`${kind}:${name}`) ?? []) {
+        if (Array.isArray(record.SourceLocations) && record.SourceLocations.some(selector => selector?.field === field && selector.name === name
+          && (!Array.isArray(selector.locations) || !selector.locations.some(candidate => candidate === location)))) continue;
+        add(location);
+      }
+    }
+    for (const source of task.sources ?? []) {
+      for (const location of [source.location, ...values(source.locations)]) if (location) add(location);
+      if (source.kind === 'chunks' && source.name) add(source.name);
+    }
+  }
+  return byTask;
+}
+
 // Static reverse lookups for one declaration index. They apply the full
 // builder's exact location rule (canonical id, known location, key set), so a
 // per-chunk answer can skip every declared source that cannot reach the key.

@@ -83,7 +83,7 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
       { sectionsByMember: canonical, sectionOverrides: blocked, walkingRoutes: routes, lodestones: stones, typedRoutes: typed,
         transportRoutes: catalogue, transportFactsByMember: transportFactsByMember ?? world.transportFactsByMember, personalTravelSeeds: roots, transportMemo, _bound,
         transportBudgetOverride: transportBudgetOverride ?? (typed.length
-          ? transportBudget(state, memberId, transportFactsByMember ?? world.transportFactsByMember, world) : {}) });
+          ? transportBudget(state, memberId, transportFactsByMember ?? world.transportFactsByMember, world, undefined, transportMemo) : {}) });
     result.components = result.sections;
     result.sections = sorted(new Set([...result.sections, ...projectLegacySections(world, new Set(result.sections))]));
     return result;
@@ -158,7 +158,7 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
     reach(to, out.get(queue[cursor]).startsWith('own ') ? leg : `${out.get(queue[cursor])}; ${leg}`);
   }
   const budget = transportBudgetOverride ?? (typed.length
-    ? transportBudget(state, memberId, transportFactsByMember ?? world.transportFactsByMember, world) : {});
+    ? transportBudget(state, memberId, transportFactsByMember ?? world.transportFactsByMember, world, undefined, transportMemo) : {});
   // Global confirmed teleports are usable from every admitted node; retain
   // their cost on each journey, rather than assuming a free return.
   if (personal.size) for (const teleport of teleports) for (const id of nodes) {

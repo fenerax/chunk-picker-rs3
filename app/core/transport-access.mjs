@@ -18,6 +18,8 @@ export const transportAccessEnabled = state => state.rules?.[TRANSPORT_ACCESS_RU
 // immutable evaluation. Actual and hypothetical saves never share entries.
 // Explicit and automatic transport both read only the state, the member's
 // overrides and the identity-checked catalogue and facts, so both reuse it.
+// personalFacts does not read the world; its memo entries share one key.
+const FACTS_WORLD = Object.freeze({});
 function evaluationCache(memo, field, world, state) {
   if (!memo) return null;
   const worlds = memo[field] ??= new WeakMap();
@@ -101,19 +103,35 @@ export function resolveTransportStation(world, station) {
   return { location: locations[0], evidence: evidence ?? 'unsplit-retained-section' };
 }
 
+/** Membership test equal to `member.completedTasks?.includes(id)` for loops
+ * over every task: Set.has and Array#includes both use SameValueZero. */
+function completedTaskLookup(member) {
+  const done = member?.completedTasks;
+  if (!Array.isArray(done)) return id => done?.includes(id);
+  const ids = new Set(done);
+  return id => ids.has(id);
+}
+
+/** personalFacts(...).levels for validated explicit facts, without the saved
+ * quest scan: passive levels, the member's own observations, then declarations. */
+export function personalFactLevels(member, explicit) {
+  const levels = { ...(member.passiveLevels ?? {}) };
+  for (const [skill, observation] of Object.entries(member.skillProgress ?? {})) if (progressBelongsToMember(observation, member)) levels[skill] = observation.level;
+  return { ...levels, ...explicit.levels };
+}
+
 export function personalFacts(state, member, injected) {
   const explicit = validateTransportFacts(injected ?? member.transportFacts ?? {});
-  const levels = { ...(member.passiveLevels ?? {}) }, quests = {};
-  for (const [skill, observation] of Object.entries(member.skillProgress ?? {})) if (progressBelongsToMember(observation, member)) levels[skill] = observation.level;
+  const levels = personalFactLevels(member, explicit), quests = {}, completed = completedTaskLookup(member);
   for (const [id, observation] of Object.entries(member.questProgress ?? {})) if (progressBelongsToMember(observation, member)
-    && member.completedTasks?.includes(id)) quests[observation.title] = true;
+    && completed(id)) quests[observation.title] = true;
   // Personal game completions can prove an exact quest title; challenge checks
   // and the task engine's potential-level fixed point cannot.
-  for (const task of state.tasks ?? []) if (task.category === 'Quest' && member.completedTasks?.includes(task.id)) {
+  for (const task of state.tasks ?? []) if (task.category === 'Quest' && completed(task.id)) {
     const observation = member.questProgress?.[task.id];
     if (!observation || !isGameProgressSource(observation.source) || sameRuneScapeName(observation.runescapeName, member.runescapeName)) quests[task.label] = true;
   }
-  return { ...explicit, levels: { ...levels, ...explicit.levels }, quests: { ...quests, ...explicit.quests } };
+  return { ...explicit, levels, quests: { ...quests, ...explicit.quests } };
 }
 
 /** Reviewed surface destination evidence proves a roll chunk independently of
@@ -152,9 +170,23 @@ export function evaluateTransportRoutes(world, state, memberId, { transportRoute
     routeCache?.set(routeKey, { catalogue: transportRoutes, facts: transportFactsByMember, rows });
     return rows;
   };
-  const explicitFacts = personalFacts(state, member, transportFactsByMember?.[memberId]);
   const automatic = automaticTransportEnabled(state) && !_physical;
-  const automaticContext = automatic ? deriveAutomaticTransport(world, state, memberId, { transportFactsByMember }) : null;
+  // Automatic routes read only the automatic context's facts. The explicit
+  // declarations are still validated first, exactly as personalFacts would.
+  // Within one evaluation's memo, the member's projection is read-only and
+  // reused across worlds, overrides and physical/planning passes: it reads
+  // only the state and the injected facts.
+  let explicitFacts = null;
+  if (automatic) validateTransportFacts(transportFactsByMember?.[memberId] ?? member.transportFacts ?? {});
+  else {
+    const factsCache = evaluationCache(transportMemo, 'facts', FACTS_WORLD, state), known = factsCache?.get(memberId);
+    if (known && known.facts === transportFactsByMember) explicitFacts = known.value;
+    else {
+      explicitFacts = personalFacts(state, member, transportFactsByMember?.[memberId]);
+      factsCache?.set(memberId, { facts: transportFactsByMember, value: explicitFacts });
+    }
+  }
+  const automaticContext = automatic ? deriveAutomaticTransport(world, state, memberId, { transportFactsByMember, transportMemo }) : null;
   const stations = new Map((transportRoutes.stations ?? []).map(station => [station.id, station]));
   const blocked = sectionOverrides ?? member.sectionOverrides ?? {};
   const f2p = state.rules?.['content.f2p'] !== false;
@@ -321,12 +353,16 @@ export function reviewedLodestoneUsable(catalogue = TRANSPORT_ROUTES, rows, ston
   return !reviewed.length || !lower && reviewed.some(route => rows.some(row => row.id === route.id && row.available));
 }
 
-export function transportBudget(state, memberId, transportFactsByMember, world, automaticContext) {
+export function transportBudget(state, memberId, transportFactsByMember, world, automaticContext, transportMemo) {
   const member = state.members.find(value => value.id === memberId);
   // Route evaluation has already validated/projected these facts. Reusing its
   // context avoids a second saved-quest scan on every warm return-proof hit.
-  const explicit = automaticContext ? null : personalFacts(state, member, transportFactsByMember?.[memberId]);
-  const context = automaticContext ?? (world && automaticTransportEnabled(state) ? deriveAutomaticTransport(world, state, memberId, { transportFactsByMember }) : null);
+  // A derived automatic context supplies every fact read below, so explicit
+  // declarations are then only validated (as personalFacts would, first).
+  const derive = automaticContext == null && world && automaticTransportEnabled(state);
+  const explicit = automaticContext ? null : derive ? (validateTransportFacts(transportFactsByMember?.[memberId] ?? member.transportFacts ?? {}), null)
+    : personalFacts(state, member, transportFactsByMember?.[memberId]);
+  const context = automaticContext ?? (derive ? deriveAutomaticTransport(world, state, memberId, { transportFactsByMember, transportMemo }) : null);
   const facts = context?.facts ?? explicit;
   const budget = {};
   for (const field of ['items', 'currencies']) for (const [key, count] of Object.entries(facts[field] ?? {})) budget[`${field}:${key}`] = count;
@@ -411,7 +447,7 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   const seeds = [...initial].filter(eligible).map(id => ({ id }));
   const cachedBudget = cached && cached.facts === transportFactsByMember ? cached.budget : undefined;
   const defaultBudget = transportBudgetOverride == null
-    ? (cachedBudget ?? transportBudget(state, memberId, transportFactsByMember, world))
+    ? (cachedBudget ?? transportBudget(state, memberId, transportFactsByMember, world, undefined, transportMemo))
     : cachedBudget;
   const budget = transportBudgetOverride ?? defaultBudget;
   if (!cached) graphCache?.set(graphKey, { graph, nodes, routes, facts: transportFactsByMember, budget: defaultBudget });

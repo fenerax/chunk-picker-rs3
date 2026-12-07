@@ -43,6 +43,30 @@ export function releaseAutomaticTransportCaches(world) {
   engines.delete(world); baselines.delete(world); derived.delete(world);
 }
 
+/** Membership test equal to `member.completedTasks?.includes(id)` for loops
+ * over every task: Set.has and Array#includes both use SameValueZero. */
+function completedTaskLookup(member) {
+  const done = member?.completedTasks;
+  if (!Array.isArray(done)) return id => done?.includes(id);
+  const ids = new Set(done);
+  return id => ids.has(id);
+}
+
+// The task evaluator's transport memo has a fresh lifetime for each immutable
+// evaluation, so one content key per (state, injected facts) serves every
+// route, budget and partner pass in it. Without a memo the key is recomputed.
+const travelSignatures = new WeakMap();
+function travelSignature(memo, state, transportFactsByMember) {
+  if (!memo || typeof memo !== 'object') return automaticTravelCacheKey(state, transportFactsByMember);
+  let states = travelSignatures.get(memo);
+  if (!states) { states = new WeakMap(); travelSignatures.set(memo, states); }
+  const known = states.get(state);
+  if (known && known.facts === transportFactsByMember) return known.value;
+  const value = automaticTravelCacheKey(state, transportFactsByMember);
+  states.set(state, { facts: transportFactsByMember, value });
+  return value;
+}
+
 function baselineFor(world, state, memberId, supplied, signature) {
   if (supplied) return supplied;
   const configuration = configurations.get(world) ?? {};
@@ -87,11 +111,11 @@ function baselineFor(world, state, memberId, supplied, signature) {
 /** Personal facts derived only from the unchanged reachable capability graph.
  * Obtainability is renewable supply evidence, never an inventory assertion.
  * Quest potential and another member's observations cannot prove completion. */
-export function deriveAutomaticTransport(world, state, memberId, { baseline, transportFactsByMember } = {}) {
+export function deriveAutomaticTransport(world, state, memberId, { baseline, transportFactsByMember, transportMemo } = {}) {
   const member = state.members.find(value => value.id === memberId);
   if (!member) throw new TypeError(`Unknown member: ${memberId}`);
   const explicit = transportFactsByMember?.[memberId] ?? member.transportFacts ?? {};
-  const signature = automaticTransportEnabled(state) ? automaticTravelCacheKey(state, transportFactsByMember) : null;
+  const signature = automaticTransportEnabled(state) ? travelSignature(transportMemo, state, transportFactsByMember) : null;
   const owner = configurations.get(world)?.engine ?? engines.get(world);
   if (signature && owner) unledgeredEngines.add(owner);
   let cached = derived.get(world);
@@ -113,9 +137,10 @@ export function deriveAutomaticTransport(world, state, memberId, { baseline, tra
     facts.levels[skill] = training.level; estimatedLevels.add(skill);
   }
   for (const [skill, level] of Object.entries(member.passiveLevels ?? {})) if (!observedLevels.has(skill) && facts.levels[skill] === undefined) facts.levels[skill] = level;
+  const completed = completedTaskLookup(member);
   for (const [id, observation] of Object.entries(member.questProgress ?? {})) if (progressBelongsToMember(observation, member)
-    && member.completedTasks?.includes(id)) facts.quests[observation.title] = true;
-  for (const task of state.tasks ?? []) if (task.category === 'Quest' && member.completedTasks?.includes(task.id)) {
+    && completed(id)) facts.quests[observation.title] = true;
+  for (const task of state.tasks ?? []) if (task.category === 'Quest' && completed(task.id)) {
     const observation = member.questProgress?.[task.id];
     // A sync record bound to a different character must not become a manual
     // completion merely because its old task checkbox survived a name change.
@@ -145,7 +170,7 @@ export function deriveAutomaticTransport(world, state, memberId, { baseline, tra
   };
   for (const item of result?.items ?? []) {
     const sources = (item.sources ?? []).filter(source => source.processingMode !== 'multi'
-      && (source.kind !== 'reward' || member.completedTasks?.includes(source.taskId)
+      && (source.kind !== 'reward' || completed(source.taskId)
         && (!member.questProgress?.[source.taskId] || progressBelongsToMember(member.questProgress[source.taskId], member))));
     if (!sources.length) continue;
     itemEvidence.set(normalize(item.name), { name: item.name, sources });

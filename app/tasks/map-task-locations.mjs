@@ -1,4 +1,4 @@
-import { buildChunkPlanningIndex, baseLocationId } from './chunk-planning-index.mjs';
+import { chunkPlanningTaskKeys, baseLocationId } from './chunk-planning-index.mjs';
 
 const isCustom = task => task?.id?.startsWith('custom:') || task?.id?.startsWith('rs3:task:custom:');
 
@@ -26,14 +26,14 @@ export function projectMapTaskLocations(definitions, result, world) {
     && task.obligation !== false && !task.hidden && !task.record?.NeverShow && !task.neverShow);
   if (!eligible.length) return {};
 
-  const index = buildChunkPlanningIndex(definitions, { ...result, tasks: eligible }, world);
+  // The planning index's location keys per task, without its evidence rows.
+  const keysByTask = chunkPlanningTaskKeys(definitions, eligible, world);
   const surfaceIds = world?.chunks instanceof Map ? new Set([...world.chunks.keys()].map(String))
     : new Set(Object.keys(world?.chunks ?? {}));
   const projected = new Map(eligible.map(task => [task.id, new Set()]));
-  for (const [location, rows] of index.byLocation) {
-    const surfaceId = baseLocationId(location);
-    if (!surfaceIds.has(surfaceId)) continue;
-    for (const taskId of rows.keys()) projected.get(taskId)?.add(surfaceId);
+  for (const [taskId, keys] of keysByTask) {
+    const surface = projected.get(taskId);
+    if (surface) for (const key of keys) { const surfaceId = baseLocationId(key); if (surfaceIds.has(surfaceId)) surface.add(surfaceId); }
   }
   return Object.fromEntries([...projected].map(([taskId, locations]) => [taskId, [...locations].sort()]));
 }

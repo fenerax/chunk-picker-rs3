@@ -26,7 +26,7 @@ import { EARLY_TRAVEL_UNLOCKS_RULE, taskRuleCutoffDefaults, taskRuleDiagnostics 
 import { LK, HEADER_INTS } from './pack-format.mjs';
 import { progressBelongsToMember, observedSkills } from '../../core/game-progress.mjs';
 import { combatLevelFromSkills } from '../../core/combat-level.mjs';
-import { personalFacts } from '../../core/transport-access.mjs';
+import { personalFacts, personalFactLevels, validateTransportFacts } from '../../core/transport-access.mjs';
 import { componentLocations } from '../../core/cache-surface.mjs';
 import { hasGameplayMigration } from '../gameplay-compat.mjs';
 import { personalQuestProgressBlocker } from '../../tasks/personal-quest-progress.mjs';
@@ -285,6 +285,15 @@ export function stateScopeProblems(state, memberId, { maxMembers }) {
 const TRANSPORT_FIELDS = ['levels', 'quests', 'items', 'currencies', 'conditions', 'confirmations'];
 const MEMBERSHIP_FIELD = 6;
 
+/** Membership test equal to `member.completedTasks?.includes(id)` for loops
+ * over every task: Set.has and Array#includes both use SameValueZero. */
+function completedTaskLookup(member) {
+  const done = member?.completedTasks;
+  if (!Array.isArray(done)) return id => done?.includes(id);
+  const ids = new Set(done);
+  return id => ids.has(id);
+}
+
 /**
  * deriveAutomaticTransport (core/automatic-transport.mjs) facts before its
  * baseline fills: the explicit facts, then the member's own observed levels
@@ -297,11 +306,12 @@ const MEMBERSHIP_FIELD = 6;
 export function automaticSeedFacts(state, member) {
   const explicit = member.transportFacts ?? {};
   const facts = Object.fromEntries(TRANSPORT_FIELDS.map(field => [field, { ...explicit[field] }]));
+  const completed = completedTaskLookup(member);
   for (const [skill, observation] of Object.entries(member.skillProgress ?? {})) if (progressBelongsToMember(observation, member)
     && Number.isSafeInteger(observation.level) && observation.level >= 1) facts.levels[skill] = observation.level;
   for (const [id, observation] of Object.entries(member.questProgress ?? {})) if (progressBelongsToMember(observation, member)
-    && member.completedTasks?.includes(id)) facts.quests[observation.title] = true;
-  for (const task of state.tasks ?? []) if (task.category === 'Quest' && member.completedTasks?.includes(task.id)) {
+    && completed(id)) facts.quests[observation.title] = true;
+  for (const task of state.tasks ?? []) if (task.category === 'Quest' && completed(task.id)) {
     const observation = member.questProgress?.[task.id];
     if (!observation || progressBelongsToMember(observation, member)) facts.quests[task.label] = true;
   }
@@ -440,11 +450,26 @@ export function createPersonalBinder(roots, names) {
       memberProblems(other.id, bind(state, other.id, resolveRules(state, other.id).f2p));
     }
     // Transport facts merged from personal progress (transport-access personalFacts).
-    if (state.rules?.['access.transport'] === true) for (const other of state.members) {
-      let facts;
-      try { facts = personalFacts(state, other); } catch { problems.push(`${other.id}.transportFacts invalid`); continue; }
-      for (const field of ['levels', 'quests']) for (const [key, value] of Object.entries(facts[field] ?? {})) {
-        if (typeof value !== 'boolean' && !(typeof value === 'number' && Number.isFinite(value))) problems.push(`${other.id} personal transport fact ${field}.${key}`);
+    if (state.rules?.['access.transport'] === true) {
+      let malformedTasks = state.tasks != null && !Array.isArray(state.tasks);
+      if (!malformedTasks && Array.isArray(state.tasks)) {
+        for (let i = 0; i < state.tasks.length; i++) {
+          const task = state.tasks[i];
+          if (!Object.hasOwn(state.tasks, i) || !task || typeof task !== 'object') { malformedTasks = true; break; }
+        }
+      }
+      if (malformedTasks) problems.push('state.tasks shape');
+      else for (const other of state.members) {
+        let facts;
+        // personalFacts quests are true or validated booleans, so only its levels
+        // can fail here; project them without the saved-quest scan.
+        try {
+          const explicit = validateTransportFacts(other.transportFacts ?? {});
+          facts = { levels: personalFactLevels(other, explicit), quests: explicit.quests };
+        } catch { problems.push(`${other.id}.transportFacts invalid`); continue; }
+        for (const field of ['levels', 'quests']) for (const [key, value] of Object.entries(facts[field] ?? {})) {
+          if (typeof value !== 'boolean' && !(typeof value === 'number' && Number.isFinite(value))) problems.push(`${other.id} personal transport fact ${field}.${key}`);
+        }
       }
     }
     // The solve that follows an in-scope check binds the same state.
@@ -501,22 +526,25 @@ function controlValues(state, members, personal) {
   const focus = members[0];
   // evaluatePass gateLevels: the focus's own observed levels.
   const gateLevels = Object.fromEntries(Object.entries(personal.progress).map(([skill, observation]) => [skill, observation.level]));
-  return ([kind, ...args]) => {
+  // Descriptors are validated plain arrays [kind, ...args] (validControls);
+  // indexed reads avoid a rest-array allocation per control literal.
+  return descriptor => {
+    const kind = descriptor[0], arg0 = descriptor[1], arg1 = descriptor[2];
     switch (kind) {
       // evaluateBossGate: manual = unlocks[gate.id] === true; byLevels needs every level check.
-      case 'boss-manual': return focus.bossUnlocks?.[args[0]] === true;
-      case 'boss-levels': return evaluateBossGate(bossGateById.get(args[0]), gateLevels, {}, null).checks.every(check => check.met);
+      case 'boss-manual': return focus.bossUnlocks?.[arg0] === true;
+      case 'boss-levels': return evaluateBossGate(bossGateById.get(arg0), gateLevels, {}, null).checks.every(check => check.met);
       // access.mjs merges member.sourceBacklogs over the (migrated, so empty) legacy backlogs.
-      case 'source-open': return focus.sourceBacklogs?.[args[0]]?.[args[1]] !== true;
+      case 'source-open': return focus.sourceBacklogs?.[arg0]?.[arg1] !== true;
       // calculateAccess overridesFor of the slot member (an empty slot claims nothing).
-      case 'area-ok': return members[args[0]]?.areaOverrides?.[args[1]] !== false;
-      case 'area-on': return members[args[0]]?.areaOverrides?.[args[1]] === true;
-      case 'area-unblocked': return !personal.blockedAreas.has(args[0]);
-      case 'section-on': return members[args[0]]?.sectionOverrides?.[args[1]] === true;
+      case 'area-ok': return members[arg0]?.areaOverrides?.[arg1] !== false;
+      case 'area-on': return members[arg0]?.areaOverrides?.[arg1] === true;
+      case 'area-unblocked': return !personal.blockedAreas.has(arg0);
+      case 'section-on': return members[arg0]?.sectionOverrides?.[arg1] === true;
       // The focus's Slayer lock (createPersonalBinder bind).
       case 'slayer-free': return !personal.slayerLock;
-      case 'slayer-within': return !personal.slayerLock || Number(args[0]) <= personal.slayerLock.level;
-      case 'slayer-target': return personal.slayerTargets.has(args[0]);
+      case 'slayer-within': return !personal.slayerLock || Number(arg0) <= personal.slayerLock.level;
+      case 'slayer-target': return personal.slayerTargets.has(arg0);
       default: throw new Error(`bindState: unknown control ${kind}`);
     }
   };
