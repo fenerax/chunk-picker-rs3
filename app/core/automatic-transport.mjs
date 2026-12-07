@@ -1,5 +1,5 @@
 import { progressBelongsToMember } from './game-progress.mjs';
-import { automaticTravelInputKey } from './travel-inputs.mjs';
+import { automaticTravelCacheKey } from './travel-inputs.mjs';
 import { teleportReturnCache } from './teleport-return-cache.mjs';
 
 const TRANSPORT_BASELINE = Symbol.for('rs3.transportBaseline');
@@ -91,7 +91,7 @@ export function deriveAutomaticTransport(world, state, memberId, { baseline, tra
   const member = state.members.find(value => value.id === memberId);
   if (!member) throw new TypeError(`Unknown member: ${memberId}`);
   const explicit = transportFactsByMember?.[memberId] ?? member.transportFacts ?? {};
-  const signature = automaticTransportEnabled(state) ? automaticTravelInputKey(state, transportFactsByMember) : null;
+  const signature = automaticTransportEnabled(state) ? automaticTravelCacheKey(state, transportFactsByMember) : null;
   const owner = configurations.get(world)?.engine ?? engines.get(world);
   if (signature && owner) unledgeredEngines.add(owner);
   let cached = derived.get(world);

@@ -55,6 +55,16 @@ and one result per member per signature; each world retains one derived
 signature. The retained/component world projections share the proof but retain
 their own location projections.
 
+The baseline and derived caches use `automaticTravelCacheKey`: the same key,
+except that each member's `completedTasks` (and the per-ID identity inputs) are
+sorted. Both consumers read completions by membership only: the engine builds a
+`Set`, the WASM state binding sorts completions by catalogue order, and the
+fact projection uses `includes`. Re-completing a completed task moves its ID to
+the end of the saved array, and unticking then reticking one restores the set
+in a new order; neither change recomputes a transport baseline. Eligibility and
+How keys still use `automaticTravelInputKey` in save order, because the
+How proof publishes that hash as `capabilityInputKey`.
+
 ## Excluded changes
 
 | Change | Why automatic capabilities do not change |
