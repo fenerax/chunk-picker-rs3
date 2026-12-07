@@ -11,7 +11,7 @@ test('deterministic timing-balanced shards cover every discovered full-suite fil
   const shards = await shardTests(files);
   assertPartition(files, shards);
   assert.deepEqual(await shardTests([...files].reverse()), shards);
-  assert.equal(shards.length, 4);
+  assert.equal(shards.length, 6);
   assert.ok(shards.every(shard => shard.files.length));
   // Leave setup headroom under the 15-minute timeout even at 1.5x slowdown.
   const estimates = shards.map(shard => shard.estimatedMs);
@@ -102,15 +102,15 @@ test('coverage aggregation refuses missing, overlapping, misassigned and failed 
   assert.throws(() => mergeLinuxReports([a, { ...b, completedFiles: [] }], inventories), /Incomplete/);
 });
 
-test('workflow runs four fail-fast bounded shards and requires all reports', async () => {
+test('workflow runs six fail-fast bounded shards and requires all reports', async () => {
   const workflow = await readFile(new URL('../.github/workflows/test.yml', import.meta.url), 'utf8');
   assert.match(workflow, /needs: \[gate, inputs\]/);
   assert.match(workflow, /fail-fast: true/);
   assert.match(workflow, /timeout-minutes: 15/);
-  assert.match(workflow, /shard: \[1, 2, 3, 4\]/);
-  assert.match(workflow, /npm test -- --shard=\$\{\{ matrix.shard \}\}\/4\s*$/m);
+  assert.match(workflow, /shard: \[1, 2, 3, 4, 5, 6\]/);
+  assert.match(workflow, /npm test -- --shard=\$\{\{ matrix.shard \}\}\/6\s*$/m);
   assert.match(workflow, /test "\$TEST_RESULT" = success/);
-  assert.match(workflow, /RS3_COVERAGE_SHARDS: 4/);
+  assert.match(workflow, /RS3_COVERAGE_SHARDS: 6/);
   assert.match(workflow, /test-shard-\$\{\{ matrix.shard \}\}-coverage/);
   for (const use of workflow.matchAll(/uses: (actions\/[^@\s]+)@([^\s]+)/g)) assert.match(use[2], /^[a-f0-9]{40}$/);
 });

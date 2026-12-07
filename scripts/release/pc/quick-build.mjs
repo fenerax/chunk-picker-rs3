@@ -26,18 +26,113 @@ import { parseArgs } from 'node:util';
 import { assertCompatibleStep } from '../../private-companion/release-compatibility.mjs';
 
 export const REPOSITORY = 'fenerax/chunk-picker-rs3';
-// Every job GitHub runs for a commit: each full-suite shard (test.yml's `test`
-// matrix; TEST_SHARDS must equal its `shard` list, which a test enforces), the
-// Windows lane, the coverage gate over all shards and Windows, the gallery
-// screens and the release rehearsal on each OS.
-export const TEST_SHARDS = 4;
+// Every job GitHub runs for a commit: each full-suite shard (derived from the
+// commit's test.yml `test` matrix; TEST_SHARDS tracks HEAD and a test keeps it
+// equal to HEAD's matrix), the Windows lane, the coverage gate over all shards
+// and Windows, the gallery screens and the release rehearsal on each OS.
+const BASE_REQUIRED_CHECKS = Object.freeze([
+  'windows', 'coverage', 'secrets', 'gallery', 'rehearsal (ubuntu-latest)', 'rehearsal (windows-latest)']);
+export const TEST_SHARDS = 6;
 export const REQUIRED_CHECKS = Object.freeze([
   ...Array.from({ length: TEST_SHARDS }, (_, index) => `test (shard ${index + 1}/${TEST_SHARDS})`),
-  'windows', 'coverage', 'secrets', 'gallery', 'rehearsal (ubuntu-latest)', 'rehearsal (windows-latest)']);
+  ...BASE_REQUIRED_CHECKS]);
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const json = async file => JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
 const encode = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 const tarExe = process.platform === 'win32' ? path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+
+// Derive the required GitHub check names from a commit's .github/workflows/test.yml
+// so Quick Release can build both current commits and earlier green commits whose
+// test matrix had a different shard count (or a single unsharded `test` job).
+export function requiredChecksForWorkflow(workflowText) {
+  const lines = String(workflowText ?? '').split(/\r?\n/);
+  const jobsStart = lines.findIndex(line => /^jobs:\s*(?:#.*)?$/.test(line));
+  if (jobsStart < 0) throw new Error('test.yml has no jobs section.');
+  const jobsEnd = lines.findIndex((line, index) => index > jobsStart && /^[^#\s]/.test(line));
+  const jobsLines = lines.slice(jobsStart + 1, jobsEnd < 0 ? undefined : jobsEnd);
+  const start = jobsLines.findIndex(line => /^  test:\s*(?:#.*)?$/.test(line));
+  if (start < 0) throw new Error('test.yml has no top-level test job.');
+  const end = jobsLines.findIndex((line, index) => index > start && /^ {0,2}[^#\s]/.test(line));
+  const jobLines = jobsLines.slice(start + 1, end < 0 ? undefined : end);
+  const firstProp = jobLines.find(line => !/^\s*(?:#|$)/.test(line));
+  if (!firstProp || !/^ {4}[^#\s]/.test(firstProp)) {
+    throw new Error('test.yml test job must use 4-space property indentation.');
+  }
+  // Strip any `steps:` block so step scripts cannot confuse job-level parsing.
+  const headerLines = [];
+  for (let index = 0; index < jobLines.length; index++) {
+    if (/^ {4}steps:\s*(?:#.*)?$/.test(jobLines[index])) {
+      while (index + 1 < jobLines.length && !/^ {0,4}[^#\s]/.test(jobLines[index + 1])) index++;
+      continue;
+    }
+    headerLines.push(jobLines[index]);
+  }
+
+  const rawNameLines = headerLines.filter(line => /^ {4}["']?name["']?\s*:/.test(line));
+  if (rawNameLines.length > 1) throw new Error('test.yml has duplicate test job names.');
+  const nameMatch = rawNameLines.length
+    ? /^ {4}name:\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^"'\s#][^\r\n#]*?))\s*(?:#.*)?$/.exec(rawNameLines[0])
+    : null;
+  if (rawNameLines.length && !nameMatch) throw new Error('test.yml has an unsupported test job name.');
+  const name = nameMatch ? (nameMatch[1] ?? nameMatch[2] ?? nameMatch[3]).trim() : null;
+
+  const strategyIndices = headerLines.flatMap((line, index) => (/^\s*["']?strategy["']?\s*:/.test(line) ? [index] : []));
+  if (strategyIndices.length > 1) throw new Error('test.yml has duplicate strategy declarations.');
+  const matrixIndices = headerLines.flatMap((line, index) => (/^\s*["']?matrix["']?\s*:/.test(line) ? [index] : []));
+  if (matrixIndices.length > 1) throw new Error('test.yml has duplicate matrix declarations.');
+  const strategyStart = strategyIndices.length ? strategyIndices[0] : -1;
+  let testChecks;
+  if (strategyStart < 0) {
+    if (matrixIndices.length) throw new Error('test.yml has an unsupported matrix declaration.');
+    if (name?.includes('${{')) throw new Error('test.yml test job name uses an expression without a matrix.');
+    testChecks = [name ?? 'test'];
+  } else {
+    if (!/^ {4}strategy:\s*(?:#.*)?$/.test(headerLines[strategyStart])) {
+      throw new Error('test.yml has an unsupported strategy declaration.');
+    }
+    const strategyEnd = headerLines.findIndex((line, index) => index > strategyStart && /^ {0,4}[^#\s]/.test(line));
+    const strategyLimit = strategyEnd < 0 ? headerLines.length : strategyEnd;
+    if (matrixIndices.some(index => index <= strategyStart || index >= strategyLimit)) {
+      throw new Error('test.yml has an unsupported matrix declaration.');
+    }
+    const strategyLines = headerLines.slice(strategyStart + 1, strategyLimit);
+    const matrixStart = strategyLines.findIndex(line => /^\s*["']?matrix["']?\s*:/.test(line));
+    if (matrixStart < 0) {
+      if (name?.includes('${{')) throw new Error('test.yml test job name uses an expression without a matrix.');
+      testChecks = [name ?? 'test'];
+    } else {
+      if (!/^ {6}matrix:\s*(?:#.*)?$/.test(strategyLines[matrixStart])) {
+        throw new Error('test.yml has an unsupported matrix declaration.');
+      }
+      const matrixEnd = strategyLines.findIndex((line, index) => index > matrixStart && /^ {0,6}[^#\s]/.test(line));
+      const matrixLines = strategyLines.slice(matrixStart + 1, matrixEnd < 0 ? undefined : matrixEnd);
+      const matrixKeys = matrixLines
+        .filter(line => !/^\s*(?:#|$)/.test(line))
+        .map(line => /^ {8}([A-Za-z0-9_-]+):(.*)$/.exec(line));
+      if (!matrixKeys.length || matrixKeys.some(match => !match) || matrixKeys.length !== 1 || matrixKeys[0][1] !== 'shard') {
+        throw new Error('test.yml test matrix must declare only an inline shard list.');
+      }
+      const shardListMatch = /^\s*\[([^\]]*)\]\s*(?:#.*)?$/.exec(matrixKeys[0][2]);
+      if (!shardListMatch) throw new Error('test.yml test matrix must list shards inline as integers.');
+      const shards = shardListMatch[1].split(',').map(value => value.trim()).map(value => (/^[1-9]\d*$/.test(value) ? Number(value) : NaN));
+      if (!shards.length || shards.some(value => !Number.isInteger(value)) || new Set(shards).size !== shards.length) {
+        throw new Error('test.yml test matrix shards must be unique positive integers.');
+      }
+      if (!name?.includes('${{ matrix.shard }}')) throw new Error('test.yml sharded test job must name ${{ matrix.shard }}.');
+      testChecks = shards.map(shard => name.replaceAll('${{ matrix.shard }}', String(shard)));
+      if (testChecks.some(check => check.includes('${{'))) throw new Error('test.yml sharded test job name has an unsupported expression.');
+    }
+  }
+  const required = [...testChecks, ...BASE_REQUIRED_CHECKS];
+  if (new Set(required).size !== required.length) {
+    throw new Error('test.yml test job check name collides with another required check.');
+  }
+  return Object.freeze(required);
+}
+
+export function requiredChecksForCommit(repo, commit) {
+  return requiredChecksForWorkflow(git(repo, 'show', `${commit}:.github/workflows/test.yml`).toString('utf8'));
+}
 
 // GitHub's check runs for the exact commit. A rerun replaces its earlier
 // attempt, so only the newest run of each name counts. Every newest run must
@@ -57,10 +152,10 @@ export function evaluateChecks(runs, required = REQUIRED_CHECKS) {
       .sort((a, b) => a.name.localeCompare(b.name)) };
 }
 
-function githubChecks(commit) {
+function githubChecks(commit, required = REQUIRED_CHECKS) {
   const raw = execFileSync('gh', ['api', '--method', 'GET', `repos/${REPOSITORY}/commits/${commit}/check-runs?per_page=100`],
     { encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
-  return evaluateChecks(JSON.parse(raw).check_runs ?? []);
+  return evaluateChecks(JSON.parse(raw).check_runs ?? [], required);
 }
 
 function git(repo, ...args) {
@@ -203,7 +298,7 @@ export async function build({ repo, commit, current, releases, release, now = ()
   let t = now();
   const full = git(repo, 'rev-parse', '--verify', `${commit}^{commit}`).toString().trim();
   const tree = git(repo, 'rev-parse', `${full}^{tree}`).toString().trim();
-  const github = githubChecks(full);
+  const github = githubChecks(full, requiredChecksForCommit(repo, full));
   if (!github.ok) throw new Error(`GitHub has not passed ${full.slice(0, 7)}: missing=${github.missing.join(',') || '-'} pending=${github.pending.join(',') || '-'} failing=${github.failing.join(',') || '-'}`);
   t = lap('github', t);
 

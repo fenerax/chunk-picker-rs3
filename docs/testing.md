@@ -301,8 +301,8 @@ Use the complete `testRunPolicy` environment described above for focused checks.
 
 ## Linux CI shards
 
-CI runs the complete Linux suite in four deterministic, time-balanced shards.
-`npm test -- --shard=1/4 --list` inspects a partition. Each shard computes and
+CI runs the complete Linux suite in six deterministic, time-balanced shards.
+`npm test -- --shard=1/6 --list` inspects a partition. Each shard computes and
 audits the complete partition before execution, rejecting omissions and duplicate
 assignments. Timings supply weights, never inventory: every discovered full-suite
 file remains assigned exactly once, including files absent from the timing table.
@@ -318,22 +318,24 @@ every-case-passes-somewhere rule. Cancelled, missing or incomplete shards cannot
 make coverage green. The Windows slice is unchanged.
 
 Timings in `scripts/ci/test-timings.json` use complete Linux measurements from
-public main Tests run `44028552302` (`cee64cd9`, 2026-11-17), the newest complete
-main run at calibration, and PR #307 run `44033520402` (`0a6cbf36`, same day).
-The latter supplies observed contention costs from a different partition.
-Regenerate with `node scripts/ci/update-test-timings.mjs <ledger.jsonl> [...]`.
-The slowest passing measurement in this recent, same-environment window supplies
-each weight; the median supplies new files. Do not retain inflated maxima from
-older execution environments. Download with
-`gh run download <run-id> -p 'test-ledger-shard-*'` and pass all four JSONL files.
-Regenerate after large runtime/test changes, a material change to the longest
-files, or shard imbalance/timeout pressure; verify all four jobs succeeded and
-all selected files have passing completed receipts. Compare the resulting PR's
-four shard job times with the source runs before landing. After changing a file
-to solo, include a recent exclusive measurement until the next complete run
-under that policy replaces the calibration window. The generator accepts solo
-receipts or a one-file shard for solo weights, rejects shared contention samples,
-and refuses a solo file whose only passing samples were shared.
+public main Tests run `47865417515` (`f29ab0e6`, 2026-12-07) and PR #447 Tests
+run `47915791190` (head `08989690`, measured PR merge commit `929b8624`, same
+day), covering all 906 full-suite test files including the Phase 2–4 cold-solver
+and hot-stage parity suites. Regenerate with
+`node scripts/ci/update-test-timings.mjs <ledger.jsonl> [...]`. The slowest
+passing measurement in this recent, same-environment window supplies each
+weight; the median supplies new files. Do not retain inflated maxima from older
+execution environments. Download with
+`gh run download <run-id> -p 'test-ledger-shard-*'` and pass all shard JSONL
+files. Regenerate after large runtime/test changes, a material change to the
+longest files, or shard imbalance/timeout pressure; verify all shard jobs
+succeeded and all selected files have passing completed receipts. Compare the
+resulting PR's shard job times with the source runs before landing. After
+changing a file to solo, include a recent exclusive measurement until the next
+complete run under that policy replaces the calibration window. The generator
+accepts solo receipts or a one-file shard for solo weights, rejects shared
+contention samples, and refuses a solo file whose only passing samples were
+shared.
 
 The planner models the runner's serial solo prefix, then assigns shared files
 longest first to the earliest available of six workers. The longest shared file
@@ -352,10 +354,11 @@ Tracking worker finish times fixes that scheduling error, but replaying the same
 run is not validation of a different partition. The first PR plan predicted
 382 seconds per shard and actually took 323/430/673/568 seconds, worse than
 main's 155/482/578/573 seconds. A blanket scaling factor cannot explain the
-file-specific contention. With exclusive plugin-items admission and the updated
-weights, the revised plan estimates 489 seconds per shard; 1.5× plus a 60-second
-setup allowance is about 13m13s. This is a prediction requiring a new hosted
-run, not established headroom. The four shards and 15-minute timeout are unchanged.
+file-specific contention. After Phases 2–4 added heavy solo cold-solver parity
+suites, four shards exceeded the 1.5× slow-runner headroom budget (~730 s
+estimated per shard); expanding to six shards with updated weights brings every
+shard to ~487 seconds estimated (790 s at 1.5× plus a 60-second setup allowance,
+under the 14-minute gate) while keeping the 15-minute job timeout unchanged.
 Static test selection is deferred to a separate follow-up
 based on runtime traces of files each test actually loads and reads.
 

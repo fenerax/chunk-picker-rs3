@@ -13,7 +13,7 @@ export function assertPartition(files, shards) {
 // worker's finish time: max(longest, total / 6) misses list-scheduling tails.
 // Weights must reflect this policy: contention-heavy files need solo admission
 // or representative shared timings. Memory pressure and setup remain additional.
-export function balanceTests(files, timings, count = 4, policy = () => ({})) {
+export function balanceTests(files, timings, count = 6, policy = () => ({})) {
   if (!Number.isInteger(count) || count < 1 || count > 32) throw Error('Invalid shard count');
   if (!(timings.defaultMs > 0) || Object.values(timings.files).some(ms => !Number.isFinite(ms) || ms <= 0)) throw Error('Invalid timing table');
   const weight = file => timings.files[`tests/${file}`] ?? timings.defaultMs;
@@ -41,7 +41,7 @@ export function balanceTests(files, timings, count = 4, policy = () => ({})) {
   return shards;
 }
 
-export async function shardTests(files, count = 4) {
+export async function shardTests(files, count = 6) {
   const { testRunPolicy } = await import('../test-selection.mjs');
   return balanceTests(files, JSON.parse(await readFile(new URL('./test-timings.json', import.meta.url), 'utf8')), count, testRunPolicy);
 }

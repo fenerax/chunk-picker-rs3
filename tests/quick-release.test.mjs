@@ -5,7 +5,7 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { REQUIRED_CHECKS, carryLocalInputs, evaluateChecks, prepareSwap, probeChain, treeEntries, verifyExport } from '../scripts/release/pc/quick-build.mjs';
+import { REQUIRED_CHECKS, carryLocalInputs, evaluateChecks, prepareSwap, probeChain, requiredChecksForCommit, requiredChecksForWorkflow, treeEntries, verifyExport } from '../scripts/release/pc/quick-build.mjs';
 import { assertCompatibleStep, deriveSavedIdentityAdditions } from '../scripts/private-companion/release-compatibility.mjs';
 import { compatibilityReports, syntheticAdditions, syntheticCore } from './helpers/release-compatibility.mjs';
 import { fileURLToPath } from 'node:url';
@@ -17,8 +17,8 @@ const greenExcept = (name, replacement) => REQUIRED_CHECKS.flatMap((check, index
 
 test('every GitHub job is required, including every test shard and the coverage, gallery and rehearsal jobs', () => {
   assert.deepEqual([...REQUIRED_CHECKS].sort(), ['coverage', 'gallery', 'rehearsal (ubuntu-latest)',
-    'rehearsal (windows-latest)', 'secrets', 'test (shard 1/4)', 'test (shard 2/4)', 'test (shard 3/4)',
-    'test (shard 4/4)', 'windows']);
+    'rehearsal (windows-latest)', 'secrets', 'test (shard 1/6)', 'test (shard 2/6)', 'test (shard 3/6)',
+    'test (shard 4/6)', 'test (shard 5/6)', 'test (shard 6/6)', 'windows']);
 });
 
 // The release gate silently broke once when test.yml was sharded but this list
@@ -38,6 +38,61 @@ test('the required shard checks match the test job name and shard matrix in test
   assert.ok(name?.includes('${{ matrix.shard }}'), 'test job has a per-shard name');
   const expected = shards.map(shard => name.replaceAll('${{ matrix.shard }}', String(shard))).sort();
   assert.deepEqual(REQUIRED_CHECKS.filter(check => check.startsWith('test (')).sort(), expected);
+  assert.deepEqual([...requiredChecksForWorkflow(lines.join('\n'))].sort(), [...REQUIRED_CHECKS].sort());
+});
+
+test('required checks are derived from the selected commit workflow so earlier shard layouts stay buildable', async () => {
+  const fourShard = [
+    'name: Tests',
+    'jobs:',
+    '  test:',
+    '    name: test (shard ${{ matrix.shard }}/4)',
+    '    strategy:',
+    '      fail-fast: true',
+    '      matrix:',
+    '        shard: [1, 2, 3, 4]',
+    '    steps:',
+    '      - run: echo "include: decoy"',
+  ].join('\n');
+  const fourRequired = requiredChecksForWorkflow(fourShard);
+  assert.deepEqual([...fourRequired].sort(), ['coverage', 'gallery', 'rehearsal (ubuntu-latest)',
+    'rehearsal (windows-latest)', 'secrets', 'test (shard 1/4)', 'test (shard 2/4)', 'test (shard 3/4)',
+    'test (shard 4/4)', 'windows']);
+  const fourRuns = fourRequired.map((name, index) => run(name, 'success', 100 + index));
+  assert.equal(evaluateChecks(fourRuns, fourRequired).ok, true);
+  assert.equal(evaluateChecks(fourRuns, REQUIRED_CHECKS).ok, false);
+  assert.deepEqual(evaluateChecks(fourRuns.filter(entry => entry.name !== 'test (shard 4/4)'), fourRequired).missing, ['test (shard 4/4)']);
+
+  const unsharded = ['name: Tests', 'jobs:', '  test:', '    runs-on: ubuntu-latest', '    steps:', '      - run: npm test'].join('\n');
+  assert.deepEqual([...requiredChecksForWorkflow(unsharded)].sort(), ['coverage', 'gallery', 'rehearsal (ubuntu-latest)',
+    'rehearsal (windows-latest)', 'secrets', 'test', 'windows']);
+
+  assert.throws(() => requiredChecksForWorkflow('jobs:\n  test:\n    name: test (shard ${{ matrix.shard }}/4)\n    strategy:\n      matrix:\n        shard: [1, 2]\n        include:\n          - shard: 3\n'), /inline shard list/);
+  assert.throws(() => requiredChecksForWorkflow('jobs:\n  test:\n    name: test (shard ${{ matrix.shard }}/4)\n    strategy:\n      matrix: { shard: [1, 2] }\n'), /unsupported matrix/);
+  assert.throws(() => requiredChecksForWorkflow('jobs:\n  test:\n    strategy:\n      "matrix":\n        shard: [1, 2]\n'), /unsupported matrix/);
+  assert.throws(() => requiredChecksForWorkflow('jobs:\n  test:\n    strategy: { matrix: { shard: [1, 2] } }\n'), /unsupported strategy/);
+  assert.throws(() => requiredChecksForWorkflow('jobs:\n  test:\n    matrix:\n      shard: [1, 2]\n    strategy:\n      fail-fast: true\n'), /unsupported matrix/);
+  assert.throws(() => requiredChecksForWorkflow('jobs:\n  test:\n    strategy:\n      fail-fast: true\n    matrix:\n      shard: [1, 2]\n'), /unsupported matrix/);
+  assert.throws(() => requiredChecksForWorkflow('jobs:\n  test:\n      runs-on: ubuntu-latest\n      strategy: { matrix: { shard: [1, 2] } }\n'), /4-space property indentation/);
+  assert.throws(() => requiredChecksForWorkflow('jobs:\n  test:\n    name: windows\n    runs-on: ubuntu-latest\n'), /collides with another required check/);
+  assert.throws(() => requiredChecksForWorkflow('jobs:\n  test:\n    name: test (shard ${{ matrix.shard }}/4)\n    strategy:\n      matrix:\n        shard: [1, 1]\n'), /unique positive integers/);
+  assert.throws(() => requiredChecksForWorkflow('jobs:\n  test:\n    name: test\n    strategy:\n      matrix:\n        shard: [1, 2]\n'), /\$\{\{ matrix\.shard \}\}/);
+
+  const root = await mkdtemp(path.join(os.tmpdir(), 'rs3-quick-workflow-'));
+  try {
+    const repo = path.join(root, 'repo');
+    await mkdir(path.join(repo, '.github', 'workflows'), { recursive: true });
+    const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'core.autocrlf=false', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args]);
+    git('init', '-q');
+    await writeFile(path.join(repo, '.github', 'workflows', 'test.yml'), fourShard + '\n');
+    git('add', '.'); git('commit', '-q', '-m', 'four shards');
+    const fourCommit = git('rev-parse', 'HEAD').toString().trim();
+    await writeFile(path.join(repo, '.github', 'workflows', 'test.yml'), fourShard.replace('/4)', '/6)').replace('[1, 2, 3, 4]', '[1, 2, 3, 4, 5, 6]') + '\n');
+    git('add', '.'); git('commit', '-q', '-m', 'six shards');
+    const sixCommit = git('rev-parse', 'HEAD').toString().trim();
+    assert.deepEqual(requiredChecksForCommit(repo, fourCommit), fourRequired);
+    assert.deepEqual(requiredChecksForCommit(repo, sixCommit), REQUIRED_CHECKS);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test('GitHub checks pass only when every required job is green', () => {
@@ -46,12 +101,12 @@ test('GitHub checks pass only when every required job is green', () => {
     const missing = evaluateChecks(greenExcept(name));
     assert.deepEqual([missing.ok, missing.missing], [false, [name]]);
   }
-  const failing = evaluateChecks(greenExcept('test (shard 2/4)', run('test (shard 2/4)', 'failure')));
-  assert.deepEqual([failing.ok, failing.failing], [false, ['test (shard 2/4)']]);
-  const pending = evaluateChecks(greenExcept('test (shard 2/4)', run('test (shard 2/4)', null, 1, 'in_progress')));
-  assert.deepEqual([pending.ok, pending.pending], [false, ['test (shard 2/4)']]);
+  const failing = evaluateChecks(greenExcept('test (shard 2/6)', run('test (shard 2/6)', 'failure')));
+  assert.deepEqual([failing.ok, failing.failing], [false, ['test (shard 2/6)']]);
+  const pending = evaluateChecks(greenExcept('test (shard 2/6)', run('test (shard 2/6)', null, 1, 'in_progress')));
+  assert.deepEqual([pending.ok, pending.pending], [false, ['test (shard 2/6)']]);
   // A cancelled shard (fail-fast sibling) is not green.
-  assert.equal(evaluateChecks(greenExcept('test (shard 3/4)', run('test (shard 3/4)', 'cancelled'))).ok, false);
+  assert.equal(evaluateChecks(greenExcept('test (shard 3/6)', run('test (shard 3/6)', 'cancelled'))).ok, false);
   // A required job may not be skipped; an extra workflow's job may.
   assert.equal(evaluateChecks(greenExcept('coverage', run('coverage', 'skipped'))).ok, false);
   assert.equal(evaluateChecks([...greenExcept(), run('extra', 'skipped')]).ok, true);
