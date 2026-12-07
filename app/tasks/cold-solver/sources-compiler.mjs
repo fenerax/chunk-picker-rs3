@@ -19,7 +19,7 @@ const entries = value => value && typeof value === 'object' ? Object.entries(val
 const has = (object, key) => !!object && Object.hasOwn(object, key);
 
 export function compileBaseSources(ctx) {
-  const { B, definitions, layer, MEM, rule, rawRule, cond, task, rareCut, primCut, monster } = ctx;
+  const { B, definitions, layer, MEM, rule, rawRule, cond, task, rareCut, primCut, monster, sourceOpen } = ctx;
   const { shared, own, NOT_SHARED } = layer;
   const code = definitions.codeItems ?? {};
   if (Object.keys(definitions.objectItems ?? {}).length) throw new Error('assertScope: objectItems sources are not compiled');
@@ -32,6 +32,11 @@ export function compileBaseSources(ctx) {
   }
   const accessSourceBlocked = (kind, name, location) => !!(membershipSourceBlocker(kind, name, location, true) ?? sourceMembershipBlocker(kind, name, true));
   // add(item, reason) without the location presence: timing rules, f2p membership, item gates.
+  // add()'s source backlogs (the item, or the reason's source by kind) depend
+  // only on the publication, so the callers below apply them once. A shared
+  // entity or triple fact already carries collect()'s backlog of its entity
+  // (state-compiler.mjs entityOpen; a Spawn triple its item's too), so an
+  // admitted placement's own check is reused rather than repeated.
   const addMemo = new Map();
   const addGate = (item, kind, source, location, tables = []) => {
     const key = `${item}\u0000${kind}\u0000${source}\u0000${location}\u0000${tables.join('\u0001')}`;
@@ -71,7 +76,8 @@ export function compileBaseSources(ctx) {
     const [kind, name, location] = key.split('\u0000');
     if (kind === 'Spawn') {
       census.spawn++;
-      const g = B.and([shared.triple(key), addGate(name, 'spawn', location, location)]);
+      // The triple carries items[name]; add() also reads spawns[location] (the reason's source).
+      const g = B.and([shared.triple(key), addGate(name, 'spawn', location, location), sourceOpen('spawns', location)]);
       emit(name, 'spawn', location, g, B.and([g, rule('Primary Spawns', true)]), B.and([g, ownOr(own.triple(key))]));
     } else if (kind === 'Shop') {
       // Shop stock at each admitted shop placement.
@@ -80,12 +86,13 @@ export function compileBaseSources(ctx) {
       const at = B.and([shared.entity('Shop', name), shared.triple(key), minigame]);
       if (at === B.FALSE) continue;
       const ownAt = ownOr(B.or([own.triple(key), own.location(location)]));
+      // The shop presence in `at` carries shops[name]; each stock item adds items[item].
       for (const [item, stock] of entries(definitions.shopItems[name])) {
         if (stock === false) continue;
         census.shop++;
         const selectors = definitions.taskUnlocks?.Shops?.[`${name}^${item}`];
         const gate = selectors?.[location] ?? (SECTION.test(location) ? selectors?.[location.match(SECTION)[1]] : undefined);
-        const g = B.and([at, cond.requirements(gate), addGate(item, 'shop', name, location)]);
+        const g = B.and([at, cond.requirements(gate), addGate(item, 'shop', name, location), sourceOpen('items', item)]);
         emit(item, 'shop', name, g, g, B.and([g, ownAt]));
       }
     }
@@ -98,7 +105,8 @@ export function compileBaseSources(ctx) {
     for (const [location, gate] of entries(locations)) {
       census.shopUnlock++;
       const admitted = B.or([shared.base(location), shared.section(location), shared.area(location)]);
-      const g = B.and([admitted, minigame, cond.requirements(gate), addGate(item, 'shop', shop, location)]);
+      // Task-unlocked stock bypasses the shop placement: both backlogs apply here.
+      const g = B.and([admitted, minigame, cond.requirements(gate), addGate(item, 'shop', shop, location), sourceOpen('items', item), sourceOpen('shops', shop)]);
       emit(item, 'shop', shop, g, g, B.and([g, ownOr(B.or([own.triple(`Shop\u0000${shop}\u0000${location}`), own.location(location)]))]));
     }
   }
@@ -164,8 +172,10 @@ export function compileBaseSources(ctx) {
         const g = B.and([pathGate, rare, at]);
         ord.push(g); prim.push(B.and([g, primCut(probability)]));
       }
-      const g = B.and([avail, B.or(ord)]);
-      emit(item, 'drop', name, g, B.and([avail, B.or(prim)]), B.and([g, ownAt]));
+      // Every placement's monster presence carries monsters[name]; items[item] applies once per (item, monster).
+      const itemOpen = sourceOpen('items', item);
+      const g = B.and([avail, itemOpen, B.or(ord)]);
+      emit(item, 'drop', name, g, B.and([avail, itemOpen, B.or(prim)]), B.and([g, ownAt]));
     }
   }
   const sources = [...out.values()].map(entry => ({ item: entry.item, kind: entry.kind, source: entry.source,

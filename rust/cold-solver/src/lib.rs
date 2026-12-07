@@ -14,7 +14,7 @@ use transport::{Session, Tk};
 
 // ---- pack ABI (pack-format.mjs SECTIONS / DIMS order) -------------------
 const MAGIC: u32 = 0x4b50_5343;
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const SECTION_COUNT: usize = 69;
 mod sec {
     pub const DIMS: usize = 0; pub const G_NEED8: usize = 1; pub const EFF_PAIRS: usize = 2; pub const PAR_COUNT8: usize = 3; pub const PAR_VARINT: usize = 4;
@@ -44,6 +44,11 @@ const LK_ADMITTED: i32 = 17; const LK_MULTI_ADMITTED: i32 = 20;
 const LK_COMPLETED: i32 = 25; const LK_PERSONAL: i32 = 26; const LK_RECORDED: i32 = 27;
 /// Highest bound initial passive level the blob may carry (Combat included).
 const MAX_PASSIVE: i32 = 1000;
+/// Gate effects (bits 24..31 kind, bits 0..23 arg): 1 task XP/points, 2 skill
+/// trained, 3 release the blob's skill lock (engine releaseSlayerLock).
+const FX_TASK: u32 = 1; const FX_TRAINED: u32 = 2; const FX_RELEASE: u32 = 3;
+/// Highest skill-lock level the blob may carry (validateSlayerLock).
+const MAX_LOCK: i32 = 120;
 const TF_RECIPE: u32 = 1; const TF_EXTRA_SET: u32 = 2; const TF_PROC_ROW: u32 = 4;
 const RF_RECIPE: i32 = 1; const RF_SOURCE: i32 = 2; const RF_NOXP: i32 = 4; const RF_DASH: i32 = 8; const RF_NEVERSHOW: i32 = 16;
 const RF_MILESTONE: i32 = 32; const RF_NOTPROC: i32 = 64; const RF_PRIMARY: i32 = 128; const RF_PROCSKILL: i32 = 256;
@@ -51,7 +56,10 @@ const EF_REWARD: i32 = 1; const EF_EXPNS: i32 = 2; const EF_FARM_NOTOKEN: i32 = 
 pub const ST_READY: u8 = 1; pub const ST_VALID: u8 = 2; pub const ST_AVAILABLE: u8 = 4; pub const ST_ADMITTED: u8 = 8; pub const ST_MULTI: u8 = 16;
 /// Own-origin obligation (computeObligation): the task's taskObl gate fired.
 pub const ST_OBL: u8 = 32;
-pub const HEADER_INTS: usize = 9;
+/// Blob header: f2p, highest, multi, farming, fire count, literal count, item
+/// count, transport payload offset, passive count, then the skill lock: level
+/// (0 = none), skill, and the passive level a release raises to (before the cap).
+pub const HEADER_INTS: usize = 12;
 
 /// Load/solve failures are codes, never panics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +208,7 @@ impl Pack {
             if matches!(kind, LK_ADMITTED | LK_MULTI_ADMITTED | LK_COMPLETED | LK_PERSONAL) && (arg < 0 || arg as usize >= t) { return Err(Error::Index); }
             if kind == LK_RECORDED && arg < 0 { return Err(Error::Index); }
         }
-        for &fx in &self.g_effect { if fx >= 0 { let (kind, arg) = ((fx as u32) >> 24, (fx & 0xff_ffff) as usize); if (kind == 1 && arg >= t) || (kind == 2 && arg >= s) || kind > 2 { return Err(Error::Index); } } }
+        for &fx in &self.g_effect { if fx >= 0 { let (kind, arg) = ((fx as u32) >> 24, (fx & 0xff_ffff) as usize); if (kind == FX_TASK && arg >= t) || ((kind == FX_TRAINED || kind == FX_RELEASE) && arg >= s) || kind == 0 || kind > FX_RELEASE { return Err(Error::Index); } } }
         csr(&self.thr_off, vars, self.thr_val.len())?; len_is(&self.thr_gate, self.thr_val.len())?; idx(&self.thr_gate, 0, g)?;
         for v in [&self.task_ready, &self.task_valid, &self.task_avail] { len_is(v, t)?; idx(v, 0, g)?; }
         len_is(&self.task_prim_sel, t)?; idx(&self.task_prim_sel, -1, g)?;
@@ -235,13 +243,18 @@ impl Pack {
 }
 
 /// passive: the focused member's bound initial passive levels (empty = the pack's init_f2p / init_mem).
-pub struct Input<'a> { f2p: bool, highest: bool, multi: bool, farming: bool, fire: Vec<i32>, passive: Vec<i32>, lit_true: &'a [u8], base_has: &'a [u8] }
+/// lock: (skill, level, release passive) of the focused member's skill lock.
+pub struct Input<'a> { f2p: bool, highest: bool, multi: bool, farming: bool, fire: Vec<i32>, passive: Vec<i32>, lock: Option<(usize, i32, i32)>, lit_true: &'a [u8], base_has: &'a [u8] }
 
 impl<'a> Input<'a> {
     pub fn decode(b: &'a [u8], p: &Pack) -> Result<Input<'a>, Error> {
         let h: Vec<i32> = (0..HEADER_INTS).map(|k| rd_u32(b, 4 * k).map(|v| v as i32)).collect::<Option<_>>().ok_or(Error::BlobHeader)?;
         if h[4] < 0 || h[5] < 0 || h[6] < 0 || h[5] as usize != p.lit_gate.len() || h[6] as usize != p.items { return Err(Error::BlobHeader); }
         if h[8] != 0 && (h[8] < 0 || h[8] as usize != p.s) { return Err(Error::BlobHeader); }
+        // A lock binds the passive block (its init is the locked one) and names a pack skill.
+        let lock = if h[9] == 0 { if h[10] != 0 || h[11] != 0 { return Err(Error::BlobHeader); } None }
+            else if !(1..=MAX_LOCK).contains(&h[9]) || h[8] == 0 || h[10] < 0 || h[10] as usize >= p.s || !(1..=MAX_PASSIVE).contains(&h[11]) { return Err(Error::BlobHeader); }
+            else { Some((h[10] as usize, h[9], h[11])) };
         let n_fire = h[4] as usize; let lits = h[5] as usize; let items = h[6] as usize; let n_passive = h[8] as usize;
         let fire_end = n_fire.checked_mul(4).and_then(|n| n.checked_add(HEADER_INTS * 4)).ok_or(Error::BlobBounds)?;
         let lit_start = fire_end.checked_add(n_passive * 4).ok_or(Error::BlobBounds)?;
@@ -251,10 +264,18 @@ impl<'a> Input<'a> {
         idx(&fire, 0, p.g).map_err(|_| Error::BlobIndex)?;
         let passive = words(fire_end, lit_start);
         if passive.iter().any(|&v| !(1..=MAX_PASSIVE).contains(&v)) { return Err(Error::BlobIndex); }
+        // A locked skill starts exactly at min(lock, cap) (the binder raises it to
+        // the lock and caps it), and its release level lies between that and the
+        // cap: any other combination is a contradictory blob.
+        if let Some((skill, level, release)) = lock {
+            let cap = if h[0] != 0 { p.cap_f2p[skill] } else { p.cap_mem[skill] };
+            let held = level.min(cap);
+            if passive[skill] != held || release < held || release > cap { return Err(Error::BlobHeader); }
+        }
         let lit_true = &b[lit_start..lit_start + lits];
         let base_has = &b[lit_start + lits..lit_start + lits + items];
         if lit_true.iter().any(|&v| v > 1) || base_has.iter().any(|&v| v > 1) { return Err(Error::BlobIndex); }
-        Ok(Input { f2p: h[0] != 0, highest: h[1] != 0, multi: h[2] != 0, farming: h[3] != 0, fire, passive,
+        Ok(Input { f2p: h[0] != 0, highest: h[1] != 0, multi: h[2] != 0, farming: h[3] != 0, fire, passive, lock,
             lit_true, base_has })
     }
 }
@@ -283,6 +304,8 @@ pub struct Solver {
     cnt: Vec<i32>, fired: Vec<u8>, queue: Vec<i32>, q_head: usize, q_tail: usize,
     xp: Vec<f64>, passive: Vec<i32>, levels: Vec<i32>, trained: Vec<u8>, var_val: Vec<f64>, thr_ptr: Vec<i32>,
     f2p: bool, total_level: f64, total_virtual: f64,
+    /// The blob's skill lock (skill, level, release passive) and whether it was released.
+    lock: Option<(usize, i32, i32)>, lifted: bool,
     admitted: Vec<u8>, next: Vec<u8>, multi_adm: Vec<u8>, next_multi: Vec<u8>, full: bool, retained: bool,
     row_avail: Vec<u8>, row_elig: Vec<u8>, row_cand: Vec<u8>, row_cond: Vec<u8>, row_multi: Vec<u8>, row_grouped: Vec<u8>,
     group_stamp: Vec<i32>, group_winner: Vec<i32>, group_last: Vec<i32>, group_keys: Vec<i32>, group_count: usize, stamp: i32,
@@ -293,7 +316,7 @@ pub struct Solver {
 /// Base-layer closure of the blob's own seeds .
 #[derive(Default)]
 struct Snapshot { valid: bool, cnt: Vec<i32>, fired: Vec<u8>, tail: usize, xp: Vec<f64>, passive: Vec<i32>, levels: Vec<i32>, trained: Vec<u8>,
-    var_val: Vec<f64>, thr_ptr: Vec<i32>, total_level: f64, total_virtual: f64 }
+    var_val: Vec<f64>, thr_ptr: Vec<i32>, total_level: f64, total_virtual: f64, lifted: bool }
 
 impl Solver {
     pub fn new(p: Pack) -> Solver {
@@ -313,7 +336,7 @@ impl Solver {
             zero_gates, admitted_gate, multi_gate, completed_lit, row_of_task, recipe_count,
             cnt: vec![0; g], fired: vec![0; g], queue: vec![0; g], q_head: 0, q_tail: 0,
             xp: vec![0.0; s], passive: vec![0; s], levels: vec![0; s], trained: vec![0; s], var_val: vec![0.0; p.vars], thr_ptr: vec![0; p.vars],
-            f2p: false, total_level: 0.0, total_virtual: 0.0,
+            f2p: false, total_level: 0.0, total_virtual: 0.0, lock: None, lifted: false,
             admitted: vec![0; t], next: vec![0; t], multi_adm: vec![0; t], next_multi: vec![0; t], full: false, retained: false,
             row_avail: vec![0; rows], row_elig: vec![0; rows], row_cand: vec![0; rows], row_cond: vec![0; rows], row_multi: vec![0; rows], row_grouped: vec![0; rows],
             group_stamp: vec![0; cats * items], group_winner: vec![0; cats * items], group_last: vec![0; cats * items], group_keys: vec![0; cats * items], group_count: 0, stamp: 0,
@@ -325,7 +348,12 @@ impl Solver {
 
     #[inline] fn fire(&mut self, g: i32) { let gu = g as usize; if self.fired[gu] == 0 { self.fired[gu] = 1; self.queue[self.q_tail] = g; self.q_tail += 1; } }
     #[inline] fn on(&self, g: i32) -> bool { g >= 0 && self.fired[g as usize] != 0 }
-    #[inline] fn cap(&self, s: usize) -> i32 { if self.f2p { self.p.cap_f2p[s] } else { self.p.cap_mem[s] } }
+    #[inline] fn unlocked_cap(&self, s: usize) -> i32 { if self.f2p { self.p.cap_f2p[s] } else { self.p.cap_mem[s] } }
+    /// engine caps: the locked skill's cap is min(cap, lock level) until released.
+    #[inline] fn cap(&self, s: usize) -> i32 {
+        let c = self.unlocked_cap(s);
+        match self.lock { Some((skill, level, _)) if skill == s && !self.lifted => c.min(level), _ => c }
+    }
     fn bump(&mut self, v: usize) {
         let end = self.p.thr_off[v + 1] as usize; let mut k = self.thr_ptr[v] as usize; let value = self.var_val[v];
         while k < end && self.p.thr_val[k] <= value { let g = self.p.thr_gate[k]; self.fire(g); k += 1; }
@@ -346,7 +374,7 @@ impl Solver {
     }
     fn effect(&mut self, fx: i32) {
         let kind = (fx as u32) >> 24; let arg = (fx & 0xff_ffff) as usize; let ss = self.p.s;
-        if kind == 1 {
+        if kind == FX_TASK {
             let t = arg;
             if self.p.task_qp[t] != 0.0 { self.var_val[2 * ss] += self.p.task_qp[t]; self.bump(2 * ss); }
             if self.p.task_kudos[t] != 0.0 { self.var_val[2 * ss + 1] += self.p.task_kudos[t]; self.bump(2 * ss + 1); }
@@ -356,12 +384,25 @@ impl Solver {
                 let level = self.cap(s).min(self.exp_level(self.xp[s]));
                 if level > self.passive[s] { self.passive[s] = level; self.var_val[ss + s] = level as f64; self.bump(ss + s); if self.trained[s] == 0 { self.set_level(s, level); } }
             }
-        } else if kind == 2 {
+        } else if kind == FX_TRAINED {
             let s = arg;
             if s != self.p.combat { self.total_virtual -= self.vcontrib(s); }
             self.trained[s] = 1;
             if s != self.p.combat { self.total_virtual += self.vcontrib(s); self.var_val[2 * ss + 4] = self.total_virtual; self.bump(2 * ss + 4); }
             let c = self.cap(s); self.set_level(s, c);
+        } else if kind == FX_RELEASE {
+            // releaseSlayerLock + refreshSlayerLevel: the cap lifts, the passive
+            // level rises to min(cap, release passive), and updatePoints then
+            // re-reads the skill's XP under the lifted cap.
+            let s = arg;
+            let Some((skill, _, release)) = self.lock else { return };
+            if skill != s || self.lifted { return; }
+            self.lifted = true;
+            let c = self.cap(s);
+            let level = c.min(release).max(c.min(self.exp_level(self.xp[s])));
+            if level > self.passive[s] { self.passive[s] = level; self.var_val[ss + s] = level as f64; self.bump(ss + s); }
+            let target = if self.trained[s] != 0 { c } else { self.passive[s] };
+            self.set_level(s, target);
         }
     }
     fn propagate(&mut self) {
@@ -384,11 +425,12 @@ impl Solver {
             self.cnt.copy_from_slice(&sn.cnt); self.fired.copy_from_slice(&sn.fired); self.q_head = sn.tail; self.q_tail = sn.tail;
             self.xp.copy_from_slice(&sn.xp); self.passive.copy_from_slice(&sn.passive); self.levels.copy_from_slice(&sn.levels); self.trained.copy_from_slice(&sn.trained);
             self.var_val.copy_from_slice(&sn.var_val); self.thr_ptr.copy_from_slice(&sn.thr_ptr); self.total_level = sn.total_level; self.total_virtual = sn.total_virtual;
+            self.lifted = sn.lifted;
             self.fire_admitted();
             return;
         }
         self.cnt.copy_from_slice(&self.p.g_need); self.fired.fill(0); self.q_head = 0; self.q_tail = 0;
-        self.xp.fill(0.0); self.trained.fill(0);
+        self.xp.fill(0.0); self.trained.fill(0); self.lifted = false;
         let ss = self.p.s;
         for s in 0..ss { let v = if !input.passive.is_empty() { input.passive[s] } else if self.f2p { self.p.init_f2p[s] } else { self.p.init_mem[s] }; self.passive[s] = v; self.levels[s] = v; }
         self.var_val.fill(0.0); self.total_level = 0.0; self.total_virtual = 0.0;
@@ -403,7 +445,7 @@ impl Solver {
         let sn = &mut self.snap;
         sn.cnt.clone_from(&self.cnt); sn.fired.clone_from(&self.fired); sn.tail = self.q_tail;
         sn.xp.clone_from(&self.xp); sn.passive.clone_from(&self.passive); sn.levels.clone_from(&self.levels); sn.trained.clone_from(&self.trained);
-        sn.var_val.clone_from(&self.var_val); sn.thr_ptr.clone_from(&self.thr_ptr); sn.total_level = self.total_level; sn.total_virtual = self.total_virtual; sn.valid = true;
+        sn.var_val.clone_from(&self.var_val); sn.thr_ptr.clone_from(&self.thr_ptr); sn.total_level = self.total_level; sn.total_virtual = self.total_virtual; sn.lifted = self.lifted; sn.valid = true;
         self.fire_admitted();
     }
     fn fire_admitted(&mut self) {
@@ -631,7 +673,7 @@ impl Solver {
     /// computeEligibility control flow for one blob .
     fn solve_one(&mut self, blob: &[u8], session: Option<Session>) -> Result<(), Error> {
         let input = Input::decode(blob, &self.p)?;
-        self.f2p = input.f2p;
+        self.f2p = input.f2p; self.lock = input.lock;
         self.stats = Stats::default();
         self.session = session;
         self.history.clear(); self.full = false; self.retained = false; self.snap.valid = false;
@@ -812,8 +854,9 @@ mod tests {
         }
         b
     }
-    fn blob(header: [i32; HEADER_INTS], tail: &[u8]) -> Vec<u8> {
-        let mut b: Vec<u8> = header.iter().flat_map(|x| x.to_le_bytes()).collect();
+    /// Header ints padded with zeros to HEADER_INTS (no lock), then the tail.
+    fn blob(header: &[i32], tail: &[u8]) -> Vec<u8> {
+        let mut b: Vec<u8> = header.iter().chain(std::iter::repeat(&0)).take(HEADER_INTS).flat_map(|x| x.to_le_bytes()).collect();
         b.extend_from_slice(tail); b
     }
     fn err<T>(result: Result<T, Error>) -> Error { match result { Err(e) => e, Ok(_) => panic!("expected an error") } }
@@ -821,7 +864,7 @@ mod tests {
     #[test]
     fn minimal_pack_solves_and_marks_the_task_valid() {
         let mut solver = Solver::new(Pack::parse(&write(&sections())).expect("minimal pack"));
-        let status = solver.solve(&blob([0; HEADER_INTS], &[])).expect("empty blob").to_vec();
+        let status = solver.solve(&blob(&[0; HEADER_INTS], &[])).expect("empty blob").to_vec();
         assert_eq!(status.len(), 1);
         assert_ne!(status[0] & ST_VALID, 0);
         assert_ne!(status[0] & ST_READY, 0);
@@ -856,27 +899,27 @@ mod tests {
     fn malformed_blobs_are_rejected_with_codes() {
         let mut solver = Solver::new(Pack::parse(&write(&sections())).unwrap());
         assert_eq!(err(solver.solve(&[0; 12])), Error::BlobHeader);
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, -1, 0, 0, 0, 0], &[]))), Error::BlobHeader);
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 3, 0, 0, 0], &[0; 3]))), Error::BlobHeader);   // literal count differs
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 2, 0, 0, 0, 0], &[0; 4]))), Error::BlobBounds);  // fire list truncated
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 1, 0, 0, 0, 0], &9i32.to_le_bytes()))), Error::BlobIndex);
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 64, 0], &[]))), Error::Payload);         // transport payload, pack has no tables
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 0, 2], &[0; 8]))), Error::BlobHeader);   // passive count is not the skill count
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 0, -1], &[]))), Error::BlobHeader);
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 0, 1], &[]))), Error::BlobBounds);       // passive block truncated
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 0, 1], &0i32.to_le_bytes()))), Error::BlobIndex);   // level below 1
-        assert_eq!(err(solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 0, 1], &1001i32.to_le_bytes()))), Error::BlobIndex);
+        assert_eq!(err(solver.solve(&blob(&[0, 0, 0, 0, -1, 0, 0, 0, 0], &[]))), Error::BlobHeader);
+        assert_eq!(err(solver.solve(&blob(&[0, 0, 0, 0, 0, 3, 0, 0, 0], &[0; 3]))), Error::BlobHeader);   // literal count differs
+        assert_eq!(err(solver.solve(&blob(&[0, 0, 0, 0, 2, 0, 0, 0, 0], &[0; 4]))), Error::BlobBounds);  // fire list truncated
+        assert_eq!(err(solver.solve(&blob(&[0, 0, 0, 0, 1, 0, 0, 0, 0], &9i32.to_le_bytes()))), Error::BlobIndex);
+        assert_eq!(err(solver.solve(&blob(&[0, 0, 0, 0, 0, 0, 0, 64, 0], &[]))), Error::Payload);         // transport payload, pack has no tables
+        assert_eq!(err(solver.solve(&blob(&[0, 0, 0, 0, 0, 0, 0, 0, 2], &[0; 8]))), Error::BlobHeader);   // passive count is not the skill count
+        assert_eq!(err(solver.solve(&blob(&[0, 0, 0, 0, 0, 0, 0, 0, -1], &[]))), Error::BlobHeader);
+        assert_eq!(err(solver.solve(&blob(&[0, 0, 0, 0, 0, 0, 0, 0, 1], &[]))), Error::BlobBounds);       // passive block truncated
+        assert_eq!(err(solver.solve(&blob(&[0, 0, 0, 0, 0, 0, 0, 0, 1], &0i32.to_le_bytes()))), Error::BlobIndex);   // level below 1
+        assert_eq!(err(solver.solve(&blob(&[0, 0, 0, 0, 0, 0, 0, 0, 1], &1001i32.to_le_bytes()))), Error::BlobIndex);
         // The solver stays usable after a rejected input.
-        assert!(solver.solve(&blob([0; HEADER_INTS], &[])).is_ok());
+        assert!(solver.solve(&blob(&[0; HEADER_INTS], &[])).is_ok());
     }
 
     #[test]
     fn bound_passive_levels_replace_the_pack_initial_levels() {
         let mut solver = Solver::new(Pack::parse(&write(&sections())).unwrap());
-        solver.solve(&blob([0, 0, 0, 0, 0, 0, 0, 0, 1], &42i32.to_le_bytes())).unwrap();
+        solver.solve(&blob(&[0, 0, 0, 0, 0, 0, 0, 0, 1], &42i32.to_le_bytes())).unwrap();
         assert_eq!(solver.levels().1, &[42]);
         // No passive block: the pack's initial level (and a fresh snapshot).
-        solver.solve(&blob([0; HEADER_INTS], &[])).unwrap();
+        solver.solve(&blob(&[0; HEADER_INTS], &[])).unwrap();
         assert_eq!(solver.levels().1, &[99]);
     }
 
@@ -898,12 +941,12 @@ mod tests {
     fn a_completed_row_is_admitted_and_available_without_readiness() {
         let mut solver = Solver::new(Pack::parse(&write(&completed_row_sections(LK_COMPLETED, 0))).unwrap());
         let header = [0, 0, 0, 0, 0, 1, 0, 0, 0];
-        let done = solver.solve(&blob(header, &[1])).unwrap().to_vec();
+        let done = solver.solve(&blob(&header, &[1])).unwrap().to_vec();
         assert_eq!(done[0] & (ST_READY | ST_VALID | ST_AVAILABLE | ST_ADMITTED), ST_VALID | ST_AVAILABLE | ST_ADMITTED);
-        let open = solver.solve(&blob(header, &[0])).unwrap().to_vec();
+        let open = solver.solve(&blob(&header, &[0])).unwrap().to_vec();
         assert_eq!(open[0] & (ST_VALID | ST_AVAILABLE | ST_ADMITTED), 0);
         // Boolean literal/base bytes must be strictly 0 or 1.
-        assert_eq!(err(solver.solve(&blob(header, &[2]))), Error::BlobIndex);
+        assert_eq!(err(solver.solve(&blob(&header, &[2]))), Error::BlobIndex);
     }
 
     #[test]
@@ -911,13 +954,13 @@ mod tests {
         for (obl, expected) in [(-1, ST_OBL), (0, 0), (1, ST_OBL)] {
             let mut s = sections(); s[sec::TASK_OBL] = Data::I(vec![obl]);
             let mut solver = Solver::new(Pack::parse(&write(&s)).unwrap());
-            let status = solver.solve(&blob([0; HEADER_INTS], &[])).unwrap().to_vec();
+            let status = solver.solve(&blob(&[0; HEADER_INTS], &[])).unwrap().to_vec();
             assert_eq!(status[0] & ST_OBL, expected, "taskObl {obl}");
             assert_eq!(solver.stats.noxp_dup, 0);
         }
         // The final-state views cover every gate, skill and threshold variable.
         let mut solver = Solver::new(Pack::parse(&write(&sections())).unwrap());
-        solver.solve(&blob([0; HEADER_INTS], &[])).unwrap();
+        solver.solve(&blob(&[0; HEADER_INTS], &[])).unwrap();
         assert_eq!(solver.fired(), &[0, 1]);
         assert_eq!((solver.skills().0.len(), solver.skills().1.len(), solver.vars().len()), (1, 1, 7));
     }
@@ -938,11 +981,11 @@ mod tests {
         let mut solver = Solver::new(Pack::parse(&write(&noxp_sections())).expect("noxp pack"));
         let header = [0, 0, 0, 0, 0, 1, 1, 0, 0];
         // Item 0 already has an independent base source: the recipe is excluded.
-        solver.solve(&blob(header, &[0, 1])).unwrap();
+        solver.solve(&blob(&header, &[0, 1])).unwrap();
         assert_eq!(solver.stats.noxp_dup, 1);
         assert_eq!(solver.stats.words()[STAT_WORDS - 1], 1);
         // No other source: nothing is excluded, and the flag resets per solve.
-        solver.solve(&blob(header, &[0, 0])).unwrap();
+        solver.solve(&blob(&header, &[0, 0])).unwrap();
         assert_eq!(solver.stats.noxp_dup, 0);
     }
 
@@ -992,7 +1035,7 @@ mod tests {
         s[sec::ROW_BOOST_OFF] = Data::I(vec![0, 0, 0]);
         s[sec::PROD_IN_OFF] = Data::I(vec![0, 0, 0]);
         let mut solver = Solver::new(Pack::parse(&write(&s)).expect("cycle pack"));
-        solver.solve(&blob([0, 0, 0, 0, 0, 2, 1, 0, 0], &[0, 0, 0])).unwrap();
+        solver.solve(&blob(&[0, 0, 0, 0, 0, 2, 1, 0, 0], &[0, 0, 0])).unwrap();
         assert_eq!(solver.stats.cycle, 1);
         assert_eq!(solver.stats.noxp_dup, 0);
     }
@@ -1009,6 +1052,62 @@ mod tests {
         let next_at = 16 + sec::G_NEED8 * 16;
         overlap[next_at + 8..next_at + 12].copy_from_slice(&first_off.to_le_bytes());
         assert_eq!(err(Pack::parse(&overlap)), Error::SectionBounds);
+    }
+
+    /// Gate 1 (TRUE) trains skill 0; gate 2 (a literal) releases its lock.
+    fn lock_sections(release_fx: i32) -> Vec<Data> {
+        let mut s = sections();
+        if let Data::I(d) = &mut s[sec::DIMS] { d[dim::GATES] = 3; }
+        s[sec::G_NEED8] = Data::B(vec![1, 0, 1]); s[sec::PAR_COUNT8] = Data::B(vec![0, 0, 0]);
+        s[sec::EFF_PAIRS] = Data::I(vec![1, (FX_TRAINED << 24) as i32, 2, release_fx]);
+        s[sec::LIT_GATE] = Data::I(vec![2]); s[sec::LIT_KIND] = Data::I(vec![28]); s[sec::LIT_ARG] = Data::I(vec![0]);
+        s
+    }
+
+    #[test]
+    fn a_skill_lock_caps_the_skill_until_its_release_gate_fires() {
+        let mut solver = Solver::new(Pack::parse(&write(&lock_sections((FX_RELEASE << 24) as i32))).expect("lock pack"));
+        let tail = |passive: i32, lit: u8| { let mut t = passive.to_le_bytes().to_vec(); t.push(lit); t };
+        // Locked at 30 (cap 99): the passive level starts at the lock and the trained level stops there.
+        solver.solve(&blob(&[0, 0, 0, 0, 0, 1, 0, 0, 1, 30, 0, 40], &tail(30, 0))).unwrap();
+        assert_eq!((solver.levels().0, solver.levels().1), (&[30][..], &[30][..]));
+        // Released: the cap lifts and the passive level rises to the release level.
+        solver.solve(&blob(&[0, 0, 0, 0, 0, 1, 0, 0, 1, 30, 0, 40], &tail(30, 1))).unwrap();
+        assert_eq!((solver.levels().0, solver.levels().1), (&[99][..], &[40][..]));
+        // An observed level below the lock: the release level is the lock itself.
+        solver.solve(&blob(&[0, 0, 0, 0, 0, 1, 0, 0, 1, 30, 0, 30], &tail(30, 1))).unwrap();
+        assert_eq!((solver.levels().0, solver.levels().1), (&[99][..], &[30][..]));
+        // Without a lock the release gate changes nothing.
+        solver.solve(&blob(&[0, 0, 0, 0, 0, 1, 0, 0, 1], &tail(5, 1))).unwrap();
+        assert_eq!((solver.levels().0, solver.levels().1), (&[99][..], &[5][..]));
+        // Malformed locks: stray fields, no passive block, level, skill or release level out of range.
+        for header in [[0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0], [0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 5], [0, 0, 0, 0, 0, 1, 0, 0, 1, 121, 0, 5],
+            [0, 0, 0, 0, 0, 1, 0, 0, 1, 30, 1, 5], [0, 0, 0, 0, 0, 1, 0, 0, 1, 30, 0, 0], [0, 0, 0, 0, 0, 1, 0, 0, 1, -1, 0, 5]] {
+            assert_eq!(err(solver.solve(&blob(&header, &tail(30, 0)))), Error::BlobHeader, "header {header:?}");
+        }
+        assert_eq!(err(solver.solve(&blob(&[0, 0, 0, 0, 0, 1, 0, 0, 0, 30, 0, 5], &[0]))), Error::BlobHeader);
+        // Contradictory locks (lock, passive, release) under cap 99: the passive level
+        // is not min(lock, cap), or the release level is below it or above the cap.
+        for (lock, passive, release) in [(10, 50, 5), (10, 5, 3), (10, 5, 50), (10, 50, 50), (10, 10, 5), (10, 10, 100), (10, 1, 10)] {
+            assert_eq!(err(solver.solve(&blob(&[0, 0, 0, 0, 0, 1, 0, 0, 1, lock, 0, release], &tail(passive, 0)))), Error::BlobHeader,
+                "lock {lock}, passive {passive}, release {release}");
+        }
+        assert!(solver.solve(&blob(&[0, 0, 0, 0, 0, 1, 0, 0, 1, 10, 0, 99], &tail(10, 0))).is_ok());
+        // An F2P cap below the lock: the passive and release levels are both the cap.
+        let mut f2p = lock_sections((FX_RELEASE << 24) as i32); f2p[sec::CAP_F2P] = Data::I(vec![5]);
+        let mut solver = Solver::new(Pack::parse(&write(&f2p)).expect("f2p lock pack"));
+        solver.solve(&blob(&[1, 0, 0, 0, 0, 1, 0, 0, 1, 10, 0, 5], &tail(5, 1))).unwrap();
+        assert_eq!((solver.levels().0, solver.levels().1), (&[5][..], &[5][..]));
+        for (passive, release) in [(10, 10), (5, 10), (4, 5), (5, 4)] {
+            assert_eq!(err(solver.solve(&blob(&[1, 0, 0, 0, 0, 1, 0, 0, 1, 10, 0, release], &tail(passive, 0)))), Error::BlobHeader,
+                "F2P passive {passive}, release {release}");
+        }
+        // The same blob in Members mode (cap 99) holds at the lock.
+        assert!(solver.solve(&blob(&[0, 0, 0, 0, 0, 1, 0, 0, 1, 10, 0, 10], &tail(10, 0))).is_ok());
+        // Effects: kind 0, an unknown kind and an out-of-range release skill are rejected.
+        for fx in [0, 4 << 24, (FX_RELEASE << 24) as i32 | 1] {
+            assert_eq!(err(Pack::parse(&write(&lock_sections(fx)))), Error::Index, "effect {fx}");
+        }
     }
 
     #[test]

@@ -195,7 +195,10 @@ const accessFacts = access => access && { ...access, ...Object.fromEntries(ORDER
 const accessOrder = result => [result.access, result.obligationAccess].map(access => access && Object.fromEntries(ORDERLESS_ACCESS.map(key => [key, access[key]])));
 const accessOrderDiffers = [];
 // Everything the play view reads from an engine result (tests/play-fast-path.test.mjs).
-const sourceSet = sources => (sources ?? []).map(source => JSON.stringify(source, Object.keys(source).sort())).sort();
+// Each source with its keys sorted at every depth (nothing dropped, array order kept).
+const canonical = value => Array.isArray(value) ? value.map(canonical)
+  : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
+const sourceSet = sources => (sources ?? []).map(source => JSON.stringify(canonical(source))).sort();
 function playFacts(result) {
   return {
     rows: result.tasks.map(row => ({ ...projectPlayTask(row), detail: row.hidden ? null : row.blockers?.[0]?.detail ?? null, primaryMethod: row.primaryMethod,
@@ -441,21 +444,11 @@ test('automatic transport with personal progress matches JS discovery for owner 
     const changed = sharedWithProgress.tasks.filter(task => task.status === 'available').length;
     assert.notEqual(changed, withSolver(true, () => wasm.evaluate(without, 'p1')).tasks.filter(task => task.status === 'available').length, 'personal progress changes the automatic closure');
   }
-  // Partner boss gates are evaluated with the partner's own levels: out of scope.
+  // Partner boss gates are evaluated with the partner's own levels in its
+  // baseline (boss-levels controls; tests/cold-solver-phase2b.test.mjs).
   const bossPartner = progress(automatic(duo(20)), { owner: false });
   bossPartner.members[1].skillProgress = Object.fromEntries(COMBAT.map(skill => [skill, observed('p2', 99)]));
-  const problems = stateScopeProblems(bossPartner, 'p1', { maxMembers: 5 });
-  assert.equal(problems.length, 0, 'the raw scope cannot see boss gates; the binder reports them');
-  {
-    const before = counts(wasm);
-    const expected = withSolver(false, () => js.evaluate(bossPartner, 'p1', { reuseEligibility: false }));
-    const actual = withSolver(true, () => wasm.evaluate(bossPartner, 'p1', { reuseEligibility: false }));
-    assert.deepEqual([counts(wasm).proposed, counts(wasm).outOfScope], [before.proposed, before.outOfScope + 1], 'partner boss gate: no proposal');
-    assert.deepEqual(comparable(actual), comparable(expected), 'partner boss gate');
-    const fast = withSolver(true, () => wasm.evaluate(bossPartner, 'p1', { reuseEligibility: false, playFastPath: true }));
-    assert.equal(fast.metrics.playOnly, undefined);
-    assert.deepEqual(comparable(fast), comparable(expected), 'partner boss gate: play request');
-  }
+  differential('partner boss levels with automatic transport', bossPartner);
   // The same partner levels with explicit transport never evaluate the partner baseline.
   bossPartner.rules['travel.automatic'] = false;
   differential('partner boss levels with explicit transport', bossPartner);

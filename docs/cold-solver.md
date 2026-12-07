@@ -114,16 +114,19 @@ The solver proposes nothing, and JS discovery runs, for:
   branches (chunks, order, settings, notes), are admitted, and `resolveRules`
   resolves rules as `evaluatePass` does;
 - more than five members, unknown bases, and members with
-  overrides or progress the pack does not bind (`PERSONAL_FIELDS` in
-  `state-bind.mjs`: teleports and teleport, section, area and primary
-  overrides, source backlogs, passive and maximum levels, Slayer lock, XP
-  choices and boss unlocks). Records the closure never reads
-  (`CLOSURE_NEUTRAL_FIELDS`: achievement and item progress, RuneMetrics and
-  original-picker sync records, task alternatives) are admitted, and the
-  personal progress below is bound; everything else stays fail-closed;
-- personal progress the binding cannot reproduce: observed levels of the
-  focused member, or with automatic transport of any member, that could open a
-  boss gate with the best gettable gear, non-integer passive levels, malformed progress shapes, and
+  inputs the pack does not bind (`PERSONAL_FIELDS` in `state-bind.mjs`:
+  teleports, primary overrides, passive and maximum levels, XP choices).
+  Records the closure never reads (`CLOSURE_NEUTRAL_FIELDS`: achievement and
+  item progress, RuneMetrics and original-picker sync records, task
+  alternatives) are admitted, and the personal progress and controls below are
+  bound; everything else stays fail-closed;
+- personal progress or controls the binding cannot reproduce: non-integer
+  passive levels, malformed progress or control shapes, unknown boss gate ids,
+  unknown backlog kinds, override or backlog keys the saved state refuses
+  (blank or unsafe property names, non-canonical section ids, teleport ids
+  over 200 characters or more than 512 of them), a false section override, a true one under F2P or
+  one naming a section the pack does not compile, a true area override naming
+  a node that is not an area, a teleport override of a catalogue route, and
   personal transport facts that are neither booleans nor finite numbers;
 - a missing, malformed or import-requiring module, a rejected pack or input, or
   a trap (the instance is then released);
@@ -154,6 +157,41 @@ the way `evaluatePass` reads it (`BOUND_PERSONAL_FIELDS`):
   recordable item: a primary, own, non-shop source, unless item membership
   blocks it.
 
+### Personal controls
+
+`CONTROL_FIELDS` bind as CONTROL literals (`names.controls` descriptors,
+`controlValues` in `state-bind.mjs`), checked shape by shape in
+`stateScopeProblems`:
+
+- `bossUnlocks` and observed levels open boss gates per evaluated member
+  (`boss-manual`, `boss-levels`), as `evaluateBossGate` does; a closed gate
+  removes its monsters.
+- `sourceBacklogs` close an object, NPC, monster, shop, spawn or item source
+  (`source-open`). Each check is compiled once where it applies: collected
+  entities and triples are gated where the state layer reads them (a spawn by
+  its item too), a resource by every spelling, and a base item source once per
+  publication (a spawn by its location, shop stock by the item, task-unlocked
+  stock by the shop as well, a drop by the item next to the monster's own
+  check).
+- `areaOverrides` and true `sectionOverrides` claim or block areas and
+  sections for each member slot (`area-ok`, `area-on`, `section-on`); a false
+  area override also blocks its `UnlocksArea` task. A true section key that
+  names no node, landing component or topology section only adds a diagnostic
+  in JS and is admitted as inert. Teleport overrides of non-catalogue routes
+  are inert too.
+- `slayerLock` caps Slayer at its level. The blob header carries the lock
+  (words 9..11: level, Slayer index, the level `refreshSlayerLevel` raises
+  to), the locked level is part of the initial passive levels, and
+  `slayer-within` gates every Slayer cap check above it. The release gate
+  (effect kind 3) fires on a reachable assignment target at or below the lock
+  level (`slayer-target`, boss gates included) or a Slayer primary method
+  other than an assignment; the solver then lifts the cap and re-reads the
+  skill's XP. While locked, assignments earn no Slayer points, so `Slayer
+  Rewards` shops and Slayer-point requirements need another points source.
+  The solver rejects a lock blob whose locked passive level is not
+  `min(lock, cap)` or whose release level lies outside `min(lock, cap)..cap`
+  (the binder caps the release level at the unlocked cap).
+
 With automatic transport every member, owner and partner, is bound the same way
 for its transport-off baseline (`deriveAutomaticTransport`). Its facts start
 from `automaticSeedFacts`: the explicit facts, overridden by the member's own
@@ -169,10 +207,12 @@ Boosting, Multi Step, F2P and members content, explicit transport and the
 completion scopes above are compared byte for byte against JS discovery in
 `tests/cold-solver-wasm.test.mjs`; catalogue variants, legacy envelopes,
 automatic transport with owner and partner progress, and per-variant
-publication in `tests/cold-solver-phase2a.test.mjs`. The pack format is version 3 (69
-sections, nine-word input header) and the pack-cache version is 3 (obligation
-status bit, `noxpDup` stat and final-state views), so older cached packs are
-misses.
+publication in `tests/cold-solver-phase2a.test.mjs`; personal controls in
+`tests/cold-solver-phase2b.test.mjs`. The pack format is version 4 (69
+sections, twelve-word input header, skill-lock release effect) and the
+pack-cache version is 4 (control literals), so older cached packs are misses.
+A cached entry whose control descriptors are malformed does not decode, and
+one whose descriptors differ from the binary's fails `validatePackBinary`.
 
 `engine.coldSolverState()` reports admission and per-variant status and counts.
 Pack roots and the WASM memory are part of `retentionRoots()`. The solver
@@ -275,6 +315,6 @@ node scripts/build-cold-solver-wasm.mjs --check  # compare with the committed mo
 ```
 
 Commit the rebuilt module with any crate change. The `cold-solver` CI job runs
-the crate tests, the byte check, `tests/cold-solver-wasm.test.mjs` and
-`tests/cold-solver-phase2a.test.mjs`, which compare WASM and JS results on the
-native packs.
+the crate tests, the byte check, `tests/cold-solver-wasm.test.mjs`,
+`tests/cold-solver-phase2a.test.mjs` and `tests/cold-solver-phase2b.test.mjs`,
+which compare WASM and JS results on the native packs.

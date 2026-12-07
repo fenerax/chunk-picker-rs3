@@ -4,8 +4,10 @@
 // territory, resource, base-source, obligation, Boosting and Multi Step fact is
 // a gate inside the pack.
 //
-// Blob = Int32 header[9] | Int32 fire[0] | Int32 passive[header[8]] (skills: the focused member's
+// Blob = Int32 header[12] | Int32 fire[0] | Int32 passive[header[8]] (skills: the focused member's
 //        initial passive levels) | Uint8 litTrue[lits] | Uint8 baseHas[items] (all 0)
+//        header[9..11]: the focused member's Slayer lock (level, Slayer skill index,
+//        refreshSlayerLevel's uncapped level), all 0 without a lock
 //        | pad to 8 | transport payload (header[7] = byte offset, 0 = none):
 //          Int32 [mode, members, baselines, A, NB, R] | Float64 facts[members * A] (NaN unknown)
 //          | Uint8 owned[members * NB] | Uint8 reward[members * R] (R = 0, or the task count when automatic)
@@ -25,13 +27,15 @@ import { LK, HEADER_INTS } from './pack-format.mjs';
 import { progressBelongsToMember, observedSkills } from '../../core/game-progress.mjs';
 import { combatLevelFromSkills } from '../../core/combat-level.mjs';
 import { personalFacts } from '../../core/transport-access.mjs';
+import { componentLocations } from '../../core/cache-surface.mjs';
 import { hasGameplayMigration } from '../gameplay-compat.mjs';
 import { personalQuestProgressBlocker } from '../../tasks/personal-quest-progress.mjs';
 import { personalAlternativesBlocker } from '../../tasks/reviewed-supplies.mjs';
 import { equipmentTaskIdentity } from '../../tasks/presentation.mjs';
 import { itemMembershipBlocker } from '../../tasks/membership.mjs';
-import { evaluateBossGates, closedBossMonsters, bossGearCatalogue, bestBossGear } from '../../tasks/boss-gates.mjs';
+import { evaluateBossGate } from '../../tasks/boss-gates.mjs';
 import { bossGates as bossGateData } from '../../data/boss-gates.mjs';
+import { TRANSPORT_ROUTES } from '../../data/transport-routes.mjs';
 
 /** Same rule resolution as evaluatePass (engine.mjs), including an unmigrated member's legacy map rules. */
 export function resolveRules(state, memberId) {
@@ -61,8 +65,10 @@ const nonEmpty = value => Array.isArray(value) ? value.length > 0 : value && typ
 // Member fields the pack compiles as their empty/default value: a non-empty
 // value is out of scope. transportFacts are bound for the catalogue's atoms;
 // other keys cannot change any route.
-export const PERSONAL_FIELDS = ['teleports', 'teleportOverrides', 'sectionOverrides', 'sourceBacklogs',
-  'areaOverrides', 'primaryOverrides', 'passiveLevels', 'maxLevels', 'slayerLock', 'xpChoices', 'bossUnlocks'];
+export const PERSONAL_FIELDS = ['teleports', 'primaryOverrides', 'passiveLevels', 'maxLevels', 'xpChoices'];
+// Personal controls the pack binds (controlValues), each with a strict shape
+// check: a malformed or unknown entry is out of scope.
+export const CONTROL_FIELDS = ['bossUnlocks', 'sourceBacklogs', 'sectionOverrides', 'areaOverrides', 'teleportOverrides', 'slayerLock'];
 // Personal progress the pack binds (createPersonalBinder): recorded task
 // completions, personal obtain records, observed skill levels and quest
 // progress. taskStatus backlogs bind too; challenge completion is closure-neutral
@@ -157,9 +163,65 @@ export const CLOSURE_NEUTRAL_FIELDS = ['achievementProgress', 'itemProgress', 'r
 // non-empty member field is out of scope, so a new member input falls back to
 // the JS engine instead of being silently ignored.
 const COMPILED_MEMBER_FIELDS = new Set(['id', 'name', 'sourceMapId', 'unlocked', 'selected', 'pendingRoll', 'blacklisted', 'taskRules', 'taskStatus',
-  'transportFacts', ...PERSONAL_FIELDS, ...BOUND_PERSONAL_FIELDS, ...CLOSURE_NEUTRAL_FIELDS,
+  'transportFacts', ...PERSONAL_FIELDS, ...CONTROL_FIELDS, ...BOUND_PERSONAL_FIELDS, ...CLOSURE_NEUTRAL_FIELDS,
   // Display-only fields the task engine never reads.
   'notes', 'journal', 'preferences', 'stickers', 'chunkColours', 'chunkColourNames', 'runescapeName', 'f2pMap']);
+
+// Shapes the engine reads for each control field. A key the engine would
+// ignore is still out of scope: an unknown boss gate id is not an unlock.
+const BACKLOG_KINDS = new Set(['objects', 'npcs', 'monsters', 'shops', 'spawns', 'items']);
+// Saved-state key rules (app/core/state.mjs propertyKey / section / teleport
+// overrides): a key the saved state would refuse is out of scope even when
+// the engine would ignore it, so malformed input never reaches the pack.
+const UNSAFE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+const SECTION_KEY = /^[1-9]\d*-(?:0|[1-9]\d*)$/;
+const savedKey = key => typeof key === 'string' && key.trim().length > 0 && !UNSAFE_KEYS.has(key);
+const savedSectionKey = key => SECTION_KEY.test(key) && key.split('-').every(part => Number.isSafeInteger(Number(part)));
+const OVERRIDE_KEY = { sectionOverrides: savedSectionKey, areaOverrides: savedKey, teleportOverrides: key => savedKey(key) && key.length <= 200 };
+function controlScopeProblems(member, f2p, problems) {
+  const at = field => `${member.id}.${field}`;
+  const unlocks = member.bossUnlocks;
+  if (unlocks !== undefined && unlocks !== null) {
+    if (!plainObject(unlocks)) problems.push(`${at('bossUnlocks')} shape`);
+    else for (const [id, value] of Object.entries(unlocks)) if (!bossGateById.has(id) || typeof value !== 'boolean') problems.push(`${at('bossUnlocks')}.${id} shape`);
+  }
+  // access.mjs reads sourceBacklogs[kind][name] for these lower-case kinds only.
+  const backlogs = member.sourceBacklogs;
+  if (backlogs !== undefined && backlogs !== null) {
+    if (!plainObject(backlogs)) problems.push(`${at('sourceBacklogs')} shape`);
+    else for (const [kind, names] of Object.entries(backlogs)) {
+      if (!BACKLOG_KINDS.has(kind) || !plainObject(names) || Object.entries(names).some(([name, value]) => !savedKey(name) || typeof value !== 'boolean')) problems.push(`${at('sourceBacklogs')}.${kind} shape`);
+    }
+  }
+  // Boolean dictionaries with saved-state keys; well-formed keys are then
+  // checked against the pack (createPersonalBinder).
+  for (const field of ['sectionOverrides', 'areaOverrides', 'teleportOverrides']) {
+    const value = member[field];
+    if (value === undefined || value === null) continue;
+    if (!plainObject(value)) { problems.push(`${at(field)} shape`); continue; }
+    if (field === 'teleportOverrides' && Object.keys(value).length > 512) problems.push(`${at(field)} size`);
+    for (const [key, enabled] of Object.entries(value)) {
+      if (!OVERRIDE_KEY[field](key)) problems.push(`${at(field)}.${key} key`);
+      else if (typeof enabled !== 'boolean') problems.push(`${at(field)}.${key} shape`);
+    }
+  }
+  // validateSlayerLock; resolvePlayerControls copies any own value but null
+  // (the legacy slayerLocked record is out of scope, ALWAYS_CHUNKINFO).
+  if (Object.hasOwn(member, 'slayerLock') && member.slayerLock !== null) {
+    const lock = member.slayerLock;
+    if (!plainObject(lock) || Object.keys(lock).some(key => !['level', 'monster', 'boss'].includes(key))
+      || !Number.isSafeInteger(lock.level) || lock.level < 1 || lock.level > 120
+      || ['monster', 'boss'].some(field => Object.hasOwn(lock, field) && (typeof lock[field] !== 'string' || !lock[field].trim()))) problems.push(`${at('slayerLock')} shape`);
+  }
+  // A false section override blocks walking, transport endpoints, territory and
+  // unresolved candidates; a true one under F2P skips free-section checks.
+  // Neither is compiled.
+  for (const [key, enabled] of Object.entries(plainObject(member.sectionOverrides) ? member.sectionOverrides : {})) {
+    if (!savedSectionKey(key)) continue;
+    if (enabled === false) problems.push(`${at('sectionOverrides')}.${key} false (not compiled)`);
+    else if (enabled === true && f2p) problems.push(`${at('sectionOverrides')}.${key} under F2P (not compiled)`);
+  }
+}
 
 /** Out-of-scope inputs of the raw state; an empty list means the pack can solve it. */
 export function stateScopeProblems(state, memberId, { maxMembers }) {
@@ -182,6 +244,7 @@ export function stateScopeProblems(state, memberId, { maxMembers }) {
   for (const member of state.members) {
     for (const [field, value] of Object.entries(member)) if (!COMPILED_MEMBER_FIELDS.has(field) && nonEmpty(value)) problems.push(`${member.id}.${field} (not compiled)`);
     for (const field of PERSONAL_FIELDS) if (nonEmpty(member[field])) problems.push(`${member.id}.${field}`);
+    controlScopeProblems(member, state.rules?.['content.f2p'] ?? true, problems);
     for (const field of ['completedTasks', 'obtainedEquipment']) if (member[field] !== undefined && member[field] !== null
       && !denseStrings(member[field])) problems.push(`${member.id}.${field} shape`);
     if (member.skillProgress !== undefined && member.skillProgress !== null) {
@@ -262,7 +325,6 @@ export function createPersonalBinder(roots, names) {
   if (!skillCaps || typeof f2pCap !== 'function' || typeof plainLabel !== 'function') throw new Error('personal binder: skill caps and labels are required');
   const T = compiled.length, skills = names.skills;
   if (skills.length !== Object.keys(skillCaps).length || skills.some((skill, s) => Object.keys(skillCaps)[s] !== skill)) throw new Error('personal binder: pack skills differ from the engine');
-  const gearCatalogue = bossGearCatalogue(definitions.equipment);
   // recordedEquipment: an equipment row is recorded by its obtain task's
   // completion or by hand. Only the pack's recorded names can bind.
   const equipmentRows = definitions.equipment ?? {};
@@ -271,9 +333,32 @@ export function createPersonalBinder(roots, names) {
   const personalTasks = compiled.filter(task => Object.hasOwn(task.record, 'PersonalQuestProgress') || task.personalAlternatives.length || task.completedDependencies.length);
   const tasksById = new Map();
   for (const task of compiled) tasksById.set(task.id, [...tasksById.get(task.id) ?? [], task]);
+  // check(): an UnlocksArea task whose label a false area override names (via
+  // the access index aliases, calculateAccess blockedAreas) is blocked.
+  const { accessIndex } = roots;
+  const areaTasks = compiled.filter(task => task.record.UnlocksArea);
+  // Override keys the pack compiles or that cannot change the closure.
+  const sectionKeys = new Set(names.controls.filter(([kind]) => kind === 'section-on').map(([, , id]) => id));
+  const nodeIndexes = [accessIndex.nodes, accessIndex.retained?.nodes ?? new Map()];
+  const routeIds = new Set([...TRANSPORT_ROUTES.routes ?? [], ...accessIndex.world.transportRoutes?.routes ?? []].map(route => route.id));
+  // A true key naming no node, landing component or topology section only adds
+  // a missing-location diagnostic (calculateAccess, surfaceReachability, reachableSections).
+  const world = accessIndex.world;
+  const inertSection = id => !nodeIndexes.some(nodes => nodes.has(id)) && !world.sectionTopology?.get(id.split('-')[0])?.has(id.split('-')[1])
+    && !(world.cacheWalking ? componentLocations(world, id, { landing: true }) : []).length;
+  const overrideProblems = (member, problems) => {
+    const at = field => `${member.id}.${field}`;
+    for (const [id, enabled] of Object.entries(member.sectionOverrides ?? {})) if (enabled === true && !sectionKeys.has(id) && !inertSection(id)) problems.push(`${at('sectionOverrides')}.${id} not compiled`);
+    // calculateAccess adds any node a true area override names, not only areas.
+    for (const [id, enabled] of Object.entries(member.areaOverrides ?? {})) if (enabled === true
+      && nodeIndexes.some(nodes => nodes.has(id) && nodes.get(id).kind !== 'area')) problems.push(`${at('areaOverrides')}.${id} not an area`);
+    // evaluateTransportRoutes applies an override only to a catalogue route.
+    for (const id of Object.keys(member.teleportOverrides ?? {})) if (routeIds.has(id)) problems.push(`${at('teleportOverrides')}.${id} catalogue route (not compiled)`);
+  };
+  // Slayer lock (engine effectiveSlayerLock): releaseForTargets reads these maps.
+  const code = definitions.codeItems ?? {}, slayerIndex = skills.indexOf('Slayer');
+  const slayerLockOf = member => Object.hasOwn(member, 'slayerLock') && plainObject(member.slayerLock) ? member.slayerLock : null;
   let scoped = null;   // { state, memberId, f2p, bound } of the last in-scope check
-  const closedKey = gates => [...closedBossMonsters(gates).keys()].sort().join('\u0000');
-  const staticClosed = closedKey(evaluateBossGates({}, {}, bossGateData, null));
   const observed = member => {
     const progress = {};
     for (const skill of observedSkills) {
@@ -299,6 +384,8 @@ export function createPersonalBinder(roots, names) {
       .flatMap(task => [task.record.BaseQuest, plainLabel(task.rawLabel).replace(/ Complete the quest$/, '')].filter(Boolean));
     const personal = new Uint8Array(T).fill(1);
     for (const [id, status] of Object.entries(member.taskStatus ?? {})) if (status?.backlogged === true) for (const task of tasksById.get(id) ?? []) personal[task.order] = 0;
+    const blockedAreas = new Set(Object.entries(member.areaOverrides ?? {}).filter(([, enabled]) => enabled === false).map(([id]) => accessIndex.resolve(id)));
+    if (blockedAreas.size) for (const task of areaTasks) if (blockedAreas.has(task.rawLabel)) personal[task.order] = 0;
     for (const task of personalTasks) {
       const record = task.record;
       const blocked = Object.hasOwn(record, 'PersonalQuestProgress') && personalQuestProgressBlocker(record.PersonalQuestProgress, quests)
@@ -311,15 +398,30 @@ export function createPersonalBinder(roots, names) {
     if (recordedCompleted.size || manual.size) names.recorded.forEach((name, k) => {
       if (recordedTask[k] !== undefined && (recordedCompleted.has(recordedTask[k]) || manual.has(name)) && !itemMembershipBlocker(name, f2p, definitions)) recorded[k] = 1;
     });
-    // evaluatePass passive levels (passive/max/Slayer-lock controls are out of scope).
+    // evaluatePass passive levels (passive/max-level controls are out of scope)
+    // under the locked Slayer cap; the solver lifts it on the lock's release.
     const caps = Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, Math.min(skillCaps[skill], f2p ? f2pCap(skill) : Infinity)]));
+    const lock = slayerLockOf(member), unlockedSlayerCap = caps.Slayer;
+    if (lock) caps.Slayer = Math.min(caps.Slayer, lock.level);
     const progress = observed(member);
     const passive = Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, 1]));
     for (const [skill, observation] of Object.entries(progress)) passive[skill] = Math.max(passive[skill], Math.min(observation.level, caps[skill]));
+    if (lock) passive.Slayer = Math.max(passive.Slayer, Math.min(lock.level, caps.Slayer));
     for (const task of completedTasks) if (caps[task.category]) passive[task.category] = Math.max(passive[task.category], Math.min(task.level, caps[task.category]));
     passive.Combat = Math.max(passive.Combat, combatLevelFromSkills(passive, { f2p }));
+    // refreshSlayerLevel's level under the unlocked cap, and releaseForTargets'
+    // targets at or below the lock level (the pack checks their access). The
+    // solver rejects any other combination: the locked passive Slayer level is
+    // min(lock, cap) and the release level lies between it and the cap.
+    const release = lock ? Math.min(unlockedSlayerCap, Math.max(1, progress.Slayer?.level ?? 1, lock.level, ...completedTasks.filter(task => task.category === 'Slayer').map(task => task.level))) : 0;
+    const slayerTargets = new Set();
+    if (lock) for (const [field, mapping] of [['monster', code.slayerTasks], ['boss', code.reaperTasks]]) for (const name of Object.keys(mapping?.[lock[field]] ?? {})) {
+      if (definitions.slayerMonsters?.[name] === undefined || Number(definitions.slayerMonsters[name]) <= lock.level) slayerTargets.add(name);
+    }
     return { completed, personal, recorded, passive: Int32Array.from(skills, skill => passive[skill]),
-      passiveExact: skills.every(skill => Number.isSafeInteger(passive[skill]) && passive[skill] >= 1 && passive[skill] <= 1000), progress };
+      passiveExact: skills.every(skill => Number.isSafeInteger(passive[skill]) && passive[skill] >= 1 && passive[skill] <= 1000)
+        && (!lock || slayerIndex >= 0 && Number.isSafeInteger(release) && release <= 1000),
+      lock: lock ? [lock.level, slayerIndex, release] : [0, 0, 0], slayerLock: lock, slayerTargets, progress };
   }
   function scopeProblems(state, memberId) {
     const problems = [];
@@ -327,16 +429,11 @@ export function createPersonalBinder(roots, names) {
     const { f2p } = resolveRules(state, memberId);
     scoped = null;
     const bound = bind(state, memberId, f2p);
-    // Boss gates open with observed levels and the best gettable gear. The pack
-    // compiles the static closed set, so a gate the levels could open is out of scope.
     const memberProblems = (id, binding) => {
       if (!binding.passiveExact) problems.push(`${id} passive levels are not integers`);
-      const levels = Object.fromEntries(Object.entries(binding.progress).map(([skill, observation]) => [skill, observation.level]));
-      if (Object.keys(levels).length && closedKey(evaluateBossGates(levels, {}, bossGateData, bestBossGear(gearCatalogue, () => true))) !== staticClosed) {
-        problems.push(`${id}.skillProgress can open a boss gate`);
-      }
     };
     memberProblems(memberId, bound);
+    for (const member of state.members) overrideProblems(member, problems);
     // Automatic transport solves every partner's transport-off baseline with
     // that partner as the focus (bindState), binding its own progress.
     if (automaticTransport(state)) for (const other of state.members) if (other.id !== memberId) {
@@ -366,8 +463,61 @@ export function createPersonalBinder(roots, names) {
     return mask;
   }
   return { bind, scopeProblems, rewardMask,
-    retentionRoots: () => [gearCatalogue, recordedTask, personalTasks, tasksById, scoped],
+    retentionRoots: () => [recordedTask, personalTasks, tasksById, scoped],
     release: () => { scoped = null; } };
+}
+
+const bossGateById = new Map(bossGateData.map(gate => [gate.id, gate]));
+const isMemberSlot = (value, maxMembers) => Number.isSafeInteger(value) && value >= 0 && value < maxMembers;
+const isLevelText = value => typeof value === 'string' && value.length > 0 && Number.isFinite(Number(value)) && String(Number(value)) === value;
+/**
+ * Whether a names.controls descriptor is one controlValues can bind, with the
+ * exact argument count, types and bounds pack-compiler.mjs control() emits. A
+ * cached pack whose descriptors fail is a cache miss (solver.mjs decodePackEntry).
+ */
+export function validControlDescriptor(descriptor, maxMembers) {
+  if (!Array.isArray(descriptor) || !descriptor.length) return false;
+  for (let i = 0; i < descriptor.length; i++) if (!Object.hasOwn(descriptor, i)) return false;
+  const [kind, ...args] = descriptor;
+  switch (kind) {
+    case 'boss-manual': return args.length === 1 && typeof args[0] === 'string' && bossGateById.has(args[0]);
+    // The pack compiles a level gate only for a gate that is not locked.
+    case 'boss-levels': return args.length === 1 && typeof args[0] === 'string' && bossGateById.has(args[0]) && bossGateById.get(args[0]).locked === undefined;
+    case 'source-open': return args.length === 2 && BACKLOG_KINDS.has(args[0]) && typeof args[1] === 'string';
+    case 'area-ok': case 'area-on': return args.length === 2 && isMemberSlot(args[0], maxMembers) && typeof args[1] === 'string';
+    case 'section-on': return args.length === 2 && isMemberSlot(args[0], maxMembers) && typeof args[1] === 'string' && /^\d+-\d+$/.test(args[1]);
+    case 'slayer-free': return args.length === 0;
+    case 'slayer-within': return args.length === 1 && isLevelText(args[0]);
+    case 'slayer-target': return args.length === 1 && typeof args[0] === 'string';
+    default: return false;
+  }
+}
+/**
+ * Personal control literals (pack-compiler.mjs control()): descriptor -> value
+ * for the solve's member slots (slot 0 = focus).
+ */
+function controlValues(state, members, personal) {
+  const focus = members[0];
+  // evaluatePass gateLevels: the focus's own observed levels.
+  const gateLevels = Object.fromEntries(Object.entries(personal.progress).map(([skill, observation]) => [skill, observation.level]));
+  return ([kind, ...args]) => {
+    switch (kind) {
+      // evaluateBossGate: manual = unlocks[gate.id] === true; byLevels needs every level check.
+      case 'boss-manual': return focus.bossUnlocks?.[args[0]] === true;
+      case 'boss-levels': return evaluateBossGate(bossGateById.get(args[0]), gateLevels, {}, null).checks.every(check => check.met);
+      // access.mjs merges member.sourceBacklogs over the (migrated, so empty) legacy backlogs.
+      case 'source-open': return focus.sourceBacklogs?.[args[0]]?.[args[1]] !== true;
+      // calculateAccess overridesFor of the slot member (an empty slot claims nothing).
+      case 'area-ok': return members[args[0]]?.areaOverrides?.[args[1]] !== false;
+      case 'area-on': return members[args[0]]?.areaOverrides?.[args[1]] === true;
+      case 'section-on': return members[args[0]]?.sectionOverrides?.[args[1]] === true;
+      // The focus's Slayer lock (createPersonalBinder bind).
+      case 'slayer-free': return !personal.slayerLock;
+      case 'slayer-within': return !personal.slayerLock || Number(args[0]) <= personal.slayerLock.level;
+      case 'slayer-target': return personal.slayerTargets.has(args[0]);
+      default: throw new Error(`bindState: unknown control ${kind}`);
+    }
+  };
 }
 
 export function bindState(pack, names, state, memberId, personalBinder) {
@@ -380,6 +530,7 @@ export function bindState(pack, names, state, memberId, personalBinder) {
   const ruleValues = names.rules.map(([name, fallback]) => fallback === null ? taskRuleEnabled(rules, name) : taskRuleEnabled(rules, name, fallback));
   const rawValues = names.rawRules.map(([name, value, negate]) => (rules[name] === value) !== negate);
   const transport = state.rules?.['access.transport'] === true, automatic = transport && state.rules?.['travel.automatic'] === true;
+  const controlOf = controlValues(state, members, personal);
   const litTrue = new Uint8Array(D.lits);
   for (let k = 0; k < D.lits; k++) {
     const arg = pack.litArg[k];
@@ -398,6 +549,7 @@ export function bindState(pack, names, state, memberId, personalBinder) {
       case LK.COMPLETED: v = personal.completed[arg] === 1; break;
       case LK.PERSONAL: v = personal.personal[arg] === 1; break;
       case LK.RECORDED: v = personal.recorded[arg] === 1; break;
+      case LK.CONTROL: v = controlOf(names.controls[arg]); break;
       default: throw new Error(`bindState: literal kind ${pack.litKind[k]} is not a raw-state literal`);
     }
     litTrue[k] = v ? 1 : 0;
@@ -437,7 +589,7 @@ export function bindState(pack, names, state, memberId, personalBinder) {
   }
   const blob = new ArrayBuffer(payload ? align(core) + payload.length : core + 8);
   new Int32Array(blob, 0, HEADER_INTS).set([f2p ? 1 : 0, processingEnabled(rules, 'Highest Level') ? 1 : 0, processingEnabled(rules, 'Multi Step Processing') ? 1 : 0,
-    processingEnabled(rules, 'Farming Primary') ? 1 : 0, 0, D.lits, D.items, payload ? align(core) : 0, S]);
+    processingEnabled(rules, 'Farming Primary') ? 1 : 0, 0, D.lits, D.items, payload ? align(core) : 0, S, ...personal.lock]);
   new Int32Array(blob, HEADER_INTS * 4, S).set(personal.passive);
   const bytes = new Uint8Array(blob);
   bytes.set(litTrue, litAt);

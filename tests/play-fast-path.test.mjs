@@ -82,7 +82,10 @@ function personal(catalogue, { size = 40, scope = 'any', bis = true, automatic =
 // Source lists are compared as sets: a seeded pass discovers them in another
 // order, and no play reply depends on that order (the worker test below
 // compares the replies byte for byte).
-const sourceSet = sources => (sources ?? []).map(source => JSON.stringify(source, Object.keys(source).sort())).sort();
+// Each source with its keys sorted at every depth (nothing dropped, array order kept).
+const canonical = value => Array.isArray(value) ? value.map(canonical)
+  : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
+const sourceSet = sources => (sources ?? []).map(source => JSON.stringify(canonical(source))).sort();
 function playFacts(result) {
   return {
     rows: result.tasks.map(row => ({ ...projectPlayTask(row), detail: row.hidden ? null : row.blockers?.[0]?.detail ?? null, primaryMethod: row.primaryMethod,

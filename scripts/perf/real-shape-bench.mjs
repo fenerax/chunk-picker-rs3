@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,7 +16,14 @@ function seededRandom(seed) {
   };
 }
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+function sleep(ms, signal) {
+  if (signal?.aborted) return Promise.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { clearTimeout(timer); reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 const exists = file => stat(file).then(() => true, () => false);
 
 function bfsSurface(world, startId, count) {
@@ -36,6 +43,15 @@ function bfsSurface(world, startId, count) {
     for (const n of neighbors) queue.push(n);
   }
   return out;
+}
+
+// A section claimed by hand: a split section of an unlocked chunk that the
+// walk from Player 1's start area does not reach (12082-1 on the native map),
+// else an unlocked chunk's first section (synthetic test worlds).
+const CLAIMED_SECTIONS = ['12082-1'];
+function claimedSection(world, unlocked) {
+  const owned = new Set(unlocked);
+  return CLAIMED_SECTIONS.find(key => { const [base, section] = key.split('-'); return owned.has(base) && world.sectionTopology?.get(base)?.has(section); }) ?? `${unlocked[0]}-1`;
 }
 
 function frontierChunks(world, unlocked, count) {
@@ -67,8 +83,9 @@ export function catalogueTaskRows(catalogue) {
  *
  * scope 'real-shape' mirrors a real migrated production save (rules, legacy
  * envelope, observed skills, quests, completed tasks and player overrides).
- * scope 'control' keeps the same roster, map and progress but stays inside the
- * WASM cold solver's compiled scope, so --require-wasm can pass today.
+ * scope 'control' keeps the same roster, map and progress in the default
+ * catalogue variant. Both scopes stay inside the WASM cold solver's compiled
+ * scope; a real-shape run first primes its variant's pack (see the bench).
  *
  * catalogueTasks are engine catalogue rows ({ id, label, category }); they
  * become state.tasks so completions and quest progress validate.
@@ -108,13 +125,19 @@ export function buildRealShapeDuoState({ world, definitions, createGroupState, o
         'synth-map-0': { rules: {} },
         'synth-map-1': { rules: {} },
       },
+      // The marker app/tasks/migration.mjs writes (schema 2, every owner migrated).
       gameplayMigration: {
-        version: 1,
-        migratedAt: '2026-01-01T00:00:00.000Z',
-        members: {
-          player1: { sourceMapId: 'synth-map-0', migratedAt: '2026-01-01T00:00:00.000Z' },
-          player2: { sourceMapId: 'synth-map-1', migratedAt: '2026-01-01T00:00:00.000Z' },
-        },
+        schemaVersion: 2,
+        progressAliasesVersion: 1,
+        migratedMembers: [
+          { memberId: 'player1', sourceMapId: 'synth-map-0' },
+          { memberId: 'player2', sourceMapId: 'synth-map-1' },
+        ],
+        journalMigratedMembers: [],
+        imported: {},
+        unresolved: [],
+        taskStatusProvenance: [],
+        warnings: [],
       },
     };
     p1.sourceMapId = 'synth-map-0';
@@ -162,14 +185,17 @@ export function buildRealShapeDuoState({ world, definitions, createGroupState, o
   }
 
   if (realShape) {
-    // Player overrides mirroring real duo play.
-    p1.sectionOverrides = { [`${unlockedA[0]}-1`]: true };
-    p1.sourceBacklogs = { monsters: { 'Synthetic Boss': true } };
+    // Player overrides mirroring real duo play, on real game keys that change
+    // what each player can do: a section claimed by hand, a manual boss
+    // unlock, backlogged sources, blocked and claimed areas and a Slayer lock.
+    // (A catalogue teleport override is outside the compiled scope, so
+    // --require-wasm could not pass with one; none is set.)
+    p1.sectionOverrides = { [claimedSection(world, unlockedA)]: true };
+    p1.bossUnlocks = { 'kalphite-queen': true };
+    p1.sourceBacklogs = { monsters: { Cow: true }, items: { Feather: true } };
     p1.transportFacts = { currencies: { Coins: 25000 } };
 
-    p2.sectionOverrides = { [`${unlockedB[0]}-1`]: true };
-    p2.teleportOverrides = { 'synth-route-override': true };
-    p2.areaOverrides = { 'synth-area-override': true };
+    p2.areaOverrides = { 'Kalphite Hive': false, Zanaris: true };
     p2.slayerLock = { level: 30 };
   }
 
@@ -239,7 +265,9 @@ export async function runRealShapeBench(opts) {
   opts.label ??= opts.mode;
   // The caller's RS3_* environment is restored however this run ends.
   const savedEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => RS3_ENV.test(key)));
-  let scratchRoot, server, agent;
+  const runSignal = opts.signal ?? null;
+  const checkAborted = () => { if (runSignal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' }); };
+  let scratchRoot, primer, server, agent;
   try {
     let coreRoot = opts.coreRoot ?? DEFAULT_ROOT;
     scratchRoot = await mkdtemp(path.join(os.tmpdir(), `rs3-real-shape-${opts.label}-`));
@@ -330,30 +358,13 @@ export async function runRealShapeBench(opts) {
       throw new Error(`Only ${frontier.length} frontier chunks; the workload needs ${2 + opts.rapidClicks} (two quiet clicks + ${opts.rapidClicks} storm clicks).`);
     }
 
-    let workerSpawns = 0;
-    const retirements = [];
-    server = await createServer({
-      dataDir: serverDataDir,
-      initialState,
-      port: 0,
-      host: '127.0.0.1',
-      loopbackPort: undefined,
-      publicOrigin: undefined,
-      predictionPrewarm: false,
-      taskWorkerOptions: {
-        maxCalculators: opts.maxCalculators,
-        onWorker() { workerSpawns++; },
-        onCalculatorLifecycle(event) {
-          if (event.event === 'retirement' || event.event === 'failure') {
-            retirements.push({ event: event.event, initiator: event.initiator, reason: event.reason });
-          }
-        },
-      },
-      random: seededRandom(1729),
-    });
 
     agent = new http.Agent({ keepAlive: true, maxSockets: 8 });
     function httpRequest({ port, method = 'GET', path: reqPath, headers = {}, body, signal }) {
+      const combinedSignal = signal && runSignal ? AbortSignal.any([signal, runSignal]) : (signal ?? runSignal);
+      if (combinedSignal?.aborted) {
+        return Promise.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      }
       return new Promise((resolve, reject) => {
         const started = performance.now();
         const req = http.request({
@@ -377,13 +388,13 @@ export async function runRealShapeBench(opts) {
             } catch (error) { reject(error); }
           });
         });
-        if (signal) {
-          const onAbort = () => { req.destroy(Object.assign(new Error('Aborted'), { name: 'AbortError' })); };
-          if (signal.aborted) { onAbort(); return; }
-          signal.addEventListener('abort', onAbort, { once: true });
-          req.on('close', () => signal.removeEventListener('abort', onAbort));
-        }
         req.on('error', reject);
+        if (combinedSignal) {
+          const onAbort = () => { req.destroy(Object.assign(new Error('Aborted'), { name: 'AbortError' })); };
+          if (combinedSignal.aborted) { onAbort(); return; }
+          combinedSignal.addEventListener('abort', onAbort, { once: true });
+          req.on('close', () => combinedSignal.removeEventListener('abort', onAbort));
+        }
         if (body !== undefined) req.write(body);
         req.end();
       });
@@ -404,7 +415,83 @@ export async function runRealShapeBench(opts) {
     const planningFields = [['format', j => j?.format === 'chunk-planning-v1'], ['rows', j => Array.isArray(j?.rows)], ['stateRevision', j => Number.isSafeInteger(j?.stateRevision)]];
     const ms = value => Number.isFinite(value) ? Number(value.toFixed(1)) : null;
 
+    // Steady state: a production server keeps each catalogue variant's pack in
+    // its warm store, published after that variant's first miss. The
+    // real-shape rules select one non-default variant, so a priming server
+    // with its own scratch data publishes it (and the default), and the
+    // measured server starts with only those pack files copied in: no saved
+    // state, reply results or residency from priming. Its initial cold loads
+    // can then use the solver, as they would after any earlier restart.
+    const packFiles = async directory => (await readdir(directory).catch(() => [])).filter(name => name.endsWith('.warm'));
+    const anyMemberInScope = Object.values(scopeProblemsByMember).some(problems => Array.isArray(problems) && problems.length === 0);
+    let variantPackPriming = null;
+    if (opts.mode === 'real-shape' && anyMemberInScope) {
+      checkAborted();
+      const primeStarted = performance.now();
+      const primeDir = path.join(scratchRoot, 'prime');
+      primer = await createServer({ dataDir: primeDir, initialState: structuredClone(initialState), port: 0, host: '127.0.0.1',
+        loopbackPort: undefined, publicOrigin: undefined, predictionPrewarm: false, taskWorkerOptions: { maxCalculators: opts.maxCalculators }, random: seededRandom(1729) });
+      const primePackDir = path.join(primeDir, 'warm-store', 'cold-solver');
+      let primed = [];
+      try {
+        checkAborted();
+        await primer.listen();
+        checkAborted();
+        const invite = new URL(primer.inviteUrl), primePort = Number(invite.port);
+        const primeAuth = await httpRequest({ port: primePort, path: invite.pathname + invite.search });
+        const headers = { cookie: primeAuth.headers['set-cookie']?.[0]?.split(';')[0], origin: invite.origin, 'sec-fetch-site': 'same-origin' };
+        const primeRev = (await httpRequest({ port: primePort, path: '/api/state?view=play-v1', headers })).json?.state?.revision;
+        await Promise.all([
+          httpRequest({ port: primePort, path: `/api/tasks?view=play-v1&projection=duo-sidebar-v1&memberId=player1&revision=${primeRev}`, headers }),
+          httpRequest({ port: primePort, path: `/api/tasks?view=play-v1&lane=duo-v1&peerFor=player1&memberId=player2&revision=${primeRev}`, headers }),
+        ]);
+        // The default pack and the fixture variant's pack.
+        const primeDeadline = performance.now() + 240_000;
+        while ((primed = await packFiles(primePackDir)).length < 2 && performance.now() < primeDeadline) {
+          await sleep(250, runSignal);
+        }
+      } finally {
+        await primer.close().catch(() => {});
+        primer = null;
+      }
+      checkAborted();
+      const packDir = path.join(serverDataDir, 'warm-store', 'cold-solver');
+      await mkdir(packDir, { recursive: true });
+      for (const name of primed) await copyFile(path.join(primePackDir, name), path.join(packDir, name));
+      variantPackPriming = { packs: primed.length, ms: ms(performance.now() - primeStarted) };
+      if (opts.requireWasm && primed.length < 2) {
+        failures.push(`Priming published ${primed.length} cold-solver pack(s); the real-shape fixture needs the default and its own variant.`);
+      }
+    } else if (opts.mode === 'real-shape') {
+      variantPackPriming = { skipped: true, reason: 'no-member-in-scope', packs: 0, ms: 0 };
+    }
+
+    checkAborted();
+    let workerSpawns = 0;
+    const retirements = [];
+    server = await createServer({
+      dataDir: serverDataDir,
+      initialState,
+      port: 0,
+      host: '127.0.0.1',
+      loopbackPort: undefined,
+      publicOrigin: undefined,
+      predictionPrewarm: false,
+      taskWorkerOptions: {
+        maxCalculators: opts.maxCalculators,
+        onWorker() { workerSpawns++; },
+        onCalculatorLifecycle(event) {
+          if (event.event === 'retirement' || event.event === 'failure') {
+            retirements.push({ event: event.event, initiator: event.initiator, reason: event.reason });
+          }
+        },
+      },
+      random: seededRandom(1729),
+    });
+
+    checkAborted();
     await server.listen();
+    checkAborted();
     const inviteUrl = new URL(server.inviteUrl);
     const port = Number(inviteUrl.port);
     const origin = inviteUrl.origin;
@@ -436,9 +523,9 @@ export async function runRealShapeBench(opts) {
         const files = await readdir(packDir);
         if (files.some(n => !n.startsWith('.') && !n.endsWith('.tmp'))) { coldPackPublished = true; break; }
       } catch {}
-      await sleep(100);
+      await sleep(100, runSignal);
     }
-    await sleep(300);
+    await sleep(300, runSignal);
 
     // Action 1: Cold first task load (sidebar + duo, matching Chrome's real load sequence)
     const coldStart = performance.now();
@@ -449,6 +536,13 @@ export async function runRealShapeBench(opts) {
     const coldWallMs = performance.now() - coldStart;
     checkStep('cold sidebar tasks', sidebarRes, tasksFields);
     checkStep('cold duo tasks', duoRes, tasksFields);
+    // Each member's initial evaluation: player1's in the sidebar load, player2's
+    // in the duo lane. Live timings flag a computed reply that used the solver.
+    const coldTimings = (await httpRequest({ port, path: '/api/admin/live-timings', headers: adminHeaders })).json?.windows?.['24h'] ?? [];
+    const initialMemberWasm = Object.fromEntries([['player1', 'tasks-sidebar'], ['player2', 'tasks-duo']].map(([memberId, action]) => {
+      const row = coldTimings.find(r => r.action === action);
+      return [memberId, { scopeProblems: scopeProblemsByMember[memberId] ?? null, coldLoad: action, computed: (row?.count ?? 0) - (row?.cached ?? 0), coldSolverHit: (row?.coldSolverHit ?? 0) > 0 }];
+    }));
 
     let catalogueIndex = null, catalogueDigest = null;
     if (playV2HydrateMod && datasetDigest) {
@@ -458,7 +552,7 @@ export async function runRealShapeBench(opts) {
         catalogueDigest = catalogueIndex.catalogueDigest;
       }
     }
-    await sleep(300);
+    await sleep(300, runSignal);
 
     // Action 2: Quiet chunk clicks (click #1 builds planningIndex; click #2 reuses it)
     async function chunkClick(name, chunkId, signal) {
@@ -482,9 +576,9 @@ export async function runRealShapeBench(opts) {
       predictEngineMs: ms(click.predictRes.json?.cache?.timingMs?.engineMs),
     });
     const quiet1 = await chunkClick('quiet click #1', frontier[0]);
-    await sleep(300);
+    await sleep(300, runSignal);
     const quiet2 = await chunkClick('quiet click #2', frontier[1]);
-    await sleep(300);
+    await sleep(300, runSignal);
 
     // Action 3: Rapid chunk-click storm (click N chunks rapidly, aborting previous requests like a real user browsing chunks)
     const spawnsBeforeStorm = workerSpawns;
@@ -503,9 +597,12 @@ export async function runRealShapeBench(opts) {
         for (const route of ['predict', 'chunk-planning']) {
           httpRequest({ port, path: `/api/${route}?memberId=player1&chunkId=${cid}`, headers: baseHeaders, signal: ctrl.signal }).catch(() => {});
         }
-        await sleep(opts.rapidIntervalMs);
+        await sleep(opts.rapidIntervalMs, runSignal);
       } else {
-        const click = await chunkClick('final storm click', cid, ctrl.signal).catch(error => ({ error }));
+        const click = await chunkClick('final storm click', cid, ctrl.signal).catch(error => {
+          if (runSignal?.aborted) throw error;
+          return { error };
+        });
         if (click.error) failures.push(`final storm click failed: ${click.error.message}`);
         finalStormPair = {
           chunkId: cid,
@@ -524,13 +621,13 @@ export async function runRealShapeBench(opts) {
     // A cancelled calculation is killed only when its grace expires: observe
     // the whole window after the last abandoned click, including the longest
     // (advisory Preview) grace, so no late kill escapes the count.
-    if (lastAbortAt !== null) await sleep(Math.max(0, lastAbortAt + Math.max(cancelledGraceMs, residentCancelledGraceMs, predictCancelledGraceMs) + 250 - performance.now()));
+    if (lastAbortAt !== null) await sleep(Math.max(0, lastAbortAt + Math.max(cancelledGraceMs, residentCancelledGraceMs, predictCancelledGraceMs) + 250 - performance.now()), runSignal);
     const stormRetirements = retirements.slice(retirementsBeforeStorm);
     const stormSpawns = workerSpawns - spawnsBeforeStorm;
     const advisoryCancelledGraceKills = stormRetirements.filter(r => r.reason === 'cancelled-grace').length;
     const residentCancelledGraceKills = stormRetirements.filter(r => r.reason === 'resident-cancelled-grace').length;
     const cancelledGraceKills = advisoryCancelledGraceKills + residentCancelledGraceKills;
-    await sleep(200);
+    await sleep(200, runSignal);
 
     // Action 4: Unprepared rolls + task toggles
     const commandQuery = catalogueDigest
@@ -588,7 +685,7 @@ export async function runRealShapeBench(opts) {
       const r = await runCommand(`roll #${i + 1}`, { type: 'roll', memberId: 'player1', count: 1 });
       if (r.tasks.length) lastTasks = r.tasks;
       rollResults.push(r);
-      await sleep(50);
+      await sleep(50, runSignal);
     }
 
     const toggleTask = lastTasks.find(t => t && t.id && !t.completed && t.status !== 'completed') ?? lastTasks[0];
@@ -597,7 +694,7 @@ export async function runRealShapeBench(opts) {
     if (toggleTask?.id) {
       for (let i = 0; i < opts.toggles; i++) {
         toggleResults.push(await runCommand(`toggle #${i + 1}`, { type: 'complete-task', memberId: 'player1', taskId: toggleTask.id, completed: i % 2 === 0 }));
-        await sleep(30);
+        await sleep(30, runSignal);
       }
     }
     const acceptedRolls = rollResults.filter(r => r.accepted);
@@ -632,8 +729,10 @@ export async function runRealShapeBench(opts) {
       maxCalculators: opts.maxCalculators,
       fixture,
       coldPackPublished,
+      variantPackPriming,
       playV2Active: Boolean(catalogueDigest),
       scopeProblemsByMember,
+      initialMemberWasm,
       totalColdSolverHits,
       workerSpawns,
       retirements,
@@ -682,8 +781,10 @@ export async function runRealShapeBench(opts) {
     };
 
     if (opts.requireWasm) {
-      const allProblems = Object.values(scopeProblemsByMember).flat();
-      if (allProblems.length) failures.push(`WASM out-of-scope: ${allProblems.join('; ')}`);
+      for (const [memberId, initial] of Object.entries(initialMemberWasm)) {
+        if (!Array.isArray(initial.scopeProblems) || initial.scopeProblems.length) failures.push(`${memberId}: WASM out-of-scope: ${JSON.stringify(initial.scopeProblems)}`);
+        if (!initial.coldSolverHit) failures.push(`${memberId}: the initial ${initial.coldLoad} load did not use the WASM solver (${initial.computed} computed replies).`);
+      }
       if (totalColdSolverHits === 0) failures.push('WASM coldSolverHit count was 0 across all requests.');
     }
     // Advisory (Preview, sandbox) kills are the Phase 1 gate. Resident kills are
@@ -699,8 +800,9 @@ export async function runRealShapeBench(opts) {
     return report;
   } finally {
     agent?.destroy();
+    if (primer) await primer.close().catch(() => {});
     if (server) await server.close().catch(() => {});
-    if (scratchRoot) await rm(scratchRoot, { recursive: true, force: true }).catch(() => {});
+    if (scratchRoot) await rm(scratchRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
     for (const key of Object.keys(process.env)) if (RS3_ENV.test(key)) delete process.env[key];
     Object.assign(process.env, savedEnv);
   }
@@ -708,10 +810,37 @@ export async function runRealShapeBench(opts) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const opts = parseArgs(process.argv.slice(2));
-  const report = await runRealShapeBench(opts);
-  console.log(JSON.stringify(report, null, 2));
-  if (!report.assertions.passed) {
-    console.error('BENCHMARK ASSERTIONS FAILED:\n' + report.assertions.failures.join('\n'));
-    process.exitCode = 1;
+  const controller = new AbortController();
+  let interrupted = null;
+  const onSignal = sig => {
+    const code = sig === 'SIGINT' ? 130 : 143;
+    if (interrupted) process.exit(code);
+    interrupted = sig;
+    controller.abort(Object.assign(new Error(`Interrupted by ${sig}`), { name: 'AbortError' }));
+  };
+  const onSigint = () => onSignal('SIGINT');
+  const onSigterm = () => onSignal('SIGTERM');
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
+  try {
+    const report = await runRealShapeBench({ ...opts, signal: controller.signal });
+    if (interrupted) {
+      process.exitCode = interrupted === 'SIGINT' ? 130 : 143;
+    } else {
+      console.log(JSON.stringify(report, null, 2));
+      if (!report.assertions.passed) {
+        console.error('BENCHMARK ASSERTIONS FAILED:\n' + report.assertions.failures.join('\n'));
+        process.exitCode = 1;
+      }
+    }
+  } catch (error) {
+    if (interrupted) {
+      process.exitCode = interrupted === 'SIGINT' ? 130 : 143;
+    } else {
+      throw error;
+    }
+  } finally {
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
   }
 }

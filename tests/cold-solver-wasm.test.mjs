@@ -14,7 +14,7 @@ import { createTaskEngine } from '../app/tasks/engine.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { SKILL_GUIDE_TASKS_RULE } from '../app/data/skill-guide-rules.mjs';
 import { houseStorageCatalogue, houseStorageRule } from '../app/data/poh-storage.mjs';
-import { SECTIONS, DIM, LK, writePack, readPack } from '../app/tasks/cold-solver/pack-format.mjs';
+import { SECTIONS, DIM, LK, HEADER_INTS, writePack, readPack } from '../app/tasks/cold-solver/pack-format.mjs';
 import { solverModule, instantiateSolver, wasmSolverMode, ST, PACK_CACHE_VERSION, packCacheKey, encodePackEntry, decodePackEntry, validatePackBinary } from '../app/tasks/cold-solver/solver.mjs';
 import { stateScopeProblems, CLOSURE_NEUTRAL_FIELDS, PERSONAL_FIELDS, BOUND_PERSONAL_FIELDS } from '../app/tasks/cold-solver/state-bind.mjs';
 import { createColdSolverPublication } from '../app/tasks/cold-solver/pack-publication.mjs';
@@ -46,12 +46,14 @@ function minimalSections(overrides = {}) {
   }, overrides);
   return sections;
 }
-// Int32 header[9] then the tail bytes (fire list, passive levels, literals, items).
+// Int32 header[HEADER_INTS] (the first nine words given, the Slayer-lock words
+// 9..11 given or 0) then the tail bytes (fire list, passive levels, literals, items).
 const blob = (header, tail = []) => {
-  assert.equal(header.length, 9);
-  const bytes = new Uint8Array(36 + tail.length);
+  assert(header.length === 9 || header.length === HEADER_INTS);
+  assert.equal(HEADER_INTS, 12);
+  const bytes = new Uint8Array(4 * HEADER_INTS + tail.length);
   header.forEach((value, k) => new DataView(bytes.buffer).setInt32(4 * k, value, true));
-  bytes.set(tail, 36);
+  bytes.set(tail, 4 * HEADER_INTS);
   return bytes;
 };
 const le32 = value => [...new Uint8Array(Int32Array.of(value).buffer)];
@@ -150,9 +152,27 @@ test('malformed packs are refused and malformed inputs never reach the solve', (
     ['truncated passive block', blob([0, 0, 0, 0, 0, 0, 0, 0, 1])],
     ['passive level below 1', blob([0, 0, 0, 0, 0, 0, 0, 0, 1], le32(0))],
     ['passive level above the bound', blob([0, 0, 0, 0, 0, 0, 0, 0, 1], le32(1001))],
+    // The Slayer lock (level, skill, release passive) needs the passive block and a pack skill.
+    ['lock without a passive block', blob([0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 40])],
+    ['lock skill outside the pack', blob([0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 1, 40], le32(5))],
+    ['lock level above 120', blob([0, 0, 0, 0, 0, 0, 0, 0, 1, 121, 0, 40], le32(5))],
+    ['lock release passive below 1', blob([0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0, 0], le32(5))],
+    ['lock words without a lock', blob([0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 40], le32(5))],
+    // A locked skill starts at min(lock, cap) and its release level lies between that and the cap (99 here).
+    ['locked passive above the lock', blob([0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0, 5], le32(50))],
+    ['locked passive below the lock, release below it', blob([0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0, 3], le32(5))],
+    ['locked passive below the lock', blob([0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0, 50], le32(5))],
+    ['locked passive above the lock, release above it', blob([0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0, 50], le32(50))],
+    ['release below the lock', blob([0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0, 5], le32(10))],
+    ['release above the cap', blob([0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0, 100], le32(10))],
+    ['a lock above the cap holds the cap', blob([0, 0, 0, 0, 0, 0, 0, 0, 1, 120, 0, 99], le32(120))],
   ]) assert.throws(() => solver.solve(input), /input rejected/, label);
   assert.equal(solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0, 0])).status[0] & ST.VALID, ST.VALID, 'a rejected input leaves the instance usable');
   assert.equal(solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0, 1], le32(40))).status[0] & ST.AVAILABLE, ST.AVAILABLE, 'a bound passive block is accepted');
+  assert.equal(solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0, 40], le32(10))).status[0] & ST.AVAILABLE, ST.AVAILABLE, 'a bound Slayer lock is accepted');
+  for (const [lock, passive, release] of [[10, 10, 10], [10, 10, 99], [120, 99, 99], [1, 1, 1]]) {
+    assert.equal(solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0, 1, lock, 0, release], le32(passive))).status[0] & ST.VALID, ST.VALID, `lock ${lock}, passive ${passive}, release ${release} is accepted`);
+  }
   solver.drop();
   assert.throws(() => solver.solve(blob([0, 0, 0, 0, 0, 0, 0, 0, 0])), /released/);
   assert.throws(() => solver.views(), /released/);
@@ -493,15 +513,8 @@ test('personal progress binds into the pack with exact parity; unsupported progr
   }
 
   const outOfScope = {
+    // Levels that open boss gates bind (tests/cold-solver-phase2b.test.mjs).
     'passive levels': state => { state.members[0].passiveLevels = { Mining: 20 }; },
-    'skill levels that open a boss gate': state => {
-      state.members[0].skillProgress = Object.fromEntries(['Attack', 'Strength', 'Defence', 'Constitution', 'Ranged', 'Magic', 'Prayer'].map(skill => [skill, observed('p1', 99)]));
-    },
-    // The partner baseline evaluates boss gates with the partner's own levels.
-    'partner levels that open a boss gate under automatic transport': state => {
-      state.rules = { ...state.rules, 'access.transport': true, 'travel.automatic': true };
-      state.members[1].skillProgress = Object.fromEntries(['Attack', 'Strength', 'Defence', 'Constitution', 'Ranged', 'Magic', 'Prayer'].map(skill => [skill, observed('p2', 99)]));
-    },
   };
   for (const [label, mutate] of Object.entries(outOfScope)) {
     const state = duo(20); mutate(state);
@@ -599,7 +612,7 @@ test('full worker evaluations (engine, collection, equipment, presentation, play
 
 const fakeEntry = (overrides = {}) => ({ bytes: Uint8Array.of(1, 2, 3), taskIds: ['a', 'b'], gates: 2, packMs: 1,
   bindNames: { bases: ['12850'], rules: [['Boosting', false]], rawRules: [['RDT', false, true]], probs: [NaN, 0.5], transportAtoms: [[6, 'membership']], maxMembers: 5,
-    skills: ['Attack'], recorded: ['Bronze pickaxe'] },
+    skills: ['Attack'], recorded: ['Bronze pickaxe'], controls: [['slayer-free'], ['slayer-within', '50'], ['area-ok', 0, 'Synthetic area']] },
   binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.RULE), litArg: Int32Array.of(0) }, ...overrides });
 
 test('pack-cache entries are bound to their key, version and module, and malformed bytes are misses', () => {
@@ -643,12 +656,17 @@ test('pack-cache entries are bound to their key, version and module, and malform
     ['out-of-range completed literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.COMPLETED), litArg: Int32Array.of(2) } }],
     ['out-of-range personal literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.PERSONAL), litArg: Int32Array.of(-1) } }],
     ['out-of-range recorded literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.RECORDED), litArg: Int32Array.of(1) } }],
+    ['out-of-range control literal arg', { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(LK.CONTROL), litArg: Int32Array.of(3) } }],
+    ['missing control names', { bindNames: { ...fakeEntry().bindNames, controls: undefined } }],
+    ['control without a kind', { bindNames: { ...fakeEntry().bindNames, controls: [[]] } }],
+    ['non-primitive control arg', { bindNames: { ...fakeEntry().bindNames, controls: [['area-ok', 0, {}]] } }],
+    ['non-integer control arg', { bindNames: { ...fakeEntry().bindNames, controls: [['area-ok', 0.5, 'x']] } }],
   ]) assert.equal(decodePackEntry(key, encodePackEntry(key, fakeEntry(overrides))), undefined, label);
-  for (const [kind, arg] of [[LK.COMPLETED, 1], [LK.PERSONAL, 0], [LK.RECORDED, 0]]) {
+  for (const [kind, arg] of [[LK.COMPLETED, 1], [LK.PERSONAL, 0], [LK.RECORDED, 0], [LK.CONTROL, 2]]) {
     const literal = { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(kind), litArg: Int32Array.of(arg) } };
     assert(decodePackEntry(key, encodePackEntry(key, fakeEntry(literal))), `personal literal kind ${kind}`);
   }
-  assert.equal(PACK_CACHE_VERSION, 3);
+  assert.equal(PACK_CACHE_VERSION, 4);
 });
 
 test('the scope admits closure-neutral personal fields and keeps closure inputs fail-closed', () => {
@@ -661,7 +679,7 @@ test('the scope admits closure-neutral personal fields and keeps closure inputs 
   assert.deepEqual([...CLOSURE_NEUTRAL_FIELDS].sort(), Object.keys(neutral).sort());
   for (const field of PERSONAL_FIELDS) {
     const scoped = structuredClone(state);
-    scoped.members[1][field] = field === 'slayerLock' ? { level: 50 } : { x: 1 };
+    scoped.members[1][field] = { x: 1 };
     assert(stateScopeProblems(scoped, 'p1', { maxMembers: 5 }).includes(`p2.${field}`), field);
   }
   // Bound personal progress is in scope unless malformed, also with automatic

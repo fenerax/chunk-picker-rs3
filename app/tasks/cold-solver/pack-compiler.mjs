@@ -11,7 +11,7 @@
 // so a solve binds only raw state literals (state-bind.mjs). Scoped-out
 // personal inputs (completions, slayer locks, observed levels, boss unlocks,
 // backlogs, transport, overrides) are asserted absent by the binder.
-import { evaluateBossGates, closedBossMonsters } from '../../tasks/boss-gates.mjs';
+import { bossGearCatalogue, gateGearRequirement, GEAR_PIECES } from '../../tasks/boss-gates.mjs';
 import { bossGates as bossGateData } from '../../data/boss-gates.mjs';
 import { datasetValue } from '../../dataset-runtime.mjs';
 import { isProcessingRecipe, isProcessingSourceTask, processingSkills } from '../../tasks/processing.mjs';
@@ -64,6 +64,11 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
   // Raw rule comparisons used by the reference's access and source collection.
   const rawRules = interner();
   const rawRule = (name, value, negate = false) => lit(LK.RAWRULE, rawRules.id(JSON.stringify([name, value, negate])));
+  // Personal controls (state-bind.mjs bindControl): arg -> names.controls descriptor.
+  const controls = interner();
+  const control = (...descriptor) => lit(LK.CONTROL, controls.id(JSON.stringify(descriptor)));
+  // Source backlogs (access.mjs backloggedSources): true while the focused member has not backlogged name.
+  const sourceOpen = (kind, name) => control('source-open', kind, name);
 
   // Numeric thresholds: vars 0..S-1 levels, S..2S-1 passive, 2S.. points.
   const VARS = 2 * S + POINTS.length;
@@ -92,7 +97,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
   let stageMark = need.length;
   const stage = name => { stageGates[name] = (stageGates[name] ?? 0) + need.length - stageMark; stageRanges.push([name, stageMark, need.length]); stageMark = need.length; };
   const L = prepareStateLayer(roots, worldChunks, { transportCatalogue });
-  const layer = compileStateLayer(builder, L, { task: validOfKey, maxMembers, rawRule });
+  const layer = compileStateLayer(builder, L, { task: validOfKey, maxMembers, rawRule, control, sourceOpen });
   const { shared, own, cond } = layer;
   stage('access');
   // Automatic baseline facts read item sources of the route atoms' items and Coins.
@@ -100,17 +105,50 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
   for (const [field, key] of TK.atoms) if (field === TF_FIELD.ITEMS) items.id(key);
   items.id('Coins');
   const memoize = fn => { const cache = new Map(); return key => { let g = cache.get(key); if (g === undefined) { g = fn(key); cache.set(key, g); } return g; }; };
-  // Monster restriction (restrictGatedBosses + restrictSlayerMonsters): closed
-  // boss gates are static without observed levels / boss unlocks (asserted).
-  const closedBosses = closedBossMonsters(evaluateBossGates({}, {}, bossGateData, null));
+  // Monster restriction (restrictGatedBosses + restrictSlayerMonsters). A boss
+  // gate (boss-gates.mjs evaluateBossGate) opens by the focused member's manual
+  // unlock, or (unless locked) by its observed levels (bound literals) and the
+  // best gettable tier gear: some style class whose every piece has an
+  // obtainable item (engine gateItem) of at least the required tier.
+  const bossGateOf = new Map();
+  bossGateData.forEach((gate, k) => { for (const name of gate.monsters) bossGateOf.set(name, k); });
+  const gearCatalogue = bossGearCatalogue(definitions.equipment);
+  const gearTiers = bossGateData.map(gate => gateGearRequirement(gate)).filter(Boolean).flatMap(req => GEAR_PIECES.map(piece => req.tiers[piece]));
+  const gearItems = gearTiers.length ? gearCatalogue.filter(item => item.tier >= Math.min(...gearTiers)) : [];
+  const gateItem = memoize(name => and([ordinary(name), mode((!itemMembershipBlocker(name, true, definitions) && definitions.equipment?.[name]?.members !== true ? 1 : 0)
+    | (!itemMembershipBlocker(name, false, definitions) ? 2 : 0))]));
+  const bossOpen = memoize(k => {
+    const gate = bossGateData[k], manual = control('boss-manual', gate.id);
+    if (gate.locked !== undefined) return manual;
+    const requirement = gateGearRequirement(gate);
+    const gear = requirement ? or(requirement.classes.map(kind => and(GEAR_PIECES.map(piece => or(gearItems
+      .filter(item => item.piece === piece && (item.any || item.kind === kind) && item.tier >= requirement.tiers[piece]).map(item => gateItem(item.name))))))) : TRUE;
+    return or([manual, and([control('boss-levels', gate.id), gear])]);
+  });
   const slayerMonsters = definitions.slayerMonsters ?? {};
-  const monsterOk = memoize(name => {
-    if (closedBosses.has(name)) return FALSE;
+  const monsterOk = memoize(name => and([bossGateOf.has(name) ? bossOpen(bossGateOf.get(name)) : TRUE, slayerOk(name)]));
+  const slayerOk = memoize(name => {
     if (!Object.hasOwn(slayerMonsters, name)) return TRUE;
     const required = Number(slayerMonsters[name]);
     if (!Number.isFinite(required)) return FALSE;
     return and([mode(capBits('Slayer', required, false)), needLevel('Slayer', required, { record: {}, rawLabel: `Kill X ~|${name}|~` })]);
   });
+  // Slayer lock (engine effectiveSlayerLock): the focused member's lock caps
+  // Slayer at its level until slayerRelease fires; the gate's effect lifts the
+  // solver's cap (refreshSlayerLevel). It fires on a reachable assignment target
+  // (releaseForTargets over the boss-restricted shared monsters; the binder
+  // checks the target list and level) or a Slayer primary method (added with
+  // the training seeds). restrictSlayerMonsters keeps the unlocked cap (slayerOk).
+  const slayerSkill = skillIndex.get('Slayer');
+  if (slayerSkill === undefined) throw new Error('assertScope: no Slayer skill');
+  const slayerRelease = raw(1, [], (3 << 24) | slayerSkill), slayerReleases = [];
+  const slayerFree = control('slayer-free');
+  // check() caps: Slayer above the lock level needs the release.
+  const capGate = (skill, required, allowVirtual) => skill !== 'Slayer' ? mode(capBits(skill, required, allowVirtual))
+    : or([and([mode(capBits(skill, required, false)), or([control('slayer-within', String(required)), slayerRelease])]), allowVirtual && required <= 120 ? mode(2) : FALSE]);
+  const isSlayerAssignment = task => task.category === 'Slayer' && /Receive a slayer assignment from |Reaper assignment/i.test(task.rawLabel);
+  // items.has('Slayer points'): an ordinary source or a Multi Step one (filled with the multi publications).
+  const slayerPointsMulti = placeholder();
   // Produced objects (materialize 'Output Object'): placeholders filled after the edges.
   const objectProducers = new Map();
   for (const task of compiled) for (const name of array(task.record['Output Object'])) if (typeof name === 'string') for (const object of code.objectsPlus?.[name] ?? [name]) {
@@ -269,6 +307,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
   const ordinary = name => variant(name, IV.ORD);
   // Boost items' ordinary gates must exist before edges link into them.
   for (const options of Object.values(boostItems)) for (const name of Object.keys(options)) { const [itemName, field = 'items'] = name.split('~'); if (field === 'items') ordinary(itemName); }
+  for (const item of gearItems) ordinary(item.name);
 
   // ---- task conditions -----------------------------------------------------
   const primSel = new Int32Array(T).fill(-1), primElig = new Int32Array(T).fill(-1);
@@ -319,7 +358,11 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
     if (record['Not Skiller']) c.push(notRule('Skiller', false));
     for (const tag of task.tags) if (!PRESENTATION_RULES.has(tag) && !MAYBE_PRIMARY.has(tag)) c.push(rule(tag));
     if (task.level > 1 && task.tags.includes('InsidePOH Primary')) c.push(rule('InsidePOH', true));
-    if (task.tags.includes('PortSkills')) c.push(and(portSkills.map(s => and([mode(capBits(s, 90, false)), levelAtLeast(s, 90)]))));
+    if (task.tags.includes('PortSkills')) c.push(and(portSkills.map(s => and([capGate(s, 90, false), levelAtLeast(s, 90)]))));
+    // A locked Slayer earns no Slayer points: their shop and requirements wait for the release or another source.
+    if (record.Shops?.includes('Slayer Rewards') || task.itemRequirements.some(req => (req.alternatives ?? [req.clean]).includes('Slayer points'))) {
+      c.push(or([slayerFree, slayerRelease, ordinary('Slayer points'), slayerPointsMulti]));
+    }
     const slayer = slayerGates.get(task);
     if (slayer) {
       const bypass = slayer.future ? and([rule('Permanent Unlockables'), rule(FUTURE_SLAYER_UNLOCKS_RULE)]) : FALSE;
@@ -364,7 +407,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
     for (const [skill, required] of task.needs) {
       census.needs++;
       if (typeof required !== 'number' || !Number.isFinite(required) || !skillCaps[skill]) { c.push(FALSE); continue; }
-      c.push(and([mode(capBits(skill, required, !!record['Allow Virtual'])), needLevel(skill, required, task)]));
+      c.push(and([capGate(skill, required, !!record['Allow Virtual']), needLevel(skill, required, task)]));
     }
     for (const dependency of task.dependencies) {
       census.dependencyClauses++;
@@ -387,7 +430,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
       if (!Number.isNaN(value)) c.push(value <= 0 ? TRUE : pointAtLeast(name, value));
     }
     if (task.requirementAlternatives.length) c.push(or(task.requirementAlternatives.map(clause => and([
-      ...clause.needs.map(([skill, required]) => skillCaps[skill] ? and([mode(capBits(skill, required, false)), levelAtLeast(skill, required)]) : FALSE),
+      ...clause.needs.map(([skill, required]) => skillCaps[skill] ? and([capGate(skill, required, false), levelAtLeast(skill, required)]) : FALSE),
       ...clause.points.map(([name, required]) => { const v = Number(required); return Number.isNaN(v) ? FALSE : v <= 0 ? TRUE : pointAtLeast(name, v); })]))));
     if (record.ClueTier) c.push(shared.clue(String(record.ClueTier)));
     return c;
@@ -460,7 +503,8 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
   const tableMembers = new Map();
   const tableBlocked = (name, table) => { const k = `${name}\0${table}`; if (!tableMembers.has(k)) tableMembers.set(k, !!sourceMembershipBlocker('DropItem', name, true, table)); return tableMembers.get(k); };
   function outputGateCondition(name, task, kind) {
-    const parts = [];
+    const parts = [sourceOpen('items', name)];
+    if (name === 'Slayer points' && isSlayerAssignment(task)) parts.push(or([slayerFree, slayerRelease]));
     for (const { source, requirements, effigies } of outputGates.get(name) ?? []) {
       if (source === undefined || source === task.rawLabel || source?.endsWith('-source') && task.rawLabel.toLowerCase().includes(source.slice(0, -7).toLowerCase())
         || source === '' && (kind === 'drop' || effigies && kind === 'task' && task.category === 'Slayer' && task.record.Source === 'drop')) {
@@ -542,10 +586,17 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
   for (const task of primarySkillTasks) {
     if (!skillCaps[task.category]) continue;
     const f2pOk = !(task.record['Not F2P'] || task.membershipBlockers.length);
-    trainedSeeds[skillIndex.get(task.category)].push(and([taskValid[task.order], mode((f2pOk ? 1 : 0) | 2), primaryEligible(task),
+    const seed = and([taskValid[task.order], mode((f2pOk ? 1 : 0) | 2), primaryEligible(task),
       task.category === 'Smithing' ? or([rule('Smithing by Smelting', false), S_.entity('Object', 'Anvil'), S_.entity('Object', 'Rusted anvil')]) : TRUE,
-      seedLevel(task.category, task.level, task)]));
+      seedLevel(task.category, task.level, task)]);
+    trainedSeeds[skillIndex.get(task.category)].push(seed);
+    // updateSkills: a Slayer primary method other than an assignment releases the lock.
+    if (task.category === 'Slayer' && !isSlayerAssignment(task)) slayerReleases.push(seed);
   }
+  const slayerTargets = new Set([code.slayerTasks, code.reaperTasks].flatMap(mapping => Object.values(mapping ?? {}).flatMap(value => Object.keys(value ?? {}))));
+  for (const name of [...slayerTargets].sort()) slayerReleases.push(and([control('slayer-target', name), shared.entity('Monster', name),
+    bossGateOf.has(name) ? bossOpen(bossGateOf.get(name)) : TRUE]));
+  setOr(slayerRelease, slayerReleases);
   trainedSeeds[skillIndex.get('Combat')].push(or([...MONSTER_TRAINING, 'Ranged', 'Magic', 'Necromancy'].filter(s => skillIndex.has(s)).map(s => trainedGate[skillIndex.get(s)])));
   for (let s = 0; s < S; s++) setOr(trainedGate[s], trainedSeeds[s]);
 
@@ -587,12 +638,13 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
       for (const m of byItem.get(items.names[e.item]) ?? []) if (task.level <= m.level) { m.ordKids.push(pub); if (!PROCESSING.has(task.category)) m.ncKids.push(pub); }
     }
     for (const m of multiAt.values()) { setOr(m.ord, m.ordKids); setOr(m.nc, m.ncKids); delete m.ordKids; delete m.ncKids; }
+    setOr(slayerPointsMulti, edges.filter(e => e.multiPub >= 0 && items.names[e.item] === 'Slayer points').map(e => e.multiPub));
   }
   stage('multi');
 
   // ---- base item sources (collectBaseItemSources over the shared access) ------
   const base = compileBaseSources({ B: builder, definitions, layer: { shared, own, NOT_SHARED: layer.NOT_SHARED }, MEM: mode(2), rule, rawRule, cond,
-    task: validOfKey, rareCut: p => lit(LK.RARE_CUT, probIndex(p)), primCut: p => lit(LK.PRIM_CUT, probIndex(p)), monster: monsterOk });
+    task: validOfKey, rareCut: p => lit(LK.RARE_CUT, probIndex(p)), primCut: p => lit(LK.PRIM_CUT, probIndex(p)), monster: monsterOk, sourceOpen });
   // Raw NoXp output names may match recorded or base item names even when
   // Output expands through a drop table; intern them before linking sources.
   for (const task of processingRowsForDiscovery) if (task.record.NoXp) {
@@ -664,7 +716,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
     } });
   }
   const ownAtom = family(name => ownFeeds.get(name)), prodAtom = family(name => prodFeeds.get(name));
-  const ownItemOrigin = (name, task) => and([mode(itemBlocked(name) ? 2 : 3), or([ownAtom(name, task.record, task.category), prodAtom(name, task.record, task.category)])]);
+  const ownItemOrigin = (name, task) => and([mode(itemBlocked(name) ? 2 : 3), or([ownAtom(name, task.record, task.category), and([sourceOpen('items', name), prodAtom(name, task.record, task.category)])])]);
   const ownHas = (field, name, task) => field === 'Chunks' ? own.location(name) : field === 'Items' ? ownItemOrigin(name, task)
     : field === 'Mix' ? or([O_.entity('NPC', name), O_.entity('Monster', name)])
       : field === 'Monsters' || field === 'Monster' ? (name === 'Monster[+]' ? O_.anyMonster() : O_.entity('Monster', name))
@@ -701,7 +753,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
       if (producedFilled.has(key)) continue;
       producedFilled.add(key); any = true;
       const [prefix, object, location] = key.split('\u0000');
-      const objectMode = mode(sourceMembershipBlocker('Object', object, true) ? 2 : 3), list = [];
+      const objectMode = and([mode(sourceMembershipBlocker('Object', object, true) ? 2 : 3), sourceOpen('objects', object)]), list = [];
       for (const task of objectProducers.get(object)) {
         if (location !== undefined && !array(task.record.Chunks).includes(location)) continue;
         const parts = [publishable(task), objectMode];
@@ -871,7 +923,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
     triples: triples.names, rules: rules.names.map(r => JSON.parse(r)), probs: probs.names.map(Number), categories: categories.names,
     watchers: [...watchers.values()].map(w => ({ item: w.item, kind: w.kind, arg: w.arg, ord: w.ord, nc: w.nc })),
     pointNames: POINTS, rowsTaskIds: rows.map(t => t.id),
-    rawRules: rawRules.names.map(r => JSON.parse(r)), bases: L.bases, maxMembers, stages: stageRanges,
+    rawRules: rawRules.names.map(r => JSON.parse(r)), controls: controls.names.map(c => JSON.parse(c)), bases: L.bases, maxMembers, stages: stageRanges,
     transportAtoms: TK.atoms.map(([field, key]) => [field, key]), transportRoutes: TK.R, recorded,
   };
   const nameBytes = new TextEncoder().encode(JSON.stringify(names));

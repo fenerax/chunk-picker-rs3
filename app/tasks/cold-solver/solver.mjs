@@ -22,7 +22,7 @@ import { serialize, deserialize } from 'node:v8';
 import { compilePack } from './pack-compiler.mjs';
 import { MAGIC, VERSION, I32, U8, SECTIONS, SECTION_INDEX, DIMS, DIM, LK } from './pack-format.mjs';
 import { TK_MAGIC } from './transport-pack.mjs';
-import { stateScopeProblems, bindState, createPersonalBinder } from './state-bind.mjs';
+import { stateScopeProblems, bindState, createPersonalBinder, validControlDescriptor } from './state-bind.mjs';
 
 export const WASM_URL = new URL('./cold-solver.wasm', import.meta.url);
 // OBL: the task's own-origin obligation gate (computeObligation) fired.
@@ -36,7 +36,8 @@ const BASE = /^\d+$/;
 
 // 2: personal-progress literals, passive blob block and recorded/skills bind names.
 // 3: obligation status bit, NoXp duplicate stat and final-state view exports.
-export const PACK_CACHE_VERSION = 3;
+// 4: personal controls (boss unlocks, backlogs, overrides) and the Slayer-lock release.
+export const PACK_CACHE_VERSION = 4;
 
 /** 'off' (RS3_WASM_SOLVER=0), 'force' (=1) or 'cached' (unset or any other value). */
 export const wasmSolverMode = (env = process.env) => env.RS3_WASM_SOLVER === '0' ? 'off' : env.RS3_WASM_SOLVER === '1' ? 'force' : 'cached';
@@ -145,7 +146,7 @@ export function compileColdSolverPack(roots, { skillCaps, f2pCap } = {}) {
   const { bytes, names, binding, census } = compilePack(roots, { skillCaps, f2pCap });
   return { bytes, taskIds: names.tasks,
     bindNames: { bases: names.bases, rules: names.rules, rawRules: names.rawRules, probs: names.probs,
-      transportAtoms: names.transportAtoms, maxMembers: names.maxMembers, skills: names.skills, recorded: names.recorded },
+      transportAtoms: names.transportAtoms, maxMembers: names.maxMembers, skills: names.skills, recorded: names.recorded, controls: names.controls },
     binding, gates: census.dims.gates, packMs: performance.now() - started };
 }
 
@@ -167,6 +168,9 @@ const validRawRules = value => denseEvery(value, t => Array.isArray(t) && t.leng
 const validTransportAtoms = value => denseEvery(value, t => Array.isArray(t) && t.length === 2
   && Object.hasOwn(t, 0) && Object.hasOwn(t, 1)
   && Number.isSafeInteger(t[0]) && t[0] >= 0 && t[0] <= 6 && typeof t[1] === 'string' && t[1].length > 0);
+// names.controls descriptors: [kind, ...args] with each kind's exact argument
+// count, types and bounds (state-bind.mjs validControlDescriptor / controlValues).
+const validControls = (value, maxMembers) => denseEvery(value, c => validControlDescriptor(c, maxMembers));
 function validBindingLiterals(litKind, litArg, names, taskCount) {
   const claimLimit = names.maxMembers * names.bases.length;
   for (let k = 0; k < litKind.length; k++) {
@@ -180,6 +184,7 @@ function validBindingLiterals(litKind, litArg, names, taskCount) {
       case LK.RARE_CUT: case LK.PRIM_CUT: if (arg < 0 || arg >= names.probs.length) return false; break;
       case LK.ADMITTED: case LK.MULTI_ADMITTED: case LK.COMPLETED: case LK.PERSONAL: if (arg < 0 || arg >= taskCount) return false; break;
       case LK.RECORDED: if (arg < 0 || arg >= names.recorded.length) return false; break;
+      case LK.CONTROL: if (arg < 0 || arg >= names.controls.length) return false; break;
       default: return false;
     }
   }
@@ -200,7 +205,7 @@ export function decodePackEntry(key, value) {
       || !stringArray(taskIds) || !Number.isSafeInteger(gates) || gates < 0
       || !names || !validBases(names.bases) || !validRules(names.rules) || !validRawRules(names.rawRules) || !validTransportAtoms(names.transportAtoms)
       || !denseEvery(names.probs, p => typeof p === 'number') || !Number.isSafeInteger(names.maxMembers) || names.maxMembers < 1
-      || !stringArray(names.skills) || !stringArray(names.recorded)
+      || !stringArray(names.skills) || !stringArray(names.recorded) || !validControls(names.controls, names.maxMembers)
       || !(binding?.litKind instanceof Int32Array) || !(binding.litArg instanceof Int32Array)
       || !Number.isSafeInteger(binding.dim?.lits) || binding.litKind.length !== binding.dim.lits || binding.litArg.length !== binding.dim.lits
       || !Number.isSafeInteger(binding.dim.items) || binding.dim.items < 0
@@ -281,7 +286,10 @@ function packBindingMatchesBinary(entry) {
     && sameTupleList(packNames.transportAtoms, bindNames.transportAtoms)
     && sameProbList(packNames.probs, bindNames.probs)
     && sameStringList(packNames.skills, bindNames.skills)
-    && sameStringList(packNames.recorded, bindNames.recorded);
+    && sameStringList(packNames.recorded, bindNames.recorded)
+    // Control literals bind by descriptor: each one must name the pack's own.
+    && sameTupleList(packNames.controls, bindNames.controls)
+    && validControls(bindNames.controls, bindNames.maxMembers);
 }
 /** Validates that a decoded pack's binary bytes and binding metadata match and load cleanly into WASM. */
 export function validatePackBinary(entry, taskCount, { module = solverModule() } = {}) {

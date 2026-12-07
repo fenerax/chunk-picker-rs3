@@ -14,6 +14,15 @@ const SECTION = /^(\d+)-(\d+)$/;
 const entries = value => value && typeof value === 'object' ? Object.entries(value) : [];
 const baseOf = id => { const dash = id.indexOf('-'); return dash < 0 ? id : id.slice(0, dash); };
 export const tripleKey = (kind, name, location) => `${kind}\u0000${name}\u0000${location}`;
+/**
+ * collect()'s source backlog check of one entity (the focused member's
+ * sourceBacklogs; a Spawn's item too). It depends only on (kind, name), so
+ * state-compiler.mjs applies it once per consumed fact (entity presence or
+ * triple) instead of at every collected placement: the per-location gates
+ * stay shared and hash-cons across entities.
+ */
+export const entityOpen = (B, sourceOpen, kind, name) => KINDS[kind]
+  ? B.and([sourceOpen(KINDS[kind], name), kind === 'Spawn' ? sourceOpen('items', name) : B.TRUE]) : B.TRUE;
 
 /** Static source tables of one (cache or legacy) access index. */
 export function prepareResources(P) {
@@ -50,10 +59,13 @@ export function prepareResources(P) {
 }
 
 /**
- * Resource gates of one slot. slot = compileAccessSlot result; opts: { cond, MEM, retAcc(id) }.
+ * Resource gates of one slot. slot = compileAccessSlot result; opts: { cond, MEM, sourceOpen(kind, name), retAcc(id) }.
+ * Both compiled slots read the focused member's source backlogs (calculateAccess collect):
+ * the per-entity check is left to the fact readers (entityOpen), and the
+ * per-resource one (any backlogged spelling) is compiled here.
  * Returns { triples: Map key -> gate, presence: Map "kind\0name" -> gate, clues: Map tier -> gate }.
  */
-export function compileResources(B, P, R, slot, { cond, MEM, retAcc }) {
+export function compileResources(B, P, R, slot, { cond, MEM, sourceOpen, retAcc }) {
   const { definitions } = P.ix;
   const invalid = P.ix.invalidSourceGates;
   const acc = id => slot.acc.get(id) ?? B.FALSE;
@@ -82,6 +94,8 @@ export function compileResources(B, P, R, slot, { cond, MEM, retAcc }) {
   const resourceGate = (resource, location, gateLocations, retainedRoute) => {
     const parts = [resource.members === true || !retainedRoute && Object.hasOwn(resource, 'members') && resource.members !== false ? MEM : B.TRUE];
     const objectUnlocks = definitions.taskUnlocks?.Objects;
+    // One backlogged spelling blocks the whole physical resource.
+    for (const name of resource.names) parts.push(sourceOpen('objects', name));
     for (const name of resource.names) {
       if (invalid.has(`Object:${name}`)) return B.FALSE;
       const objectGates = objectUnlocks?.[name];

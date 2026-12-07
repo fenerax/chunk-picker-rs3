@@ -6,7 +6,7 @@
 //   table:  per section u32 dtype, u32 count, u32 byteOffset, u32 reserved
 // dtype: 1 = i32, 2 = u8, 3 = f64, 4 = u32
 export const MAGIC = 0x4b505343; // 'CSPK'
-export const VERSION = 3;   // 2: compact gate-graph encoding; 3: personal-progress literals
+export const VERSION = 4;   // 2: compact gate-graph encoding; 3: personal-progress literals; 4: skill-lock release effect
 export const I32 = 1, U8 = 2, F64 = 3, U32 = 4;
 
 // Order is the ABI. Append only; Rust indexes by position.
@@ -16,7 +16,7 @@ export const SECTIONS = [
   // stored compactly and decoded at load into gNeed / gEffect / parOff / par
   // (Int32, G / G / G + 1 / edges; see encodeGraph / decodeGraph):
   ['gNeed8', U8],           // k for each gate (0 = fires at reset); 255 = see bigNeed
-  ['effPairs', I32],        // (gate, effect) pairs: (1<<24)|task = VALID side effect; (2<<24)|skill = TRAINED
+  ['effPairs', I32],        // (gate, effect) pairs: (1<<24)|task = VALID side effect; (2<<24)|skill = TRAINED; (3<<24)|skill = release the blob's skill lock
   ['parCount8', U8],        // parents per child gate; 255 = see bigCount
   ['parVarint', U8],        // per child, ascending parents: zigzag LEB128 (first - child), then LEB128 gaps
   // Static literals (bound once per solve from rules/access/round inputs).
@@ -61,9 +61,11 @@ export const SECTIONS = [
 export const GRAPH_SECTIONS = ['gNeed', 'gEffect', 'parOff', 'par'];
 // Solver input blob header (state-bind.mjs writes, solvers read): f2p,
 // Highest Level, Multi Step, Farming Primary, fire count, lits, items,
-// transport payload offset, passive count (0 or skills). The fire list and
-// then the bound initial passive levels (Int32, skill order) follow it.
-export const HEADER_INTS = 9;
+// transport payload offset, passive count (0 or skills), then the focused
+// member's skill lock: level (0 = none), skill, and the passive level its
+// release raises to before the cap (a lock needs the passive block). The fire
+// list and then the bound initial passive levels (Int32, skill order) follow it.
+export const HEADER_INTS = 12;
 export const SECTION_INDEX = Object.fromEntries(SECTIONS.map(([name], i) => [name, i]));
 
 export const DIMS = ['tasks', 'items', 'gates', 'skills', 'locations', 'entities', 'clues', 'triples', 'rules', 'probs',
@@ -92,7 +94,11 @@ export const LK = { FALSE: 0, TRUE: 1, SECTION: 2, BASE: 3, AREA: 4, POSSIBLE_AR
   // PERSONAL arg = task order: not backlogged, and no personal quest-progress,
   // personal-alternative or completed-dependency blocker.
   // RECORDED arg -> names.recorded: a membership-allowed personal obtain record.
-  COMPLETED: 25, PERSONAL: 26, RECORDED: 27 };
+  COMPLETED: 25, PERSONAL: 26, RECORDED: 27,
+  // Personal controls: CONTROL arg -> names.controls descriptor [kind, ...]
+  // (state-bind.mjs controlValues): boss gate unlocks and levels, source
+  // backlogs, section and area overrides, Slayer lock and level caps.
+  CONTROL: 28 };
 // Solver-owned literal kinds (never bound): the processing round loop fires them.
 export const solverOwned = kind => kind === LK.ADMITTED || kind === LK.MULTI_ADMITTED;
 

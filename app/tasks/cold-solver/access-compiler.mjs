@@ -11,8 +11,11 @@
 //     makes it resource-only only while its retained section is accessible);
 //   * the worklist's "already accessible" skip (no later promotion through an
 //     ordinary edge) is not modelled — promotion is monotone here.
-// Scope: synthetic fixtures (no section/area overrides, no backlogs, no
-// manual monsters); access.transport off (identity expansion).
+// Personal overrides (opts.overrides, the slot member's controls): area
+// overrides (not false: eligible; true: a manual add that skips the area task
+// and Puro-Puro checks) and true section overrides in Members mode (a manual
+// add, and a walking seed of the section's landing components). False section
+// overrides and true ones under F2P are out of scope (state-bind.mjs).
 import { componentLocations } from '../../core/cache-surface.mjs';
 import { sourceMembershipBlocker } from '../../data/source-membership.mjs';
 
@@ -120,6 +123,8 @@ export function makeConditionCompiler(B, task) {
  *         territory: null | { section(id) -> gate, ids: iterable of possible territory section ids },
  *         retAcc(id) -> gate (cache: retained accessibility; unresolved locations),
  *         claimable: iterable of base ids that can be claimed,
+ *         overrides: { areaOk(id), areaOn(id), sectionOn(id) } personal control gates,
+ *         overrideSections: the section override keys the pack compiles,
  *         transport: null | { kgate() -> new kernel-fired gate, TOFF } }
  *
  * Transport hooks (calculateAccess with access.transport on; the gates are fired
@@ -133,7 +138,7 @@ export function makeConditionCompiler(B, task) {
  */
 export function compileAccessSlot(B, P, opts) {
   const { nodes, reverse, baseSections, world, cw, cache, surfaceLocation, definitions } = P;
-  const { claim, task, cond, F2P, MEM, territory } = opts;
+  const { claim, task, cond, F2P, MEM, territory, overrides } = opts;
   const transport = opts.transport ?? null;
   const tGate = new Map(), seedK = [];   // kernel-fired gates
   const acc = new Map(), nrm = new Map(), accIn = new Map(), nrmIn = new Map(), possibleIn = new Map();
@@ -168,7 +173,7 @@ export function compileAccessSlot(B, P, opts) {
     const area = modeGate(P.areaBits(id));
     if (node?.kind === 'section') g = B.and([area, claim(node.base), territory && !compatibility ? admittedSection(id) : B.TRUE]);
     else if (node?.kind === 'base') g = B.and([area, claim(id), cache && surfaceLocation(id) ? B.or([TRB(id), CB(id)]) : B.TRUE]);
-    else if (node?.kind === 'area') g = area;
+    else if (node?.kind === 'area') g = B.and([area, overrides.areaOk(id)]);
     else if (cache && surfaceLocation(id) && baseSections.has(id)) g = B.FALSE;
     else g = B.and([area, claim(id)]);
     eligibleMemo.set(key, g);
@@ -182,9 +187,11 @@ export function compileAccessSlot(B, P, opts) {
     const node = nodes.get(id), parts = [];
     if (cache && node?.kind === 'section' && surfaceLocation(id) && !P.freeSection(id)) parts.push(MEM);
     if (node?.kind === 'area') {
-      const areaTask = definitions.challenges?.Nonskill?.[id];
-      if (areaTask?.UnlocksArea && Object.keys(areaTask).length > 1) parts.push(task(`Nonskill\u0000${id}`));
-      if (id === 'Puro-Puro') parts.push(opts.puro);
+      const areaTask = definitions.challenges?.Nonskill?.[id], checks = [];
+      if (areaTask?.UnlocksArea && Object.keys(areaTask).length > 1) checks.push(task(`Nonskill\u0000${id}`));
+      if (id === 'Puro-Puro') checks.push(opts.puro);
+      // A true area override skips both checks on every add of the area.
+      if (checks.length) parts.push(B.or([overrides.areaOn(id), B.and(checks)]));
     }
     g = B.and(parts); extraMemo.set(id, g);
     return g;
@@ -218,6 +225,9 @@ export function compileAccessSlot(B, P, opts) {
   const compatTargets = cache ? new Set(P.resourceCompatibility.map(entry => entry.to)) : new Set();
   if (territory) for (const id of territory.ids) if (nodes.has(id) && !(cache && compatTargets.has(id))) addNormal(id, territory.section(id));
   if (cache) for (const id of P.candidate.keys()) if (nodes.has(id) || BASE.test(id)) pushA(id, unresolved(id));
+  // Manual (override) adds: true section overrides and true area overrides.
+  for (const id of opts.overrideSections) if (nodes.get(id)?.kind === 'section') addNormal(id, overrides.sectionOn(id));
+  for (const [id, node] of nodes) if (node.kind === 'area') addNormal(id, overrides.areaOn(id));
 
   // ---- reverse edges -------------------------------------------------------------
   for (const [from, edges] of reverse) {
@@ -275,6 +285,8 @@ export function compileAccessSlot(B, P, opts) {
     };
     for (const [id, node] of nodes) if (node.kind === 'section') { const landing = P.compLoc(id, true); if (landing.length) { const g = seedOk(id); for (const c of landing) pushSeed(c, g); } }
     for (const base of trb.keys()) for (const c of P.compLoc(`${base}-0`, true)) pushSeed(c, TRB(base));
+    // surfaceReachability seeds every true section override's landing components.
+    for (const id of opts.overrideSections) for (const c of P.compLoc(id, true)) pushSeed(c, overrides.sectionOn(id));
     if (territory) for (const id of territory.ids) if (!compatTargets.has(id)) for (const c of P.compLoc(id, true)) pushSeed(c, B.and([territory.section(id), notCandidate(id)]));
     const eligMemo = new Map();
     // opts.walkClaim(c): territory walking override (partner bases walk only

@@ -19,12 +19,15 @@ import { buildTransportTables } from './transport-tables.mjs';
 import { LK } from './pack-format.mjs';
 import { prepareIndex, compileAccessSlot, makeConditionCompiler, territoryWalkBlockers } from './access-compiler.mjs';
 import { prepareConnections, compileConnections, compileWalkingRoutes } from './connections-compiler.mjs';
-import { prepareResources, compileResources, tripleKey } from './resources-compiler.mjs';
+import { prepareResources, compileResources, tripleKey, entityOpen } from './resources-compiler.mjs';
 import { TRANSPORT_ROUTES } from '../../data/transport-routes.mjs';
 import { surfaceLodestones } from '../../data/lodestones.mjs';
 
 const baseOf = id => { const dash = id.indexOf('-'); return dash < 0 ? id : id.slice(0, dash); };
 const memo = fn => { const cache = new Map(); return id => { let g = cache.get(id); if (g === undefined) { g = fn(id); cache.set(id, g); } return g; }; };
+const memo2 = fn => { const get = memo(key => { const at = key.indexOf('\u0000'); return fn(key.slice(0, at), key.slice(at + 1)); }); return (a, b) => get(`${a}\u0000${b}`); };
+
+const SECTION_FORM = /^\d+-\d+$/;
 
 /** Static tables (once per pack). worldChunks: the dataset world's chunk ids. */
 export function prepareStateLayer(roots, worldChunks = [], { transportCatalogue = null } = {}) {
@@ -45,22 +48,35 @@ export function prepareStateLayer(roots, worldChunks = [], { transportCatalogue 
   const retainedIds = [...ix.retained.nodes.keys()].filter(id => /^\d+(-\d+)?$/.test(id));
   const T = buildTransportTables({ ix, catalogue: transportCatalogue ?? TRANSPORT_ROUTES, lodestones: surfaceLodestones, bases,
     extraIds: w => w === 1 || w === 2 ? retainedIds : [] });
+  // sectionOverrides keys the pack compiles (calculateAccess manual adds and
+  // surfaceReachability walking seeds): section-form ids that are a section
+  // node in either index or land on walk components. Any other key is out of
+  // scope (state-bind.mjs), including a fallback-base id outside the topology.
+  const sectionOnly = (P, id) => !P.nodes.has(id) || P.nodes.get(id).kind === 'section';
+  const overrideSections = [...new Set([...sectionIds(Pc), ...sectionIds(Pr), ...Pc.walkIds, ...ix.world.cacheWalking.legacyToComponents.keys()])]
+    .filter(id => SECTION_FORM.test(id) && sectionOnly(Pc, id) && sectionOnly(Pr, id) && Pc.compLoc(id, true).every(c => Pc.walkIds.has(c))
+      && (Pc.nodes.has(id) || Pr.nodes.has(id) || Pc.compLoc(id, true).length > 0)).sort();
   return { ix, Pc, Pr, Cc, Cr, Rc, T, bases, baseIndex: new Map(bases.map((b, i) => [b, i])), projectedFrom,
-    legacySectionsC: sectionIds(Pc), legacySectionsR: sectionIds(Pr), unresolvedIdsByBase };
+    legacySectionsC: sectionIds(Pc), legacySectionsR: sectionIds(Pr), unresolvedIdsByBase, overrideSections };
 }
 
 /**
- * opts: { task(key) -> gate, maxMembers, rawRule(name, value, negate) -> gate }.
+ * opts: { task(key) -> gate, maxMembers, rawRule(name, value, negate) -> gate,
+ *   control(kind, ...args) -> personal control literal, sourceOpen(kind, name) -> not-backlogged literal }.
  * Returns { own, terr, shared, claimArg(m, base), census } where each fact set
  * exposes section/base/area/possible/entity/triple/clue/location getters.
  */
-export function compileStateLayer(B, L, { task, maxMembers, rawRule }) {
+export function compileStateLayer(B, L, { task, maxMembers, rawRule, control, sourceOpen }) {
   const { Pc, Pr, Cc, Cr, Rc, bases, baseIndex, ix, T } = L;
   const NB = bases.length;
   const cond = makeConditionCompiler(B, task);
   const F2P = B.mode(1), MEM = B.mode(2);
   const puro = rawRule('Puro-Puro', false, true);
-  const common = { task, cond, F2P, MEM, puro, territory: null, claimable: bases };
+  const common = { task, cond, F2P, MEM, puro, territory: null, claimable: bases, overrideSections: L.overrideSections };
+  // Personal overrides of the member whose calculateAccess the slot models
+  // (state-bind.mjs controlValues): area true / not false, section true.
+  const overridesOf = m => ({ areaOn: id => control('area-on', m, id), areaOk: id => control('area-ok', m, id), sectionOn: id => control('section-on', m, id) });
+  const focusOverrides = overridesOf(0);
   const start = B.need.length;
   // Kernel-fired gates (never rewritten by compaction; fired by the solver).
   const TOFF = B.lit(LK.TRANSPORT, 0), TON = B.lit(LK.TRANSPORT, 1), sources = [];
@@ -68,8 +84,9 @@ export function compileStateLayer(B, L, { task, maxMembers, rawRule }) {
   const hooks = { kgate, TOFF };
   const members = Array.from({ length: maxMembers }, (_, m) => {
     const claim = base => baseIndex.has(base) ? B.lit(LK.CLAIM, m * NB + baseIndex.get(base)) : B.FALSE;
-    const ret = compileAccessSlot(B, Pr, { ...common, claim, seedBase: claim, retAcc: () => B.FALSE, transport: hooks });
-    const own = compileAccessSlot(B, Pc, { ...common, claim, seedBase: claim, retAcc: id => ret.acc.get(id) ?? B.FALSE, transport: hooks });
+    const overrides = overridesOf(m);
+    const ret = compileAccessSlot(B, Pr, { ...common, overrides, claim, seedBase: claim, retAcc: () => B.FALSE, transport: hooks });
+    const own = compileAccessSlot(B, Pc, { ...common, overrides, claim, seedBase: claim, retAcc: id => ret.acc.get(id) ?? B.FALSE, transport: hooks });
     return { claim, ret, own };
   });
   const sectionGate = (slot, P) => id => P.nodes.get(id)?.kind === 'section' ? slot.acc.get(id) ?? B.FALSE : B.FALSE;
@@ -79,8 +96,8 @@ export function compileStateLayer(B, L, { task, maxMembers, rawRule }) {
   const [focus] = members, claim0 = focus.claim;
   // personalTravelSeeds: the focus's own access with access.transport off (only read with TON).
   const claimOff = memo(base => B.and([claim0(base), TON]));
-  const retOff = compileAccessSlot(B, Pr, { ...common, claim: claimOff, seedBase: claimOff, retAcc: () => B.FALSE });
-  const ownOff = compileAccessSlot(B, Pc, { ...common, claim: claimOff, seedBase: claimOff, retAcc: id => retOff.acc.get(id) ?? B.FALSE });
+  const retOff = compileAccessSlot(B, Pr, { ...common, overrides: focusOverrides, claim: claimOff, seedBase: claimOff, retAcc: () => B.FALSE });
+  const ownOff = compileAccessSlot(B, Pc, { ...common, overrides: focusOverrides, claim: claimOff, seedBase: claimOff, retAcc: id => retOff.acc.get(id) ?? B.FALSE });
   // Connection muxes: TOFF -> compiled walking connections; TON -> kernel gates.
   const kc = [new Map(), new Map()], kb = [new Map(), new Map()];
   const kcGate = (w, id) => { const n = T.worlds[w].index.get(id); if (n === undefined) return B.FALSE; const map = kc[w - 2]; let g = map.get(n); if (g === undefined) { g = kgate(); map.set(n, g); } return g; };
@@ -92,26 +109,32 @@ export function compileStateLayer(B, L, { task, maxMembers, rawRule }) {
   const rconnIds = new Set([...rconn.connected.keys(), ...T.connEdges[2].universe.map(n => T.worlds[2].names[n])].filter(id => id.includes('-')));
   const TBr = memo(base => B.or([claim0(base), rconnB(base)]));
   const rSection = memo(id => B.or([sectionGate(focus.ret, Pr)(id), id.includes('-') ? rconnC(id) : B.FALSE]));
-  const rterr = compileAccessSlot(B, Pr, { ...common, claim: TBr, seedBase: TBr, retAcc: () => B.FALSE,
+  const rterr = compileAccessSlot(B, Pr, { ...common, overrides: focusOverrides, claim: TBr, seedBase: TBr, retAcc: () => B.FALSE,
     territory: { section: rSection, ids: new Set([...L.legacySectionsR, ...rconnIds]) } });
   const TB = memo(base => B.or([claim0(base), ...(L.unresolvedIdsByBase.get(base) ?? []).map(id => focus.own.unresolved(id)), connB(base)]));
   const tSection = memo(id => Pc.walkIds.has(id) ? B.or([focus.own.walked.get(id) ?? B.FALSE, connC(id)])
     : B.or([sectionGate(focus.own, Pc)(id), ...(L.projectedFrom.get(id) ?? []).map(connC)]));
   const walkClaim = c => B.or([claim0(baseOf(c)), B.and([TB(baseOf(c)), ...territoryWalkBlockers(Pc, c).map(tSection)])]);
-  const terr = compileAccessSlot(B, Pc, { ...common, claim: TB, seedBase: claim0, walkClaim, retAcc: id => rterr.acc.get(id) ?? B.FALSE,
+  const terr = compileAccessSlot(B, Pc, { ...common, overrides: focusOverrides, claim: TB, seedBase: claim0, walkClaim, retAcc: id => rterr.acc.get(id) ?? B.FALSE,
     territory: { section: tSection, ids: new Set([...Pc.walkIds, ...L.legacySectionsC]) } });
   const accessGates = B.need.length - start;
-  const ownRes = compileResources(B, Pc, Rc, focus.own, { cond, MEM, retAcc: id => focus.ret.acc.get(id) ?? B.FALSE });
-  const terrRes = compileResources(B, Pc, Rc, terr, { cond, MEM, retAcc: id => rterr.acc.get(id) ?? B.FALSE });
+  const ownRes = compileResources(B, Pc, Rc, focus.own, { cond, MEM, sourceOpen, retAcc: id => focus.ret.acc.get(id) ?? B.FALSE });
+  const terrRes = compileResources(B, Pc, Rc, terr, { cond, MEM, sourceOpen, retAcc: id => rterr.acc.get(id) ?? B.FALSE });
 
+  // collect()'s entity backlog check (entityOpen), applied once per read fact
+  // over the slots' backlog-free entity and triple gates.
+  const openEntity = memo(entity => { const at = entity.indexOf('\u0000'); return entityOpen(B, sourceOpen, entity.slice(0, at), entity.slice(at + 1)); });
+  const openTriple = key => openEntity(key.slice(0, key.lastIndexOf('\u0000')));
   const facts = (slot, res, claimG) => {
     const section = memo(id => B.or([Pc.nodes.get(id)?.kind === 'section' ? slot.acc.get(id) ?? B.FALSE : B.FALSE, slot.walked.get(id) ?? B.FALSE]));
     const base = memo(id => B.or([claimG(id), ...(L.unresolvedIdsByBase.get(id) ?? []).map(u => slot.unresolved(u))]));
     const area = id => Pc.nodes.get(id)?.kind === 'area' ? slot.acc.get(id) ?? B.FALSE : B.FALSE;
     const possible = id => slot.possible.get(id) ?? B.FALSE;
     return { section, base, area, possible,
-      entity: (kind, name) => res.presence.get(`${kind}\u0000${name}`) ?? B.FALSE,
-      triple: key => res.triples.get(key) ?? B.FALSE,
+      rawEntity: (kind, name) => res.presence.get(`${kind}\u0000${name}`) ?? B.FALSE,
+      rawTriple: key => res.triples.get(key) ?? B.FALSE,
+      entity: memo2((kind, name) => B.and([openEntity(`${kind}\u0000${name}`), res.presence.get(`${kind}\u0000${name}`) ?? B.FALSE])),
+      triple: memo(key => B.and([openTriple(key), res.triples.get(key) ?? B.FALSE])),
       clue: tier => res.clues.get(tier) ?? B.FALSE,
       tripleKeys: () => res.triples.keys(),
       monsterNames: () => [...res.presence.keys()].filter(key => key.startsWith('Monster\u0000')).map(key => key.slice(8)) };
@@ -125,8 +148,8 @@ export function compileStateLayer(B, L, { task, maxMembers, rawRule }) {
     base: id => mux(`b\u0000${id}`, () => terrFacts.base(id), () => own.base(id)),
     area: id => mux(`a\u0000${id}`, () => terrFacts.area(id), () => own.area(id)),
     possible: id => mux(`p\u0000${id}`, () => terrFacts.possible(id), () => own.possible(id)),
-    entity: (kind, name) => mux(`e\u0000${kind}\u0000${name}`, () => terrFacts.entity(kind, name), () => own.entity(kind, name)),
-    triple: key => mux(`t\u0000${key}`, () => terrFacts.triple(key), () => own.triple(key)),
+    entity: memo2((kind, name) => B.and([openEntity(`${kind}\u0000${name}`), mux(`e\u0000${kind}\u0000${name}`, () => terrFacts.rawEntity(kind, name), () => own.rawEntity(kind, name))])),
+    triple: memo(key => B.and([openTriple(key), mux(`t\u0000${key}`, () => terrFacts.rawTriple(key), () => own.rawTriple(key))])),
     clue: tier => mux(`c\u0000${tier}`, () => terrFacts.clue(tier), () => own.clue(tier)),
     tripleKeys: () => new Set([...terrFacts.tripleKeys(), ...own.tripleKeys()]),
     monsterNames: () => [...new Set([...terrFacts.monsterNames(), ...own.monsterNames()])],

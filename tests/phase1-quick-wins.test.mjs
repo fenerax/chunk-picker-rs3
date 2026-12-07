@@ -456,8 +456,7 @@ test('buildRealShapeDuoState derives completed tasks and quests from the engine 
     assert.equal(Object.keys(player1.questProgress).length, 1, scope);
     for (const id of player1.completedTasks) assert.ok(state.tasks.some(task => task.id === id), `${scope}: ${id} has a task row`);
     const problems = state.members.flatMap(member => stateScopeProblems(state, member.id, { maxMembers: 5 }));
-    if (scope === 'control') assert.deepEqual(problems, [], 'the in-scope control save binds to the WASM solver');
-    else assert.ok(problems.length > 0, 'the real-shape save stays outside the WASM scope until Phase 2');
+    assert.deepEqual(problems, [], `the ${scope} save binds to the WASM solver`);
   }
 });
 
