@@ -666,7 +666,7 @@ test('pack-cache entries are bound to their key, version and module, and malform
     const literal = { binding: { dim: { lits: 1, items: 0 }, litKind: Int32Array.of(kind), litArg: Int32Array.of(arg) } };
     assert(decodePackEntry(key, encodePackEntry(key, fakeEntry(literal))), `personal literal kind ${kind}`);
   }
-  assert.equal(PACK_CACHE_VERSION, 4);
+  assert.equal(PACK_CACHE_VERSION, 5);
 });
 
 test('the scope admits closure-neutral personal fields and keeps closure inputs fail-closed', () => {

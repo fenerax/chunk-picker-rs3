@@ -37,7 +37,8 @@ const BASE = /^\d+$/;
 // 2: personal-progress literals, passive blob block and recorded/skills bind names.
 // 3: obligation status bit, NoXp duplicate stat and final-state view exports.
 // 4: personal controls (boss unlocks, backlogs, overrides) and the Slayer-lock release.
-export const PACK_CACHE_VERSION = 4;
+// 5: Slayer entrance area-unblocked control literal.
+export const PACK_CACHE_VERSION = 5;
 
 /** 'off' (RS3_WASM_SOLVER=0), 'force' (=1) or 'cached' (unset or any other value). */
 export const wasmSolverMode = (env = process.env) => env.RS3_WASM_SOLVER === '0' ? 'off' : env.RS3_WASM_SOLVER === '1' ? 'force' : 'cached';

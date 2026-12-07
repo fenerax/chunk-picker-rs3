@@ -802,7 +802,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         || progressBelongsToMember(member.questProgress[task.id], member)))
       .flatMap(task => [task.record.BaseQuest, plainLabel(task.rawLabel).replace(/ Complete the quest$/, '')].filter(Boolean));
     const proof = howRequest ? createHowCapture({ state, memberId, definitions, byKey, completedTask, limits: howRequest.limits, deadline: howRequest.deadline }) : null;
-    const useWatchers = !proof && !memo && !replay.fastPlay && uniqueTaskKeys;
+    const useWatchers = !proof && !memo && !replay.fastPlay && !replay.seedValid && uniqueTaskKeys;
     const activeMask = useWatchers ? new Uint32Array((compiled.length + 31) >>> 5) : null;
     const parkedState = useWatchers ? new Uint8Array(compiled.length) : null;
     const parkedDepCost = useWatchers ? new Uint16Array(compiled.length) : null;
@@ -941,11 +941,17 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     // Play fast path (computeEligibility): the closure solver's converged task
     // validity replaces discovery. Only the catalogue prefix compiled into the
     // pack is seeded; the passes below then publish sources without scanning.
-    const fastPlay = replay.fastPlay, fastStatus = fastPlay?.status;
-    if (fastPlay && UNSUPPORTED_RULES.some(rule => on(rules, rule, false))) return { fastPlayDeclined: 'unsupported-rule' };
-    if (fastPlay) for (let t = 0; t < fastStatus.length; t++) if (fastStatus[t] & ST.VALID) {
+    // A transport baseline seeds validity the same way (replay.seedValid) but
+    // keeps JS obligation and rows, and proves the seed closed before use.
+    const fastPlay = replay.fastPlay, fastStatus = fastPlay?.status, seededBaseline = !fastPlay && !!replay.seedValid;
+    const seedStatus = fastStatus ?? replay.seedValid;
+    if (seedStatus && UNSUPPORTED_RULES.some(rule => on(rules, rule, false))) return { fastPlayDeclined: 'unsupported-rule' };
+    if (seedStatus) for (let t = 0; t < seedStatus.length; t++) if (seedStatus[t] & ST.VALID) {
       const task = compiled[t];
-      if (!valid.has(task.key)) { valid.add(task.key); validRows.push(task); validRowsDirty = true; }
+      if (valid.has(task.key)) continue;
+      // Discovery never admits a statically blocked row or an unadmitted recipe.
+      if (seededBaseline && (staticBlocked.has(task) || processingTasks.has(task) && !admitted.has(task.id))) return { fastPlayDeclined: 'seed-scope' };
+      valid.add(task.key); validRows.push(task); validRowsDirty = true;
     }
     if (proof) for (const task of compiled) if (completedTask(task)) proof.task(task);
     const discoveryRows = uniqueTaskKeys && discoveryTasks
@@ -2071,7 +2077,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         if (uniqueTaskKeys && validRowsDirty) { validRows.sort((a, b) => a.order - b.order); validRowsDirty = false; }
         for (const task of uniqueTaskKeys ? validRows : compiled) if (!settledNormal[task.order] && (uniqueTaskKeys || valid.has(task.key)) && (task.hasOutputs || !ownTaskKeys.has(task.key))) changed = materialize(task) || changed;
         counters.checks += blockedCheckCount;
-        if (fastPlay) {
+        if (seedStatus) {
           // Seeded validity: no discovery scan.
         } else if (useWatchers) {
           counters.checks += parkedChecks;
@@ -2256,7 +2262,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         if (admitted.has(task.id) && !parkedState[task.order] && isTaskEligible(task)) setActive(task.order);
       }
     }
-    if (fastPlay && producedObjects.size) {
+    if (seedStatus && producedObjects.size) {
       for (const name of producedObjects.keys()) if (playSourceLocationObjects.has(name)) {
         if (projectionFast) { obligationCache.release(); ownRootProofs.clear(); }
         return { fastPlayDeclined: 'produced-object-location' };
@@ -2350,6 +2356,9 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       for (const task of compiled) {
         const blocked = valid.has(task.key) ? membershipByTask.get(task).length > 0 || f2p && task.record['Not F2P']
           : check(task).length > 0;
+        // Seeded validity must be closed: discovery would admit any in-scope
+        // invalid row that passes check in the converged state.
+        if (seededBaseline && !blocked && isTaskEligible(task)) return { fastPlayDeclined: 'seed-incomplete' };
         const winner = setWinners.get(task.record.Set);
         const unavailable = blocked || task.category === 'Extra' && winner && winner.key !== task.key && valid.has(task.key);
         processingRows.push({ id: task.id, category: task.category, rawLabel: task.rawLabel, level: task.level, record: task.record,
@@ -2794,7 +2803,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   // the ordinary final pass reproduces them, otherwise JS discovery runs.
   let coldSolver = null, coldSolverStatus = coldSolverAdmission ? 'idle' : 'unavailable', coldSolverCheckedAt = -Infinity;
   const coldSolverCounts = { proposed: 0, accepted: 0, rejected: 0, outOfScope: 0, failed: 0, playAccepted: 0, playDeclined: 0, playDeclineReason: null,
-    baselineProposed: 0, baselineAccepted: 0, baselineRejected: 0, baselineOutOfScope: 0, baselineFailed: 0 };
+    baselineProposed: 0, baselineAccepted: 0, baselineRejected: 0, baselineOutOfScope: 0, baselineFailed: 0,
+    baselineSeeded: 0, baselineSeedDeclined: 0, baselineSeedDeclineReason: null };
   let coldSolverPackKeyResolved = false, coldSolverPackKeyValue = null;
   function coldSolverPackKey() {
     if (!coldSolverPack) return null;
@@ -3069,23 +3079,48 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       // solver's sets only when that pass reproduces them with no source
       // exclusions and the solver's converged skill levels, passive levels
       // and primary flags; otherwise discover in JS.
-      const baselineReplay = { dependencyMemo: undefined, access: [], rawAccess: new Map(), transportMemo: {}, surfaceEligibility: new WeakMap(), spatialFailures: new WeakMap(), base: new Map(), baseOwnership: new WeakMap(), expansions: new Map(), entitySources: new Map(), accessEvaluations: 0, rawAccessEvaluations: 0, baseCollections: 0,
-        incrementalPasses: 0, finalizations: 0, membership: replay.membership };
-      const proposed = evaluatePass(state, memberId, options, proposal.admitted, proposal.multiAdmitted, baselineReplay, true).next().value;
-      const finalAdmitted = new Set(proposed.processing.eligibleTaskIds.filter(id => recipeIds.has(id)));
-      const finalMulti = new Set(proposed.processing.multiTaskIds.filter(id => recipeIds.has(id)));
-      const { views } = proposal, skills = baselineReplay.baselineSkills;
-      if (sameIds(finalAdmitted, proposal.admitted) && sameIds(finalMulti, proposal.multiAdmitted)
-        && Object.keys(proposed.processing.sourceExclusions ?? {}).length === 0
-        && views && skills && views.skills.every((skill, s) => skills.levels[skill] === views.levels[s]
-          && skills.passive[skill] === views.passive[s] && skills.trained.has(skill) === (views.trained[s] !== 0))) {
+      //
+      // The pass first seeds task validity from the solver's ST.VALID bits
+      // (replay.seedValid), as the play fast path does, so it skips the
+      // discovery scan. It keeps JS obligation and rows, and declines unless
+      // the seed is closed: no in-scope invalid row may pass check in the
+      // converged state (evaluatePass, transport baseline projection). A
+      // declined or mismatched seed reruns the unseeded pass below.
+      const baselineReplay = extra => ({ dependencyMemo: undefined, access: [], rawAccess: new Map(), transportMemo: {}, surfaceEligibility: new WeakMap(), spatialFailures: new WeakMap(), base: new Map(), baseOwnership: new WeakMap(), expansions: new Map(), entitySources: new Map(), accessEvaluations: 0, rawAccessEvaluations: 0, baseCollections: 0,
+        incrementalPasses: 0, finalizations: 0, membership: replay.membership, ...extra });
+      const { views } = proposal;
+      const reproduces = (proposed, skills) => {
+        const finalAdmitted = new Set(proposed.processing.eligibleTaskIds.filter(id => recipeIds.has(id)));
+        const finalMulti = new Set(proposed.processing.multiTaskIds.filter(id => recipeIds.has(id)));
+        return sameIds(finalAdmitted, proposal.admitted) && sameIds(finalMulti, proposal.multiAdmitted)
+          && Object.keys(proposed.processing.sourceExclusions ?? {}).length === 0
+          && views && skills && views.skills.every((skill, s) => skills.levels[skill] === views.levels[s]
+            && skills.passive[skill] === views.passive[s] && skills.trained.has(skill) === (views.trained[s] !== 0));
+      };
+      const accept = (proposed, seeded) => {
         coldSolverCounts.baselineAccepted++;
+        if (seeded) coldSolverCounts.baselineSeeded++;
         Object.defineProperty(proposed.metrics, 'processingPasses', { value: 1, configurable: true });
-        Object.defineProperty(proposed.metrics, 'coldSolver', { value: { solveMs: proposal.solveMs, ...proposal.stats, transportBaseline: true }, configurable: true });
+        Object.defineProperty(proposed.metrics, 'coldSolver', { value: { solveMs: proposal.solveMs, ...proposal.stats, transportBaseline: true, ...seeded ? { seededValidity: true } : {} }, configurable: true });
         proposed.metrics.elapsedMs = performance.now() - started;
         proposed.diagnostics.push(...proposed.processing.diagnostics);
         return finish(proposed);
+      };
+      const seedDecline = !uniqueTaskKeys || proposal.duplicateTaskIds ? 'duplicate-ids'
+        : proposal.status.length !== compiled.length || proposal.taskIds.some((id, t) => compiled[t].id !== id) ? 'catalogue'
+          : state.tasks?.some(task => customTaskId(task?.id)) ? 'custom-tasks' : null;
+      let declined = seedDecline;
+      if (!declined) {
+        const seededReplay = baselineReplay({ seedValid: proposal.status });
+        const seeded = evaluatePass(state, memberId, options, proposal.admitted, proposal.multiAdmitted, seededReplay, true).next().value;
+        if (seeded.fastPlayDeclined) declined = seeded.fastPlayDeclined;
+        else if (reproduces(seeded, seededReplay.baselineSkills)) return accept(seeded, true);
+        else declined = 'selection';
       }
+      coldSolverCounts.baselineSeedDeclined++; coldSolverCounts.baselineSeedDeclineReason = declined;
+      const unseededReplay = baselineReplay();
+      const proposed = evaluatePass(state, memberId, options, proposal.admitted, proposal.multiAdmitted, unseededReplay, true).next().value;
+      if (reproduces(proposed, unseededReplay.baselineSkills)) return accept(proposed, false);
       coldSolverCounts.baselineRejected++;
     } else if (proposal) {
       if (options?.playFastPath === true) {

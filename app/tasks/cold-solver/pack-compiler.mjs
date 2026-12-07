@@ -367,7 +367,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
     if (slayer) {
       const bypass = slayer.future ? and([rule('Permanent Unlockables'), rule(FUTURE_SLAYER_UNLOCKS_RULE)]) : FALSE;
       const entry = slayer.entrance;
-      const entrance = entry ? and([S_.entity('NPC', entry.npc),
+      const entrance = entry ? and([control('area-unblocked', slayer.targets[0]), S_.entity('NPC', entry.npc),
         validOfKey(slayerEntranceTasks.get(entry.questTask)), levelAtLeast('Slayer', entry.slayer ?? 1)]) : FALSE;
       const has = name => itemAtom(name, record, category);
       const main = slayer.kind === 'items'
@@ -432,7 +432,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
     if (task.requirementAlternatives.length) c.push(or(task.requirementAlternatives.map(clause => and([
       ...clause.needs.map(([skill, required]) => skillCaps[skill] ? and([capGate(skill, required, false), levelAtLeast(skill, required)]) : FALSE),
       ...clause.points.map(([name, required]) => { const v = Number(required); return Number.isNaN(v) ? FALSE : v <= 0 ? TRUE : pointAtLeast(name, v); })]))));
-    if (record.ClueTier) c.push(shared.clue(String(record.ClueTier)));
+    if (record.ClueTier) c.push(typeof record.ClueTier === 'string' ? shared.clue(record.ClueTier) : FALSE);
     return c;
   }
   for (const task of compiled) setAnd(taskReady[task.order], readyConditions(task));
@@ -742,7 +742,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
       const relaxed = or([dependency.relaxedAny.has(key) ? rule('Show Diary Tasks Any', false) : FALSE, dependency.relaxedAlways.has(key) ? notRule('Show Diary Tasks Any', false) : FALSE]);
       return or([relaxed, oblGate(target)]);
     })))]);
-    if (record.ClueTier) return and([...parts, own.clue(String(record.ClueTier))]);
+    if (record.ClueTier) return and([...parts, typeof record.ClueTier === 'string' ? own.clue(record.ClueTier) : FALSE]);
     return and(parts);
   }
   // Produced objects: shared presence / placements and own presence / placements.
@@ -803,7 +803,7 @@ export function compilePack(roots, { skillCaps, f2pCap, worldChunks = [], maxMem
     const t = task.order;
     taskFlags[t] = (processingTasks.has(task) ? TF.RECIPE : 0) | (rowSet.has(task) ? TF.PROC_ROW : 0);
     taskCat[t] = categories.id(task.category); taskLevel[t] = task.level;
-    if (task.category === 'Extra' && task.record.Set) { taskFlags[t] |= TF.EXTRA_SET; taskSet[t] = sets.id(String(task.record.Set)); taskSetPrio[t] = Number(task.record.Priority ?? Infinity); }
+    if (task.category === 'Extra' && task.record.Set) { taskFlags[t] |= TF.EXTRA_SET; taskSet[t] = sets.id(task.record.Set); taskSetPrio[t] = Number(task.record.Priority ?? Infinity); }
   }
 
   // ---- processing rows --------------------------------------------------------

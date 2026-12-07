@@ -249,8 +249,46 @@ proposal, under these rules:
   entry, so the ordinary counters keep describing play and sidebar evaluations
   only. An accepted baseline sets `metrics.coldSolver.transportBaseline`.
 
-Its work counters differ from a JS discovery (one pass); the published rows,
-access, items, training, diagnostics and processing are identical.
+The final pass first seeds task validity from the solver's `ST.VALID` bits
+(`replay.seedValid`), as the play fast path does, and skips the discovery
+scan. Unlike the play fast path it keeps JS obligation, rows and diagnostics,
+and it proves the seed before use:
+
+- the seed is declined for duplicate task ids, a catalogue that differs from
+  the pack, custom tasks, unsupported rules, a seeded row that discovery could
+  never admit (statically blocked, or a recipe outside the proposed admitted
+  set) and a produced object overlapping an explicit `Objects`
+  `SourceLocations` selector;
+- the seed must be closed: in the converged state, every invalid row in
+  discovery's scope must still fail `check` (the projection's processing rows
+  already run that check). JS discovery stops at exactly that condition, so a
+  closed seed that reproduces the solver's sets and skill views is the same
+  fixpoint. Soundness (no seeded row lacks support) is the solver's least
+  fixpoint, as for the play fast path.
+
+A declined seed, or one whose projection does not reproduce the proposal,
+reruns the unseeded pass above; `coldSolverState()` counts `baselineSeeded`
+and `baselineSeedDeclined` with the last `baselineSeedDeclineReason`, and a
+seeded result sets `metrics.coldSolver.seededValidity`.
+
+Its work counters differ from a JS discovery (one pass); the published
+training, diagnostics, item names and every field's contents (including the
+`processing.eligibleTaskIds` and `processing.multiTaskIds` sets) are identical.
+A seeded pass materializes sources in catalogue order rather than discovery
+order, so these orders may differ: producer rows, each row's and item's source
+list (including nested `sources[].locations` arrays for produced objects),
+`processing.eligibleTaskIds` (when expanded non-skill sources insert
+processing groups in a different order), `access.objects`, and both the keys
+and per-entry location sets of `access.locations`. `deriveAutomaticTransport` reads producer rows by id
+and item sources only through order-independent renewability checks
+(`renewableSource` memoizes successes only), keys its facts by the sorted item
+list, uses `access.components`, `access.sections` and `access.bases` as sets,
+and never reads `processing`, `access.objects` or `access.locations`; route and
+budget callers consume only the derived facts and reachability (direct callers
+of `deriveAutomaticTransport` can observe the source/processing order only on
+its returned `baseline` and `itemEvidence`).
+`tests/phase4-end-to-end-perf.test.mjs` compares baselines with these orders
+normalized and full automatic-transport evaluations exactly.
 
 ## Play fast path
 

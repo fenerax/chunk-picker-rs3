@@ -421,7 +421,7 @@ export function createPersonalBinder(roots, names) {
     return { completed, personal, recorded, passive: Int32Array.from(skills, skill => passive[skill]),
       passiveExact: skills.every(skill => Number.isSafeInteger(passive[skill]) && passive[skill] >= 1 && passive[skill] <= 1000)
         && (!lock || slayerIndex >= 0 && Number.isSafeInteger(release) && release <= 1000),
-      lock: lock ? [lock.level, slayerIndex, release] : [0, 0, 0], slayerLock: lock, slayerTargets, progress };
+      lock: lock ? [lock.level, slayerIndex, release] : [0, 0, 0], slayerLock: lock, slayerTargets, progress, blockedAreas };
   }
   function scopeProblems(state, memberId) {
     const problems = [];
@@ -485,6 +485,7 @@ export function validControlDescriptor(descriptor, maxMembers) {
     case 'boss-levels': return args.length === 1 && typeof args[0] === 'string' && bossGateById.has(args[0]) && bossGateById.get(args[0]).locked === undefined;
     case 'source-open': return args.length === 2 && BACKLOG_KINDS.has(args[0]) && typeof args[1] === 'string';
     case 'area-ok': case 'area-on': return args.length === 2 && isMemberSlot(args[0], maxMembers) && typeof args[1] === 'string';
+    case 'area-unblocked': return args.length === 1 && typeof args[0] === 'string';
     case 'section-on': return args.length === 2 && isMemberSlot(args[0], maxMembers) && typeof args[1] === 'string' && /^\d+-\d+$/.test(args[1]);
     case 'slayer-free': return args.length === 0;
     case 'slayer-within': return args.length === 1 && isLevelText(args[0]);
@@ -510,6 +511,7 @@ function controlValues(state, members, personal) {
       // calculateAccess overridesFor of the slot member (an empty slot claims nothing).
       case 'area-ok': return members[args[0]]?.areaOverrides?.[args[1]] !== false;
       case 'area-on': return members[args[0]]?.areaOverrides?.[args[1]] === true;
+      case 'area-unblocked': return !personal.blockedAreas.has(args[0]);
       case 'section-on': return members[args[0]]?.sectionOverrides?.[args[1]] === true;
       // The focus's Slayer lock (createPersonalBinder bind).
       case 'slayer-free': return !personal.slayerLock;
