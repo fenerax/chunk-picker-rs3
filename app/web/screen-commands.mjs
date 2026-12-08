@@ -8,8 +8,10 @@ import { memberLabel } from './screen-ui.mjs';
 import { createTaskCatalogue, playV2RequestReader } from './task-catalogue.mjs';
 
 // Chunk notes are outside task inputs, so the saving page keeps its list as for colours.
-let displayCommandTypes;
-const displayCommand = type => (displayCommandTypes ??= new Set([...groupGoalCommandTypes, 'set-preference', 'set-chunk-colour', 'rename-chunk-colour', 'set-note', 'claim-task', 'clear-task-claim', 'prune-task-claims', 'set-rule-review', 'set-finish-line-item', 'add-finish-line-custom', 'set-finish-line-custom', 'delete-finish-line-custom'])).has(type);
+// Self-contained, so screen-function harnesses can lift it beside command().
+function displayCommand(type) {
+  return type !== undefined && [...groupGoalCommandTypes, 'set-preference', 'set-chunk-colour', 'rename-chunk-colour', 'set-note', 'claim-task', 'clear-task-claim', 'prune-task-claims', 'set-rule-review', 'set-finish-line-item', 'add-finish-line-custom', 'set-finish-line-custom', 'delete-finish-line-custom'].includes(type);
+}
 
 // Main-screen commands; shared values and callbacks live in the explicit screen context.
 export function createScreenCommands(c, { commandClient: providedClient } = {}) {
