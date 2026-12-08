@@ -1902,7 +1902,10 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       }
       const previous = prewarmSubscriptions.get(pickerId);
       previous?.signal?.removeEventListener('abort', previous.abort);
-      for (const entry of [...pending.values()]) if (entry.pickerId === pickerId && entry.warm && entry.type === 'predict' && !desired.has(entry.key)) {
+      // An explicit Preview's refill is not part of the automatic plan, which
+      // skips cached deltas. Saves, interactive requests and a newer Preview
+      // still cancel it through supersede and cancelPrewarm.
+      for (const entry of [...pending.values()]) if (entry.pickerId === pickerId && entry.warm && !entry.refill && entry.type === 'predict' && !desired.has(entry.key)) {
         entry.warm = false; warmCounts.cancelled++;
         if (!entry.waiters.size && !served(entry)) cancel(entry, unavailable('Background prediction cancelled.'));
       }
@@ -1920,13 +1923,13 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         if (PROFILE_ENABLED) profile.queued(entry, profileLane);
         pending.set(key, entry); warmQueue.push(entry); waitDeadline(entry); queued++; warmCounts.queued++;
       }
-      const abort = () => scheduler.cancelPrewarm({}, pickerId);
+      const abort = () => scheduler.cancelPrewarm({ keepRefill: true }, pickerId);
       prewarmSubscriptions.set(pickerId, { signal, abort });
       signal?.addEventListener('abort', abort, { once: true });
       if (queued) wake();
       pump(); return { queued };
     },
-    cancelPrewarm({ keepActive = false, keepActiveKey } = {}, pickerId) {
+    cancelPrewarm({ keepActive = false, keepActiveKey, keepRefill = false } = {}, pickerId) {
       const previous = prewarmSubscriptions.get(pickerId);
       previous?.signal?.removeEventListener('abort', previous.abort);
       prewarmSubscriptions.delete(pickerId);
@@ -1935,7 +1938,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         prewarmSubscriptions.clear();
       }
       for (const entry of [...pending.values()]) if (entry.warm && (pickerId === undefined || entry.pickerId === pickerId)) {
-        if (active === entry && (keepActive || pickerKey(entry.pickerId, keepActiveKey) === entry.key)) continue;
+        if (active === entry && (keepActive || pickerKey(entry.pickerId, keepActiveKey) === entry.key) || keepRefill && entry.refill) continue;
         entry.warm = false; warmCounts.cancelled++;
         if (!entry.waiters.size && !served(entry)) cancel(entry, unavailable('Background prediction cancelled.'));
       }

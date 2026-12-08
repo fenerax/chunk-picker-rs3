@@ -599,6 +599,53 @@ test('a group larger than two keeps its cached Preview, and a delta-only hit nev
   assert.notEqual(result.resultCache?.unlockPredictionHit, true);
   assert.deepEqual(result.result.tasks, [{ id: 'fresh' }]);
 });
+test('an active explicit refill survives automatic prewarm reconciliation but not interactive work or a superseding save', async t => {
+  const foreground = fakeFactory(), prediction = fakeFactory();
+  const scheduler = await createTaskScheduler({ workerFactory: foreground.create, predictionWorkerFactory: prediction.create });
+  t.after(() => scheduler.close());
+  const before = state(), after = structuredClone(before); after.revision = 1; after.members[0].unlocked.push('12342'); after.members[0].selected = [];
+  const preview = chunk => scheduler.evaluate(before, 'actor1', 'predict', chunk, `preview:${chunk}`, 'before');
+  const first = preview('12342'); await nextTurn();
+  const producer = prediction.workers[0];
+  const predicts = () => producer.messages.filter(message => message.type === 'predict');
+  const cancels = () => producer.messages.filter(message => message.type === 'cancel').map(message => message.id);
+  producer.finish(); await first;
+  const refill = async () => {
+    assert.equal((await preview('12342')).hit, true); await nextTurn();
+    return predicts().at(-1).id;
+  };
+
+  // The picker's automatic plan runs after the cached response; it skips the
+  // cached delta's key and must leave the explicit refill running.
+  const active = await refill();
+  assert.equal(predicts().length, 2);
+  scheduler.prewarm(before, 'before', [{ memberId: 'actor1', chunkIds: ['12342', '12344'] }]);
+  scheduler.prewarm(before, 'before', [{ memberId: 'actor1', chunkIds: ['12344'] }]);
+  scheduler.prewarm(before, 'before', []);
+  await nextTurn();
+  assert.deepEqual(cancels(), [], 'automatic reconciliation sends no cancel to the refill');
+  assert.equal(predicts().length, 2, 'and does not replace it');
+  producer.finish({ unlockReuse: reuse(after), partnerUnlockReuse: reuse(after, 'reed') }); await nextTurn();
+  assert.equal(scheduler.getDiagnostics().unlockReuse.entries, 2, 'the refill completed and admitted its pair');
+  assert.equal(predicts().at(-1).id, active);
+
+  // An interactive request still cancels it (picker-context cancels warming
+  // when a foreground task request starts).
+  const other = preview('12344'); await nextTurn(); producer.finish(); await other;
+  const interrupted = await (async () => { assert.equal((await preview('12344')).hit, true); await nextTurn(); return predicts().at(-1).id; })();
+  scheduler.cancelPrewarm({ keepTasks: true });
+  assert.deepEqual(cancels(), [interrupted], 'interactive work cancels the refill');
+  producer.emit('message', { id: interrupted, result: { cancelled: true }, evaluationMs: 1 }); await nextTurn();
+
+  // A superseding save cancels a refill that cannot serve that save.
+  const stale = await (async () => { assert.equal((await preview('12344')).hit, true); await nextTurn(); return predicts().at(-1).id; })();
+  assert.notEqual(stale, interrupted);
+  scheduler.setRevision(2, 'saved');
+  await nextTurn();
+  assert.equal(cancels().includes(stale), true, 'a superseding save cancels the refill');
+  producer.finish({ unlockReuse: reuse(after, 'actor1', 0, 'late') });
+  assert.equal(scheduler.getDiagnostics().unlockReuse.entries, 2, 'a late cancelled refill admits nothing');
+});
 async function savedRace(t, options = {}) {
   const foreground = fakeFactory(), prediction = fakeFactory();
   const scheduler = await createTaskScheduler({ workerFactory: foreground.create, predictionWorkerFactory: prediction.create, ...options });
