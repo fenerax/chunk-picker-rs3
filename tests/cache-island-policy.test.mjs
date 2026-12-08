@@ -6,6 +6,8 @@ import { buildWorld } from '../app/data/world.mjs';
 import { cacheEntryPolicies, cacheEntryKinds } from '../app/data/cache-entry-policy.mjs';
 import { createRuleRegistry, evaluateRollPool, reachableSections, partnerConnections } from '../app/core/rules.mjs';
 import { createGroupState, applyCommand } from '../app/core/state.mjs';
+import { CHOOSE_START, startChunkCandidates } from '../app/core/setup-guide.mjs';
+import { projectDisplayWorld, hydrateDisplayWorld } from '../app/display-world.mjs';
 import { surfaceReachability, componentLocations } from '../app/core/cache-surface.mjs';
 import { prepareServerDefinitions } from '../app/dataset-pipeline.mjs';
 import { evaluatePartnerConnections } from '../app/core/territory.mjs';
@@ -371,5 +373,27 @@ test('F2P random-start outcomes and reviewed bank eligibility remain unchanged',
     assert.ok(currentStartCandidates.includes(bank.chunkId));
     assert.ok(candidates.includes(bank.chunkId));
     assert.equal([...certifiedStarts, '13353'].includes(bank.chunkId), false);
+  }
+});
+
+test('exact-start picker candidates match certified-entry and override rules through hydrated display-world', () => {
+  const browserWorld = hydrateDisplayWorld(JSON.parse(JSON.stringify(projectDisplayWorld(startWorld))));
+  for (const f2p of [false, true]) {
+    const state = startState(f2p);
+    const serverPool = startChunkCandidates(startWorld, state.members[0], { 'content.f2p': f2p });
+    const browserPool = startChunkCandidates(browserWorld, state.members[0], { 'content.f2p': f2p });
+    assert.deepEqual(browserPool, serverPool);
+    assert.equal(browserPool.includes('13353'), false, 'uncertified start 13353 must never be offered');
+    assert.throws(() => applyCommand(state, { type: CHOOSE_START, memberId: 'player1', chunkId: '13353' }, { world: startWorld }), /no certified random-start entry/);
+    for (const id of certifiedStarts) {
+      assert.equal(browserPool.includes(id), !f2p, `${id} f2p=${f2p}`);
+    }
+  }
+  for (const id of certifiedStarts) {
+    for (const block of [`${id}-0`, `${id}-1000001`]) {
+      const blockedMember = { ...startState(false).members[0], sectionOverrides: { [block]: false } };
+      assert.equal(startChunkCandidates(startWorld, blockedMember, { 'content.f2p': false }).includes(id), false, `server ${block}`);
+      assert.equal(startChunkCandidates(browserWorld, blockedMember, { 'content.f2p': false }).includes(id), false, `browser ${block}`);
+    }
   }
 });
