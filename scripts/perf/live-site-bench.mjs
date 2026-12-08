@@ -575,6 +575,7 @@ async function installCommandRecorder(chrome) {
 
 async function undoExactRevisions(chrome, targetRevisions, session) {
   if (!targetRevisions.length) return;
+  let lastRevision = -1;
   for (const undoRevision of [...targetRevisions].reverse()) {
     const currentRev = await readRevision(chrome, session);
     if (!Number.isInteger(currentRev)) throw new Error(`Cleanup failed: unable to read current revision before undoing ${undoRevision}.`);
@@ -598,12 +599,28 @@ async function undoExactRevisions(chrome, targetRevisions, session) {
         headers,
         body: JSON.stringify({ expectedRevision: ${currentRev}, command: { type: 'undo', undoRevision: ${undoRevision} } }),
       });
-      return { ok: resp.ok, status: resp.status, text: resp.ok ? '' : await resp.text().catch(() => '') };
+      if (!resp.ok) return { ok: false, status: resp.status, text: await resp.text().catch(() => '') };
+      const data = await resp.json().catch(() => null);
+      const revision = [data?.receipt?.revision, data?.state?.revision, data?.revision].find(Number.isInteger) ?? null;
+      return { ok: true, status: resp.status, text: '', revision };
     })()`);
     if (!outcome?.ok) {
       throw new Error(`Cleanup failed undoing benchmark revision ${undoRevision}: HTTP ${outcome?.status} ${outcome?.text ?? ''}`.trim());
     }
+    if (Number.isInteger(outcome.revision)) lastRevision = Math.max(lastRevision, outcome.revision);
   }
+  // Later write benchmarks (roll) must not start from a stale client revision
+  // before the server-sent stream delivers these cleanup undos to the page.
+  if (lastRevision < 0) return;
+  await chrome.evaluate(`(async () => {
+    if (!globalThis.__rs3Perf?.events) return false;
+    const deadline = performance.now() + 10000;
+    while (performance.now() < deadline) {
+      if (globalThis.__rs3Perf.events.some(e => e.name === 'state-adopted' && (e.detail?.revision ?? e.revision ?? -1) >= ${lastRevision})) return true;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return false;
+  })()`);
 }
 
 async function drainCommittedCommands(chrome, settleMs = 10000) {
