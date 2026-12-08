@@ -137,7 +137,10 @@ export async function openInviteStore({ dataDir, masterToken, masterLabel, now =
         && (['/admin/live-timings', '/admin/live-timings.mjs', '/admin/live-timings.css', '/api/admin/live-timings', '/api/admin/cpu-profiles', '/gallery', '/gallery.mjs', '/gallery.css'].includes(url.pathname) || url.pathname.startsWith('/gallery/') || url.pathname.startsWith('/gallery-'))
         ? pickerRegistry.listPickers().find(p => p.kind === 'legacy-shared' && account.memberships.some(m => m.pickerId === p.id && m.role !== 'viewer'))?.id : undefined;
       const requestedPicker = pickerSelections[0] ?? (!session.accountScope ? session.pickerId : legacySharedId);
-      if (!session.accountScope && requestedPicker !== session.pickerId) throw error(403, 'Sign in again to switch groups.');
+      if (!session.accountScope && requestedPicker !== session.pickerId) {
+        if (account.memberships.some(m => m.pickerId === requestedPicker)) throw Object.assign(error(403, 'Sign in again to switch groups.'), { code: 'REAUTH_REQUIRED' });
+        throw error(403, 'Sign in again to switch groups.');
+      }
       const character = pickerRegistry.selectCharacter(account.id, values[0], requestedPicker);
       if (!character) {
         const viewer = account.memberships.find(m => m.pickerId === requestedPicker && m.role === 'viewer');
@@ -145,7 +148,7 @@ export async function openInviteStore({ dataDir, masterToken, masterLabel, now =
         return { kind: 'account', accountId: account.id, provider: session.provider, accountScope: true, ...(viewer ? { pickerId: viewer.pickerId, role: 'viewer' } : {}), label: 'Account', admin: false, readOnly: true, memberId: null, capabilities: { canWrite: false } };
       }
       const picker = pickerRegistry.getPicker(character.placement.pickerId);
-      if (!session.accountScope && picker.id !== session.pickerId) throw error(403, 'Sign in again to switch groups.');
+      if (!session.accountScope && picker.id !== session.pickerId) throw Object.assign(error(403, 'Sign in again to switch groups.'), { code: 'REAUTH_REQUIRED' });
       const membership = account.memberships.find(item => item.pickerId === picker.id && item.memberId === character.placement.memberId && item.role !== 'viewer');
       if (!membership || picker.lifecycle !== 'active' || picker.provisioning !== 'ready') return null;
       let legacyInviteId;
@@ -164,10 +167,10 @@ export async function openInviteStore({ dataDir, masterToken, masterLabel, now =
     const membership = account?.memberships.find(item => item.id === session.membershipId && item.inviteId === session.inviteId);
     const invite = current.invites.find(item => item.id === session.inviteId && !item.revoked);
     if (!membership || !invite || invite.admin || invite.claimedAccountId !== account.id || membership.memberId !== (invite.memberId ?? null) || membership.role !== (invite.viewer ? 'viewer' : 'player') || !account.identities.some(identity => identity.provider === session.provider)) return null;
-    if (pickerRegistry && request && (request.registryCharacterId || request.headers['x-character-id'] || new URL(request.url, 'http://localhost').searchParams.has('character') || /^\/characters\//.test(request.url))) {
+    if (pickerRegistry && request && (request.registryCharacterId || request.headers['x-character-id'] || new URL(request.url, 'http://localhost').searchParams.has('character') || /^\/characters\/c_[0-9a-f]{32}(?:$|\?)/.test(request.url))) {
       const selected = accountPrincipal({ accountId: account.id, provider: session.provider, accountScope: true }, request);
       if (selected?.memberId !== membership.memberId || pickerRegistry.getPicker(selected?.pickerId)?.kind !== 'legacy-shared') {
-        throw error(403, 'Sign in again to switch characters.');
+        throw Object.assign(error(403, 'Sign in again to switch characters.'), (selected?.characterId || selected?.pickerId) ? { code: 'REAUTH_REQUIRED' } : {});
       }
       return selected;
     }

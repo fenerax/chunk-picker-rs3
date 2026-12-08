@@ -122,7 +122,8 @@ function providerFixture(config, clock) {
 async function fixture(t, mode = 'optional', rateLimits = {}, { multiPicker = false, gallery = false } = {}) {
   await mkdir(root, { recursive: true });
   const directory = await mkdtemp(path.join(root, 'server-')), dataDir = path.join(directory, 'game');
-  const registryOptions = multiPicker ? { admission: 'open', registryDir: path.join(directory, 'registry'), pickerRoot: path.join(directory, 'pickers'), tombstoneDir: path.join(directory, 'ledger') } : undefined;
+  const multiPickerConfig = { admission: 'open', registryDir: path.join(directory, 'registry'), pickerRoot: path.join(directory, 'pickers'), tombstoneDir: path.join(directory, 'ledger') };
+  let currentMultiPicker = multiPicker;
   const config = {}, envKeys = [], oldEnvironment = new Map(), browserSecrets = [];
   for (const provider of ['discord', 'google']) {
     const prefix = `RS3_${provider.toUpperCase()}_CLIENT_`, file = path.join(directory, `${provider}-secret`);
@@ -144,7 +145,7 @@ async function fixture(t, mode = 'optional', rateLimits = {}, { multiPicker = fa
   let app, currentMode = mode, currentAdminAccountIds;
   async function start(state) {
     app = await createServer({ dataset: fixtureDataset, dataDir, initialState: state, definitions, taskMap: {},
-      multiPicker: registryOptions,
+      multiPicker: currentMultiPicker ? multiPickerConfig : undefined,
       host: '127.0.0.1', port: 0, loopbackPort: 0, loopbackRole: 'public', publicOrigin,
       signIn: currentMode, adminAccountIds: currentAdminAccountIds, signInProvider: { fetch: provider.fetch, now: () => clock.now(), setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout }, predictionPrewarm: false,
       shutdownDeadlineMs: 500, rateLimits: { failedJoins: 100, unauthenticated: 1000, ...rateLimits } });
@@ -201,8 +202,8 @@ async function fixture(t, mode = 'optional', rateLimits = {}, { multiPicker = fa
     const route = `/auth/${flow.name}/callback?${new URLSearchParams({ code, state: flow.state })}`;
     return { response: await client.request(route), route, code };
   }
-  return { get app() { return app; }, dataDir, registryOptions, config, provider, clock, browserSecrets, invite, browser, begin, callback, admin, privateOrigin, publicAddress,
-    async restart(nextMode = currentMode, { adminAccountIds = currentAdminAccountIds } = {}) { await app.close(); currentMode = nextMode; currentAdminAccountIds = adminAccountIds; await start(); } };
+  return { get app() { return app; }, dataDir, get registryOptions() { return currentMultiPicker ? multiPickerConfig : undefined; }, config, provider, clock, browserSecrets, invite, browser, begin, callback, admin, privateOrigin, publicAddress,
+    async restart(nextMode = currentMode, { adminAccountIds = currentAdminAccountIds, multiPicker: nextMultiPicker = currentMultiPicker } = {}) { await app.close(); currentMode = nextMode; currentAdminAccountIds = adminAccountIds; currentMultiPicker = nextMultiPicker; await start(); } };
 }
 
 async function session(client) {
@@ -891,4 +892,70 @@ test('multi-picker allowlisted OAuth admin works on legacy-shared and keeps solo
   assert.equal(adminAfterUpgrade.items.filter(i => i.id === preUpgradeId).length, 1);
   const betaOwnMigrated = await (await beta.request(`/pickers/${betaChar.placement.pickerId}/api/feedback/own?character=${betaChar.id}`)).json();
   assert.ok(betaOwnMigrated.items.some(i => i.id === preUpgradeId && i.text === 'Pre-upgrade owned picker report'));
+});
+
+test('legacy invite-scoped session redirects to sign-in when switching to a newly created character', { timeout: 30000 }, async t => {
+  // Sign in while single-picker (no multiPicker) so the browser holds a pre-multi-picker
+  // invite-scoped session (accountScope absent), then upgrade the server to multiPicker.
+  const f = await fixture(t, 'required', {}, { multiPicker: false });
+  const ownerInvite = await f.invite({ label: 'Owner', memberId: 'actor1' });
+  const owner = f.browser();
+  await signIn(f, owner, 'discord', ownerInvite);
+
+  const invitesBefore = JSON.parse(await readFile(path.join(f.dataDir, 'invites.json'), 'utf8'));
+  assert.equal(invitesBefore.sessions.length, 1);
+  assert.equal(invitesBefore.sessions[0].accountScope, undefined);
+
+  // Restart with multiPicker enabled while keeping the existing legacy invite-scoped cookie.
+  await f.restart('required', { multiPicker: true });
+
+  // Creating a second character succeeds with the legacy session.
+  const added = await owner.request('/api/characters', { body: { requestId: 'legacy-switch-1', runescapeName: 'SwitchAlt' } });
+  assert.equal(added.status, 200);
+  const { character: newChar } = await added.json();
+  const targetPickerPath = `/pickers/${newChar.placement.pickerId}/?character=${newChar.id}`;
+
+  // Opening /characters/<newId> or /pickers/<newPicker>/?character=<newId> redirects to sign-in
+  // with reason=switch and returnTo instead of showing a misleading "Map unavailable" error.
+  const openChar = await owner.request(`/characters/${newChar.id}`);
+  assert.equal(openChar.status, 303);
+  assert.equal(openChar.headers.get('location'), `/auth/signin?reason=switch&returnTo=${encodeURIComponent(`/characters/${newChar.id}`)}`);
+
+  const openPicker = await owner.request(targetPickerPath);
+  assert.equal(openPicker.status, 303);
+  assert.equal(openPicker.headers.get('location'), `/auth/signin?reason=switch&returnTo=${encodeURIComponent(targetPickerPath)}`);
+
+  // The sign-in page shows the character-switch explanation and carries returnTo into OAuth.
+  const signInPage = await owner.request(openChar.headers.get('location'));
+  assert.equal(signInPage.status, 200);
+  const html = await signInPage.text();
+  assert.match(html, /Sign in again to switch characters\./);
+  assert.match(html, new RegExp(`returnTo=${encodeURIComponent(`/characters/${newChar.id}`).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+
+  // API requests still receive HTTP 403 JSON (never an HTML/303 redirect).
+  const apiRes = await owner.request(`/pickers/${newChar.placement.pickerId}/api/session?character=${newChar.id}`);
+  assert.equal(apiRes.status, 403);
+  assert.equal((await apiRes.json()).message, 'Sign in again to switch characters.');
+
+  // A nonexistent/foreign character on the legacy session still shows "Map unavailable" directly.
+  const missingId = `c_${'0'.repeat(32)}`;
+  const missingLegacy = await owner.request(`/characters/${missingId}`);
+  assert.equal(missingLegacy.status, 403);
+  assert.match(await missingLegacy.text(), /Map unavailable/);
+
+  // Completing OAuth via the returned sign-in link upgrades the session to accountScope and
+  // lands cleanly on the newly created character.
+  const flow = await f.begin(owner, 'discord', undefined, `/auth/discord?returnTo=${encodeURIComponent(`/characters/${newChar.id}`)}`);
+  const completed = await f.callback(owner, flow);
+  assert.equal(completed.response.status, 303);
+  assert.equal(completed.response.headers.get('location'), `/characters/${newChar.id}`);
+
+  const switched = await owner.request(`/characters/${newChar.id}`);
+  assert.equal(switched.status, 303);
+  assert.equal(switched.headers.get('location'), targetPickerPath);
+
+  // Genuine missing/foreign character on an upgraded accountScope session still shows "Map unavailable".
+  const missing = await owner.request(`/characters/${missingId}`);
+  assert.equal(missing.status, 403);
+  assert.match(await missing.text(), /Map unavailable/);
 });
