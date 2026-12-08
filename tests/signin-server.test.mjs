@@ -202,7 +202,7 @@ async function fixture(t, mode = 'optional', rateLimits = {}, { multiPicker = fa
     const route = `/auth/${flow.name}/callback?${new URLSearchParams({ code, state: flow.state })}`;
     return { response: await client.request(route), route, code };
   }
-  return { get app() { return app; }, dataDir, config, provider, clock, browserSecrets, invite, browser, begin, callback, admin, privateOrigin, publicAddress,
+  return { get app() { return app; }, dataDir, get registryOptions() { return currentMultiPicker ? multiPickerConfig : undefined; }, config, provider, clock, browserSecrets, invite, browser, begin, callback, admin, privateOrigin, publicAddress,
     async restart(nextMode = currentMode, { adminAccountIds = currentAdminAccountIds, multiPicker: nextMultiPicker = currentMultiPicker } = {}) { await app.close(); currentMode = nextMode; currentAdminAccountIds = adminAccountIds; currentMultiPicker = nextMultiPicker; await start(); } };
 }
 
