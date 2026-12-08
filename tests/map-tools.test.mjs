@@ -220,6 +220,27 @@ test('stylesheet consumers use readable link, surface, focus and completed color
   }
 });
 
+test('map overlays above the canvases are opaque, unblurred and readable in every theme', () => {
+  // Five full-viewport canvases sit under these overlays; a backdrop blur
+  // recomposited them on every hover and pan frame.
+  const root = cssRules.find(rule => /(^|;)\s*--float:/.test(rule.body));
+  assert.ok(root, 'the --float token is declared');
+  assert.match(root.body, /--float:var\(--panel\);/);
+  const panelSelector = ':is(.topbar,.floating-panel,.empty-map,.task-sidebar,dialog,.startup-error,.recent-panel,.roll-presentation,.map-summary,#map-tooltip)';
+  for (const selector of ['#map-tooltip', '.map-summary', '.recent-panel']) {
+    const rule = declarations(selector);
+    assert.equal(rule['backdrop-filter'], undefined, `${selector} has no backdrop blur`);
+    assert.equal(rule.background, 'var(--float)', `${selector} paints the opaque float surface`);
+    for (const theme of Object.keys(themePalettes)) {
+      const variables = themeVariables(theme, '#a5d2be'), background = variables.get('--panel');
+      assert.ok(contrastRatio(resolveColor(rule.color, variables), background) >= 4.5, `${theme}: ${selector} text`);
+      assert.ok(contrastRatio(resolveColor(declarations(panelSelector)['--context-link'], variables), background) >= 4.5, `${theme}: ${selector} link`);
+    }
+  }
+  const tooltip = declarations('#map-tooltip');
+  assert.deepEqual([tooltip.left, tooltip.top, tooltip['will-change']], ['0', '0', 'transform'], 'the tooltip moves by transform from a fixed origin');
+});
+
 test('disabled toolbar text retains full opacity and readable contrast in every theme', () => {
   assert.equal(declarations('.map-toolbar button:disabled').opacity, '1');
   assert.equal(declarations('.map-toolbar button:disabled').background, 'transparent');

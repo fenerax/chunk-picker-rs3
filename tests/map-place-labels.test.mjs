@@ -425,7 +425,7 @@ test('panel events refit cached names and disposal releases observers and listen
   try {
     const { map, context, canvas } = fixture();
     const listeners = new Map(), removed = [];
-    const panel = { hidden: true, getBoundingClientRect: () => ({ left: 0, top: 0, width: 1440, height: 900 }) };
+    const panel = { hidden: true, matches: selector => selector.split(',').includes('.floating-panel'), getBoundingClientRect: () => ({ left: 0, top: 0, width: 1440, height: 900 }) };
     const host = { querySelectorAll: () => [panel],
       addEventListener(name, callback, capture) { listeners.set(name, callback); assert.equal(capture, true); },
       removeEventListener(name, callback, capture) { removed.push(name); assert.equal(callback, listeners.get(name)); assert.equal(capture, true); } };
@@ -438,13 +438,13 @@ test('panel events refit cached names and disposal releases observers and listen
     const fits = layer.fitBuilds, artwork = layer.artworkBuilds;
     const unchanged = invalidations;
     for (let repeat = 0; repeat < 3; repeat++) {
-      observers.find(observer => observer.observed.includes(host)).callback([{ type: 'attributes' }]);
+      observers.find(observer => observer.observed.includes(host)).callback([{ type: 'attributes', target: panel }]);
       layer.draw(context);
     }
     assert.equal(invalidations, unchanged, 'unchanged tooltip/panel styles never schedule another frame');
     assert.equal(layer.fitBuilds, fits);
     panel.hidden = false;
-    observers.find(observer => observer.observed.includes(host)).callback([{ type: 'attributes' }]);
+    observers.find(observer => observer.observed.includes(host)).callback([{ type: 'attributes', target: panel }]);
     layer.draw(context);
     assert.ok(invalidations > 0 && layer.fitBuilds > fits);
     assert.deepEqual(layer.lastPlacements, []);
@@ -458,8 +458,60 @@ test('panel events refit cached names and disposal releases observers and listen
     assert.deepEqual(removed.sort(), ['scroll', 'toggle']);
     assert.ok(observers.every(observer => observer.disconnects > 0));
     const stopped = invalidations;
-    for (const observer of observers) observer.callback([{ type: 'attributes' }]);
+    for (const observer of observers) observer.callback([{ type: 'attributes', target: panel }]);
     assert.equal(invalidations, stopped);
+  } finally {
+    if (layer && !layer.disposed) layer.dispose();
+    if (previousResize === undefined) delete globalThis.ResizeObserver; else globalThis.ResizeObserver = previousResize;
+    if (previousMutation === undefined) delete globalThis.MutationObserver; else globalThis.MutationObserver = previousMutation;
+  }
+});
+
+test('tooltip, canvas and non-panel mutations never read panel geometry', () => {
+  const previousResize = globalThis.ResizeObserver, previousMutation = globalThis.MutationObserver;
+  const observers = [];
+  class Observer {
+    constructor(callback) { this.callback = callback; this.observed = []; observers.push(this); }
+    observe(element) { this.observed.push(element); }
+    disconnect() {}
+  }
+  globalThis.ResizeObserver = Observer; globalThis.MutationObserver = Observer;
+  let layer;
+  try {
+    const { map, canvas } = fixture();
+    const isPanel = selector => selector.split(',').includes('.floating-panel');
+    const element = (props = {}) => ({ matches: () => false, querySelector: () => null, closest: () => null, ...props });
+    const tooltip = element({ id: 'map-tooltip', closest: selector => selector === '#map-tooltip' ? tooltip : null });
+    const tooltipText = { nodeType: 3 }, hoverCanvas = element({ tagName: 'CANVAS' });
+    const stageNode = element({ tagName: 'DIV' }), button = element({ tagName: 'BUTTON' });
+    let reads = 0, hidden = true;
+    const panel = element({ tagName: 'SECTION', matches: isPanel, get hidden() { return hidden; }, getBoundingClientRect: () => { reads++; return { left: 0, top: 0, width: 200, height: 100 }; } });
+    const dock = element({ tagName: 'DIV', querySelector: selector => isPanel(selector) ? panel : null });
+    const host = { querySelectorAll: () => [panel], addEventListener() {}, removeEventListener() {} };
+    map.stage = { parentElement: host, getBoundingClientRect: () => { reads++; return { left: 0, top: 0, width: map.width, height: map.height }; } };
+    let invalidations = 0; map.invalidate = () => invalidations++;
+    layer = new MapPlaceLabels(map, {}, { canvasFactory: () => canvas });
+    const mutation = observers.find(observer => observer.observed.includes(host));
+    reads = 0;
+    // A pointer frame: the tooltip text, its transform and the hover canvas class.
+    for (let frame = 0; frame < 20; frame++) mutation.callback([
+      { type: 'childList', target: tooltip, addedNodes: [tooltipText], removedNodes: [tooltipText] },
+      { type: 'attributes', attributeName: 'style', target: tooltip },
+      { type: 'attributes', attributeName: 'class', target: hoverCanvas },
+      { type: 'attributes', attributeName: 'style', target: stageNode },
+      { type: 'childList', target: panel, addedNodes: [button], removedNodes: [] },
+    ]);
+    assert.equal(reads, 0, 'hover frames never measure panels');
+    assert.equal(invalidations, 0);
+    hidden = false;
+    mutation.callback([{ type: 'attributes', attributeName: 'hidden', target: panel }]);
+    assert.ok(reads > 0, 'opening a panel measures it'); assert.equal(invalidations, 1);
+    const observed = observers.find(observer => observer !== mutation).observed.length;
+    mutation.callback([{ type: 'childList', target: dock, addedNodes: [dock], removedNodes: [] }]);
+    assert.ok(observers.find(observer => observer !== mutation).observed.length > observed, 'an inserted panel container is observed for resizes');
+    reads = 0;
+    mutation.callback([{ type: 'attributes', attributeName: 'class', target: dock }]);
+    assert.ok(reads > 0, 'a container that holds panels still refits');
   } finally {
     if (layer && !layer.disposed) layer.dispose();
     if (previousResize === undefined) delete globalThis.ResizeObserver; else globalThis.ResizeObserver = previousResize;
