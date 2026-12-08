@@ -66,7 +66,7 @@ export const commandPermissions = Object.freeze(Object.fromEntries([
   'set-runescape-name', 'apply-runemetrics', 'apply-game-progress', 'set-slayer-lock', 'set-sticker', 'add-sticker',
   'update-sticker', 'remove-sticker', 'clear-stickers', 'set-chunk-colour', 'rename-chunk-colour', 'set-starting-chunk', 'set-section',
   'set-source-backlog', 'set-boss-unlock', 'set-area', 'complete-task', 'set-obtained-equipment', 'roll', 'pick-for-me', 'unlock-selection',
-  'cancel-roll', 'unlock-both', 'random-start', 'go-members', 'setup-start', 'unpick', 'undo', 'claim-task', 'clear-task-claim', TICK_ACTIVE_TASKS,
+  'cancel-roll', 'unlock-both', 'random-start', 'go-members', 'setup-start', 'choose-start', 'unpick', 'undo', 'claim-task', 'clear-task-claim', TICK_ACTIVE_TASKS,
 ].map(type => [type, 'write'])));
 export function apiPermission(method, route) {
   const routes = routePermissions[method === 'HEAD' ? 'GET' : method];

@@ -7,6 +7,8 @@ import { createMapAvailability } from './map-availability.mjs';
 import { createMapTaskCounts } from './map-task-counts.mjs';
 import { createMapActivityLayers } from './map-activity-layers.mjs';
 import { resolveDeathSettings } from '../core/death-settings.mjs';
+import { CHOOSE_START } from '../core/setup-guide.mjs';
+import { startChunkSearch } from './setup-guide.mjs';
 
 // Main-screen map; shared values and callbacks live in the explicit screen context.
 export function createScreenMap(c) {
@@ -43,6 +45,7 @@ export function createScreenMap(c) {
     const groupToggle = c.$('group-view')?.closest?.('.group-toggle');
     if (groupToggle) groupToggle.hidden = c.state.members.length < 2;
     c.pool = c.statePools[c.memberId] ?? { eligible: [], excluded: [], accessible: [] };
+    c.syncRollPresentation?.();
     c.syncPredictionIntents();
     c.renderMapState();
     c.deathChunks.refresh();
@@ -59,7 +62,7 @@ export function createScreenMap(c) {
     if (c.duoCoordination) c.duoCoordination.render();
     else c.$('undo').disabled = !c.canWrite() || c.sandbox.active || !c.state.history.some(event => event.undo && !event.undoneRevision);
     c.gamePlugin?.render();
-    for (const id of ['settings-open', 'game-plugin-open', 'bis-open', 'activity-open', 'teleports-open', 'backup-open', 'original-sync-open', 'invites-open', 'feedback-open', 'custom-task-open', 'random-start']) if (c.$(id)) c.$(id).disabled = c.sandbox.active;
+    for (const id of ['settings-open', 'game-plugin-open', 'bis-open', 'activity-open', 'teleports-open', 'backup-open', 'original-sync-open', 'invites-open', 'feedback-open', 'custom-task-open', 'random-start', 'choose-start']) if (c.$(id)) c.$(id).disabled = c.sandbox.active;
     for (const theme of ['dark', 'gray', 'light']) { const choice = c.$(`theme-${theme}`); if (choice) choice.disabled = c.sandbox.active; }
     const pending = c.$('pending-panel'); pending.hidden = !c.member().pendingRoll.length; pending.replaceChildren();
     if (c.member().pendingRoll.length) {
@@ -109,6 +112,27 @@ export function createScreenMap(c) {
     c.renderLegend();
   }
 
+  // Empty-map exact start: one choose-start command unlocks the chunk and
+  // records it as the starting chunk, so one Undo reverses both.
+  function chooseStartDialog() {
+    const owner = c.member(), ownerId = c.memberId, revision = c.state.revision;
+    if (!c.canWrite() || c.sandbox.active || !owner || owner.unlocked.length || owner.pendingRoll.length) return;
+    let generation;
+    const picker = startChunkSearch({ el: c.el, button: c.button, input: c.input, world: c.world, plain: c.plain, advanced: c.advanced,
+      settings: c.registry.resolve(c.state.rules), member: owner,
+      pick: async chunkId => {
+        if (!c.dialogCurrent(generation)) return;
+        await c.command({ type: CHOOSE_START, memberId: ownerId, chunkId }, revision);
+        if (!c.dialogCurrent(generation)) return;
+        c.closeDialog(generation);
+        c.map.centerOnChunk(chunkId);
+      } });
+    const content = c.el('div', undefined, 'form-stack');
+    content.append(c.el('p', `Search for where ${owner.name} begins. Picking a chunk unlocks it and marks it as the starting chunk. Undo can reverse this.`, 'section-intro'), picker.root);
+    generation = c.openDialog(`Pick ${owner.name}’s starting chunk`, content);
+    picker.search.focus?.();
+  }
+
   function storedOverlay() { try { return gameStorage().getItem('picker.overlay'); } catch { return null; } }
 
   function setMembershipOverlay(on) {
@@ -144,5 +168,5 @@ export function createScreenMap(c) {
     if (focusedLayer) c.$(focusedLayer)?.focus?.();
   }
 
-  Object.assign(c, { renderState, renderMapState, storedOverlay, setMembershipOverlay, renderLegend, mapControls });
+  Object.assign(c, { renderState, renderMapState, storedOverlay, setMembershipOverlay, renderLegend, mapControls, chooseStartDialog });
 }

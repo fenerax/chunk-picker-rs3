@@ -437,7 +437,7 @@ for (const loader of ['loadTasks','ensureResult']) test(`viewer ${loader} accept
 });
 
 test('viewer capability hides every saved editor entry while player and admin sessions retain editing', async () => {
-  const editorIds = ['settings-open', 'runemetrics-open', 'feedback-open', 'teleports-open', 'invites-open', 'backup-open', 'original-sync-open', 'pick', 'roll-two', 'unpick', 'undo', 'sandbox-toggle', 'custom-task-open', 'empty-import', 'random-start'];
+  const editorIds = ['settings-open', 'runemetrics-open', 'feedback-open', 'teleports-open', 'invites-open', 'backup-open', 'original-sync-open', 'pick', 'roll-two', 'unpick', 'undo', 'sandbox-toggle', 'custom-task-open', 'empty-import', 'choose-start', 'random-start'];
   for (const session of [{readOnly:true}, {capabilities:{canWrite:false}}, {canWrite:false,admin:true}]) {
     const h = harness(); h.context.sessionFixture = session;
     h.run('applySession(sessionFixture); renderState()');
@@ -5023,8 +5023,131 @@ for (const [label, preferences, matches] of [['reduced motion', '{cinematicRoll:
   assert.equal(rollOverlay(h), undefined); assert.equal(rollTimers(h).length, 0);
   assert.equal(h.run('rollBusy'), true); assert.equal(h.nodes.get('pick').disabled, true);
   const next = h.snapshot(); next.revision = 8; next.history.push({ type: 'roll', revision: 8, command: { memberId: 'actor1', count: 1, rolled: ['12342'] } });
-  ack.resolve({ state: next, pools: {} }); await rolling;
-  assert.equal(h.run('rollBusy'), false);
+  ack.resolve({ state: next, pools: {} }); await flush();
+  assert.equal(h.run('rollBusy'), false, 'the roll controls unlock while the result is shown');
+  if (matches) {
+    // Reduced motion skips the entrance, not the result: it waits for the player.
+    const overlay = rollOverlay(h);
+    assert.ok(overlay, 'the result stays on screen without an animation');
+    assert.equal(overlay.querySelector('strong').textContent, 'Chunk 12342');
+    await h.click('OK');
+  }
+  await rolling;
+  assert.equal(rollOverlay(h), undefined);
+});
+
+const stubEntrance = h => {
+  const entrance = deferred(), animation = { finished: entrance.promise, finishCalls: 0, finish() { this.finishCalls++; entrance.resolve(); } };
+  h.context.matchMedia = () => ({ matches: false });
+  Object.getPrototypeOf(h.context.document.createElement('div')).animate = () => animation;
+  return animation;
+};
+
+for (const how of ['OK after the entrance', 'Escape after the entrance', 'OK during the entrance']) test(`the roll result stays open until the player closes it (${how})`, async () => {
+  const h = harness({ documentEvents: true }), centred = [];
+  const animation = stubEntrance(h);
+  h.map.centerOnChunk = id => centred.push(id);
+  let settled;
+  h.run("presentRoll(['12342'], 'Player')").then(value => { settled = value; });
+  const overlay = rollOverlay(h);
+  assert.ok(overlay, 'the result appears at once');
+  assert.deepEqual(centred, ['12342'], 'the map moves behind the card when the result reveals');
+  assert.equal(h.context.document.activeElement?.textContent, 'OK', 'keyboard focus lands on the close button');
+  if (how !== 'OK during the entrance') {
+    animation.finish(); await flush(); await flush();
+    assert.equal(rollOverlay(h), overlay, 'the result is still open after its entrance finishes');
+    assert.equal(settled, undefined);
+  }
+  if (how.startsWith('Escape')) h.user('keydown', { key: 'Escape', preventDefault() {} });
+  else await h.click('OK');
+  await flush();
+  assert.equal(settled, true, 'closing reports a player dismissal');
+  assert.equal(rollOverlay(h), undefined);
+  assert.ok(animation.finishCalls >= 1, 'closing finishes any entrance still playing');
+  assert.equal(h.run('rollPresentation'), null);
+  h.user('keydown', { key: 'Escape', preventDefault() {} });
+  assert.deepEqual(centred, ['12342']);
+});
+
+test('Escape leaves the roll result alone while a dialog is open over it', async () => {
+  const h = harness({ documentEvents: true });
+  stubEntrance(h);
+  h.run("presentRoll(['12342', '12341'], 'Player')");
+  const dialog = h.context.document.getElementById('tool-dialog'); dialog.open = true;
+  h.user('keydown', { key: 'Escape', preventDefault() {} });
+  assert.ok(rollOverlay(h), 'the dialog takes Escape first');
+  assert.ok(h.find('p', 'Choose which one to unlock in the panel after you close this.'));
+  dialog.open = false;
+  h.user('keydown', { key: 'Escape', preventDefault() {} });
+  assert.equal(rollOverlay(h), undefined);
+});
+
+for (const ending of ['dismissed', 'member switch', 'sandbox']) test(`a cinematic roll result ${ending === 'dismissed' ? 'opens the new-task popup only after it is closed' : `closes without a new-task popup on a ${ending}`}`, async () => {
+  const h = harness();
+  h.context.matchMedia = () => ({ matches: true });
+  h.context.popups = []; h.context.baseline = taskResult(7);
+  h.run("member().preferences={newTasks:true,cinematicRoll:true}; statePools.actor1={eligible:[{id:'12341'},{id:'12342'}]}; result=baseline; newTaskPopup = async before => { popups.push(before.stateRevision); }");
+  const next = h.snapshot(); next.revision = 8; next.members[0].unlocked.push('12342');
+  next.history.push({ type: 'roll', revision: 8, command: { memberId: 'actor1', count: 1, rolled: ['12342'] } });
+  h.route(path => path === '/api/command' ? { state: next, pools: {} } : deferred().promise);
+  let done = false;
+  const rolling = h.run('rollChunks(1, true)').then(() => { done = true; });
+  await flush(); await flush();
+  assert.ok(rollOverlay(h), 'the saved result waits for the player');
+  assert.equal(h.run('rollBusy'), false, 'rolling is not blocked while the result is open');
+  assert.equal(done, false); assert.deepEqual(h.context.popups, []);
+  if (ending === 'dismissed') await h.click('OK');
+  else if (ending === 'member switch') h.run("memberId='reed'; renderState()");
+  else h.run("{ const saved = sandbox; sandbox = { ...saved, active: true, markers: () => saved.markers?.() ?? [], refreshChrome() {} }; renderState(); sandbox = saved; }");
+  await rolling;
+  assert.equal(rollOverlay(h), undefined, 'no result card is left behind');
+  assert.deepEqual(h.context.popups, ending === 'dismissed' ? [7] : []);
+});
+
+test('an empty map picks an exact starting chunk by place name in one choose-start save', async () => {
+  const h = harness(), centred = [], sent = [];
+  h.map.centerOnChunk = id => centred.push(id);
+  h.run("world.chunks.get('12341').name = 'Northbank'; world.chunks.get('12342').name = 'Southmoor'; renderState()");
+  assert.equal(h.nodes.get('empty-map').hidden, false);
+  h.route((path, body) => {
+    sent.push(body.command);
+    const state = structuredClone(h.run('state')); state.revision++;
+    const owner = state.members.find(member => member.id === body.command.memberId);
+    owner.unlocked = [body.command.chunkId]; owner.preferences = { ...owner.preferences, startingChunk: body.command.chunkId };
+    return { state, pools: {} };
+  });
+  h.run("$('tool-dialog').open=false; chooseStartDialog()");
+  assert.equal(h.nodes.get('tool-dialog').open, true);
+  const search = h.all().find(node => node.className === 'start-chunk-query');
+  assert.ok(search, 'the picker opens on a search field');
+  assert.equal(h.context.document.activeElement, search);
+  search.value = 'south'; await search.emit('input');
+  assert.ok(h.find('span', 'Southmoor')); assert.equal(h.find('span', 'Northbank'), undefined);
+  assert.equal(h.all().some(node => /12342/.test(node.textContent ?? '')), false, 'chunk IDs stay hidden without Advanced');
+  search.value = '1234'; await search.emit('input');
+  assert.ok(h.find('span', 'Southmoor') && h.find('span', 'Northbank'), 'chunk numbers still find chunks');
+  search.value = 'Southmoor'; await search.emit('input');
+  await h.click('Start here'); await flush();
+  assert.deepEqual(sent, [{ type: 'choose-start', memberId: 'actor1', chunkId: '12342' }]);
+  assert.deepEqual(centred, ['12342']);
+  assert.equal(h.nodes.get('tool-dialog').open, false);
+  assert.deepEqual(h.run('state.members[0].unlocked'), ['12342']);
+  assert.equal(h.nodes.get('empty-map').hidden, true);
+});
+
+test('the exact-start picker leaves out blacklisted chunks and is unavailable in Sandbox or with a map', () => {
+  const h = harness();
+  h.run("state.members[0].blacklisted = ['12341']; $('tool-dialog').open=false; chooseStartDialog()");
+  const search = h.all().find(node => node.className === 'start-chunk-query');
+  search.value = 'chunk'; search.emit('input');
+  assert.ok(h.find('span', 'Chunk 12342')); assert.equal(h.find('span', 'Chunk 12341'), undefined);
+  h.run("closeDialog()");
+  h.run("{ const saved = sandbox; sandbox = { ...saved, active: true, markers: () => saved.markers?.() ?? [], refreshChrome() {} }; renderState(); globalThis.disabledInSandbox = $('choose-start').disabled; chooseStartDialog(); sandbox = saved; }");
+  assert.equal(h.run('disabledInSandbox'), true);
+  assert.notEqual(h.nodes.get('tool-dialog').open, true, 'Sandbox cannot open it');
+  h.run("renderState()"); assert.equal(h.nodes.get('choose-start').disabled, false);
+  h.run("state.members[0].unlocked = ['12342']; chooseStartDialog()");
+  assert.notEqual(h.nodes.get('tool-dialog').open, true, 'a map with a start cannot pick another');
 });
 
 for (const outcome of ['saved', 'refused']) test(`choosing a rolled chunk shows it on the map at once and ${outcome === 'saved' ? 'keeps it once saved' : 'reverts cleanly when refused'}`, async () => {

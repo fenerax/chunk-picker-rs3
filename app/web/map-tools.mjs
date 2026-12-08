@@ -109,6 +109,7 @@ export function recentRolls(state, memberId, world, limit = 5) {
     if (['roll', 'random-start'].includes(event.type) && (command.count ?? 1) === 1) {
       for (const id of command.rolled ?? []) add(id, event.at, event.type === 'random-start' ? 'Random start' : 'Roll', event.revision);
     } else if (event.type === 'unlock-selection') add(command.chunkId, event.at, 'Chosen roll', event.revision);
+    else if (event.type === 'choose-start') add(command.chunkId, event.at, 'Chosen start', event.revision);
     else if (event.type === 'unlock-both') {
       const full = event.undo?.members?.find(member => member.id === memberId)?.pendingRoll;
       const sparse = event.undo?.memberChanges?.find(member => member.id === memberId)?.changes?.find(change => change.path.length === 1 && change.path[0] === 'pendingRoll')?.before?.value;

@@ -20,7 +20,7 @@ export function calculationLabel(path, payload, state, memberId, groupView) {
   if (path === '/api/sandbox/evaluate') return 'Calculating Sandbox tasks…';
   if (path !== '/api/command') return '';
   if (['roll', 'random-start'].includes(payload?.type)) return `Calculating ${payload.count === 2 ? 'roll choices' : 'a roll'} for ${name}…`;
-  if (['set-chunk', 'unlock-selection', 'unlock-both', 'pick-for-me', 'unpick'].includes(payload?.type)) return `Saving ${name}’s chunk and updating the roll pool…`;
+  if (['set-chunk', 'choose-start', 'unlock-selection', 'unlock-both', 'pick-for-me', 'unpick'].includes(payload?.type)) return `Saving ${name}’s chunk and updating the roll pool…`;
   if (['set-rule', 'set-task-rule', 'reset-task-rule', 'set-profile'].includes(payload?.type)) return 'Saving rules and updating the roll pool…';
   if (payload?.type === 'set-task-status') return `Saving task progress for ${name}…`;
   if (payload?.type === 'undo') return 'Undoing the change and updating the picker…';
