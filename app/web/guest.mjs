@@ -52,7 +52,7 @@ try {
       const applyControls = c.applyDatasetControls;
       c.applyDatasetControls = () => {
         applyControls();
-        for (const id of ['admin-tools', 'account-tools', 'account-open', 'invites-open', 'accounts-open', 'overlays-open', 'usage-open', 'gallery-open',
+        for (const id of ['admin-tools', 'account-tools', 'account-open', 'invites-open', 'accounts-open', 'overlays-open', 'usage-open', 'perf-hud-open', 'gallery-open',
           'feedback-open', 'runemetrics-open', 'game-plugin-open', 'original-sync-open', 'partner-supply-open', 'whats-new-open', 'roadmap-open']) {
           const node = c.$(id); if (node) node.hidden = true;
         }

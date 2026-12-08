@@ -31,6 +31,7 @@ import { createScreenPhoneLayout } from './screen-phone-layout.mjs';
 import { createXpChoices } from './lamp-choices.mjs';
 import { createScreenUsage } from './screen-usage.mjs';
 import { createScreenSetupGuide } from './setup-guide.mjs';
+import { createScreenPerfHud } from './perf-hud.mjs';
 import { showStartupError } from '../startup-read.mjs';
 
 export function createPickerScreen({ configureTransport = () => {}, configureScreen = () => {} } = {}) {
@@ -41,6 +42,7 @@ createScreenUi(screen);
 createScreenPickerSession(screen);
 createScreenSettings(screen);
 createScreenUsage(screen);
+createScreenPerfHud(screen);
 const transport = configureTransport(screen);
 createScreenCommands(screen, transport);
 createScreenRoll(screen);

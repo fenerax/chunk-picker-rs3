@@ -3,15 +3,43 @@ import { readFile, writeFile, rename, mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 const requests = new AsyncLocalStorage();
-export const actions = Object.freeze(['tasks-full', 'tasks-play', 'tasks-duo', 'tasks-sidebar', 'tasks-inspection', 'preview-first', 'preview-partner', 'how', 'why', 'roll-pool', 'pool-ranking', 'chunk-planning', 'sandbox', 'command', 'state-full', 'state-play', 'calculator-wake', 'worker-start']);
+export const serverActions = Object.freeze(['tasks-full', 'tasks-play', 'tasks-duo', 'tasks-sidebar', 'tasks-inspection', 'preview-first', 'preview-partner', 'how', 'why', 'roll-pool', 'pool-ranking', 'chunk-planning', 'sandbox', 'command', 'state-full', 'state-play', 'calculator-wake', 'worker-start']);
+export const clientActions = Object.freeze([
+  'client-load-shell', 'client-load-tasks', 'client-load-duo',
+  'client-lcp', 'client-interaction-max', 'client-long-task',
+]);
+export const actions = Object.freeze([...serverActions, ...clientActions]);
 const actionSet = new Set(actions);
+const clientActionSet = new Set(clientActions);
 const flags = ['cached', 'coalesced', 'calculatorStarted', 'eligibilitySeeded', 'coldSolverHit', 'failed'];
-const stages = new Set(['engineMs', 'collectionMs', 'equipmentMs', 'presentationMs', 'currentBiSMs', 'activityMs', 'predictionMs', 'deathMs', 'totalMs', 'sandboxInputMs', 'sandboxProjectionMs', 'sandboxDeltaMs', 'sandboxSerializationMs', 'preparationMs', 'rollPoolMs', 'howMs', 'areaCheckMs', 'sandboxValidationMs', 'sandboxPoolMs']);
+const serverStages = new Set(['engineMs', 'collectionMs', 'equipmentMs', 'presentationMs', 'currentBiSMs', 'activityMs', 'predictionMs', 'deathMs', 'totalMs', 'sandboxInputMs', 'sandboxProjectionMs', 'sandboxDeltaMs', 'sandboxSerializationMs', 'preparationMs', 'rollPoolMs', 'howMs', 'areaCheckMs', 'sandboxValidationMs', 'sandboxPoolMs', 'saveMs', 'inlineTasksMs']);
+const clientStages = new Set(['transferKb', 'moduleCount']);
+const stages = new Set([...serverStages, ...clientStages]);
+const CLIENT_SAMPLE_KEYS = new Set(['action', 'durationMs', 'cached', 'stages']);
+const SERVER_TIMING_TOKENS = new Map([
+  ['engineMs', 'engine'], ['collectionMs', 'collection'], ['equipmentMs', 'equipment'], ['presentationMs', 'present'],
+  ['predictionMs', 'predict'], ['rollPoolMs', 'pool'], ['howMs', 'how'], ['saveMs', 'save'], ['inlineTasksMs', 'inline'], ['preparationMs', 'prep'],
+]);
 const HOUR = 3600000, HOURS = 168, RECENT = 2048;
 export const TIMING_FILE_CAP = 8 * 1024 * 1024;
+export const CLIENT_TIMING_MAX_BYTES = 8 * 1024;
+const CLIENT_TIMING_MAX_SAMPLES = 32;
+const CLIENT_TIMING_MAX_MS = 300000;
 const duration = value => Number.isFinite(value) ? Math.max(0, Math.min(86400000, value)) : 0;
 const bucket = ms => Math.min(422, Math.ceil(Math.log1p(ms) / Math.log(1.05)));
 const upper = index => Math.expm1(index * Math.log(1.05));
+export function formatServerTiming(totalMs, state = {}) {
+  const desc = state.source === 'cache' ? 'cache' : state.coalesced ? 'coalesced' : state.coldSolverHit ? 'wasm' : 'computed';
+  const parts = [`total;dur=${duration(totalMs).toFixed(1)};desc="${desc}"`];
+  if (state.source !== 'cache' && state.stages) {
+    const entries = Object.entries(state.stages)
+      .filter(([key, value]) => SERVER_TIMING_TOKENS.has(key) && Number.isFinite(value) && value > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6);
+    for (const [key, value] of entries) parts.push(`${SERVER_TIMING_TOKENS.get(key)};dur=${duration(value).toFixed(1)}`);
+  }
+  return parts.join(', ');
+}
 export function noteTiming(metadata) {
   const current = requests.getStore();
   if (!current || current.done) return;
@@ -23,7 +51,7 @@ export function noteTiming(metadata) {
   current.coldSolverHit ||= metadata.source !== 'cache' && metadata.coldSolverHit === true;
   if (metadata.timingMs && metadata.source !== 'cache') {
     for (const [key, value] of Object.entries(metadata.timingMs.stages ?? metadata.timingMs)) {
-      if (stages.has(key) && Number.isFinite(value)) current.stages[key] = (current.stages[key] ?? 0) + duration(value);
+      if (serverStages.has(key) && Number.isFinite(value)) current.stages[key] = (current.stages[key] ?? 0) + duration(value);
     }
   }
 }
@@ -52,8 +80,12 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
     if (!hours.has(hour)) prune();
     const event = { action, durationMs: Math.round(duration(ms) * 1000) / 1000, time,
       cached: metadata.source === 'cache', coalesced: !!metadata.coalesced, calculatorStarted: !!metadata.calculatorStarted,
-      eligibilitySeeded: metadata.eligibilitySeeded === true, coldSolverHit: metadata.source !== 'cache' && metadata.coldSolverHit === true, failed: !!metadata.failed, stages: {} };
-    for (const [key, value] of Object.entries(metadata.source === 'cache' ? {} : metadata.stages ?? {})) if (stages.has(key) && Number.isFinite(value)) event.stages[key] = duration(value);
+      eligibilitySeeded: metadata.eligibilitySeeded === true,
+      coldSolverHit: metadata.source !== 'cache' && metadata.coldSolverHit === true,
+      failed: !!metadata.failed, stages: {} };
+    const allowStages = clientActionSet.has(action) ? clientStages : serverStages;
+    const rawStages = clientActionSet.has(action) ? (metadata.stages ?? {}) : (metadata.source === 'cache' ? {} : metadata.stages ?? {});
+    for (const [key, value] of Object.entries(rawStages)) if (allowStages.has(key) && Number.isFinite(value)) event.stages[key] = duration(value);
     let row = hours.get(hour); if (!row) hours.set(hour, row = {});
     const cell = row[action] ??= { count: 0, ...Object.fromEntries(flags.map(flag => [flag, 0])), max: 0, histogram: {}, stages: {} };
     cell.count++; for (const flag of flags) cell[flag] += Number(event[flag]);
@@ -127,14 +159,66 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
     });
     return writing;
   }
+  function recordClientBatch(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw Object.assign(new Error('Client timings payload must be an object.'), { status: 400 });
+    const topKeys = Object.keys(payload);
+    if (topKeys.length !== 1 || topKeys[0] !== 'samples' || !Array.isArray(payload.samples) || payload.samples.length > CLIENT_TIMING_MAX_SAMPLES) {
+      throw Object.assign(new Error('Client timings payload accepts only a bounded samples array.'), { status: 400 });
+    }
+    let accepted = 0, rejected = 0;
+    const at = now();
+    for (const sample of payload.samples) {
+      if (!sample || typeof sample !== 'object' || Array.isArray(sample)) { rejected++; continue; }
+      if (Object.keys(sample).some(key => !CLIENT_SAMPLE_KEYS.has(key))) { rejected++; continue; }
+      if (!clientActionSet.has(sample.action)) { rejected++; continue; }
+      if (typeof sample.durationMs !== 'number' || !Number.isFinite(sample.durationMs) || sample.durationMs < 0 || sample.durationMs > CLIENT_TIMING_MAX_MS) { rejected++; continue; }
+      if (sample.cached !== undefined && typeof sample.cached !== 'boolean') { rejected++; continue; }
+      const cleanStages = {};
+      if (sample.stages !== undefined) {
+        if (!sample.stages || typeof sample.stages !== 'object' || Array.isArray(sample.stages)) { rejected++; continue; }
+        let badStage = false;
+        for (const [key, value] of Object.entries(sample.stages)) {
+          if (!clientStages.has(key) || typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > CLIENT_TIMING_MAX_MS) {
+            badStage = true; break;
+          }
+          cleanStages[key] = value;
+        }
+        if (badStage) { rejected++; continue; }
+      }
+      record(sample.action, sample.durationMs, { source: sample.cached === true ? 'cache' : 'computed', stages: cleanStages }, at);
+      accepted++;
+    }
+    return { accepted, rejected };
+  }
   const timer = enabled ? setInterval(() => { void flush(); }, flushMs) : undefined; timer?.unref();
-  return { record, summary, flush,
+  return { record, recordClientBatch, summary, flush,
     async pause() { paused = true; await flush({ allowPaused: true }); },
     async resume() { if (paused) { await restore(); paused = false; } },
     request(request, response, operation) {
       const action = enabled && !paused && requestAction(request); if (!action) return operation();
       const start = performance.now(), current = { stages: {}, done: false };
-      const finish = () => { if (current.done) return; current.done = true; response.off('finish', finish); response.off('close', finish); record(action, performance.now() - start, { ...current, failed: !response.writableFinished || response.statusCode >= 400 }); };
+      let wroteHeader = false;
+      const attachHeader = () => {
+        if (wroteHeader || response.headersSent) return;
+        wroteHeader = true;
+        if (typeof response.setHeader === 'function' && (!response.getHeader || !response.getHeader('server-timing'))) {
+          try { response.setHeader('Server-Timing', formatServerTiming(performance.now() - start, current)); } catch {}
+        }
+      };
+      const originalWriteHead = typeof response.writeHead === 'function' ? response.writeHead : null;
+      if (originalWriteHead) {
+        response.writeHead = function (...args) {
+          attachHeader();
+          return originalWriteHead.apply(this, args);
+        };
+      }
+      const finish = () => {
+        if (current.done) return;
+        current.done = true;
+        if (originalWriteHead && response.writeHead !== originalWriteHead) response.writeHead = originalWriteHead;
+        response.off('finish', finish); response.off('close', finish);
+        record(action, performance.now() - start, { ...current, failed: !response.writableFinished || response.statusCode >= 400 });
+      };
       response.once('finish', finish); response.once('close', finish);
       return requests.run(current, operation);
     },

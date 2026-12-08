@@ -3,9 +3,15 @@ import { browserUUID } from './save-address.mjs';
 
 // Main-screen ui; shared values and callbacks live in the explicit screen context.
 export function createScreenUi(c) {
+  const perfListeners = [];
+  function onPerfMark(listener) {
+    if (typeof listener === 'function') perfListeners.push(listener);
+  }
   function perfMark(name, detail = {}) {
+    const time = globalThis.performance?.now?.() ?? Date.now();
     const probe = globalThis.__rs3Perf;
-    if (probe?.enabled && probe.events.length < 1000) probe.events.push({ name, time: performance.now(), ...detail });
+    if (probe?.enabled && probe.events.length < 1000) probe.events.push({ name, time, ...detail });
+    for (const listener of perfListeners) { try { listener(name, time, detail); } catch {} }
   }
 
   function iconLink(href, label, name) { const node = c.el('a', undefined, 'icon-button'); node.href = href; node.target = '_blank'; node.rel = 'noopener noreferrer'; node.title = label; node.setAttribute('aria-label', label); node.append(c.icon(name)); return node; }
@@ -20,7 +26,7 @@ export function createScreenUi(c) {
 
   const saved = createSaveStatus(c);
 
-  Object.assign(c, { perfMark, browserUUID, iconLink, iconButton, lazyJSON, showError, notice, saved });
+  Object.assign(c, { perfMark, onPerfMark, browserUUID, iconLink, iconButton, lazyJSON, showError, notice, saved });
 
   c.$ = id => document.getElementById(id);
 

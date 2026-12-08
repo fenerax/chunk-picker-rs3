@@ -11,13 +11,22 @@ async function request(url, options) {
 }
 async function refresh() {
   try {
-    const data = await request('/api/admin/live-timings'); $('windows').replaceChildren();
+    const data = await request('/api/admin/live-timings'); $('windows').replaceChildren(); $('client-windows')?.replaceChildren();
     $('status').textContent = `${data.enabled ? 'Recording' : 'Disabled'} · ${data.writeFailures} persistence errors · Updated ${new Date().toLocaleTimeString()}`;
     for (const [window, rows] of Object.entries(data.windows)) {
+      const serverRows = rows.filter(row => !row.action.startsWith('client-'));
+      const clientRows = rows.filter(row => row.action.startsWith('client-'));
       const title = document.createElement('h2'); title.textContent = window;
       const wrap = document.createElement('div'); wrap.className = 'table-wrap';
-      wrap.append(table(['Action', 'Count', 'p50', 'p90', 'p99', 'Max', 'Cache hits', 'Coalesced', 'Calculator starts', 'Failed', 'Stage means'], rows.map(row => [row.action, row.count, ms(row.p50), ms(row.p90), ms(row.p99), ms(row.max), `${(row.cacheHitShare * 100).toFixed(1)}%`, row.coalesced, row.calculatorStarted, row.failed, Object.entries(row.stages).map(([name, s]) => `${name}: ${ms(s.totalMs / (s.count || 1))}`).join('; ')])));
+      wrap.append(table(['Action', 'Count', 'p50', 'p90', 'p99', 'Max', 'Cache hits', 'Coalesced', 'Calculator starts', 'WASM', 'Failed', 'Stage means'], serverRows.map(row => [row.action, row.count, ms(row.p50), ms(row.p90), ms(row.p99), ms(row.max), `${(row.cacheHitShare * 100).toFixed(1)}%`, row.coalesced, row.calculatorStarted, row.coldSolverHit ?? 0, row.failed, Object.entries(row.stages).map(([name, s]) => `${name}: ${ms(s.totalMs / (s.count || 1))}`).join('; ')])));
       $('windows').append(title, wrap);
+      if ($('client-windows')) {
+        const cTitle = document.createElement('h3'); cTitle.textContent = window;
+        const cWrap = document.createElement('div'); cWrap.className = 'table-wrap';
+        const visibleClient = clientRows.filter(row => row.count > 0);
+        cWrap.append(table(['Metric', 'Count', 'p50', 'p90', 'p99', 'Max', 'Warm/cached', 'Stage means'], (visibleClient.length ? visibleClient : clientRows).map(row => [row.action.replace(/^client-/, ''), row.count, ms(row.p50), ms(row.p90), ms(row.p99), ms(row.max), `${(row.cacheHitShare * 100).toFixed(1)}%`, Object.entries(row.stages).map(([name, s]) => `${name}: ${ms(s.totalMs / (s.count || 1))}`).join('; ')])));
+        $('client-windows').append(cTitle, cWrap);
+      }
     }
     $('slowest').replaceChildren(table(['Action', 'Duration', 'Flags', 'Time'], data.slowest.map(event => [event.action, ms(event.durationMs), ['cached', 'coalesced', 'calculatorStarted', 'failed'].filter(key => event[key]).join(', ') || 'computed', new Date(event.time).toLocaleString()])));
     $('profile-status').textContent = data.profile.enabled === false ? 'Off on this server (an operator can turn it on)' : data.profile.starting ? 'Starting profiles…' : data.profile.active ? `Recording until ${new Date(data.profile.deadline).toLocaleTimeString()}` : data.profile.stopping ? 'Finishing profiles…' : `Off · ${data.profile.failures} profile errors`;

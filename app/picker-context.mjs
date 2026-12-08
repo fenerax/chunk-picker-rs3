@@ -5,7 +5,7 @@ import { boundedOutput, displayText } from './import-output.mjs';
 import { originalTransfer } from './original-transfer.mjs';
 import { PUBLIC_FIREBASE_URL } from './web/original-public.mjs';
 import { noteTiming } from './live-timings.mjs';
-import { serveLiveTimings, isLiveTimingsRoute } from './live-timings-route.mjs';
+import { serveLiveTimings, serveClientTimings, isLiveTimingsRoute } from './live-timings-route.mjs';
 const PROFILE_ENABLED = process.env.RS3_PROFILE === '1';
 const profile = PROFILE_ENABLED ? await import('./profile-spans.mjs') : undefined;
 import { savedWhyChain, savedWhyDisplay, validateWhyDisplay, forgetSavedWhyChain, createSavedWhyEvidence } from './task-why-http.mjs';
@@ -1097,9 +1097,11 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     return { charged: true, bytes: Buffer.concat([play.subarray(0, play.length - 1), Buffer.from(`,${suffix.slice(1)}`)]) };
   }
   async function commandReplyWithTasks(request, response, { saved, inline, identity, received }) {
+    const inlineStarted = performance.now();
     let outcome = { charged: false };
     try { outcome = await commandTaskBytes(request, response, saved, inline, identity, received); }
     catch { outcome = { charged: false }; }
+    noteTiming({ source: 'computed', timingMs: { inlineTasksMs: performance.now() - inlineStarted } });
     if (response.destroyed || response.headersSent) return;
     if (outcome.bytes) {
       try { await commandJSON(request, response, saved, outcome.bytes); return; }
@@ -1314,7 +1316,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       const writeHead = response.writeHead;
       response.writeHead = function (status, ...args) { if (status < 400 || status === 409) currentScope(); return writeHead.call(this, status, ...args); };
       // Aggregate usage is the sole viewer POST exception; gameplay stays read only.
-      const usageWrite = route === '/api/usage' && request.method === 'POST';
+      const usageWrite = (route === '/api/usage' || route === '/api/client-timings') && request.method === 'POST';
       if (identity.readOnly && !['GET', 'HEAD'].includes(request.method) && !usageWrite) throw httpError(403, 'This link is view only.');
       function requireAdmin() {
         if (security.publicRequest && !identity.publicAdmin) throw httpError(403, 'Administrator access requires a private connection.');
@@ -1323,7 +1325,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       function requirePermission() {
         const permission = apiPermission(request.method, route);
         if (!permission) {
-          const methodRejected = route === '/api/chunk-sections' || route === '/api/usage';
+          const methodRejected = route === '/api/chunk-sections' || route === '/api/usage' || route === '/api/client-timings';
           throw httpError(methodRejected ? 405 : 404, methodRejected ? 'Method not allowed.' : 'API route not found.');
         }
         if (identity.readOnly && !usageWrite && (!['GET', 'HEAD'].includes(request.method) || !['read', 'saved-tasks'].includes(permission))) throw httpError(403, 'This link is view only.');
@@ -1351,6 +1353,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         if (unavailableDatasetFeature(dataset, route)) throw httpError(422, 'This feature is unavailable in this game.');
         if (closed && route !== '/api/health') throw httpError(503, 'The picker is stopping. Retry after it restarts.');
         if (await usage.handle(request, response, { route, security, identity, closed: () => closed, checkRequestOrigin })) return;
+        if (await serveClientTimings(request, response, { route, identity, security, timings: runtime.timings })) return;
         if (route === '/api/chunk-sections' && request.method !== 'GET') throw httpError(405, 'Method not allowed.');
         if (request.method === 'GET' || request.method === 'HEAD') {
           if (route === '/api/game-plugin') { await json(request, response, 200, gamePlugin.list(identity)); return; }
@@ -2157,6 +2160,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
               await json(request, response, 200, { ...previewRuleProfile(state, body.profile, body.memberId, ruleRegistry), stateRevision: state.revision }); return;
             }
             if (route === '/api/command') {
+              const saveStarted = performance.now();
               if (body.command?.type === 'prune-task-claims') throw httpError(400, 'Task claims are tidied up automatically.');
               if (!Object.hasOwn(commandPermissions, body.command?.type)) throw httpError(400, 'Unknown gameplay command.');
               if (body.command?.type === 'replace-member') throw httpError(400, 'To replace a player’s map, review the backup in Backup & Import first.');
@@ -2165,6 +2169,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
               // Inline task lists are written after the mutation queue is released.
               const inline = commandTaskRequest(request);
               const reply = saved => {
+                noteTiming({ source: 'computed', timingMs: { saveMs: performance.now() - saveStarted } });
                 if (inline && body.command.type !== 'sync-original') { deferredCommand = { saved, inline, identity, received }; return; }
                 return commandJSON(request, response, saved);
               };
@@ -2460,7 +2465,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else if (['/core/experience.mjs', '/core/combat-level.mjs', '/core/f2p-skill-caps.mjs', '/core/finish-line.mjs', '/core/group-goals.mjs', '/core/group-goal-types.mjs', '/core/tick-active-tasks.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'core'), route.slice('/core/'.length));
       else if (['/copy-lists.mjs', '/copy-list-control.mjs', '/copy-list-model.mjs', '/copy-lists.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/tick-active-tasks.mjs', '/tick-active-tasks-model.mjs', '/tick-active-tasks.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
-      else if (['/setup-guide.mjs', '/setup-guide.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
+      else if (['/setup-guide.mjs', '/setup-guide.css', '/perf-hud.mjs', '/perf-hud.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (route === '/core/setup-guide.mjs') file = await containedFile(path.join(ROOT, 'app', 'core'), 'setup-guide.mjs');
       else if (route === '/original-sync.mjs' && privateAddon?.features.originalSync) {
         const bytes = await privateAddon.read('app/web/original-sync.mjs');

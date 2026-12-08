@@ -1,9 +1,29 @@
 import { readFile } from 'node:fs/promises';
 import { bodyJSON, json, httpError } from './picker-context-http.mjs';
 import { checkRequestOrigin } from './security/request.mjs';
+import { CLIENT_TIMING_MAX_BYTES } from './live-timings.mjs';
+import { createUsageRateLimit } from './usage-route.mjs';
 
 const assets = new Map([['/admin/live-timings', ['live-timings.html', 'text/html']], ['/admin/live-timings.mjs', ['live-timings.mjs', 'text/javascript']], ['/admin/live-timings.css', ['live-timings.css', 'text/css']]]);
 export const isLiveTimingsRoute = route => assets.has(route) || ['/api/admin/live-timings', '/api/admin/cpu-profiles'].includes(route);
+const clientTimingLimits = new WeakMap();
+function clientTimingAdmission(timings) {
+  let limit = clientTimingLimits.get(timings);
+  if (!limit) { limit = createUsageRateLimit({ perIdentity: 30, global: 1200, windowMs: 60000, maxIdentities: 1000 }); clientTimingLimits.set(timings, limit); }
+  return limit;
+}
+export async function serveClientTimings(request, response, { route, identity, security, timings }) {
+  if (route !== '/api/client-timings') return false;
+  if (request.method !== 'POST') throw httpError(405, 'Method not allowed.');
+  if (!identity || identity.kind === 'plugin') throw httpError(403, 'Access denied.');
+  if (!timings) { await json(request, response, 200, { accepted: 0 }); return true; }
+  checkRequestOrigin(request, security);
+  clientTimingAdmission(timings)(identity.accountId ? `account:${identity.accountId}` : identity.inviteId ? `invite:${identity.inviteId}` : identity.kind);
+  const body = await bodyJSON(request, CLIENT_TIMING_MAX_BYTES);
+  const result = timings.recordClientBatch(body);
+  await json(request, response, 200, result);
+  return true;
+}
 export async function serveLiveTimings(request, response, { route, identity, security, timings, profiles }) {
   if (!isLiveTimingsRoute(route)) return false;
   if (!identity?.admin || identity.readOnly || (security.publicRequest && !identity.publicAdmin) || identity.kind === 'plugin') throw httpError(403, 'Administrator access requires a private connection.');
