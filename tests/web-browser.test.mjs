@@ -851,8 +851,12 @@ test('Group checkbox focus cannot start full-detail work while rows refresh', as
   assert.strictEqual(await hovers[0].getDetails(f.own), f.own);
   assert.equal(h.calls.length, requests);
   h.context.detailed = { ...f.own, record: { detail: 'Loaded' } };
-  h.run('duoRowsReady=true; ensureDuoDetails=async()=>({tasks:[detailed]})');
-  assert.equal((await hovers[0].getDetails(f.own)).record.detail, 'Loaded');
+  h.run('duoRowsReady=true; ensureDuoDetails=async()=>{ throw new Error("a hover must not load full details"); }; ensureFullResult=ensureDuoDetails');
+  assert.strictEqual(await hovers[0].getDetails(f.own), f.own, 'ready rows without cached details render the compact row');
+  assert.equal(h.calls.length, requests);
+  h.run(`fullResult = { ...result, tasks: [detailed] }; for (const id of state.members.map(member => member.id)) duoDetails.set(state.revision + ':' + id, { memberId: id, stateRevision: state.revision, tasks: [detailed] })`);
+  assert.equal((await hovers[0].getDetails(f.own)).record.detail, 'Loaded', 'details a click already loaded are reused');
+  assert.equal(h.calls.length, requests);
 });
 
 // Issue 2: keyboard focus stays on the task the player Tabbed to while saves redraw the list.
@@ -3837,7 +3841,7 @@ test('imported method preferences are saved choices and explicit automatic reset
   assert.ok(h.find('span', 'Active choice')); assert.ok(h.find('span', 'Burn logs')); assert.ok(h.find('span', 'Burn oak logs'));
 });
 
-test('task hover hydrates once, shares cached detail with the popup and preserves compact sidebar', async () => {
+test('task hover never downloads full details, then reuses the detail its popup loaded and preserves compact sidebar', async () => {
   const h = harness(), compactTask = { id: 'rs3:task:hover', label: 'Hover goal', category: 'Extra', status: 'available' };
   h.context.hoverTask = compactTask; h.context.compact = { ...taskResult(7), format: 'play-v1', tasks: [compactTask] };
   h.context.innerWidth = 1440; h.context.innerHeight = 900;
@@ -3846,10 +3850,16 @@ test('task hover hydrates once, shares cached detail with the popup and preserve
   h.route(path => path === '/api/definitions' ? { ...h.run('definitions'), equipment: {} } : { ...taskResult(7), tasks: [{ ...compactTask, record: { Description: 'Useful description from full evidence.' } }] });
   await row.emit('pointerenter', { pointerType: 'mouse' }); assert.equal(h.calls.length, 0);
   const reveal = async () => { const timer = [...h.timers.values()].find(timer => timer.delay === 250); assert.ok(timer); await timer.action(); };
-  await reveal(); assert.equal(h.calls.filter(call => call.path.startsWith('/api/tasks?')).length, 1); assert.equal(h.run('result.format'), 'play-v1');
+  await reveal(); assert.equal(h.calls.length, 0, 'a 250 ms hover renders the compact row without /api/tasks or /api/definitions'); assert.equal(h.run('result.format'), 'play-v1');
+  assert.equal(h.run('taskHover.element.hidden'), false); assert.equal(h.run("taskHover.element.querySelector('.task-hover-asks')") ?? null, null);
   await row.emit('pointerleave', { pointerType: 'mouse' }); await row.emit('pointerenter', { pointerType: 'mouse' }); await reveal();
-  await h.run('showTask(hoverTask)'); assert.equal(h.calls.length, 2, 'One task detail request and one definitions request serve later hovers and the dialog');
+  assert.equal(h.calls.length, 0, 'repeated hovers still load nothing');
+  await h.run('showTask(hoverTask)'); for (let turn = 0; turn < 5; turn++) await flush();
+  assert.equal(h.calls.length, 2, 'Opening the task loads one task detail request and one definitions request');
   assert.ok(h.find('p', 'Useful description from full evidence.')); assert.equal(h.run('taskHover.element.hidden'), true);
+  await row.emit('pointerleave', { pointerType: 'mouse' }); await row.emit('pointerenter', { pointerType: 'mouse' }); await reveal();
+  assert.equal(h.run("taskHover.element.querySelector('.task-hover-asks')?.textContent"), 'Useful description from full evidence.', 'the hover reuses the popup detail');
+  assert.equal(h.calls.length, 2);
 });
 
 test('task popup opens at once from the slim list and fills in sources when full details arrive', async () => {

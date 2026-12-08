@@ -65,14 +65,21 @@ const sessionKey = 'picker.active-session.v1';
 const changeKey = 'picker.session-change.v1';
 const unsentMessage = 'Queued changes were not sent because the account or picker changed. A save already in flight may have arrived; check History before repeating it.';
 const abandoned = () => Object.assign(new Error('The account or picker changed. Reload the picker.'), { name: 'AbortError' });
+// A verified session skips the per-request preflight for this long. The
+// periodic check (5 s) keeps it fresh in an active tab; focus, pageshow, the
+// cross-tab change key, 401/403 answers and account actions check at once.
+export const SESSION_FRESH_MS = 6000;
 const identity = session => JSON.stringify([session.pickerId, session.accountId ?? session.account?.id, session.characterId, session.kind, session.memberId, session.readOnly, session.capabilities, session.actor?.kind ?? null, session.actor?.inviteId ?? null]);
 
 // One document, one picker: no cache, controller or queued closure is transferred.
 export function createScreenPickerSession(c, { fetch = (...args) => globalThis.fetch(...args),
   location = globalThis.location, notify = message => globalThis.alert?.(message),
   storage = () => globalThis.localStorage, tabStorage = () => globalThis.sessionStorage,
-  schedule = globalThis.setInterval, cancel = globalThis.clearInterval } = {}) {
+  schedule = globalThis.setInterval, cancel = globalThis.clearInterval, now = () => Date.now() } = {}) {
   let session, signature, stopped = false, checking, timer, queued = 0, commands, accountAction = false, switching = false;
+  let verifiedAt = -Infinity;
+  const fresh = () => { const age = now() - verifiedAt; return age >= 0 && age < SESSION_FRESH_MS; };
+  const recheck = () => { verifiedAt = -Infinity; void check().catch(() => {}); };
   const scope = () => session?.characterId ? JSON.stringify([session.accountId ?? session.account?.id, session.characterId, session.pickerId, session.memberId, session.datasetId, session.datasetDigest]) : session?.pickerId;
   const scopeHeaders = () => ({ 'X-Picker-Id': session.pickerRoute ?? session.pickerId, ...(session.characterId ? { 'X-Character-Id': session.characterId } : {}) });
   const disposers = new Set(), requests = new Set();
@@ -118,6 +125,7 @@ export function createScreenPickerSession(c, { fetch = (...args) => globalThis.f
     active();
     if (accountAction) throw new Error('An account change is in progress. Try again after it finishes.');
     if (!checking) checking = withStartupTimeout(async (signal, readJSON) => {
+      verifiedAt = -Infinity;
       const response = await fetch('/api/session', { credentials: 'same-origin', cache: 'no-store', signal, headers: scopeHeaders() });
       active();
       if ([401, 403].includes(response.status)) { reload(); throw abandoned(); }
@@ -129,6 +137,7 @@ export function createScreenPickerSession(c, { fetch = (...args) => globalThis.f
       }
       const next = await readJSON(response); active();
       if (!next.multiPicker || identity(next) !== signature) { reload(); throw abandoned(); }
+      verifiedAt = now();
     }).finally(() => { checking = undefined; });
     return checking;
   }
@@ -145,7 +154,11 @@ export function createScreenPickerSession(c, { fetch = (...args) => globalThis.f
     }
     // Unload flushes must dispatch before teardown: skip the preflight. The
     // picker header still binds them, and the server refuses a changed session.
-    if (options?.keepalive) active(); else { await check(); active(); }
+    // Other requests reuse a recent verification unless a check is running or
+    // an account action needs the refusal check() reports.
+    if (options?.keepalive) active();
+    else if (!accountAction && !checking && fresh()) active();
+    else { await check(); active(); }
     const controller = new AbortController();
     const detach = () => { requests.delete(controller); options?.signal?.removeEventListener('abort', abort); };
     const abort = () => { controller.abort(); detach(); };
@@ -158,7 +171,7 @@ export function createScreenPickerSession(c, { fetch = (...args) => globalThis.f
       if (session.characterId) headers.set('X-Character-Id', session.characterId);
       const response = await transport(path, { ...options, headers, signal: controller.signal });
       active();
-      if ([401, 403].includes(response.status)) await check();
+      if ([401, 403].includes(response.status)) { verifiedAt = -Infinity; await check(); }
       // Readers may finish after the account changed, even if transport ignores abort.
       for (const method of ['json', 'blob', 'arrayBuffer', 'text']) {
         if (typeof response[method] !== 'function') continue;
@@ -176,6 +189,7 @@ export function createScreenPickerSession(c, { fetch = (...args) => globalThis.f
     if (!value.multiPicker) return;
     if (session) { if (identity(value) !== signature) reload(); return; }
     session = value; signature = identity(value);
+    verifiedAt = now(); // The startup session answer is itself a verification.
     const previous = safe(() => JSON.parse(tabStorage().getItem(sessionKey) ?? 'null'));
     if (previous && (previous.retired || previous.signature !== signature)) {
       const pending = storedPending(previous.pickerId);
@@ -194,10 +208,10 @@ export function createScreenPickerSession(c, { fetch = (...args) => globalThis.f
     safe(() => tabStorage().setItem(sessionKey, JSON.stringify({ signature, pickerId: scope() })));
     c.usage?.refreshPreference();
     timer = schedule?.(() => { void check().catch(() => {}); }, 5000); timer?.unref?.();
-    globalThis.addEventListener?.('focus', () => { void check().catch(() => {}); });
+    globalThis.addEventListener?.('focus', recheck);
     // A retired document restored from the back-forward cache cannot recover in place.
-    globalThis.addEventListener?.('pageshow', () => { if (stopped) location.reload(); else void check().catch(() => {}); });
-    globalThis.addEventListener?.('storage', event => { if (event.key === changeKey) void check().catch(() => {}); });
+    globalThis.addEventListener?.('pageshow', () => { if (stopped) location.reload(); else recheck(); });
+    globalThis.addEventListener?.('storage', event => { if (event.key === changeKey) recheck(); });
     globalThis.document?.addEventListener?.('click', event => {
       const link = event.target?.closest?.('a[href]');
       if (link && /^\/auth\//.test(link.getAttribute('href') ?? '') && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey
