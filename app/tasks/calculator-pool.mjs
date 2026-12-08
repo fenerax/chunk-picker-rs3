@@ -231,7 +231,13 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
           } else if (interactive && !starting && ![...slots].some(value => value.stopping && usable(value, selected.endpoint))) {
             // Memory and physical slots are shared across groups. A foreground
             // request must be able to displace unsolicited advisory production.
-            for (const value of evictionOrder([...slots])) if (!value.stopping) {
+            // An advisory request already holding its limit - 1 share cannot
+            // use a freed foreground calculator, so it never asks one to yield:
+            // that retired the foreground graph for nothing and left the next
+            // list, roll or Chunk Tasks request waiting on a cold start.
+            const helps = value => usable(value, selected.endpoint) || selected.endpoint.group === 'foreground'
+              || [...slots].filter(slot => slot.group === 'advisory').length < limit - 1;
+            for (const value of evictionOrder([...slots])) if (!value.stopping && helps(value)) {
               if (!value.ready && value.group === 'advisory' && selected.endpoint.group === 'foreground'
                 && value.pendingOwner?.yieldWhileStarting?.()) break;
               if (value.owner?.yieldToInteractive?.()) break;

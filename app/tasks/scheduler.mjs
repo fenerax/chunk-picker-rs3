@@ -724,9 +724,15 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
 // - PREDICT_CANCELLED_GRACE_MS: a measured advisory Preview. Rapid chunk
 //   clicks cancel it repeatedly; a cooperative reply arrives well inside this
 //   window, so killing the worker early only forces a cold restart.
+// - EVALUATE_CANCELLED_GRACE_MS: a task list superseded by a save. The engine
+//   checks its cancel flag between solver segments and replies cancelled; one
+//   uninterruptible segment can exceed 25 ms by far. Killing it instead made
+//   the next inline list, roll and Chunk Tasks wait for process exit plus a
+//   cold calculator start (5-8 s on the full game) during task-tick bursts.
 export const CANCELLED_GRACE_MS = 25;
 export const RESIDENT_CANCELLED_GRACE_MS = 25;
 export const PREDICT_CANCELLED_GRACE_MS = 4000;
+export const EVALUATE_CANCELLED_GRACE_MS = 3000;
 
 /** One worker, bounded snapshots, and a bounded lifetime restart budget. */
 async function createWorkerLane({ workerData, workerPreparation, workerFactory = nativeWorker, includeReadyCatalogue = true, onCreated, onEvaluation, onSleep, onEligibilitySeedRequest, onTaskCatalogue,
@@ -735,7 +741,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
   cacheByteLimit = 128 * 1024 * 1024, maxPrewarmQueue = 256, strictRevision = false, shareSnapshots = false, duoResults = false,
   idleMs = Number(process.env.RS3_WORKER_IDLE_MS ?? 600000), idleClock = { now: () => performance.now(), setTimeout, clearTimeout }, retainActivePrediction = false,
   cancelledGraceMs = CANCELLED_GRACE_MS, residentCancelledGraceMs = RESIDENT_CANCELLED_GRACE_MS, predictCancelledGraceMs = PREDICT_CANCELLED_GRACE_MS,
-  stuckMs = 120000, signal, fairness, calculatorPool, sessions, timings: liveTimings, onWorker, onCalculatorLifecycle, deadlineClock = { setTimeout, clearTimeout },
+  evaluateCancelledGraceMs = EVALUATE_CANCELLED_GRACE_MS, stuckMs = 120000, signal, fairness, calculatorPool, sessions, timings: liveTimings, onWorker, onCalculatorLifecycle, deadlineClock = { setTimeout, clearTimeout },
   serializeFlush = work => Promise.resolve().then(work),
 } = {}) {
   for (const [name, value] of Object.entries({ maxQueue, waitDeadlineMs, maxQueuedInputBytes, deadlineMs, firstCalculationDeadlineMs, startupDeadlineMs, backoffMs, maxBackoffMs, cacheLimit })) positive(value, name);
@@ -842,7 +848,8 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
   function armCancelledGrace(entry) {
     if (closed || active !== entry || cancelledGrace) return;
     const resident = !!entry.residentOnly;
-    const graceMs = entry.residentOnly ? residentCancelledGraceMs : entry.type === 'predict' ? predictCancelledGraceMs : cancelledGraceMs;
+    const graceMs = entry.residentOnly ? residentCancelledGraceMs : entry.type === 'predict' ? predictCancelledGraceMs
+      : entry.type === 'evaluate' ? evaluateCancelledGraceMs : cancelledGraceMs;
     const timer = deadlineClock.setTimeout(() => {
       if (cancelledGrace?.entry !== entry) return;
       cancelledGrace = undefined;
