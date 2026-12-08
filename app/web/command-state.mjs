@@ -33,9 +33,18 @@ export function projectChunkState(state, changes) {
     const edits = changes.filter(change => change.memberId === member.id);
     if (!edits.length) return member;
     const projected = { ...member };
-    for (const field of ['unlocked', 'selected', 'blacklisted']) projected[field] = [...member[field]];
+    for (const field of ['unlocked', 'selected', 'blacklisted', 'pendingRoll']) projected[field] = [...member[field]];
     for (const edit of edits) {
-      if (!['unlocked', 'selected', 'blacklisted', 'locked'].includes(edit.status) || member.pendingRoll.includes(edit.chunkId)) continue;
+      // Choosing a rolled chunk unlocks it and closes the roll; the server adds any manual neighbours.
+      if (edit.type === 'unlock-selection') {
+        if (!projected.pendingRoll.includes(edit.chunkId)) continue;
+        for (const field of ['selected', 'blacklisted']) projected[field] = projected[field].filter(id => id !== edit.chunkId);
+        if (!projected.unlocked.includes(edit.chunkId)) projected.unlocked.push(edit.chunkId);
+        projected.pendingRoll = [];
+        continue;
+      }
+      if (edit.type && edit.type !== 'set-chunk') continue;
+      if (!['unlocked', 'selected', 'blacklisted', 'locked'].includes(edit.status) || projected.pendingRoll.includes(edit.chunkId)) continue;
       for (const field of ['unlocked', 'selected', 'blacklisted']) projected[field] = projected[field].filter(id => id !== edit.chunkId);
       if (edit.status !== 'locked') projected[edit.status].push(edit.chunkId);
     }

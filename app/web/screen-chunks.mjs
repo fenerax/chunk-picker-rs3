@@ -312,7 +312,7 @@ export function createScreenChunks(c) {
           c.usage?.pageOpened('dialog:native-lock');
           if (!confirm(`Lock ${c.plain(c.world.chunks.get(id)?.name) || id} again? It will no longer be one of ${c.member().name}’s unlocked chunks.`)) return;
         }
-        return c.command({ type: 'set-chunk', memberId: c.memberId, chunkId: id, status });
+        return c.previewChunkCommand({ type: 'set-chunk', memberId: c.memberId, chunkId: id, status });
       } }));
   }
 

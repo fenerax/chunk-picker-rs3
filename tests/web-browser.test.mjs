@@ -4947,6 +4947,125 @@ test('instant screens: two roll choices remain usable while task calculations ar
     assert.ok(choices.length > 0); assert.ok(choices.every(button => !button.disabled));
   } finally { calculation.resolve(taskResult(8)); await rolling; }
 });
+const rollOverlay = h => h.nodes.get('map-panel').children.find(node => typeof node === 'object' && (node.className ?? '').split(' ').includes('roll-presentation'));
+const rollTimers = h => [...h.timers.values()].filter(timer => timer.delay === 90);
+
+test('roll and roll-choice saves ask for no inline task list, while other gameplay saves still do', () => {
+  const h = harness();
+  for (const type of ['roll', 'random-start', 'pick-for-me', 'unlock-selection', 'unlock-both']) {
+    assert.equal(h.run(`inlineTaskRequest({ type: ${JSON.stringify(type)}, memberId: 'actor1' })`), undefined, type);
+  }
+  assert.equal(h.run("inlineTaskRequest({ type: 'set-chunk', memberId: 'actor1', chunkId: '12341', status: 'unlocked' }).memberId"), 'actor1');
+  assert.equal(h.run("inlineTaskRequest({ type: 'cancel-roll', memberId: 'actor1' }).memberId"), 'actor1');
+});
+
+test('a burst of queued gameplay saves asks for the inline task list only on its last save', async () => {
+  const h = harness(), asked = [];
+  h.context.recordInline = command => asked.push(command.chunkId ?? command.type);
+  h.run('{ const shipped = inlineTaskRequest; inlineTaskRequest = command => { recordInline(command); return shipped(command); }; }');
+  const saves = [
+    h.run("command({ type: 'set-chunk', memberId: 'actor1', chunkId: '12341', status: 'unlocked' })"),
+    h.run("command({ type: 'set-chunk', memberId: 'actor1', chunkId: '12342', status: 'selected' })"),
+    h.run("command({ type: 'set-chunk-colour', memberId: 'actor1', chunkId: '12341', colour: 'gold' })").catch(() => {}),
+  ];
+  await Promise.all(saves); await flush();
+  assert.deepEqual(asked, ['12342'], 'the display-only colour save neither asks nor holds back the last gameplay save');
+  assert.equal(h.run('state.revision'), 10, 'all three saves landed');
+  await h.run("command({ type: 'set-chunk', memberId: 'actor1', chunkId: '12342', status: 'locked' })");
+  assert.deepEqual(asked, ['12342', '12342'], 'a later single save asks again');
+});
+
+test('a cinematic roll loops pool names from the click and gives way to the saved result', async () => {
+  const h = harness(), ack = deferred(), presented = [];
+  h.context.matchMedia = () => ({ matches: false });
+  h.context.recordPresented = (ids, visible) => presented.push({ ids, visible });
+  h.run("member().preferences={newTasks:false,cinematicRoll:true}; statePools.actor1={eligible:[{id:'12341'},{id:'12342'}]}; pool={eligible:[{id:'12341'},{id:'12342'}],excluded:[]}");
+  h.run('presentRoll = async ids => recordPresented(ids, !!document.getElementById("map-panel").children.find(node => typeof node === "object" && (node.className ?? "").includes("roll-presentation")))');
+  const next = h.snapshot(); next.revision = 8; next.members[0].unlocked.push('12342');
+  next.history.push({ type: 'roll', revision: 8, command: { memberId: 'actor1', count: 1, rolled: ['12342'] } });
+  h.route(path => path === '/api/command' ? ack.promise : deferred().promise);
+  const rolling = h.run('rollChunks(1, true)');
+  const overlay = rollOverlay(h);
+  assert.ok(overlay, 'the loop starts in the click task, before any reply');
+  assert.equal(overlay.getAttribute('role'), 'status'); assert.equal(overlay.getAttribute('aria-busy'), 'true');
+  assert.equal(overlay.children[0].textContent, 'Rolling for Player…');
+  const name = overlay.querySelector('strong'), first = name.textContent;
+  assert.ok(['Chunk 12341', 'Chunk 12342'].includes(first), JSON.stringify(first));
+  const [[tickId, tick]] = [...h.timers].filter(([, timer]) => timer.delay === 90); h.timers.delete(tickId); tick.action();
+  assert.equal(rollTimers(h).length, 1, 'each tick schedules exactly one more');
+  assert.notEqual(name.textContent, first, 'the loop moves on to another pool chunk');
+  ack.resolve({ state: next, pools: {} }); await rolling;
+  assert.deepEqual(presented, [{ ids: ['12342'], visible: false }], 'the loop is gone when the real result is presented');
+  assert.equal(rollOverlay(h), undefined); assert.equal(rollTimers(h).length, 0);
+});
+
+for (const failure of ['conflict', 'refusal']) test(`a cinematic roll stops its loop at once on a ${failure} and never settles on a chunk`, async () => {
+  const h = harness(), ack = deferred(), presented = [];
+  h.context.matchMedia = () => ({ matches: false });
+  h.context.recordPresented = ids => presented.push(ids);
+  h.run("member().preferences={newTasks:false,cinematicRoll:true}; statePools.actor1={eligible:[{id:'12341'},{id:'12342'}]}; pool={eligible:[{id:'12341'},{id:'12342'}],excluded:[]}; presentRoll = async ids => recordPresented(ids)");
+  h.route(path => path === '/api/command' ? ack.promise : deferred().promise);
+  const rolling = h.run('rollChunks(1, true)');
+  assert.ok(rollOverlay(h));
+  if (failure === 'conflict') { const remote = h.snapshot(); remote.revision = 8; ack.resolve({ ok: false, status: 409, value: { state: remote, pools: {} } }); }
+  else ack.resolve({ ok: false, status: 422, value: { message: 'Synthetic refusal' } });
+  await rolling; await flush();
+  assert.equal(rollOverlay(h), undefined); assert.equal(rollTimers(h).length, 0); assert.deepEqual(presented, []);
+  assert.equal(h.run('rollBusy'), false);
+});
+
+for (const [label, preferences, matches] of [['reduced motion', '{cinematicRoll:true}', true], ['cinematic rolls off', '{cinematicRoll:false}', false]]) test(`with ${label} a roll shows only its busy controls`, async () => {
+  const h = harness(), ack = deferred();
+  h.context.matchMedia = () => ({ matches });
+  h.run(`member().preferences=${preferences}; statePools.actor1={eligible:[{id:'12341'},{id:'12342'}]}; pool={eligible:[{id:'12341'},{id:'12342'}],excluded:[]}`);
+  h.route(path => path === '/api/command' ? ack.promise : deferred().promise);
+  const rolling = h.run('rollChunks(1, true)');
+  assert.equal(rollOverlay(h), undefined); assert.equal(rollTimers(h).length, 0);
+  assert.equal(h.run('rollBusy'), true); assert.equal(h.nodes.get('pick').disabled, true);
+  const next = h.snapshot(); next.revision = 8; next.history.push({ type: 'roll', revision: 8, command: { memberId: 'actor1', count: 1, rolled: ['12342'] } });
+  ack.resolve({ state: next, pools: {} }); await rolling;
+  assert.equal(h.run('rollBusy'), false);
+});
+
+for (const outcome of ['saved', 'refused']) test(`choosing a rolled chunk shows it on the map at once and ${outcome === 'saved' ? 'keeps it once saved' : 'reverts cleanly when refused'}`, async () => {
+  const h = harness(), ack = deferred();
+  const offered = h.snapshot(); offered.revision = 8; offered.members[0].pendingRoll = ['12341', '12342']; h.adopt(offered);
+  h.route(path => path === '/api/command' ? ack.promise : deferred().promise);
+  const choosing = h.run("acceptRoll({ type: 'unlock-selection', memberId: 'actor1', chunkId: '12342' })");
+  assert.ok(h.map.members[0].unlocked.includes('12342'), 'the chosen chunk is on the map before any reply');
+  assert.deepEqual(h.map.members[0].pendingRoll, []);
+  assert.deepEqual(h.run('state.members[0].pendingRoll'), ['12341', '12342'], 'acknowledged state is unchanged');
+  if (outcome === 'saved') {
+    const saved = h.snapshot(); saved.revision = 9; saved.members[0].pendingRoll = []; saved.members[0].unlocked.push('12342');
+    ack.resolve({ state: saved, pools: {} }); await choosing;
+    assert.ok(h.map.members[0].unlocked.includes('12342'));
+  } else {
+    ack.resolve({ ok: false, status: 422, value: { message: 'Refused' } });
+    await assert.rejects(choosing, /Chunk 12342 was not saved/); await flush();
+    assert.equal(h.map.members[0].unlocked.includes('12342'), false);
+    assert.deepEqual(h.map.members[0].pendingRoll, ['12341', '12342']);
+  }
+  assert.equal(h.run('pendingChunkChanges.length'), 0); assert.equal(h.run('rollBusy'), false);
+});
+
+for (const outcome of ['saved', 'refused']) test(`a chunk panel unlock shows on the map at once and ${outcome === 'saved' ? 'keeps it once saved' : 'reverts cleanly when refused'}`, async () => {
+  const h = harness(), ack = deferred();
+  h.route(path => path === '/api/command' ? ack.promise : deferred().promise);
+  const unlock = h.run("chunkStatusActions('12342')").find(action => action.label === 'Unlock');
+  const saving = unlock.run();
+  assert.ok(h.map.members[0].unlocked.includes('12342'), 'the panel unlock is on the map before any reply');
+  if (outcome === 'saved') {
+    const saved = h.snapshot(); saved.revision = 8; saved.members[0].unlocked.push('12342');
+    ack.resolve({ state: saved, pools: {} }); await saving;
+    assert.ok(h.map.members[0].unlocked.includes('12342'));
+  } else {
+    ack.resolve({ ok: false, status: 422, value: { message: 'Refused' } });
+    await assert.rejects(saving, /Chunk 12342 was not saved/); await flush();
+    assert.equal(h.map.members[0].unlocked.includes('12342'), false);
+  }
+  assert.equal(h.run('pendingChunkChanges.length'), 0);
+});
+
 test('save-transfer owner maps differing rosters and keeps the report download after applying', async () => {
   const h = harness(), preview = { currentRevision: 7, members: [], rules: { changed: [] }, warnings: [] };
   h.run("panelContext.account = { isOwner: () => true }; backupDialog()");

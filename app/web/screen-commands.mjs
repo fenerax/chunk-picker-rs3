@@ -7,6 +7,10 @@ import { createSaveRecovery } from './screen-save-recovery.mjs';
 import { memberLabel } from './screen-ui.mjs';
 import { createTaskCatalogue, playV2RequestReader } from './task-catalogue.mjs';
 
+// Chunk notes are outside task inputs, so the saving page keeps its list as for colours.
+let displayCommandTypes;
+const displayCommand = type => (displayCommandTypes ??= new Set([...groupGoalCommandTypes, 'set-preference', 'set-chunk-colour', 'rename-chunk-colour', 'set-note', 'claim-task', 'clear-task-claim', 'prune-task-claims', 'set-rule-review', 'set-finish-line-item', 'add-finish-line-custom', 'set-finish-line-custom', 'delete-finish-line-custom'])).has(type);
+
 // Main-screen commands; shared values and callbacks live in the explicit screen context.
 export function createScreenCommands(c, { commandClient: providedClient } = {}) {
   const transportRead = createRequestReader({ fetch: (...args) => c.panelContext?.pickerSession ? c.panelContext?.pickerSession.fetch(...args) : fetch(...args) });
@@ -51,6 +55,9 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     if (node) { node.textContent = text; node.hidden = !text; }
   }, delay: 300 });
   let checks = [], displayState, displaySource, displayChecks;
+  // Saves still waiting in the queue. A later gameplay save supersedes the
+  // task list an earlier one could carry, so only the last of a burst asks for it.
+  const queuedCommands = [];
   function taskDisplayState() {
     if (displaySource !== c.state || displayChecks !== checks) {
       displaySource = c.state; displayChecks = checks;
@@ -164,6 +171,7 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     if (c.sandbox.active) return c.sandbox.command(payload);
     const finishQueued = typeof c.panelContext !== 'undefined' ? c.panelContext?.pickerSession?.queueCommand() : undefined;
     c.lastSaveControl = document.activeElement;
+    const queued = { type: payload.type }; queuedCommands.push(queued);
     const check = ['set-task-status', 'clear-backlog'].includes(payload.type) ? { ...payload } : undefined;
     if (check) { checks = [...checks, check]; c.saved('Saving…'); c.renderTasks(); }
     const task = c.queue.then(async () => {
@@ -173,9 +181,7 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
       if (reviewCurrent && !reviewCurrent()) throw Object.assign(new Error(reviewedNote !== undefined ? 'The note editor was closed or the selected player changed. Reopen the note before saving.' : 'The original-picker review was closed. Fetch and review again.'), { reviewAbandoned: true });
       const priorRevision = c.state.revision;
       const undoTarget = payload.type === 'undo' ? [...c.state.history].reverse().find(event => event.undo && !event.undoneRevision && (payload.undoRevision === undefined || event.revision === payload.undoRevision)) : null;
-      // Chunk notes are outside task inputs, so the saving page keeps its list as for colours.
-      const displayCommands = [...groupGoalCommandTypes, 'set-preference', 'set-chunk-colour', 'rename-chunk-colour', 'set-note', 'claim-task', 'clear-task-claim', 'prune-task-claims', 'set-rule-review', 'set-finish-line-item', 'add-finish-line-custom', 'set-finish-line-custom', 'delete-finish-line-custom'];
-      const displayOnly = displayCommands.includes(payload.type) || displayCommands.includes(undoTarget?.type);
+      const displayOnly = displayCommand(payload.type) || displayCommand(undoTarget?.type);
       const displayResult = displayOnly && c.result?.memberId === c.memberId && c.result.stateRevision === priorRevision ? c.result : null;
       const requestCommand = JSON.parse(JSON.stringify(payload));
       const acknowledgeDuplicate = requestCommand.type === 'set-runescape-name' && requestCommand.acknowledgeDuplicate === true;
@@ -206,7 +212,7 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
       for (let attempt = 0; ; attempt++) {
         const expectedRevision = reviewedNoteRevision(c.state, requestCommand, claimRetryRevision ?? reviewedRevision, reviewedNote);
         // Display-only saves keep their list; gameplay saves may receive the next one inline.
-        inlineTasks = !displayOnly && typeof c.inlineTaskRequest === 'function' ? c.inlineTaskRequest() : undefined;
+        inlineTasks = !displayOnly && !queuedCommands.slice(queuedCommands.indexOf(queued) + 1).some(later => !displayCommand(later.type)) && typeof c.inlineTaskRequest === 'function' ? c.inlineTaskRequest(requestCommand) : undefined;
         const gameplayAttempt = !displayOnly && typeof c.beginGameplayAttempt === 'function' ? c.beginGameplayAttempt(expectedRevision, { inlineTasks: !!inlineTasks }) : undefined;
         try {
           response = await c.api('/api/command', { expectedRevision, command: requestCommand, ...(acknowledgeDuplicate ? { acknowledgeDuplicate: true } : {}) },
@@ -243,7 +249,7 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
       if (typeof c.offerInlineTasks === 'function') c.offerInlineTasks(inlineTasks, response);
       c.adopt(response.state, response.pools, reuse);
       c.saved(checks.length ? 'Saving…' : 'Saved', false, c.state.revision, { confirmed: true }); return response;
-    }).finally(() => finishQueued?.()).catch(error => {
+    }).finally(() => { const at = queuedCommands.indexOf(queued); if (at !== -1) queuedCommands.splice(at, 1); finishQueued?.(); }).catch(error => {
       if (typeof c.panelContext !== 'undefined' && c.panelContext?.pickerSession?.stopped) throw error;
       if (check) { removeCheck(check); c.renderTasks(); }
       if (chunkPreview) {
@@ -273,6 +279,12 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     if (!owner) return Promise.reject(new Error('The selected player changed. Select a player and try again.'));
     const payload = { type: 'set-chunk', memberId: c.memberId, chunkId: id, status: owner.unlocked.includes(id) ? 'locked' : 'unlocked' };
     if (owner.pendingRoll.includes(id)) return c.command(payload);
+    return previewChunkCommand(payload);
+  }
+
+  // The map shows a chunk save at once and reverts it if the save fails.
+  function previewChunkCommand(payload) {
+    if (!c.canWrite() || c.sandbox.active) return c.command(payload);
     c.pendingChunkChanges.push(payload); c.renderMapState();
     return c.command(payload, undefined, undefined, undefined, payload);
   }
@@ -345,5 +357,5 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     if (schedule && (!reuseResult || reuseResult.memberId !== c.memberId)) c.scheduleTasks();
   }
 
-  Object.assign(c, { api, readRequest, command, taskDisplayState, removeChunkPreview, toggleChunk, applyRuneMetrics, adopt, recoverPendingCommand, hasPendingCommand, pendingCommandPaused });
+  Object.assign(c, { api, readRequest, command, taskDisplayState, removeChunkPreview, toggleChunk, previewChunkCommand, applyRuneMetrics, adopt, recoverPendingCommand, hasPendingCommand, pendingCommandPaused });
 }

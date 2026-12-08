@@ -61,17 +61,52 @@ export function createScreenRoll(c) {
     const rollType = c.preferences().randomStartAlways ? 'random-start' : 'roll';
     const busy = takeRollBusy();
     c.renderRollControls();
+    const rolling = fancy ? startRolling(rollingName, count) : null;
     try {
       const baseline = count === 1 ? rollBaseline() : Promise.resolve(null);
       const response = await c.command({ type: rollType, memberId: rollingMemberId, count });
       if (releaseRollBusy(busy)) c.renderRollControls();
       const picks = response.state.history.at(-1)?.command?.rolled ?? [];
+      // The loop gives way to the saved result in the same task, so no frame shows neither.
+      rolling?.stop();
       if (rollingMemberId === c.memberId && fancy && picks.length) await c.presentRoll(picks, rollingName);
       const before = await baseline;
       if (before && count === 1 && rollingMemberId === c.memberId) await c.newTaskPopup(before, generation);
     }
-    catch (error) { c.showError(error); }
-    finally { releaseRollBusy(busy); c.renderState(); }
+    catch (error) { rolling?.stop(); c.showError(error); }
+    finally { rolling?.stop(); releaseRollBusy(busy); c.renderState(); }
+  }
+
+  // Shown from the click until the save answers. Its names are decoration only:
+  // a failed or refused roll removes it without settling on any chunk.
+  function startRolling(ownerName, count) {
+    if (globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? true) return null;
+    const ids = (c.pool?.eligible ?? []).map(row => typeof row === 'string' ? row : row?.id).filter(Boolean);
+    const overlay = c.el('section', undefined, 'roll-presentation rolling');
+    overlay.setAttribute('role', 'status');
+    overlay.setAttribute('aria-busy', 'true');
+    overlay.append(c.el('h2', `Rolling for ${ownerName}…`));
+    const cards = c.el('div', undefined, 'roll-cards');
+    cards.setAttribute('aria-hidden', 'true');
+    const names = [];
+    for (let index = 0; index < Math.max(1, count); index++) {
+      const card = c.el('div', undefined, 'roll-card'), name = c.el('strong', '…');
+      card.append(name); cards.append(card); names.push(name);
+    }
+    overlay.append(cards);
+    c.$('map-panel').append(overlay);
+    let timer, stopped = false, offset = Math.floor(Math.random() * Math.max(1, ids.length));
+    const tick = () => {
+      if (stopped) return;
+      if (ids.length) names.forEach((name, index) => {
+        const id = ids[(offset + index * 7) % ids.length];
+        name.textContent = c.plain(c.world.chunks.get(id)?.name) || id;
+      });
+      offset = (offset + 1) % Math.max(1, ids.length);
+      timer = setTimeout(tick, 90);
+    };
+    tick();
+    return { overlay, stop() { if (stopped) return; stopped = true; clearTimeout(timer); overlay.remove(); } };
   }
 
   async function presentRoll(ids, ownerName) {
@@ -118,7 +153,8 @@ export function createScreenRoll(c) {
     const busy = takeRollBusy(); c.renderState();
     try {
       const baseline = payload.type === 'cancel-roll' ? Promise.resolve(null) : rollBaseline();
-      await c.command(payload);
+      // A chosen chunk appears on the map at once and reverts if the save fails.
+      await (payload.type === 'unlock-selection' ? c.previewChunkCommand(payload) : c.command(payload));
       if (releaseRollBusy(busy)) c.renderRollControls();
       const before = await baseline;
       if (before && payload.memberId === c.memberId) await c.newTaskPopup(before, generation);
