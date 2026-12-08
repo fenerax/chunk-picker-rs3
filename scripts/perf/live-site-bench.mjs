@@ -677,7 +677,7 @@ export function pageBenchRuntime(readOnly) {
   // Loading-text dwell: while a step runs, visible loading copy is sampled at
   // most once per frame after DOM mutations. Segments shorter than 300 ms are
   // flickers: loading text that appeared too briefly to read.
-  const loadingRoots = ['#active-tasks', '#duo-tasks', '#chunk-info', '#tool-dialog', '#pool-ranking-panel', '#helper-page', '#pending-panel'];
+  const loadingRoots = ['#active-tasks', '#task-engine-status', '#duo-tasks', '#chunk-info', '#tool-dialog', '#pool-ranking-panel', '#helper-page', '#pending-panel'];
   const loadingText = /\b(?:Loading|Calculating|Working out|Checking|Opening)\b[^…\n]{0,60}…|Still checking/i;
   const shown = node => Boolean(node) && !node.hidden && !node.closest('[hidden]') && (node.tagName !== 'DIALOG' || node.open);
   const loadingVisible = () => loadingRoots.some(selector => { const node = document.querySelector(selector); return shown(node) && loadingText.test(node.textContent || ''); });

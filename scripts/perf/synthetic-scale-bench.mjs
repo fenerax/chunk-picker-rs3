@@ -672,9 +672,10 @@ async function scenarioSwitching(run) {
     await run.server.stop();
   }
 
-  // Picker hops: three synthetic accounts, at most two resident picker contexts.
+  // Picker hops: three synthetic accounts, at most two resident owned picker contexts
+  // (maxOpenContexts includes the legacy slot, so 3 keeps 2 owned pickers resident).
   try {
-    const multi = await run.server.start({ name: 'switch-pickers', mode: 'multi', definitions, maxOpenContexts: 2, members: LEGACY_MEMBERS(region) });
+    const multi = await run.server.start({ name: 'switch-pickers', mode: 'multi', definitions, maxOpenContexts: 3, members: LEGACY_MEMBERS(region) });
     const pickers = [];
     for (const subject of ['910001', '910002', '910003']) {
       const cookie = await run.server.login(subject);
