@@ -574,7 +574,7 @@ async function scenarioDuoSse(run) {
         // A completed row is re-rendered as done or leaves the open list; an undone row returns open.
         const hit = await B.waitUntil(() => { const row = ${rowSelector}; return ${done ? "!row || row.dataset.completed === 'true'" : "row?.dataset.completed === 'false'"}; }, ${run.opts.timeout});
         const painted = await B.afterPaint();
-        const page = B.since(mark);
+        const page = await B.since(mark);
         const shown = globalThis.__rs3Perf.events.filter(e => e.name === 'duo-tasks-shown' || e.name === 'tasks-shown').at(-1);
         return { ok: hit !== null, paintedEpoch: performance.timeOrigin + painted, revision: shown?.revision ?? null, counters: { before: mark.counters, after: page?.counters ?? {} } };
       })()`;

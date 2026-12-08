@@ -709,6 +709,25 @@ export function pageBenchRuntime(readOnly) {
     state.observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'open', 'aria-busy'] });
     sampleLoading(performance.now());
   };
+  // Start loading observation as soon as the new document root exists so
+  // navigation steps (cold/warm/phone loads, which bypass mark()) also capture
+  // startup loading dwell and flickers.
+  if (document.documentElement) watchLoading();
+  else {
+    let rootObserver = null;
+    const startOnRoot = () => {
+      if (!document.documentElement) return;
+      rootObserver?.disconnect();
+      rootObserver = null;
+      document.removeEventListener('DOMContentLoaded', startOnRoot);
+      if (!loading) watchLoading();
+    };
+    try {
+      rootObserver = new MutationObserver(startOnRoot);
+      rootObserver.observe(document, { childList: true });
+    } catch {}
+    document.addEventListener('DOMContentLoaded', startOnRoot, { once: true });
+  }
   const ensureObserver = () => {
     if (observer || !waiters.size || !document.documentElement) return;
     observer = new MutationObserver(notify);
@@ -1673,7 +1692,7 @@ export function advisorySurfaces({ searchQuery = '1' } = {}) {
       ready: `!panel.hidden && (panel.querySelector('.pool-ranking-row') || /\\S/.test(status?.textContent || '')) && !/Loading/i.test(status?.textContent || '')`,
       // First rows painted is clickToPaintMs; every row checked is completeMs.
       between: `const done = await B.waitUntil(() => !/Still checking|Loading/i.test(panel.textContent || ''), ${45000});
-    return { completeMs: done === null ? null : r1((await B.afterPaint()) - t0), rows: panel.querySelectorAll('.pool-ranking-row').length, ...(done === null ? { completeTimeout: true } : {}) };`,
+    return { completeMs: done === null ? null : r1((await B.afterPaint()) - t0), rows: panel.querySelectorAll('.pool-ranking-row').length, ...(done === null ? { completeTimeout: true, timeout: 'complete' } : {}) };`,
       close: 'toggle.click();',
       closed: 'panel.hidden',
     }],

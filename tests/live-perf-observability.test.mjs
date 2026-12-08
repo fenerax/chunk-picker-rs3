@@ -697,4 +697,9 @@ test('full-suite helpers: live-timings deltas, UX roll-up, surface specs and bud
   assert.deepEqual(rows.find(row => row.label === 'Search dialog: open (ms)'), { label: 'Search dialog: open (ms)', before: null, after: 40, delta: null, pct: null });
   assert.equal(rows.find(row => row.label === 'CLS: cold').after, 0.01);
   assert.equal(detectStalls([{ steps: { 'surfaces.search': { ms: null, skipped: 'absent', worker: {} } } }]).stallCount, 0, 'a skipped surface is not a stall');
+  assert.match(surfaces.find(([name]) => name === 'comparePool')[1].between, /timeout:\s*'complete'/, 'comparePool completion timeout propagates through standard timeout field');
+  const poolTimeoutStalls = detectStalls([{ steps: { 'surfaces.comparePool': { ms: 100, timeout: 'complete', worker: {} } } }]);
+  assert.equal(poolTimeoutStalls.stallCount, 1, 'comparePool completion timeout is flagged as a stall even when initial open was fast');
+  assert.equal(poolTimeoutStalls.severeStallCount, 1);
+  assert.deepEqual(poolTimeoutStalls.stalls[0].reasons, ['timeout']);
 });
