@@ -650,6 +650,7 @@ async function measureWrites(chrome, net, session, timeout) {
       await drainCommittedCommands(chrome, 2000);
       try {
         net.reset();
+        const beforeEvents = await chrome.evaluate(`(globalThis.__rs3Perf?.events ?? []).length`);
         const t0 = performance.now();
         const optimisticMs = await chrome.evaluate(`(async () => {
           const cb = document.querySelector('#active-tasks input[type="checkbox"]:not(:checked):not(:disabled)');
@@ -659,6 +660,8 @@ async function measureWrites(chrome, net, session, timeout) {
           return Math.round((performance.now() - s) * 10) / 10;
         })()`);
         await until(() => chrome.evaluate(`(globalThis.__benchCommittedRevisions?.length ?? 0) >= 1`), timeout, 80, 'single tick commit');
+        // Wait for refreshed tasks (inline or follow-up fetch) before recording settledMs and undoing.
+        await until(() => chrome.evaluate(`(globalThis.__rs3Perf?.events ?? []).slice(${beforeEvents}).some(e => e.name === 'tasks-shown' || e.name === 'duo-tasks-shown')`), timeout, 80, 'single tick tasks settled');
         await chrome.evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
         const settledMs = Math.round((performance.now() - t0) * 10) / 10;
         results.singleTick = { optimisticMs, settledMs, network: net.snapshot() };
@@ -736,6 +739,9 @@ async function runSingleIteration(cfg, opts) {
   const chromeExe = await findChrome(opts.chrome ?? cfg.chrome);
   const profile = await mkdtemp(path.join(os.tmpdir(), 'rs3-live-bench-'));
   const controller = new AbortController();
+  const onSignal = () => controller.abort();
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
   const readOnly = opts.mode !== 'full';
   let chrome, net;
   try {
@@ -785,16 +791,20 @@ async function runSingleIteration(cfg, opts) {
       : (poolKeys[0] ?? null);
     const candidates = activeMember ? (st.pools[activeMember]?.eligible ?? []).slice(0, 2).map(item => item.id ?? item) : [];
     let chunkTasks = null, previewFirst = null, previewSecond = null, previewRevisit = null;
+    const resetChunkTabToNeutral = () => chrome.evaluate(`document.querySelector('#chunk-info [data-tab="contents"]')?.click()`).catch(() => {});
     if (candidates.length >= 1) {
       await openChunkBySearch(chrome, candidates[0], opts.timeout);
       chunkTasks = await measureChunkTab(chrome, net, 'tasks', opts.timeout).catch(() => null);
       previewFirst = await measureChunkTab(chrome, net, 'unlock', opts.timeout).catch(() => null);
+      await resetChunkTabToNeutral();
     }
     if (candidates.length >= 2) {
       await openChunkBySearch(chrome, candidates[1], opts.timeout);
       previewSecond = await measureChunkTab(chrome, net, 'unlock', opts.timeout).catch(() => null);
+      await resetChunkTabToNeutral();
       await openChunkBySearch(chrome, candidates[0], opts.timeout);
       previewRevisit = await measureChunkTab(chrome, net, 'unlock', opts.timeout).catch(() => null);
+      await resetChunkTabToNeutral();
     }
 
     let writes = null;
@@ -811,8 +821,12 @@ async function runSingleIteration(cfg, opts) {
     }
     return { cold, warm, mapSweep, search, chunkTasks, previewFirst, previewSecond, previewRevisit, writes };
   } finally {
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
     net?.detach();
-    await chrome?.close().catch(() => {});
+    const closeTimer = setTimeout(() => controller.abort(), 5000);
+    closeTimer.unref?.();
+    await chrome?.close().catch(() => {}).finally(() => clearTimeout(closeTimer));
     await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }).catch(() => {});
   }
 }
