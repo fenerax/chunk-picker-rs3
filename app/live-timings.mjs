@@ -13,7 +13,7 @@ export const actions = Object.freeze([...serverActions, ...clientActions]);
 const actionSet = new Set(actions);
 const clientActionSet = new Set(clientActions);
 const flags = ['cached', 'coalesced', 'calculatorStarted', 'eligibilitySeeded', 'coldSolverHit', 'failed'];
-const serverStages = new Set(['engineMs', 'collectionMs', 'equipmentMs', 'presentationMs', 'currentBiSMs', 'activityMs', 'predictionMs', 'deathMs', 'totalMs', 'sandboxInputMs', 'sandboxProjectionMs', 'sandboxDeltaMs', 'sandboxSerializationMs', 'preparationMs', 'rollPoolMs', 'howMs', 'areaCheckMs', 'sandboxValidationMs', 'sandboxPoolMs', 'saveMs', 'inlineTasksMs', 'queueMs', 'wakeMs']);
+const serverStages = new Set(['engineMs', 'collectionMs', 'equipmentMs', 'presentationMs', 'currentBiSMs', 'activityMs', 'predictionMs', 'deathMs', 'totalMs', 'sandboxInputMs', 'sandboxProjectionMs', 'sandboxDeltaMs', 'sandboxSerializationMs', 'preparationMs', 'rollPoolMs', 'howMs', 'areaCheckMs', 'sandboxValidationMs', 'sandboxPoolMs', 'saveMs', 'inlineTasksMs', 'queueMs', 'wakeMs', 'coalesceMs']);
 const clientStages = new Set(['transferKb', 'moduleCount']);
 const stages = new Set([...serverStages, ...clientStages]);
 const CLIENT_SAMPLE_KEYS = new Set(['action', 'durationMs', 'cached', 'stages']);
@@ -38,11 +38,13 @@ export function formatServerTiming(totalMs, state = {}) {
       .sort((a, b) => b[1] - a[1])
       .slice(0, 6);
     for (const [key, value] of entries) parts.push(`${SERVER_TIMING_TOKENS.get(key)};dur=${duration(value).toFixed(1)}`);
-    // Queue and calculator wake time reveal shared-calculator load, including
-    // other pickers' work. Only aggregate (private administrator) requests see them.
+    // Queue, calculator wake and coalesce time reveal shared-calculator load,
+    // including other pickers' and prewarm work. Only aggregate (private administrator) requests see them.
     if (state.aggregate === true) {
       if (Number.isFinite(state.stages.queueMs) && state.stages.queueMs > 0) parts.push(`queue;dur=${duration(state.stages.queueMs).toFixed(1)}`);
       if (Number.isFinite(state.stages.wakeMs) && state.stages.wakeMs > 0) parts.push(`wake;dur=${duration(state.stages.wakeMs).toFixed(1)};desc="cold"`);
+      // Time a coalesced follower waited on a calculation that was already running.
+      if (Number.isFinite(state.stages.coalesceMs) && state.stages.coalesceMs > 0) parts.push(`coalesce;dur=${duration(state.stages.coalesceMs).toFixed(1)};desc="in-flight"`);
     }
   }
   return parts.join(', ');
@@ -67,7 +69,7 @@ export function noteTiming(metadata) {
     }
   }
   // A request's wait is the longest any of its calculations queued, not their sum.
-  if (metadata.source !== 'cache') for (const key of ['queueMs', 'wakeMs']) {
+  if (metadata.source !== 'cache') for (const key of ['queueMs', 'wakeMs', 'coalesceMs']) {
     if (Number.isFinite(metadata[key]) && metadata[key] > 0) current.stages[key] = Math.max(current.stages[key] ?? 0, duration(metadata[key]));
   }
 }

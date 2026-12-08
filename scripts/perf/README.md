@@ -5,6 +5,57 @@ provides synthetic multi-character groups, open-loop browser/plugin traffic,
 isolated-host controls and JSON receipts. Start with its scaled smoke; it is
 separate from the older capacity profiles and the default CI suite.
 
+## Browser benchmark suite (lanes A–C)
+
+`live-site-bench.mjs` measures a running picker in headless Chrome and writes
+schemaVersion 2 receipts (per-run medians, `spread`, `stalls`). `--compare`
+accepts schemaVersion 1 and 2 receipts.
+
+- Lane A, `--suite quick` (default): cold and warm load, map sweep, search,
+  Chunk Tasks and Preview. With `--mode full --allow-writes --expect-picker <id>`
+  it also times tick, burst-5 and roll. Three runs take about 2–3 minutes.
+- Lane B, `--suite full`: adds advisory surfaces (Compare Roll Pool, Global
+  Search, Why?, How?, Helper, Activity Info, Current BiS), chunk-menu and
+  backdrop smoothness, CLS, loading-text dwell and flicker counts, and a
+  390×844 phone pass at 4× CPU throttle. It also reads best-effort
+  `/api/admin/live-timings` deltas; on a non-admin session these read
+  `{ skipped }`. With write mode, Roll-2 runs only where the picker shows it
+  and is recorded as `{ skipped: 'single-chunk-roll' }` otherwise.
+
+Lane C, `synthetic-scale-bench.mjs`, never contacts the live site or a save. It
+forks `synthetic-scale-server.mjs` with a scrubbed environment on `127.0.0.1:0`
+inside a fresh OS temp workspace that is removed afterwards. Chrome resolves
+only 127.0.0.1.
+
+```sh
+node scripts/perf/synthetic-scale-bench.mjs --quick
+node scripts/perf/synthetic-scale-bench.mjs --scenarios scale,soak --label after --compare .local/perf/synthetic-runs/before-<stamp>.json
+```
+
+Scenarios:
+
+- `scale`: 5/50/120-chunk compact and branching worlds (`--quick`: 5 and 50).
+  Each world runs load, map sweep, Chunk Tasks, tick, undo, a 5-task burst,
+  roll and Roll-2. Roll-2 always runs here.
+- `duo-sse`: actor click to observer row paint in Group view, for both the tick
+  and the undo. `commitToObserverMs` is negative when the observer's SSE paint
+  beats the actor's own command response.
+- `switching`: character switch, and picker hops with three pickers and two
+  resident.
+- `sandbox`: holds the next sandbox evaluation inside the page, exits mid-flight
+  and watches the live UI for 2.5 s. The app aborts the request
+  (`abortedRequests`) or the held response is released after exit
+  (`heldResponses`); `staleLeaks` must stay 0.
+- `wake-contention`: two resident pickers; the calculator idle deadline and
+  session residency are shortened to 1.5 s, so every round sleeps, then fires
+  concurrent task and predict requests. Wake, queue and coalesce come from
+  admin live-timings deltas per round.
+- `soak`: map, panel, tick and undo cycles with GC'd heap, node and listener
+  growth.
+
+Each scenario writes a JSON receipt and a markdown table under
+`.local/perf/synthetic-runs/`. The combined receipt sits beside them.
+
 ## Server-only route and save measurements
 
 Run `server-routes.mjs` through the shared heavy-work wrapper with an explicit

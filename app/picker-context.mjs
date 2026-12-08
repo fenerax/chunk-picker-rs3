@@ -184,7 +184,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       const evaluation = await taskWorker.evaluate(stateInput ? { revision: state.revision, members: captured.members } : state,
         memberId, 'roll-pool', draft, key, input, undefined, [], 'full', stateInput);
       Object.assign(timing, { source: evaluation.hit && !evaluation.coalesced ? 'cache' : 'computed', coalesced: evaluation.coalesced, calculatorStarted: evaluation.calculatorStarted, stages: evaluation.timingMs?.stages ?? evaluation.timingMs });
-      noteTiming({ ...timing, timingMs: evaluation.timingMs, queueMs: evaluation.queueMs, wakeMs: evaluation.wakeMs });
+      noteTiming({ ...timing, timingMs: evaluation.timingMs, queueMs: evaluation.queueMs, wakeMs: evaluation.wakeMs, coalesceMs: evaluation.coalesceMs });
       value = evaluation.result;
     } catch {
       // A restarting or unavailable calculator must not block a roll or a state send.
@@ -934,7 +934,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         ? taskWorker.preparedEvaluation?.(() => stateInput.taskInputKey, memberId, state.revision) : undefined;
       const evaluation = reused ?? await taskWorker.evaluate(state, memberId, type, chunkId, key, input, signal, chunkIds, resultView, stateInput,
         side && type !== 'death-estimates' ? 'side' : evaluationLane, duoSidebarProjection, ...(Number.isFinite(playV2Deadline) ? [playV2Deadline] : []));
-      noteTiming({ source: evaluation.hit && !evaluation.coalesced ? 'cache' : 'computed', coalesced: evaluation.coalesced, calculatorStarted: evaluation.calculatorStarted, eligibilitySeeded: evaluation.eligibilitySeeded, coldSolverHit: evaluation.coldSolverHit, timingMs: evaluation.timingMs, queueMs: evaluation.queueMs, wakeMs: evaluation.wakeMs });
+      noteTiming({ source: evaluation.hit && !evaluation.coalesced ? 'cache' : 'computed', coalesced: evaluation.coalesced, calculatorStarted: evaluation.calculatorStarted, eligibilitySeeded: evaluation.eligibilitySeeded, coldSolverHit: evaluation.coldSolverHit, timingMs: evaluation.timingMs, queueMs: evaluation.queueMs, wakeMs: evaluation.wakeMs, coalesceMs: evaluation.coalesceMs });
       completed = !evaluation.cancelled;
       // Compress off the response path. Current lists survive retirement within
       // the existing quota, so reading them need not compile another worker.

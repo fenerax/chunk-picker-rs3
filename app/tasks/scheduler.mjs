@@ -83,7 +83,7 @@ const evaluationWith = (value, metadata) => {
   if (metadata.hit && !metadata.coalesced && descriptors.coldSolverHit) descriptors.coldSolverHit = { value: false };
   const result = Object.defineProperties({ ...metadata }, descriptors);
   // Observability must not change serialized scheduler replies or cache sizes.
-  for (const key of ['coalesced', 'calculatorStarted', 'queueMs', 'wakeMs']) if (Object.hasOwn(result, key)) Object.defineProperty(result, key, { enumerable: false });
+  for (const key of ['coalesced', 'calculatorStarted', 'queueMs', 'wakeMs', 'coalesceMs']) if (Object.hasOwn(result, key)) Object.defineProperty(result, key, { enumerable: false });
   return result;
 };
 function unlockEvaluation(reused) {
@@ -97,7 +97,7 @@ function unlockEvaluation(reused) {
 function cachedPlayValue(value) {
   const descriptors = Object.getOwnPropertyDescriptors(value);
   delete descriptors.hit;
-  delete descriptors.coalesced; delete descriptors.calculatorStarted; delete descriptors.queueMs; delete descriptors.wakeMs;
+  delete descriptors.coalesced; delete descriptors.calculatorStarted; delete descriptors.queueMs; delete descriptors.wakeMs; delete descriptors.coalesceMs;
   delete descriptors.resultJSON; delete descriptors.result;
   const playJSON = value.playJSON;
   return Object.defineProperties({ get result() { return JSON.parse(playJSON.toString('utf8')); } }, descriptors);
@@ -908,11 +908,17 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     outages.push([unavailableSince, idleClock.now()]); unavailableSince = undefined;
     if (outages.length > 8) outages.shift();
   }
-  // Queue and wake observation for one waiter; never serialized.
+  // Queue, wake and coalesce observation for one waiter; never serialized.
+  // queueMs: joined until the calculation started (or, for work answered
+  // without dispatch, until it was answered). coalesceMs: a follower that
+  // joined a calculation already running waited this long on someone else's
+  // work, whose engine stages started before this request existed.
   function waitTimes(entry, waiter) {
-    if (!Number.isFinite(entry.startedAt)) return {};
-    const from = Math.max(entry.queuedAt, waiter?.joinedAt ?? entry.queuedAt), to = entry.startedAt;
-    if (to <= from) return { queueMs: 0, wakeMs: 0 };
+    const now = idleClock.now();
+    const from = Math.max(entry.queuedAt ?? now, waiter?.joinedAt ?? entry.queuedAt ?? now);
+    if (!Number.isFinite(entry.startedAt)) return Number.isFinite(from) && now > from ? { queueMs: now - from, wakeMs: 0 } : {};
+    const to = entry.startedAt;
+    if (to <= from) return { queueMs: 0, wakeMs: 0, ...(waiter?.hit && now > from ? { coalesceMs: now - from } : {}) };
     const clipped = outages
       .map(([start, end]) => [Math.max(start, from), Math.min(end, to)])
       .filter(([start, end]) => end > start)
