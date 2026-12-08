@@ -5,8 +5,9 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 
-// Pause real calculator/publisher threads after writing their reserved temp
-// bytes. The one-shot preload leaves calculation code and input data intact.
+// Pause real calculator threads or owned publisher processes after writing
+// their reserved temp bytes. The one-shot preload leaves calculation code and
+// input data intact. The probe script itself has no IPC channel.
 export async function runWarmWriterProbe(directory, partition, source) {
   const preload = path.join(directory, 'pause-writer.mjs'), script = path.join(directory, 'probe.mjs'), armed = path.join(directory, 'pause-armed');
   await writeFile(armed, 'synthetic gate');
@@ -18,10 +19,11 @@ export async function runWarmWriterProbe(directory, partition, source) {
     const write = fs.writeFileSync;
     fs.writeFileSync = (file, ...args) => {
       const result = write(file, ...args);
-      if (!isMainThread && path.dirname(file) === ${JSON.stringify(path.join(directory, partition))}
+      if ((!isMainThread || typeof process.send === 'function') && path.dirname(file) === ${JSON.stringify(path.join(directory, partition))}
         && file.endsWith('.tmp') && fs.existsSync(${JSON.stringify(armed)})) {
         fs.unlinkSync(${JSON.stringify(armed)});
-        parentPort.postMessage({ type: 'test-warm-lock-held', file });
+        if (isMainThread) process.send({ type: 'test-warm-lock-held', file });
+        else parentPort.postMessage({ type: 'test-warm-lock-held', file });
         if (Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000) === 'timed-out') throw Error('Synthetic writer gate timed out');
       }
       return result;
@@ -35,14 +37,21 @@ export async function runWarmWriterProbe(directory, partition, source) {
     import { readdir, readFile, utimes } from 'node:fs/promises';
     import path from 'node:path';
     import { Worker } from 'node:worker_threads';
+    import { ChildProcess } from 'node:child_process';
     const directory = ${JSON.stringify(directory)};
     let resolveHeld;
     const heldMessage = new Promise(resolve => { resolveHeld = resolve; });
-    const emit = Worker.prototype.emit;
-    Worker.prototype.emit = function(event, ...args) {
-      if (event === 'message' && args[0]?.type === 'test-warm-lock-held') resolveHeld({ worker: this, file: args[0].file });
-      return emit.call(this, event, ...args);
-    };
+    for (const Type of [Worker, ChildProcess]) {
+      const emit = Type.prototype.emit;
+      Type.prototype.emit = function(event, ...args) {
+        if (event === 'message' && args[0]?.type === 'test-warm-lock-held') {
+          // stop() ends a paused thread or owned process while it holds the lock.
+          resolveHeld({ worker: this, file: args[0].file, stop: () => this instanceof Worker ? this.terminate() : this.kill('SIGKILL') });
+          return true;
+        }
+        return emit.call(this, event, ...args);
+      };
+    }
     async function held() {
       let timer;
       try {

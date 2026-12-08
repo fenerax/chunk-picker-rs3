@@ -70,7 +70,7 @@ test('RSS ceiling kills only the owned calculator immediately, including a nativ
   } finally { cp.fork = fork; syncBuiltinESMExports(); }
 });
 
-test('oversized inherited V8 flags reject imports and disable optional publication safely', () => {
+test('oversized inherited V8 flags reject imports while the owned publisher keeps its own heap policy', () => {
   const result = spawnSync(process.execPath, ['--max-old-space-size=8192', fileURLToPath(new URL('./fixtures/worker-memory-override.mjs', import.meta.url))], { encoding: 'utf8', timeout: 15000 });
   assert.equal(result.status, 0, result.stderr);
   const smallOverride = spawnSync(process.execPath, [`--max-old-space-size=${WORKER_OLD_GENERATION_MB + 2}`, fileURLToPath(new URL('./fixtures/worker-memory-override.mjs', import.meta.url))], { encoding: 'utf8', timeout: 15000 });

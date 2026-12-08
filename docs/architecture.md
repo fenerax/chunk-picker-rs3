@@ -208,7 +208,13 @@ Full detail panels hydrate on demand, and unrelated changes miss conservatively.
 
 Foreground task, chunk-planning and explicit Preview admission pauses queued
 warming while allowing its active candidate to finish. Preview completion leaves
-the same one-second quiet window for an immediate Unlock. Only saved task
+the same one-second quiet window for an immediate Unlock. An explicit Preview
+whose exact delta is cached answers from that delta even when its owner/partner
+projections were evicted or never prepared (a prediction prepares the owner and
+the first other member only, so larger groups never hold every member). One
+optional background refill per picker then rebuilds the pair, ahead of an older
+served Preview's optional partner phase, which it asks to yield. The delta never
+certifies saved task reuse; only the exact admitted projections do. Only saved task
 completion releases the new-revision foreground gate. At a new save, obsolete
 Preview waiters are rejected; an already
 active prediction from the immediately preceding revision can remain available

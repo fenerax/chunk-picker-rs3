@@ -70,6 +70,9 @@ const predictionInput = (state, input) => createHash('sha256').update(JSON.strin
   state.rules, state.taskRules, state.members?.map(member => [member.id, member.taskRules, state.legacy?.maps?.[member.sourceMapId]?.rules,
     hasRandomStartChoices(state, member) ? member.pendingRoll : []])])).digest('hex');
 export const predictionCacheKey = (state, memberId, chunkId, input) => JSON.stringify([state.revision, memberId, String(chunkId), predictionInput(state, input)]);
+// A prediction prepares reusable task bytes for its owner and the first other
+// member only (worker.mjs). Completeness for a larger group means that pair.
+export const preparedMemberIds = (state, memberId) => [memberId, ...(state.members ?? []).filter(member => member.id !== memberId).slice(0, 1).map(member => member.id)];
 
 // Preserve lazy result access when adding per-waiter metadata. Object spread
 // would parse the full task result even for callers that only send its bytes.
@@ -345,7 +348,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
             && (entry.reuseWaiters?.size || entry.confirmedTaskInputKey === reuse.taskInputKey))) {
           const peer = message.partnerUnlockReuse;
           const pair = peer && peer.memberId !== reuse.memberId && peer.taskInputKey === reuse.taskInputKey && peer.sourceRevision === reuse.sourceRevision;
-          picker.unlockResults.admitMany(pair ? [reuse, peer] : [reuse], entry.purpose === 'ranking' ? 0 : entry.warm ? reuse.priority : 3, entry.originalKey);
+          picker.unlockResults.admitMany(pair ? [reuse, peer] : [reuse], entry.purpose === 'ranking' ? 0 : entry.warm && !entry.refill ? reuse.priority : 3, entry.originalKey);
           boundUnlockResults(picker);
         }
       },
@@ -535,15 +538,18 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
         if (state.revision < picker.latestRevision) return Promise.reject(superseded());
         const predictionKey = predictionCacheKey({ ...state, revision: picker.taskRevision }, memberId, chunkId, input);
         const owner = state.members?.find(member => member.id === memberId);
-        if (/^\d+$/.test(String(chunkId)) && Array.isArray(owner?.unlocked) && !owner.unlocked.includes(String(chunkId))
-          && !picker.unlockResults.hasCompletePrediction(predictionKey, state.members.map(member => member.id))) {
-          // A delta may outlive its bounded prepared pair. Explicit interest
-          // must also prepare missing task bytes while its delta is displayed.
-          prediction?.invalidatePrediction(predictionKey, pickerId);
-        }
+        // A delta may outlive its bounded prepared pair, or a larger group may
+        // never have more than the calculated pair. The exact cached delta is
+        // served now; missing task bytes refill once behind it. Saved reuse
+        // still requires those projections, never this delta.
+        const refill = /^\d+$/.test(String(chunkId)) && Array.isArray(owner?.unlocked) && !owner.unlocked.includes(String(chunkId))
+          && !picker.unlockResults.hasCompletePrediction(predictionKey, preparedMemberIds(state, memberId))
+          && prediction?.peekPrediction(predictionKey, pickerId) !== undefined;
         picker.unlockResults.touchPrediction(predictionKey);
         prediction?.cancelPrewarm({ keepActiveKey: predictionKey }, pickerId);
-        return predictionLane().evaluate(state, memberId, type, chunkId, predictionKey, input, signal, [], 'full', undefined, false, pickerId);
+        const preview = predictionLane().evaluate(state, memberId, type, chunkId, predictionKey, input, signal, [], 'full', undefined, false, pickerId);
+        if (refill) prediction.refillPrediction(state, memberId, chunkId, predictionKey, input, pickerId);
+        return preview;
       }
       if (evaluationLane === 'side' || type === 'chunk-planning') {
         if (state.revision < picker.latestRevision) return Promise.reject(superseded());
@@ -632,11 +638,10 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
       // Ranking deltas may displace a reviewed choice's response from the LRU.
       // Its complete prepared bytes still satisfy automatic preparation, so a
       // refill must not repeat that calculation merely to restore the delta.
-      const memberIds = state.members?.map(member => member.id) ?? [];
-      if (memberIds.length && picker.unlockResults.getDiagnostics().entries) {
+      if (state.members?.length && picker.unlockResults.getDiagnostics().entries) {
         groups = groups.map(group => group.purpose === 'ranking' ? group : { ...group,
           chunkIds: group.chunkIds.filter(chunkId => !picker.unlockResults.hasCompletePrediction(
-            predictionCacheKey({ ...state, revision: picker.taskRevision }, group.memberId, chunkId, input), memberIds)) });
+            predictionCacheKey({ ...state, revision: picker.taskRevision }, group.memberId, chunkId, input), preparedMemberIds(state, group.memberId))) });
       }
       if (!prediction && !groups.some(group => group.chunkIds.length)) return { queued: 0 };
       return predictionLane().prewarm(state, input, groups, signal, picker.taskRevision, pickerId);
@@ -1611,6 +1616,33 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       if (cache.get(key)?.type !== 'predict') return false;
       return cache.delete(key);
     },
+    // An explicit Preview served from its cached delta refills missing task
+    // bytes as optional work: one per picker, behind interactive requests, and
+    // ahead of an older Preview's optional partner pair, which it asks to yield.
+    refillPrediction(state, memberId, chunkId, originalKey, input, pickerId = 'legacy-shared') {
+      const key = pickerKey(pickerId, originalKey);
+      if (closed || closedPickers.has(pickerId) || status === 'restart-required' || state.revision < revisionFor(pickerId)) return false;
+      const existing = pending.get(key);
+      if (existing) {
+        // Background work for this exact key already prepares the pair; it now
+        // carries explicit interest instead of ranking or bulk priority.
+        if (existing.warm && existing.type === 'predict') { existing.purpose = undefined; existing.refill = true; }
+        return false;
+      }
+      for (const entry of [...warmQueue]) if (entry.pickerId === pickerId && entry.refill && !entry.waiters.size) {
+        entry.warm = false; warmCounts.cancelled++; cancel(entry, unavailable('Background prediction cancelled.'));
+      }
+      if (warmQueue.length >= maxPrewarmQueue) { warmCounts.skipped++; return false; }
+      const releaseFair = admitFair(pickerId);
+      if (!releaseFair) { warmCounts.skipped++; return false; }
+      const entry = { releaseFair, key, originalKey, pickerId, input, state: isResidentState(state) ? cloneResidentState(state) : structuredClone(state),
+        memberId, type: 'predict', chunkId: String(chunkId), revision: state.revision, queuedAt: idleClock.now(), waiters: new Set(), warm: true, refill: true };
+      if (!parkInput(entry)) { releaseFair(); warmCounts.skipped++; return false; }
+      if (PROFILE_ENABLED) profile.queued(entry, profileLane);
+      pending.set(key, entry); warmQueue.unshift(entry); waitDeadline(entry); warmCounts.queued++;
+      if (active?.pickerId === pickerId && active.key !== key) skipServedPartner();
+      wake(); pump(); return true;
+    },
     peekPrediction(key, pickerId) {
       key = pickerKey(pickerId, key);
       if (closed) return;
@@ -1870,7 +1902,10 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       }
       const previous = prewarmSubscriptions.get(pickerId);
       previous?.signal?.removeEventListener('abort', previous.abort);
-      for (const entry of [...pending.values()]) if (entry.pickerId === pickerId && entry.warm && entry.type === 'predict' && !desired.has(entry.key)) {
+      // An explicit Preview's refill is not part of the automatic plan, which
+      // skips cached deltas. Saves, interactive requests and a newer Preview
+      // still cancel it through supersede and cancelPrewarm.
+      for (const entry of [...pending.values()]) if (entry.pickerId === pickerId && entry.warm && !entry.refill && entry.type === 'predict' && !desired.has(entry.key)) {
         entry.warm = false; warmCounts.cancelled++;
         if (!entry.waiters.size && !served(entry)) cancel(entry, unavailable('Background prediction cancelled.'));
       }
@@ -1888,13 +1923,13 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         if (PROFILE_ENABLED) profile.queued(entry, profileLane);
         pending.set(key, entry); warmQueue.push(entry); waitDeadline(entry); queued++; warmCounts.queued++;
       }
-      const abort = () => scheduler.cancelPrewarm({}, pickerId);
+      const abort = () => scheduler.cancelPrewarm({ keepRefill: true }, pickerId);
       prewarmSubscriptions.set(pickerId, { signal, abort });
       signal?.addEventListener('abort', abort, { once: true });
       if (queued) wake();
       pump(); return { queued };
     },
-    cancelPrewarm({ keepActive = false, keepActiveKey } = {}, pickerId) {
+    cancelPrewarm({ keepActive = false, keepActiveKey, keepRefill = false } = {}, pickerId) {
       const previous = prewarmSubscriptions.get(pickerId);
       previous?.signal?.removeEventListener('abort', previous.abort);
       prewarmSubscriptions.delete(pickerId);
@@ -1903,7 +1938,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         prewarmSubscriptions.clear();
       }
       for (const entry of [...pending.values()]) if (entry.warm && (pickerId === undefined || entry.pickerId === pickerId)) {
-        if (active === entry && (keepActive || pickerKey(entry.pickerId, keepActiveKey) === entry.key)) continue;
+        if (active === entry && (keepActive || pickerKey(entry.pickerId, keepActiveKey) === entry.key) || keepRefill && entry.refill) continue;
         entry.warm = false; warmCounts.cancelled++;
         if (!entry.waiters.size && !served(entry)) cancel(entry, unavailable('Background prediction cancelled.'));
       }

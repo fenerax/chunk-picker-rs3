@@ -513,7 +513,7 @@ test('explicit cached Preview promotes prewarmed projection without calculation 
   assert.equal(foreground.workers[0].requests().length, 0);
 });
 
-test('explicit Preview rebuilds a missing peer or evicted pair while active work still coalesces', async t => {
+test('explicit Preview serves its cached delta at once and refills a missing peer or evicted pair once in the background', async t => {
   const foreground = fakeFactory(), prediction = fakeFactory();
   const scheduler = await createTaskScheduler({ workerFactory: foreground.create, predictionWorkerFactory: prediction.create,
     predictionCacheLimit: 2, predictionCacheBytes: 10000 });
@@ -524,25 +524,127 @@ test('explicit Preview rebuilds a missing peer or evicted pair while active work
   const a = hypothetical('12342'), b = hypothetical('12344');
   const preview = chunk => scheduler.evaluate(before, 'actor1', 'predict', chunk, `preview:${chunk}`, 'before');
   const first = preview('12342'); await nextTurn();
-  const producer = prediction.workers[0]; producer.finish({ unlockReuse: reuse(a) }); await first;
+  const producer = prediction.workers[0], predicts = () => producer.messages.filter(message => message.type === 'predict');
+  producer.finish({ unlockReuse: reuse(a) }); await first;
   assert.equal(scheduler.getDiagnostics().predictionLane.cache.entries, 1);
-  const missingPeer = preview('12342');
-  assert.equal(producer.requests().length, 2, 'cached delta cannot substitute for a missing partner result');
-  producer.finish({ unlockReuse: reuse(a), partnerUnlockReuse: reuse(a, 'reed') }); assert.equal((await missingPeer).hit, false);
-  assert.equal((await preview('12342')).hit, true); assert.equal(producer.requests().length, 2, 'complete retained pair keeps cached Preview fast');
-  const other = preview('12344'); producer.finish({ unlockReuse: reuse(b), partnerUnlockReuse: reuse(b, 'reed') }); await other;
+  const missingPeer = await preview('12342');
+  assert.equal(missingPeer.hit, true, 'the exact cached delta is served without waiting for the missing partner');
+  await nextTurn();
+  assert.equal(predicts().length, 2, 'one background refill prepares the missing partner');
+  assert.equal(predicts()[1].chunkId, '12342'); assert.equal(predicts()[1].memberId, 'actor1');
+  assert.equal((await preview('12342')).hit, true); await nextTurn();
+  assert.equal(predicts().length, 2, 'a repeated click during the refill queues no second calculation');
+  producer.finish({ unlockReuse: reuse(a), partnerUnlockReuse: reuse(a, 'reed') }); await nextTurn();
+  assert.equal((await preview('12342')).hit, true); await nextTurn();
+  assert.equal(predicts().length, 2, 'complete retained pair keeps cached Preview fast');
+  const other = preview('12344'); await nextTurn(); producer.finish({ unlockReuse: reuse(b), partnerUnlockReuse: reuse(b, 'reed') }); await other;
   assert.equal(scheduler.getDiagnostics().predictionLane.cache.entries, 2, 'delta cache retains both candidate responses');
-  const evicted = preview('12342');
-  assert.equal(producer.requests().length, 4, 'a cached delta whose pair was evicted reruns the prediction');
-  producer.finish({ type: 'prediction-prepared', unlockReuse: reuse(a) });
-  const coalesced = preview('12342');
-  assert.equal(producer.requests().length, 4, 'active owner-only publication keeps the same pending calculation');
-  producer.finish({ unlockReuse: reuse(a), partnerUnlockReuse: reuse(a, 'reed') });
-  assert.equal((await evicted).hit, false); assert.equal((await coalesced).hit, true);
-  assert.equal((await preview('12342')).hit, true); assert.equal(producer.requests().length, 4);
-  const owned = preview('12341'); producer.finish(); await owned;
+  const evicted = await preview('12342');
+  assert.equal(evicted.hit, true, 'an evicted pair does not delay the cached delta');
+  await nextTurn();
+  assert.equal(predicts().length, 4, 'an evicted pair refills in the background');
+  producer.emit('message', { id: predicts()[3].id, type: 'prediction-prepared', unlockReuse: reuse(a) });
+  assert.equal((await preview('12342')).hit, true); await nextTurn();
+  assert.equal(predicts().length, 4, 'active owner-only publication keeps the same pending refill');
+  producer.finish({ unlockReuse: reuse(a), partnerUnlockReuse: reuse(a, 'reed') }); await nextTurn();
+  assert.equal((await preview('12342')).hit, true); await nextTurn(); assert.equal(predicts().length, 4);
+  const owned = preview('12341'); await nextTurn(); producer.finish(); await owned;
   assert.equal((await preview('12341')).hit, true, 'owned chunks need no hypothetical reusable pair');
-  assert.equal(producer.requests().length, 5); assert.equal(foreground.workers[0].requests().length, 0);
+  await nextTurn();
+  assert.equal(predicts().length, 5); assert.equal(foreground.workers[0].requests().length, 0);
+});
+
+test('a group larger than two keeps its cached Preview, and a delta-only hit never certifies saved task reuse', async t => {
+  const foreground = fakeFactory(), prediction = fakeFactory();
+  const scheduler = await createTaskScheduler({ workerFactory: foreground.create, predictionWorkerFactory: prediction.create });
+  t.after(() => scheduler.close());
+  const trio = () => {
+    const value = createGroupState([{ id: 'actor1', name: 'Player' }, { id: 'reed', name: 'Reed' }, { id: 'wren', name: 'Wren' }]);
+    value.members[0].unlocked = ['12341']; value.members[1].unlocked = ['12343']; value.members[2].unlocked = ['12345'];
+    return value;
+  };
+  const before = trio(), after = structuredClone(before); after.revision = 1; after.members[0].unlocked.push('12342');
+  const other = structuredClone(before); other.revision = 1; other.members[0].unlocked.push('12344');
+  const preview = chunk => scheduler.evaluate(before, 'actor1', 'predict', chunk, `preview:${chunk}`, 'before');
+  const first = preview('12342'); await nextTurn();
+  const producer = prediction.workers[0], predicts = () => producer.messages.filter(message => message.type === 'predict');
+  // The worker prepares the owner and the first other member, never a third.
+  producer.finish({ unlockReuse: reuse(after), partnerUnlockReuse: reuse(after, 'reed') }); await first;
+  for (let click = 0; click < 3; click++) assert.equal((await preview('12342')).hit, true);
+  await nextTurn();
+  assert.equal(predicts().length, 1, 'the prepared pair of a larger group is complete; repeated Preview recomputes nothing');
+
+  // Exact keys stay separate: a different member, chunk or gameplay input misses.
+  const reed = scheduler.evaluate(before, 'reed', 'predict', '12342', 'preview:reed', 'before'); await nextTurn();
+  assert.equal(predicts().length, 2); assert.equal(predicts()[1].memberId, 'reed');
+  producer.finish(); await reed;
+  const changed = scheduler.evaluate(before, 'actor1', 'predict', '12342', 'preview:changed', 'other-input'); await nextTurn();
+  assert.equal(predicts().length, 3, 'changed gameplay input never reuses another delta'); producer.finish(); await changed;
+
+  // A delta-only hit (owner bytes absent) still answers Preview immediately,
+  // but a confirmed save before any projection lands recalculates its tasks.
+  const deltaOnly = preview('12344'); await nextTurn();
+  producer.finish(); await deltaOnly;
+  assert.equal((await preview('12344')).hit, true, 'cached delta without any projection is still served');
+  await nextTurn();
+  assert.equal(predicts().length, 5, 'one background refill was queued for the missing projections');
+  scheduler.cancelPrewarm({});
+  scheduler.setRevision(1, 'saved');
+  assert.equal(scheduler.preparedEvaluation(taskReuseInputKey(other), 'actor1', 1), undefined, 'the delta never certifies reuse');
+  const saved = scheduler.evaluate(other, 'actor1', 'evaluate', undefined, 'after', 'saved', undefined, [], 'play-v1');
+  await nextTurn();
+  assert.equal(foreground.workers[0].requests().length, 1, 'the saved unlock calculates its tasks');
+  foreground.workers[0].finish({ playJSON: shared({ format: 'play-v1', tasks: [{ id: 'fresh' }] }) });
+  const result = await saved;
+  assert.notEqual(result.resultCache?.unlockPredictionHit, true);
+  assert.deepEqual(result.result.tasks, [{ id: 'fresh' }]);
+});
+test('an active explicit refill survives automatic prewarm reconciliation but not interactive work or a superseding save', async t => {
+  const foreground = fakeFactory(), prediction = fakeFactory();
+  const scheduler = await createTaskScheduler({ workerFactory: foreground.create, predictionWorkerFactory: prediction.create });
+  t.after(() => scheduler.close());
+  const before = state(), after = structuredClone(before); after.revision = 1; after.members[0].unlocked.push('12342'); after.members[0].selected = [];
+  const preview = chunk => scheduler.evaluate(before, 'actor1', 'predict', chunk, `preview:${chunk}`, 'before');
+  const first = preview('12342'); await nextTurn();
+  const producer = prediction.workers[0];
+  const predicts = () => producer.messages.filter(message => message.type === 'predict');
+  const cancels = () => producer.messages.filter(message => message.type === 'cancel').map(message => message.id);
+  producer.finish(); await first;
+  const refill = async () => {
+    assert.equal((await preview('12342')).hit, true); await nextTurn();
+    return predicts().at(-1).id;
+  };
+
+  // The picker's automatic plan runs after the cached response; it skips the
+  // cached delta's key and must leave the explicit refill running.
+  const active = await refill();
+  assert.equal(predicts().length, 2);
+  scheduler.prewarm(before, 'before', [{ memberId: 'actor1', chunkIds: ['12342', '12344'] }]);
+  scheduler.prewarm(before, 'before', [{ memberId: 'actor1', chunkIds: ['12344'] }]);
+  scheduler.prewarm(before, 'before', []);
+  await nextTurn();
+  assert.deepEqual(cancels(), [], 'automatic reconciliation sends no cancel to the refill');
+  assert.equal(predicts().length, 2, 'and does not replace it');
+  producer.finish({ unlockReuse: reuse(after), partnerUnlockReuse: reuse(after, 'reed') }); await nextTurn();
+  assert.equal(scheduler.getDiagnostics().unlockReuse.entries, 2, 'the refill completed and admitted its pair');
+  assert.equal(predicts().at(-1).id, active);
+
+  // An interactive request still cancels it (picker-context cancels warming
+  // when a foreground task request starts).
+  const other = preview('12344'); await nextTurn(); producer.finish(); await other;
+  const interrupted = await (async () => { assert.equal((await preview('12344')).hit, true); await nextTurn(); return predicts().at(-1).id; })();
+  scheduler.cancelPrewarm({ keepTasks: true });
+  assert.deepEqual(cancels(), [interrupted], 'interactive work cancels the refill');
+  producer.emit('message', { id: interrupted, result: { cancelled: true }, evaluationMs: 1 }); await nextTurn();
+
+  // A superseding save cancels a refill that cannot serve that save.
+  const stale = await (async () => { assert.equal((await preview('12344')).hit, true); await nextTurn(); return predicts().at(-1).id; })();
+  assert.notEqual(stale, interrupted);
+  scheduler.setRevision(2, 'saved');
+  await nextTurn();
+  assert.equal(cancels().includes(stale), true, 'a superseding save cancels the refill');
+  producer.finish({ unlockReuse: reuse(after, 'actor1', 0, 'late') });
+  assert.equal(scheduler.getDiagnostics().unlockReuse.entries, 2, 'a late cancelled refill admits nothing');
 });
 async function savedRace(t, options = {}) {
   const foreground = fakeFactory(), prediction = fakeFactory();

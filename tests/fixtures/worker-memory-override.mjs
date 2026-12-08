@@ -8,14 +8,18 @@ import { createWorkerPreparation, preparedCollectionKey, encodePreparedCollectio
 await assert.rejects(runImportJob({ kind: 'parse', chunks: [Buffer.from('{}')], headers: { 'content-type': 'application/json' } }),
   error => error.status === 422 && error.message.includes('available memory'));
 
-// Optional publication fails closed too: calculators can rebuild the graph,
-// and an oversized inherited flag never starts an unbounded publisher.
+// Optional publication runs in its own process with explicit heap flags
+// appended after the inherited one, so the oversized flag cannot widen it and
+// publication still completes within the publisher policy.
 const directory = await mkdtemp(path.join(tmpdir(), 'publisher-heap-override-'));
 const data = { datasetDigest: 'synthetic', definitions: {} };
 const preparation = createWorkerPreparation(data, { directory });
+const warnings = [], warn = console.warn;
+console.warn = message => { warnings.push(String(message)); };
 try {
   preparation.accept({ preparedCollection: encodePreparedCollection(preparedCollectionKey(data), {}) });
   await preparation.settled();
-  assert.equal(preparation.input().collectPreparedCollection, undefined);
-  assert.deepEqual(await readdir(directory), []);
-} finally { await preparation.clear(); await rm(directory, { recursive: true, force: true }); }
+  assert.equal(preparation.input().collectPreparedCollection, false);
+  assert.equal((await readdir(directory)).filter(name => name.startsWith('rs3-prepared-')).length, 1);
+  assert.deepEqual(warnings, []);
+} finally { console.warn = warn; await preparation.clear(); await rm(directory, { recursive: true, force: true }); }

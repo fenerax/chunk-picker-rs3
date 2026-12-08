@@ -217,6 +217,63 @@ test('a served Preview skips partner pre-caching when interactive work queues be
   assert.equal(skipped.has(idFor('third')), false, 'the last Preview keeps its partner when nothing waits');
 });
 
+test('an explicit cached Preview refill cuts in ahead of an older served Preview partner pair', async t => {
+  const workers = [];
+  const scheduler = await createTaskScheduler({
+    eligibilityProofSeeding: false,
+    workerFactory() {
+      const worker = new EventEmitter();
+      worker.messages = [];
+      worker.postMessage = message => worker.messages.push(message);
+      worker.terminate = async () => { worker.emit('exit', 0); };
+      workers.push(worker);
+      queueMicrotask(() => worker.emit('message', { type: 'ready', catalogue: [], supports: ['evaluate', 'predict'] }));
+      return worker;
+    },
+  });
+  t.after(() => scheduler.close());
+  const member = (id, unlocked) => ({ id, unlocked, selected: [], pendingRoll: [] });
+  const state = { revision: 0, rules: {}, members: [member('actor1', ['12341']), member('actor2', ['12343']), member('actor3', ['12345'])] };
+  const preview = chunkId => scheduler.evaluate(state, 'actor1', 'predict', chunkId, `preview:${chunkId}`, 'synthetic-input');
+  const sent = type => workers.flatMap(worker => worker.messages.filter(message => message.type === type).map(message => ({ worker, message })));
+  const result = { delta: { tasksAdded: [] } };
+  const reply = (index, type) => { const { worker, message } = sent('predict')[index]; worker.emit('message', { id: message.id, ...(type ? { type } : {}), result, evaluationMs: 1 }); };
+
+  // B's delta is cached, but the producer left no reusable task bytes.
+  const first = preview('12344');
+  await until(() => sent('predict').length === 1, () => 'first Preview was not dispatched');
+  reply(0, 'prediction-prepared'); await first; reply(0);
+  await new Promise(resolve => setImmediate(resolve));
+
+  // A is served and its optional partner pair is still running.
+  const older = preview('12342');
+  await until(() => sent('predict').length === 2, () => 'older Preview was not dispatched');
+  reply(1, 'prediction-prepared'); await older;
+  assert.equal(sent('skip-partner').length, 0);
+
+  // Returning to B answers from the exact cached delta immediately and asks
+  // A's stale partner phase, not A itself, to yield to B's single refill.
+  const returned = await preview('12344');
+  assert.equal(returned.hit, true);
+  assert.deepEqual(returned.result.delta, result.delta);
+  await until(() => sent('skip-partner').length === 1, () => 'the refill did not preempt the stale partner');
+  const olderId = sent('predict')[1].message.id;
+  assert.equal(sent('skip-partner')[0].message.id, olderId);
+  assert.equal(Atomics.load(new Int32Array(sent('predict')[1].message.cancellation), 0), 2);
+  assert.equal(sent('cancel').length, 0, 'the served older Preview is not cancelled');
+  assert.equal((await preview('12344')).hit, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent('predict').length, 2, 'the refill waits for the yielding producer and is queued once');
+
+  reply(1);
+  await until(() => sent('predict').length === 3, () => 'the refill did not dispatch after the partner yielded');
+  assert.equal(sent('predict')[2].message.chunkId, '12344');
+  assert.equal(sent('predict')[2].message.memberId, 'actor1');
+  reply(2, 'prediction-prepared'); reply(2);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent('predict').length, 3);
+});
+
 test('the calculator process host maps skip-partner onto the child cancellation flag without cancelling', async t => {
   const f = hostFixture(t);
   f.worker.postMessage({ id: 7, type: 'predict', pickerId: 'synthetic', cancellation: new SharedArrayBuffer(4) });

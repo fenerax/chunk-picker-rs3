@@ -256,7 +256,11 @@ test('the play fast path fails closed to the full JS result', { skip }, () => {
 
 async function startWorker(enabled) {
   const { definitions, world } = native;
-  const env = { ...process.env, RS3_WASM_SOLVER: enabled ? '1' : '0', RS3_PLAY_V2_LATE_MS: '600000' };
+  const env = { ...process.env, RS3_WASM_SOLVER: enabled ? '1' : '0', RS3_PLAY_V2_LATE_MS: '600000',
+    // How's proof depends on finishing inside its wall-clock budget; the
+    // play-only side evaluates eligibility cold, so a loaded runner can exhaust
+    // the 20 s default and export a budget gap instead of the exact proof.
+    RS3_HOW_BUDGET_MS: '600000' };
   const worker = new Worker(new URL('../app/tasks/worker.mjs', import.meta.url), {
     env,
     resourceLimits: TASK_WORKER_RESOURCE_LIMITS,

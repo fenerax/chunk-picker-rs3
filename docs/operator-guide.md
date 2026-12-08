@@ -29,12 +29,20 @@ queued job can run. A calculator isolate OOM retains its error code across proce
 rejects affected requests with a retryable 503, and uses the existing bounded
 recovery/restart budget. Saves stay in the writer.
 
-The short-lived collection publisher has a separate 128 MiB old-generation /
-16 MiB young-generation ceiling. Its input is shared backing memory, bounded
-to 128 MiB by the existing collection quota. Publication failure disables this
-optional cache; a memory failure writes a bounded journal warning, and the
-calculator rebuilds normally. Its startup also refuses
-inherited heap flags that would override its ceiling.
+The short-lived collection publisher is an owned child process with a
+separate 128 MiB old-generation / 16 MiB young-generation ceiling, applied as
+explicit `--max-old-space-size=128 --max-semi-space-size=8` flags after any
+inherited ones. A thread could not hold this policy: V8 heap flags are
+process-wide, so a server started with a larger `--max-old-space-size` (for
+example a systemd drop-in) used to override the thread's resource limits and
+make every publication refuse at startup. The body streams to the publisher
+over stdin from shared backing memory, bounded to 128 MiB by the existing
+collection quota; checksum, namespace and atomic publication are unchanged.
+Publication failure disables this optional cache and the calculator rebuilds
+normally. The journal distinguishes the two memory outcomes: `refused to
+start: effective V8 heap limit … exceeds its 128 MiB policy` is a
+configuration refusal before any body is read, while `exceeded its memory
+ceiling` means the publisher's own allocations reached the ceiling (V8 abort).
 
 `RS3_TASK_WORKER_MODE=thread` remains a diagnostic opt-in with the same V8
 limits, but it lacks process/native-allocation isolation and the per-child RSS
@@ -70,7 +78,9 @@ checks backup, compressed export and replacement preparation in turn. Its
 conservative upper bound rather than claiming per-isolate RSS.
 The publisher probe writes a maximum-sized 128 MiB shared collection through
 temporary-file and persistent-store publication and
-reports its finishing heap plus the coordinator/worker RSS high-water mark.
+reports its finishing heap, effective heap limit and the publisher
+process's RSS high-water mark. It may also run under a larger parent
+`--max-old-space-size`; the publisher keeps its own 152 MiB V8 heap limit.
 Run publication as an unprivileged user; the existing root cache-access
 refusal stays in place.
 
@@ -82,6 +92,7 @@ with each probe holding the shared heavy-work lock:
 | 129.9 MiB scaled pack, 5,830 chunks, 32,016 tasks; all seven stages | 534.4 MiB | 1,117.5 MiB | Calculator relay and isolate; largest single-isolate before-GC heap |
 | 20,000 custom tasks, two maps, 2,000 notes of 36,000 ASCII bytes; all import stages | Not sampled separately | 1,112.0 MiB | Coordinator plus one import worker, including fixture creation |
 | Maximum 128 MiB collection, temporary and persistent publication | 7.1 MiB at publication (not a transient heap peak) | 319.2 MiB | Coordinator plus publisher and shared input |
+| Same, owned publisher process, parent `--max-old-space-size=4096`, Node 24.23.0, 2026-12-08 | 5.6 MiB at publication; effective limit 152 MiB | 374.6 MiB | Publisher process only: stdin copy plus persistent header/body write |
 
 The 2,048 MiB old-generation ceiling is 3.8 times the calculator's observed
 heap maximum; its 3,072 MiB RSS guard is 2.7 times observed owned-process RSS.
