@@ -211,6 +211,10 @@ const PLAY_V2_ENVELOPE_BYTES = 256;
 // covers waiters that joined after dispatch, whose deadline was never sent.
 const envMs = (name, fallback) => { const n = Number(process.env[name]); return Number.isFinite(n) && n >= 0 ? n : fallback; };
 const PLAY_V2_LATE_MS = envMs('RS3_PLAY_V2_LATE_MS', 6000), PLAY_V2_RESERVE_MS = 1000;
+// How's wall-clock budget covers its eligibility capture as well as replay, so
+// an exact-output comparison on a loaded runner can exhaust it. Tests that
+// compare proofs widen it explicitly; production keeps the engine default.
+const HOW_BUDGET_MS = envMs('RS3_HOW_BUDGET_MS', undefined);
 const playV2Budget = (timingMs, started, deadline) => ({ timingMs, started, deadline: Number.isFinite(deadline) ? deadline : undefined });
 const playV2Open = budget => performance.now() - budget.started <= PLAY_V2_LATE_MS
   && (budget.deadline === undefined || Date.now() + PLAY_V2_RESERVE_MS < budget.deadline);
@@ -1021,7 +1025,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
         // A play-only baseline lacks the full rows How replays; How evaluates itself.
         const cached = snapshots.get(JSON.stringify(calculationKey(state, memberId, input)));
         const baseline = cached?.playOnly ? undefined : cached?.baseline;
-        result = timed(timingMs, 'howMs', () => engine.how(state, memberId, chunkId, { cancelled: abandoned, baseline, context: { datasetDigest: selectedDataset.digest } }));
+        result = timed(timingMs, 'howMs', () => engine.how(state, memberId, chunkId, { cancelled: abandoned, baseline, budgetMs: HOW_BUDGET_MS, context: { datasetDigest: selectedDataset.digest } }));
         if (!abandoned()) howCache.set(key, result);
       }
       if (abandoned()) result = { cancelled: true };

@@ -3309,11 +3309,14 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     if (result.metrics.processingFallbacks === 0 && !result.metrics.playOnly && !isBaseline) howInputs.set(result.processing, eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics));
     return result;
   }
-  function how(state, memberId, taskId, { limits, context, cancelled, baseline } = {}) {
+  // budgetMs is a trusted operator/test override of the whole request's wall
+  // clock (eligibility capture plus replay); caller limits stay capped at 25 s.
+  function how(state, memberId, taskId, { limits, context, cancelled, baseline, budgetMs } = {}) {
     state = { ...state, members: state.members.map(owner => projectMemberTaskFacts(state, owner, catalogue)) };
     const inputKey = eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics);
     const closure = baseline?.processing && howInputs.get(baseline.processing) === inputKey ? baseline.processing : undefined;
-    const howRequest = { taskId, limits, cancelled, closure, deadline: performance.now() + Math.min(25000, limits?.replayMs ?? 20000), context: { datasetDigest: dataset?.digest ?? 'injected', capabilityInputKey: inputKey, ...context } };
+    const budget = Number.isFinite(budgetMs) && budgetMs >= 0 ? budgetMs : Math.min(25000, limits?.replayMs ?? 20000);
+    const howRequest = { taskId, limits, cancelled, closure, deadline: performance.now() + budget, context: { datasetDigest: dataset?.digest ?? 'injected', capabilityInputKey: inputKey, ...context } };
     try { return computeEligibility(state, memberId, { reuseEligibility: false, howRequest }).howProof; }
     catch (error) { if (error.proof) return error.proof; throw error; }
   }
