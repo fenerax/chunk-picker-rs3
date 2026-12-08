@@ -345,5 +345,8 @@
   },
   "app/web/account-panel.mjs :: 'Player invitations'": {
     "reason": "Owner invitation management creates, replaces and revokes single-use registry invitations and copies secret links, which the read-only gallery cannot perform. Synthetic account-panel tests cover create, copy, replace and revoke; owner invite HTTP tests cover owner scope and CSRF; an isolated synthetic browser walkthrough covers the dialog and acceptance at desktop and phone widths."
+  },
+  "app/web/screen-map.mjs :: `Pick ${owner.name}’s starting chunk`": {
+    "reason": "Empty-map exact-start dialog reuses the same searchable starting-chunk picker layout as the Setup Guide start step; submitting writes choose-start on an empty map, which the read-only gallery forbids. Covered by web-browser, setup-guide, and cache-island-policy tests plus synthetic desktop and 390 px phone checks."
   }
 }
