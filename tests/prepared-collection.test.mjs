@@ -11,8 +11,10 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
+import { fork, spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { preparedCollectionKey, encodePreparedCollection, decodePreparedCollection, createWorkerPreparation,
-  validPreparedCollectionEntry, PREPARED_COLLECTION_LIMIT, readPreparedCollectionFile } from '../app/tasks/prepared-collection.mjs';
+  validPreparedCollectionEntry, PREPARED_COLLECTION_LIMIT, readPreparedCollectionFile, runCollectionPublisher } from '../app/tasks/prepared-collection.mjs';
 import { createCalculatorPool } from '../app/tasks/calculator-pool.mjs';
 import { canonical } from '../tools/calc-check/compare.mjs';
 import { runWarmWriterProbe } from './helpers/pause-warm-writer.mjs';
@@ -239,13 +241,14 @@ test('terminated collection publishers release only their own aged lock', { time
   const open = () => { const cache = createWorkerPreparation(input, { persistentDirectory: directory }); caches.push(cache); return cache; };
   try {
   const first = open(); first.accept({ preparedCollection: entry });
-  const { worker } = await held(), partition = path.join(directory, 'collections'), lock = path.join(partition, '.write-lock');
+  const { worker, stop } = await held(), partition = path.join(directory, 'collections'), lock = path.join(partition, '.write-lock');
+  assert.equal(typeof worker.pid, 'number', 'the publisher is an owned process, not a server thread');
   const [token] = await readdir(lock);
   await utimes(lock, new Date(0), new Date(0));
   const contender = createWarmStore(partition);
   assert.equal(contender.put(warmHash('synthetic contention'), Buffer.from('synthetic reply')), undefined);
   assert.deepEqual(await readdir(lock), [token], 'live publishers retain their lock regardless of age');
-  await worker.terminate(); await first.settled();
+  await stop(); await first.settled();
   const next = open(); next.accept({ preparedCollection: entry }); await next.settled();
   const reference = next.input().preparedCollectionFile;
   assert.ok(reference?.warm, 'a fresh publisher succeeds in the same server process');
@@ -378,8 +381,8 @@ for (const persistent of [false, true]) test(`root collection publisher refuses 
   const directory = await mkdtemp(path.join(tmpdir(), 'publisher-root-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const { entry, key } = prepared();
-  // A separate thread must enforce the boundary itself, even if invoked without
-  // the parent preparation guard. Mock both sync and async filesystem exports.
+  // The publication function must enforce the boundary itself, even if invoked
+  // without the parent preparation guard. Mock both sync and async filesystem exports.
   const script = `
     const fs = require('node:fs'), { syncBuiltinESMExports } = require('node:module');
     const { parentPort, workerData } = require('node:worker_threads');
@@ -401,7 +404,8 @@ for (const persistent of [false, true]) test(`root collection publisher refuses 
     }
     syncBuiltinESMExports();
     import(${JSON.stringify(new URL('../app/tasks/prepared-collection-publisher.mjs', import.meta.url).href)})
-      .then(() => parentPort.postMessage({ calls }));
+      .then(({ publishPreparedCollection }) => publishPreparedCollection(workerData))
+      .then(result => parentPort.postMessage({ calls, result }));
   `;
   const worker = new Worker(script, { eval: true, workerData: { key, value: entry, directory,
     persistentDirectory: persistent ? directory : undefined } });
@@ -410,6 +414,81 @@ for (const persistent of [false, true]) test(`root collection publisher refuses 
   worker.on('message', message => messages.push(message));
   const [code] = await once(worker, 'exit');
   assert.equal(code, 0);
-  assert.deepEqual(messages, [{ calls: [] }]);
+  assert.deepEqual(messages, [{ calls: [], result: undefined }]);
   assert.deepEqual(await readdir(directory), []);
+});
+
+// Regression: a server started with a larger V8 heap flag (for example a
+// systemd drop-in adding --max-old-space-size=4096) previously made every
+// in-process publisher thread refuse its 128 MiB ceiling, disabling preparation.
+test('the owned publisher keeps its own heap policy under a larger parent heap flag or NODE_OPTIONS', { timeout: 90000 }, async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'prepared-publisher-heap-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const script = path.join(directory, 'parent.mjs');
+  await writeFile(script, `
+    import path from 'node:path';
+    import { getHeapStatistics } from 'node:v8';
+    import { createWorkerPreparation, encodePreparedCollection, preparedCollectionKey, readPreparedCollectionFile,
+      validPreparedCollectionEntry } from ${JSON.stringify(new URL('../app/tasks/prepared-collection.mjs', import.meta.url).href)};
+    const warnings = []; console.warn = (...args) => { warnings.push(args.join(' ')); };
+    const data = { datasetDigest: 'synthetic-heap-policy', definitions: { synthetic: true } }, key = preparedCollectionKey(data);
+    const entry = encodePreparedCollection(key, { channels: [], catalogue: new Map(), completionGroups: new Map(), padding: 'x'.repeat(8 * 1024 * 1024) });
+    const published = [];
+    for (const persistent of [false, true]) {
+      const target = path.join(${JSON.stringify(directory)}, persistent ? 'persistent' : 'temporary');
+      const cache = createWorkerPreparation(data, persistent ? { persistentDirectory: target } : { directory: target });
+      cache.accept({ preparedCollection: entry }); await cache.settled();
+      const reference = cache.input().preparedCollectionFile;
+      published.push(Boolean(reference) && validPreparedCollectionEntry(readPreparedCollectionFile(reference, key), key));
+      await cache.clear();
+    }
+    process.stdout.write(JSON.stringify({ parentHeapMiB: getHeapStatistics().heap_size_limit / 1048576, published, warnings }));
+  `);
+  for (const [args, nodeOptions] of [[['--max-old-space-size=4096'], process.env.NODE_OPTIONS],
+    [[], [process.env.NODE_OPTIONS, '--max-old-space-size=4096'].filter(Boolean).join(' ')]]) {
+    const env = { ...process.env, NODE_OPTIONS: nodeOptions ?? '' };
+    const run = spawnSync(process.execPath, [...args, script], { encoding: 'utf8', timeout: 60000, env, windowsHide: true });
+    assert.equal(run.status, 0, run.stderr);
+    const report = JSON.parse(run.stdout);
+    assert(report.parentHeapMiB >= 4096, 'the parent server process carries the larger heap flag');
+    assert.deepEqual(report.published, [true, true], 'temporary and persistent publications complete and validate');
+    assert.deepEqual(report.warnings, []);
+  }
+});
+
+test('publisher failures distinguish a heap-policy refusal from an allocation reaching the ceiling', { timeout: 90000 }, async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'prepared-publisher-failure-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const { entry, key } = prepared(), data = init();
+  const exhaust = path.join(directory, 'exhaust-heap.mjs');
+  await writeFile(exhaust, `if (/prepared-collection-publisher-host\\.mjs$/.test(process.argv[1] ?? '')) {
+    const rows = []; for (;;) rows.push({ row: rows.length, text: String(Math.random()) });
+  }`);
+  const cases = [
+    // A later flag than the publisher's own simulates a configuration that still widens it.
+    { name: 'heap-policy', code: 'ERR_PUBLISHER_HEAP_POLICY', warning: /refused to start: effective V8 heap limit \d+ MiB exceeds its 128 MiB policy/,
+      forkProcess: (file, args, options) => fork(file, args, { ...options, execArgv: [...options.execArgv, '--max-old-space-size=4096'] }) },
+    { name: 'ceiling', code: 'ERR_WORKER_OUT_OF_MEMORY', warning: /exceeded its memory ceiling/,
+      forkProcess: (file, args, options) => fork(file, args, { ...options, stdio: ['pipe', 'ignore', 'ignore', 'ipc'],
+        execArgv: [...options.execArgv, '--import', pathToFileURL(exhaust).href] }) },
+  ];
+  for (const { name, code, warning, forkProcess } of cases) {
+    const target = path.join(directory, name);
+    await assert.rejects(runCollectionPublisher({ key, value: entry, directory: target }, { forkProcess }), error => {
+      assert.equal(error.code, code);
+      if (name === 'heap-policy') assert(error.heapSizeLimit > 4096 * 1048576);
+      return true;
+    });
+    const warnings = [], mock = t.mock.method(console, 'warn', (...args) => { warnings.push(args.join(' ')); });
+    try {
+      const cache = createWorkerPreparation(data, { directory: target, publisher: { forkProcess } });
+      cache.accept({ preparedCollection: entry }); await cache.settled();
+      assert.equal(cache.input(), data, 'the failure disables only the optional preparation');
+      await cache.clear();
+    } finally { mock.mock.restore(); }
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], warning);
+    if (name === 'heap-policy') assert.doesNotMatch(warnings[0], /exceeded its memory ceiling/);
+    assert.deepEqual(await readdir(target).catch(() => []), [], 'no partial publication remains');
+  }
 });

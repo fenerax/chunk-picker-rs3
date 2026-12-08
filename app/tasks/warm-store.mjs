@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, mkdirSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, readSync, writeFileSync,
   renameSync, readdirSync, unlinkSync, rmdirSync } from 'node:fs';
 import path from 'node:path';
-import { threadId, workerData } from 'node:worker_threads';
+import { threadId, workerData, isMainThread } from 'node:worker_threads';
 
 export const WARM_STORE_LIMITS = Object.freeze({ bytes: 512 * 1024 * 1024, entries: 256,
   entryBytes: 128 * 1024 * 1024, ageMs: 7 * 86400000 });
@@ -35,7 +35,11 @@ export const COLD_SOLVER_STORE = 'cold-solver';
 const magic = Buffer.from('RS3WARM1'), headerBytes = 76, digest = /^[a-f0-9]{64}$/;
 const retrySleep = new Int32Array(new SharedArrayBuffer(4));
 const ownerName = name => name === 'owner' || /^owner-[a-f0-9-]{36}$/.test(name);
-const instanceId = workerData?.warmStoreOwnerId ?? randomUUID();
+// Owned publisher processes receive their parent-assigned identity in the
+// environment; worker threads receive it as workerData.
+const ownerIdentity = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const environmentOwner = isMainThread && ownerIdentity.test(process.env.RS3_WARM_STORE_OWNER_ID ?? '') ? process.env.RS3_WARM_STORE_OWNER_ID : undefined;
+const instanceId = workerData?.warmStoreOwnerId ?? environmentOwner ?? randomUUID();
 function lockOwner(file) {
   const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   let value;
@@ -50,10 +54,11 @@ function deadOwner(file) {
   }
   return true;
 }
-// Called by the owning parent only AFTER its worker exits. Instance identity
-// covers every store/lock that thread used, including unpublished stages. Each
-// unlink still claims a unique lock token, so replacement writers stay safe.
-export function releaseWarmStoreLocks(directory, ownerId, ownerThreadId) {
+// Called by the owning parent only AFTER its worker or owned process exits.
+// Instance identity covers every store/lock that thread used, including
+// unpublished stages. Each unlink still claims a unique lock token, so
+// replacement writers stay safe. Owned processes pass their own pid.
+export function releaseWarmStoreLocks(directory, ownerId, ownerThreadId, ownerPid = process.pid) {
   if (!warmStoreAllowed()) return;
   try {
     if (!lstatSync(directory).isDirectory() || lstatSync(directory).isSymbolicLink()) return;
@@ -66,7 +71,7 @@ export function releaseWarmStoreLocks(directory, ownerId, ownerThreadId) {
         const names = readdirSync(lock);
         if (names.length !== 1 || !ownerName(names[0])) continue;
         const token = path.join(lock, names[0]), owner = lockOwner(token);
-        if (owner?.pid !== process.pid || owner.threadId !== ownerThreadId || owner.instanceId !== ownerId) continue;
+        if (owner?.pid !== ownerPid || owner.threadId !== ownerThreadId || owner.instanceId !== ownerId) continue;
         unlinkSync(token); rmdirSync(lock);
       } catch { /* Optional cleanup; dead-process/aged-stage recovery remains. */ }
     }

@@ -1,13 +1,14 @@
-import { createWarmStore, warmStoreAllowed, readWarmFile, WARM_COLLECTION_LIMITS } from './warm-store.mjs';
-import { createHash } from 'node:crypto';
+import { createWarmStore, warmStoreAllowed, readWarmFile, releaseWarmStoreLocks, WARM_COLLECTION_LIMITS } from './warm-store.mjs';
+import { createHash, randomUUID } from 'node:crypto';
+import { fork } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { serialize, deserialize } from 'node:v8';
 import { preparationSourceDigest } from '../preparation-key.mjs';
 import { lstatSync, readFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { WarmStoreWorker } from './warm-store-worker.mjs';
-import { PUBLISHER_WORKER_RESOURCE_LIMITS } from './worker-limits.mjs';
+import { PUBLISHER_PROCESS_HEAP_FLAGS, PUBLISHER_WORKER_RESOURCE_LIMITS } from './worker-limits.mjs';
 
 // One immutable entry per scheduler, shared by native lanes. This fixed cap is
 // separate from the existing snapshot/result byte ledger. Files contain only
@@ -70,8 +71,49 @@ export function readPreparedCollectionFile(reference, key) {
     return { key, sha256: reference.sha256, bytes: readFileSync(reference.file) };
   } catch { /* Missing, unreadable and corrupt files fall back to compilation. */ }
 }
+// A startup refusal (the effective V8 heap exceeds the publisher policy) and a
+// publication whose allocations reached the ceiling are reported separately.
+export const publisherHeapPolicyError = heapSizeLimit => Object.assign(new Error('Collection publisher refused to start: its effective V8 heap limit exceeds the publisher policy.'),
+  { code: 'ERR_PUBLISHER_HEAP_POLICY', heapSizeLimit });
+const publisherMemoryError = () => Object.assign(new Error('Collection publisher exceeded its memory ceiling.'), { code: 'ERR_WORKER_OUT_OF_MEMORY' });
+const publisherHost = fileURLToPath(new URL('./prepared-collection-publisher-host.mjs', import.meta.url));
+
+// Publish one validated entry from a short-lived owned process with an explicit
+// heap policy. A thread cannot have one: V8 heap flags are process-wide and the
+// server's own --max-old-space-size would override Worker.resourceLimits.
+export function runCollectionPublisher({ key, value, reference, directory, persistentDirectory },
+  { forkProcess = fork, execArgv = process.execArgv } = {}) {
+  return new Promise((resolve, reject) => {
+    const ownerId = randomUUID(), lockDirectories = persistentDirectory ? [path.join(persistentDirectory, 'collections')] : [];
+    const child = forkProcess(publisherHost, [], {
+      execArgv: [...execArgv, ...PUBLISHER_PROCESS_HEAP_FLAGS],
+      env: { ...process.env, RS3_WARM_STORE_OWNER_ID: ownerId },
+      serialization: 'advanced', stdio: ['pipe', 'ignore', 'inherit', 'ipc'], windowsHide: true,
+    });
+    let outcome, spawnError;
+    child.on('message', message => { outcome ??= message; });
+    child.once('error', error => { spawnError ??= error; });
+    // A refused or failed publisher can close its input before the body ends.
+    child.stdin?.on('error', () => {});
+    // 'close' follows the last IPC message; 'exit' can precede it.
+    child.once('close', (code, signal) => {
+      if (child.pid) for (const lockDirectory of lockDirectories) releaseWarmStoreLocks(lockDirectory, ownerId, 0, child.pid);
+      if (outcome?.kind === 'result' && code === 0) resolve(outcome.result);
+      else if (outcome?.kind === 'refused') reject(publisherHeapPolicyError(outcome.heapSizeLimit));
+      // V8 aborts on a heap-limit failure: SIGABRT on POSIX, exit code 134 on Windows.
+      else if (!outcome && (signal === 'SIGABRT' || code === 134)) reject(publisherMemoryError());
+      else reject(spawnError ?? Object.assign(new Error('Collection publisher failed.'), { code: outcome?.code }));
+    });
+    try {
+      child.send({ kind: 'publish', key, sha256: value.sha256, bytes: value.bytes.byteLength, reference, directory, persistentDirectory }, () => {});
+      // Stream directly from the immutable shared backing memory: no copy.
+      child.stdin.end(Buffer.from(value.bytes.buffer, value.bytes.byteOffset, value.bytes.byteLength));
+    } catch { /* The close handler reports spawn and channel failures. */ }
+  });
+}
+
 export function createWorkerPreparation(data, { mode = process.env.RS3_WORKER_PREPARATION_MODE ?? 'file',
-  directory = process.env.RS3_WORKER_PREPARATION_DIR ?? tmpdir(), persistentDirectory } = {}) {
+  directory = process.env.RS3_WORKER_PREPARATION_DIR ?? tmpdir(), persistentDirectory, publisher } = {}) {
   const fileAllowed = mode !== 'file' || warmStoreAllowed();
   const key = preparedCollectionKey(data);
   const persistent = fileAllowed && mode === 'file' && typeof persistentDirectory === 'string' ? createWarmStore(path.join(persistentDirectory, 'collections'), WARM_COLLECTION_LIMITS) : undefined;
@@ -95,21 +137,14 @@ export function createWorkerPreparation(data, { mode = process.env.RS3_WORKER_PR
       pending = (async () => {
         // Encoded entries use shared backing memory: no large clone, checksum
         // or synchronous publication on the server. Only one write is pending.
-        const result = await new Promise((resolve, reject) => {
-          let result, error;
-          const worker = new WarmStoreWorker(new URL('./prepared-collection-publisher.mjs', import.meta.url), {
-            workerData: { key, value, reference, directory, persistentDirectory: persistent ? persistentDirectory : undefined, enforceMemoryLimit: true },
-            resourceLimits: PUBLISHER_WORKER_RESOURCE_LIMITS,
-          }, persistent ? [path.join(persistentDirectory, 'collections')] : []);
-          worker.once('message', message => { result = message; });
-          worker.once('error', value => { error = value; });
-          worker.once('exit', code => code === 0 && !error ? resolve(result) : reject(error ?? new Error('Collection publisher exited.')));
-        });
+        const result = await runCollectionPublisher({ key, value, reference, directory, persistentDirectory: persistent ? persistentDirectory : undefined }, publisher);
         if (result?.cacheDirectory) cacheDirectory = result.cacheDirectory;
         if (!closed && result?.reference) reference = result.reference;
       })().catch(error => {
         disabled = true;
-        if (error.code === 'ERR_WORKER_OUT_OF_MEMORY') console.warn('[tasks] Collection publisher exceeded its memory ceiling; optional preparation disabled. Calculators will rebuild.');
+        if (error.code === 'ERR_PUBLISHER_HEAP_POLICY') {
+          console.warn(`[tasks] Collection publisher refused to start: effective V8 heap limit ${Math.round(error.heapSizeLimit / 1048576)} MiB exceeds its ${PUBLISHER_WORKER_RESOURCE_LIMITS.maxOldGenerationSizeMb} MiB policy; optional preparation disabled. Calculators will rebuild.`);
+        } else if (error.code === 'ERR_WORKER_OUT_OF_MEMORY') console.warn('[tasks] Collection publisher exceeded its memory ceiling; optional preparation disabled. Calculators will rebuild.');
       }).finally(() => { pending = undefined; });
     },
     settled() { return pending ?? Promise.resolve(); },
