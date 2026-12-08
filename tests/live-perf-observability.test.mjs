@@ -1,15 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { openLiveTimings, formatServerTiming, clientActions, serverActions } from '../app/live-timings.mjs';
+import { openLiveTimings, formatServerTiming, clientActions, serverActions, noteTiming, noteTimingAccess } from '../app/live-timings.mjs';
+import { createTaskScheduler } from '../app/tasks/scheduler.mjs';
+import { manualClock } from './helpers/process-lifecycle.mjs';
 import { createServer } from '../app/server.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { surfaceCoordinates, SURFACE_GRID } from '../app/data/surface-grid.mjs';
 import { emptyMetadataDataset } from './helpers/server-dataset.mjs';
-import { parseServerTiming, classifyApiRequest, summarizeResources, createScreenPerfHud } from '../app/web/perf-hud.mjs';
-import { parseServerTimingHeader, summarizeFrameTimes, assertWriteSafety, parseCli, scopedHeadersFromUrl, extractCommandReceiptRevision, selectSurfaceSearchRowIndex, attachNetworkTracker, compareSummaries, formatComparisonMarkdown } from '../scripts/perf/live-site-bench.mjs';
+import { parseServerTiming, classifyApiRequest, summarizeResources, createScreenPerfHud, perfSilentRequested } from '../app/web/perf-hud.mjs';
+import { parseServerTimingHeader, summarizeFrameTimes, assertWriteSafety, parseCli, scopedHeadersFromUrl, extractCommandReceiptRevision, selectSurfaceSearchRowIndex, attachNetworkTracker, compareSummaries, formatComparisonMarkdown,
+  SAFE_POSTS, isSafeReadOnlyRequest, canonicalApiRoute, spread, aggregateRuns, buildReceipt, normalizeReceipt, detectStalls, STEP_BUDGETS, summarizeWorkerTransitions, attachWorkerObserver,
+  workDelta, metricDeltas, moduleWaterfallDepth, median, SCHEMA_VERSION } from '../scripts/perf/live-site-bench.mjs';
 
 const first = surfaceCoordinates('12344') ? 12341 : SURFACE_GRID.startId - 3;
 const ids = [String(first), String(first + 1)];
@@ -270,4 +275,273 @@ test('live-site-bench CLI and write safety fences require explicit CLI flags and
   assert.equal(snap.http200, 1);
   assert.equal(snap.jsModules, 2);
   tracker.detach();
+});
+
+// One request through the live-timings wrapper with a fake response; returns its Server-Timing header.
+async function timedRequest(timings, url, operation) {
+  const response = Object.assign(new EventEmitter(), {
+    headers: {}, headersSent: false, statusCode: 200, writableFinished: true,
+    setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
+    getHeader(name) { return this.headers[name.toLowerCase()]; },
+    writeHead() { this.headersSent = true; return this; },
+  });
+  await timings.request({ url, method: 'GET' }, response, async () => { await operation?.(); response.writeHead(200); response.emit('finish'); });
+  return response.headers['server-timing'] ?? null;
+}
+
+test('queue and wake Server-Timing stages are emitted only for aggregate (admin) access', async t => {
+  const stages = { engineMs: 40, queueMs: 812.34, wakeMs: 640 };
+  const admin = formatServerTiming(900, { source: 'computed', stages, aggregate: true });
+  assert.match(admin, /queue;dur=812\.3/);
+  assert.match(admin, /wake;dur=640\.0;desc="cold"/);
+  assert.equal(parseServerTimingHeader(admin).stages.queue, 812.3);
+  const redacted = formatServerTiming(900, { source: 'computed', stages });
+  assert.doesNotMatch(redacted, /queue|wake/);
+  assert.match(redacted, /engine;dur=40\.0/);
+  assert.equal(formatServerTiming(1, { source: 'cache', stages, aggregate: true }), 'total;dur=1.0;desc="cache"');
+
+  const dir = await mkdtemp(path.join(tmpdir(), 'live-timings-queue-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const timings = await openLiveTimings(dir, { now: () => 1800000000000 });
+  t.after(() => timings.close());
+  const work = aggregate => () => {
+    noteTiming({ source: 'computed', queueMs: 120, wakeMs: 75, timingMs: { engineMs: 30 } });
+    noteTiming({ source: 'computed', queueMs: 90 }); // the longest wait wins, not the sum
+    noteTiming({ source: 'cache', queueMs: 9999 }); // cache replies never waited
+    noteTimingAccess(aggregate);
+  };
+  const adminHeader = await timedRequest(timings, '/api/tasks?view=play-v1', work(true));
+  assert.equal(parseServerTimingHeader(adminHeader).stages.queue, 120);
+  assert.equal(parseServerTimingHeader(adminHeader).stages.wake, 75);
+  const editorHeader = await timedRequest(timings, '/api/pickers/p_0123456789abcdef0123456789abcdef/tasks?view=play-v1', work(false));
+  assert.ok(editorHeader, 'non-admin requests still get Server-Timing');
+  assert.doesNotMatch(editorHeader, /queue|wake/);
+  const unmarked = await timedRequest(timings, '/api/tasks?view=play-v1', () => noteTiming({ source: 'computed', queueMs: 50 }));
+  assert.doesNotMatch(unmarked, /queue/, 'access defaults to redacted');
+  // Administrators still see the aggregate queue and wake stages in /admin/live-timings.
+  const row = timings.summary().windows['24h'].find(entry => entry.action === 'tasks-play');
+  assert.equal(row.count, 3);
+  assert.ok(row.stages.queueMs.count >= 2 && row.stages.wakeMs.count >= 1);
+});
+
+test('advisory routes carry Server-Timing under their own live-timings actions', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'live-timings-advisory-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const timings = await openLiveTimings(dir, { now: () => 1800000000000 });
+  t.after(() => timings.close());
+  const routes = { '/api/area-check': 'area-check', '/api/death-estimates': 'death-estimates', '/api/training-plan': 'training-plan', '/api/history': 'history', '/api/backlog-search': 'backlog-search' };
+  for (const [route, action] of Object.entries(routes)) {
+    assert.ok(serverActions.includes(action), action);
+    assert.match(await timedRequest(timings, `${route}?memberId=m1`), /^total;dur=/);
+    assert.match(await timedRequest(timings, route.replace('/api/', '/api/pickers/p_0123456789abcdef0123456789abcdef/')), /^total;dur=/);
+    assert.equal(timings.summary().windows['24h'].find(entry => entry.action === action).count, 2);
+  }
+  assert.equal(await timedRequest(timings, '/api/feedback'), null, 'untimed routes stay untimed');
+});
+
+test('the scheduler reports queue and calculator wake time as non-enumerable evaluation metadata', async t => {
+  const clock = manualClock(), workers = [];
+  let holdReady = false;
+  const scheduler = await createTaskScheduler({ eligibilityProofSeeding: false, deadlineClock: clock, idleClock: clock, idleMs: 1000, maxRestarts: 3,
+    workerFactory() {
+      const worker = new EventEmitter();
+      worker.messages = [];
+      worker.postMessage = message => worker.messages.push(message);
+      worker.terminate = async () => { worker.terminated = true; worker.emit('exit', 0); };
+      worker.ready = () => worker.emit('message', { type: 'ready', catalogue: [], supports: ['evaluate', 'predict', 'roll-pool', 'death-estimates'] });
+      workers.push(worker);
+      if (!holdReady) queueMicrotask(worker.ready);
+      return worker;
+    } });
+  t.after(() => scheduler.close(50));
+  const settle = async predicate => { for (let i = 0; i < 400 && !predicate(); i++) await new Promise(resolve => setImmediate(resolve)); assert.ok(predicate()); };
+  const evaluations = () => workers.flatMap(worker => worker.messages.filter(message => message.type === 'evaluate').map(message => ({ worker, message })));
+  const state = createGroupState([{ id: 'actor1', name: 'Synth 1', unlocked: [ids[0]] }]);
+
+  const warm = scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'warm');
+  await settle(() => evaluations().length === 1);
+  evaluations()[0].worker.emit('message', { id: evaluations()[0].message.id, result: { tasks: [] }, evaluationMs: 1 });
+  const warmValue = await warm;
+  assert.ok(!Object.keys(warmValue).includes('queueMs'), 'metadata stays out of serialized payloads');
+  assert.equal(warmValue.wakeMs ?? 0, 0);
+
+  // The idle calculator sleeps; the next request pays the wake before it starts.
+  holdReady = true;
+  await clock.advance(1000);
+  await settle(() => workers[0].terminated === true);
+  const next = { ...structuredClone(state), revision: state.revision + 1 };
+  const woken = scheduler.evaluate(next, 'actor1', 'evaluate', undefined, 'woken');
+  await settle(() => workers.length === 2);
+  await clock.advance(250);
+  workers[1].ready();
+  await settle(() => evaluations().length === 2);
+  evaluations()[1].worker.emit('message', { id: evaluations()[1].message.id, result: { tasks: [] }, evaluationMs: 1 });
+  const value = await woken;
+  assert.equal(value.queueMs, 250);
+  assert.equal(value.wakeMs, 250);
+  assert.ok(!Object.keys(value).includes('wakeMs'));
+});
+
+test('perf=silent keeps marks recording without HUD painting or uploads', t => {
+  const prevLocation = globalThis.location, prevSilent = globalThis.__rs3PerfSilent;
+  t.after(() => {
+    if (prevLocation === undefined) delete globalThis.location; else globalThis.location = prevLocation;
+    if (prevSilent === undefined) delete globalThis.__rs3PerfSilent; else globalThis.__rs3PerfSilent = prevSilent;
+  });
+  delete globalThis.__rs3PerfSilent;
+  globalThis.location = { pathname: '/', search: '?perf=silent' };
+  assert.equal(perfSilentRequested(), true);
+  globalThis.location = { pathname: '/', search: '?perf=1' };
+  assert.equal(perfSilentRequested(), false, 'the human HUD flag is unchanged');
+  globalThis.__rs3PerfSilent = true;
+  assert.equal(perfSilentRequested(), true, 'the benchmark runtime flag also silences the HUD');
+});
+
+test('read-only bench guard allows only the closed SAFE_POSTS list, pinned to picker-context advisory POST routes', async () => {
+  const source = await readFile(new URL('../app/picker-context.mjs', import.meta.url), 'utf8');
+  const advisory = /const expensiveWrite = request\.method === 'POST'\s*&& \[([^\]]+)\]/.exec(source);
+  assert.ok(advisory, 'picker-context still lists its rate-limited advisory POST routes');
+  const advisoryRoutes = [...advisory[1].matchAll(/'([^']+)'/g)].map(match => match[1]);
+  assert.deepEqual([...SAFE_POSTS].sort(), ['/api/pool-ranking-intent', '/api/prediction-intent', '/api/sandbox/evaluate']);
+  for (const route of SAFE_POSTS) {
+    assert.ok(advisoryRoutes.includes(route), `${route} is an advisory POST in picker-context`);
+    assert.match(source, new RegExp(`if \\(route === '${route.replace(/[/.]/g, '\\$&')}'\\)`), `${route} has its own non-command handler`);
+  }
+  const picker = 'p_0123456789abcdef0123456789abcdef';
+  for (const route of SAFE_POSTS) {
+    assert.equal(isSafeReadOnlyRequest('POST', `https://example.invalid${route}`), true);
+    assert.equal(isSafeReadOnlyRequest('POST', `https://example.invalid/pickers/${picker}${route}?x=1`), true);
+    assert.equal(isSafeReadOnlyRequest('POST', `https://example.invalid${route.replace('/api/', `/api/pickers/${picker}/`)}`), true);
+    assert.equal(isSafeReadOnlyRequest('PUT', `https://example.invalid${route}`), false);
+  }
+  for (const route of ['/api/command', '/api/restore', '/api/import', '/api/member-restore', '/api/client-timings', '/api/worker-restart', '/api/invites', '/api/feedback', '/api/profile/preview', '/api/prediction-intent/extra', '/api/sandbox']) {
+    assert.equal(isSafeReadOnlyRequest('POST', `https://example.invalid${route}`), false, route);
+    assert.equal(isSafeReadOnlyRequest('POST', `https://example.invalid/pickers/${picker}${route}`), false, route);
+    assert.equal(isSafeReadOnlyRequest('DELETE', `https://example.invalid${route}`), false, route);
+  }
+  assert.equal(isSafeReadOnlyRequest('GET', 'https://example.invalid/api/command'), true);
+  assert.equal(canonicalApiRoute(`https://example.invalid/api/pickers/${picker}/session`), '/api/session');
+
+  // The CDP guard aborts blocked writes and continues SAFE_POSTS.
+  const sent = [];
+  const fakeChrome = { listeners: new Set(), send: async (method, params) => { sent.push([method, params.requestId]); } };
+  const tracker = attachNetworkTracker(fakeChrome, { blockWrites: true });
+  const emit = msg => { for (const fn of fakeChrome.listeners) fn(msg); };
+  emit({ method: 'Fetch.requestPaused', params: { requestId: 'a', request: { method: 'POST', url: 'https://example.invalid/api/command' } } });
+  emit({ method: 'Fetch.requestPaused', params: { requestId: 'b', request: { method: 'POST', url: 'https://example.invalid/api/prediction-intent' } } });
+  emit({ method: 'Fetch.requestPaused', params: { requestId: 'c', request: { method: 'GET', url: 'https://example.invalid/api/state' } } });
+  assert.deepEqual(sent, [['Fetch.failRequest', 'a'], ['Fetch.continueRequest', 'b'], ['Fetch.continueRequest', 'c']]);
+  const snap = tracker.snapshot();
+  assert.equal(snap.blockedWrites, 1);
+  assert.equal(snap.allowedSafePosts, 1);
+  tracker.detach();
+});
+
+test('schemaVersion 2 receipts report medians, spread and stalls across runs', () => {
+  assert.deepEqual(spread([10, 30, 20]), { min: 10, max: 30, mad: 10, n: 3 });
+  assert.equal(spread([]), null);
+  const run = (tasks, chunk, extra = {}) => ({
+    environment: { rttMedianMs: tasks / 100, gpuRenderer: 'Synthetic GPU' },
+    cold: { tasksShownMs: tasks, network: { jsModules: 40 } },
+    chunkTasks: { clickToPaintMs: chunk, serverTiming: [{ route: '/api/chunk-planning', totalMs: 5 }] },
+    steps: { chunkTasks: { ms: chunk, worker: { coldStart: false, restartsDelta: 0 }, ...extra } },
+  });
+  const runs = [run(1000, 300), run(5000, 9000, { worker: { coldStart: true, restartsDelta: 1 } }), run(1200, 1600)];
+  const receipt = buildReceipt(runs, { label: 'rel66', mode: 'read-only', capturedAt: '2026-01-01T00:00:00.000Z' });
+  assert.equal(receipt.schemaVersion, SCHEMA_VERSION);
+  assert.equal(receipt.mode, 'readonly');
+  assert.equal(receipt.suite, 'quick');
+  assert.equal(receipt.cold.tasksShownMs, 1200, 'median, not the last run');
+  assert.equal(receipt.chunkTasks.clickToPaintMs, 1600);
+  assert.equal(receipt.environment.gpuRenderer, 'Synthetic GPU');
+  assert.ok(Array.isArray(receipt.chunkTasks.serverTiming), 'lists are kept, not medianed');
+  assert.deepEqual(receipt.spread['cold.tasksShownMs'], { min: 1000, max: 5000, mad: 200, n: 3 });
+  assert.equal(receipt.stallCount, 2);
+  assert.equal(receipt.severeStallCount, 1);
+  assert.deepEqual(receipt.stalls.map(stall => [stall.run, stall.step, stall.severe]), [[1, 'chunkTasks', true], [2, 'chunkTasks', false]]);
+  assert.deepEqual(receipt.stalls[0].reasons, ['over-budget', 'cold-start', 'restart']);
+  assert.equal(receipt.runs.length, 3);
+  assert.equal(detectStalls([{ steps: { search: { ms: STEP_BUDGETS.search - 1, worker: {} } } }]).stallCount, 0);
+  assert.equal(detectStalls([{ steps: { search: { ms: null, timeout: 'filter', worker: {} } } }]).severeStallCount, 1);
+  assert.equal(median([3, 1, 2, 10]), 2.5);
+  const md = formatComparisonMarkdown({ label: 'base', cold: {} }, receipt);
+  assert.match(md, /\*\*Stalls: 2 \(1 severe\)\*\*/);
+  assert.match(md, /\*\*SEVERE\*\* run 2 `chunkTasks`: 9000 ms/);
+});
+
+test('compare reads schemaVersion 1 (last-run) and schemaVersion 2 (median) receipts alike', () => {
+  const v1 = {
+    schemaVersion: 1, label: 'rel64', cold: { tasksShownMs: 3000 }, // v1 kept the last run at top level
+    runs: [{ cold: { tasksShownMs: 1000 } }, { cold: { tasksShownMs: 1400 } }, { cold: { tasksShownMs: 3000 } }],
+  };
+  const normalized = normalizeReceipt(v1);
+  assert.equal(normalized.cold.tasksShownMs, 1400);
+  assert.equal(normalized.normalizedFrom, 1);
+  const v2 = buildReceipt([{ cold: { tasksShownMs: 900 } }, { cold: { tasksShownMs: 1100 } }], { label: 'rel66' });
+  const row = compareSummaries(v1, v2).find(entry => entry.label === 'Cold: Tasks shown (ms)');
+  assert.deepEqual(row, { label: 'Cold: Tasks shown (ms)', before: 1400, after: 1000, delta: -400, pct: -28.6 });
+  assert.match(formatComparisonMarkdown(v1, v2), /\| Metric \| rel64 \| rel66 \| Delta \|/);
+  // A v1 receipt without runs[] is compared as saved.
+  assert.equal(normalizeReceipt({ schemaVersion: 1, cold: { tasksShownMs: 700 } }).cold.tasksShownMs, 700);
+  assert.equal(normalizeReceipt(v2), v2);
+});
+
+test('bench step helpers: worker SSE transitions, work counters, main-thread deltas and module waterfall', () => {
+  assert.deepEqual(summarizeWorkerTransitions([{ status: 'ready', restarts: 1 }, { status: 'sleeping', restarts: 1 }, { status: 'waking', restarts: 1 }, { status: 'ready', restarts: 1, queuedMs: 40 }], 'ready'),
+    { coldStart: true, restartsDelta: 0, statusTransitions: ['sleeping', 'waking', 'ready'], lastStatus: 'ready', maxQueuedMs: 40 });
+  assert.equal(summarizeWorkerTransitions([{ status: 'restarting', restarts: 2 }, { status: 'ready', restarts: 3 }], 'ready').restartsDelta, 1);
+  assert.deepEqual(summarizeWorkerTransitions([], 'ready'), { coldStart: false, restartsDelta: 0, statusTransitions: [], lastStatus: 'ready' });
+
+  const fakeChrome = { listeners: new Set() };
+  const observer = attachWorkerObserver(fakeChrome);
+  const emit = msg => { for (const fn of fakeChrome.listeners) fn(msg); };
+  emit({ method: 'Network.eventSourceMessageReceived', params: { eventName: 'worker', data: JSON.stringify({ status: 'ready', restarts: 0 }) } });
+  const mark = observer.mark();
+  emit({ method: 'Network.eventSourceMessageReceived', params: { eventName: 'state', data: '{}' } });
+  emit({ method: 'Network.eventSourceMessageReceived', params: { eventName: 'worker', data: JSON.stringify({ status: 'starting', restarts: 0 }) } });
+  emit({ method: 'Network.eventSourceMessageReceived', params: { eventName: 'worker', data: 'not json' } });
+  assert.deepEqual(observer.since(mark).statusTransitions, ['starting']);
+  assert.equal(observer.since(mark).coldStart, true);
+  assert.equal(observer.first().status, 'ready');
+  observer.detach();
+  assert.equal(fakeChrome.listeners.size, 0);
+
+  assert.deepEqual(workDelta({ taskRebuilds: 2, mapPaintBase: 1 }, { taskRebuilds: 3, taskRows: 40, mapSetModels: 1, mapPaintBase: 1, mapPaintState: 2 }),
+    { taskRebuilds: 1, taskRows: 40, mapSetModels: 1, mapPaints: { base: 0, state: 2, pins: 0, hover: 0 } });
+  assert.deepEqual(metricDeltas({ ScriptDuration: 1, TaskDuration: 2, LayoutDuration: 0.5 }, { ScriptDuration: 1.25, TaskDuration: 2.5, LayoutDuration: 0.1, RecalcStyleDuration: 0.01 }),
+    { scriptMs: 250, taskMs: 500, layoutMs: 100, styleMs: 10 }, 'a navigation reset counts from zero');
+
+  assert.equal(moduleWaterfallDepth([
+    { url: 'a/main.mjs', initiatorUrl: 'a/' }, { url: 'a/screen.mjs', initiatorUrl: 'a/main.mjs' },
+    { url: 'a/map.mjs', initiatorUrl: 'a/screen.mjs' }, { url: 'a/util.mjs', initiatorUrl: 'a/main.mjs' },
+  ]), 3);
+
+  // 304s that finished before the first useful screen are critical; later ones are not.
+  const chrome = { listeners: new Set(), send: async () => {} };
+  const tracker = attachNetworkTracker(chrome);
+  const send = msg => { for (const fn of chrome.listeners) fn(msg); };
+  const load = (id, url, start, end, status, initiator = 'https://example.invalid/main.mjs') => {
+    send({ method: 'Network.requestWillBeSent', params: { requestId: id, request: { url }, timestamp: start, wallTime: 1000 + start, initiator: { url: initiator } } });
+    send({ method: 'Network.responseReceived', params: { requestId: id, response: { url, status: 200, headers: {} } } });
+    send({ method: 'Network.responseReceivedExtraInfo', params: { requestId: id, statusCode: status } });
+    send({ method: 'Network.loadingFinished', params: { requestId: id, timestamp: end, encodedDataLength: 0 } });
+  };
+  load('m', 'https://example.invalid/main.mjs', 10, 10.1, 304, 'https://example.invalid/');
+  load('s', 'https://example.invalid/screen.mjs', 10.1, 10.3, 304);
+  load('i', 'https://example.invalid/assets/late.webp', 11, 12, 304);
+  const snap = tracker.snapshot({ criticalBeforeMs: 500, timeOrigin: (1000 + 10) * 1000 });
+  assert.equal(snap.http304, 3);
+  assert.equal(snap.http304Critical, 2);
+  assert.equal(snap.jsWaterfallDepth, 2);
+  assert.equal(snap.jsLoadWindowMs, 300);
+  assert.equal('http304Critical' in tracker.snapshot(), false, 'without a cutoff the critical split is omitted');
+  tracker.detach();
+});
+
+test('bench CLI accepts --suite and the read-only mode alias', () => {
+  assert.equal(parseCli([]).suite, 'quick');
+  assert.equal(parseCli(['--suite', 'full']).suite, 'full');
+  assert.equal(parseCli(['--mode', 'read-only']).mode, 'readonly');
+  assert.throws(() => parseCli(['--suite', 'slow']), /--suite/);
+  assert.throws(() => parseCli(['--mode', 'writes']), /--mode/);
 });

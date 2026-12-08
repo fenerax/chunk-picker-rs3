@@ -83,7 +83,7 @@ const evaluationWith = (value, metadata) => {
   if (metadata.hit && !metadata.coalesced && descriptors.coldSolverHit) descriptors.coldSolverHit = { value: false };
   const result = Object.defineProperties({ ...metadata }, descriptors);
   // Observability must not change serialized scheduler replies or cache sizes.
-  for (const key of ['coalesced', 'calculatorStarted']) if (Object.hasOwn(result, key)) Object.defineProperty(result, key, { enumerable: false });
+  for (const key of ['coalesced', 'calculatorStarted', 'queueMs', 'wakeMs']) if (Object.hasOwn(result, key)) Object.defineProperty(result, key, { enumerable: false });
   return result;
 };
 function unlockEvaluation(reused) {
@@ -97,7 +97,7 @@ function unlockEvaluation(reused) {
 function cachedPlayValue(value) {
   const descriptors = Object.getOwnPropertyDescriptors(value);
   delete descriptors.hit;
-  delete descriptors.coalesced; delete descriptors.calculatorStarted;
+  delete descriptors.coalesced; delete descriptors.calculatorStarted; delete descriptors.queueMs; delete descriptors.wakeMs;
   delete descriptors.resultJSON; delete descriptors.result;
   const playJSON = value.playJSON;
   return Object.defineProperties({ get result() { return JSON.parse(playJSON.toString('utf8')); } }, descriptors);
@@ -899,8 +899,27 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     announce();
   }
   let wakeStarted;
+  // Bounded record of recent calculator outages (wake, start, restart), used to
+  // attribute a waiter's queue time to calculator startup.
+  let unavailableSince = idleClock.now();
+  const outages = [];
+  function calculatorAvailable() {
+    if (unavailableSince === undefined) return;
+    outages.push([unavailableSince, idleClock.now()]); unavailableSince = undefined;
+    if (outages.length > 8) outages.shift();
+  }
+  // Queue and wake observation for one waiter; never serialized.
+  function waitTimes(entry, waiter) {
+    if (!Number.isFinite(entry.startedAt)) return {};
+    const from = Math.max(entry.queuedAt, waiter?.joinedAt ?? entry.queuedAt), to = entry.startedAt;
+    if (to <= from) return { queueMs: 0, wakeMs: 0 };
+    let wakeMs = 0;
+    for (const [start, end] of outages) wakeMs += Math.max(0, Math.min(end, to) - Math.max(start, from));
+    return { queueMs: to - from, wakeMs };
+  }
   function wake() {
     if (closed || status !== 'sleeping') return;
+    unavailableSince ??= idleClock.now();
     wakeStarted = idleClock.now();
     status = 'waking'; announce();
     // Termination completes before a replacement allocates its catalogue.
@@ -1083,7 +1102,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     for (const waiter of entry.waiters) {
       waiter.releaseFair?.();
       waiter.signal?.removeEventListener('abort', waiter.abort);
-      if (error) waiter.reject(error); else waiter.resolve(evaluationWith(value, { hit: waiter.hit, coalesced: waiter.hit, calculatorStarted: entry.calculatorStarted }));
+      if (error) waiter.reject(error); else waiter.resolve(evaluationWith(value, { hit: waiter.hit, coalesced: waiter.hit, calculatorStarted: entry.calculatorStarted, ...waitTimes(entry, waiter) }));
     }
     entry.waiters.clear();
     entry.discarded = !!error;
@@ -1161,7 +1180,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       announce();
       return;
     }
-    status = 'restarting';
+    status = 'restarting'; unavailableSince ??= idleClock.now();
     const delay = Math.min(maxBackoffMs, backoffMs * 2 ** restarts);
     if (!profiling) restarts++;
     nextRetryAt = new Date(Date.now() + delay).toISOString();
@@ -1356,7 +1375,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     if (closed) return;
     firstCalculation = true;
     workerBookkeepingPending = false;
-    status = 'starting'; nextRetryAt = null;
+    status = 'starting'; nextRetryAt = null; unavailableSince ??= idleClock.now();
     lastProgressAt = idleClock.now();
     const ownGeneration = ++generation;
     sentSnapshots.clear();
@@ -1396,7 +1415,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
           && message.datasetDigest !== workerData.datasetDigest) { failure('dataset-mismatch'); return; }
         if (workerFactory === nativeWorker) workerPreparation?.accept(message);
         receivedCatalogue ||= Array.isArray(message.catalogue);
-        clearTimeout(startupTimer); status = 'ready'; recovering = false;
+        clearTimeout(startupTimer); status = 'ready'; recovering = false; calculatorAvailable();
         signal?.removeEventListener('abort', abortInitial);
         lastProgressAt = idleClock.now();
         compileMs = Number.isFinite(message.compileMs) ? message.compileMs : 0;
@@ -1468,7 +1487,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
             for (const waiter of active.waiters) {
               waiter.releaseFair?.();
               waiter.signal?.removeEventListener('abort', waiter.abort);
-              waiter.resolve(evaluationWith(value, { hit: waiter.hit, coalesced: waiter.hit, calculatorStarted: active.calculatorStarted }));
+              waiter.resolve(evaluationWith(value, { hit: waiter.hit, coalesced: waiter.hit, calculatorStarted: active.calculatorStarted, ...waitTimes(active, waiter) }));
             }
             // Served early: refill, sleep and interactive yield must not mistake the
             // waiter-less producer for abandoned warm work while its partner runs.
@@ -1769,7 +1788,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         waitDeadline(entry);
       }
       const promise = new Promise((resolve, reject) => {
-        const waiter = { resolve, reject, signal, hit, releaseFair: releaseJoined };
+        const waiter = { resolve, reject, signal, hit, releaseFair: releaseJoined, joinedAt: idleClock.now() };
         waiter.abort = () => {
           if (!entry.waiters.delete(waiter)) return;
           waiter.releaseFair?.();
@@ -1986,7 +2005,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         clearCancelledGrace();
         clearTimeout(restartTimer); clearTimeout(startupTimer); clearImmediate(idleTimer); idleTimer = undefined;
         idleClock.clearTimeout(sleepTimer); sleepTimer = undefined;
-        status = 'restarting'; recovering = true; generation++;
+        status = 'restarting'; recovering = true; generation++; unavailableSince ??= idleClock.now();
         scheduler.cancelPrewarm();
         const error = unavailable('Task calculation restarted. Retry shortly.');
         for (const entry of [...pending.values()]) settle(entry, error);

@@ -4,7 +4,7 @@ import { reserveImportUser } from './import-jobs.mjs';
 import { boundedOutput, displayText } from './import-output.mjs';
 import { originalTransfer } from './original-transfer.mjs';
 import { PUBLIC_FIREBASE_URL } from './web/original-public.mjs';
-import { noteTiming } from './live-timings.mjs';
+import { noteTiming, noteTimingAccess } from './live-timings.mjs';
 import { serveLiveTimings, serveClientTimings, isLiveTimingsRoute } from './live-timings-route.mjs';
 const PROFILE_ENABLED = process.env.RS3_PROFILE === '1';
 const profile = PROFILE_ENABLED ? await import('./profile-spans.mjs') : undefined;
@@ -184,7 +184,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       const evaluation = await taskWorker.evaluate(stateInput ? { revision: state.revision, members: captured.members } : state,
         memberId, 'roll-pool', draft, key, input, undefined, [], 'full', stateInput);
       Object.assign(timing, { source: evaluation.hit && !evaluation.coalesced ? 'cache' : 'computed', coalesced: evaluation.coalesced, calculatorStarted: evaluation.calculatorStarted, stages: evaluation.timingMs?.stages ?? evaluation.timingMs });
-      noteTiming({ ...timing, timingMs: evaluation.timingMs });
+      noteTiming({ ...timing, timingMs: evaluation.timingMs, queueMs: evaluation.queueMs, wakeMs: evaluation.wakeMs });
       value = evaluation.result;
     } catch {
       // A restarting or unavailable calculator must not block a roll or a state send.
@@ -934,7 +934,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         ? taskWorker.preparedEvaluation?.(() => stateInput.taskInputKey, memberId, state.revision) : undefined;
       const evaluation = reused ?? await taskWorker.evaluate(state, memberId, type, chunkId, key, input, signal, chunkIds, resultView, stateInput,
         side && type !== 'death-estimates' ? 'side' : evaluationLane, duoSidebarProjection, ...(Number.isFinite(playV2Deadline) ? [playV2Deadline] : []));
-      noteTiming({ source: evaluation.hit && !evaluation.coalesced ? 'cache' : 'computed', coalesced: evaluation.coalesced, calculatorStarted: evaluation.calculatorStarted, eligibilitySeeded: evaluation.eligibilitySeeded, coldSolverHit: evaluation.coldSolverHit, timingMs: evaluation.timingMs });
+      noteTiming({ source: evaluation.hit && !evaluation.coalesced ? 'cache' : 'computed', coalesced: evaluation.coalesced, calculatorStarted: evaluation.calculatorStarted, eligibilitySeeded: evaluation.eligibilitySeeded, coldSolverHit: evaluation.coldSolverHit, timingMs: evaluation.timingMs, queueMs: evaluation.queueMs, wakeMs: evaluation.wakeMs });
       completed = !evaluation.cancelled;
       // Compress off the response path. Current lists survive retirement within
       // the existing quota, so reading them need not compile another worker.
@@ -1331,6 +1331,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         if (identity.readOnly && !usageWrite && (!['GET', 'HEAD'].includes(request.method) || !['read', 'saved-tasks'].includes(permission))) throw httpError(403, 'This link is view only.');
         if (permission === 'admin' && !(ownerRestore && identity.role === 'owner')) requireAdmin();
       }
+      // Queue and wake stages expose shared calculator load: aggregate access only.
+      noteTimingAccess(aggregateAccess(identity, security));
       if (await serveLiveTimings(request, response, { route, identity, security, timings: runtime.timings, profiles: runtime.deepProfiles })) return;
       if (!originalSyncIntegration && (route.startsWith('/api/original-sync/') || unavailableDatasetFeature(dataset, route) === 'originalSync')) {
         throw httpError(404, 'Not found.');

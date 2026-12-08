@@ -3261,6 +3261,10 @@ test('task lists yield, cancel obsolete rows and mark completion after the lates
   assert.equal(h.all().filter(node => node.className === 'task-row').length, 70);
   assert.ok(!h.all().some(node => node.tagName === 'BUTTON' && /^Old /.test(node.textContent)));
   assert.equal(h.nodes.get('task-count').textContent, '90');
+  // Benchmark work counters: every #active-tasks rebuild and created row is counted.
+  const { taskRebuilds, taskRows } = h.context.__rs3Perf.counters;
+  assert.ok(taskRebuilds >= 1 && taskRebuilds <= 3, `taskRebuilds ${taskRebuilds}`);
+  assert.ok(taskRows >= 70, `taskRows ${taskRows}`);
 });
 
 test('Backlog toggles reason groups independently of Active search and restores matching tasks in one command', async () => {

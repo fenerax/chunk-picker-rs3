@@ -101,7 +101,18 @@ function fmtMs(value) {
   return value >= 1000 ? `${(value / 1000).toFixed(2)}s` : `${Math.round(value)}ms`;
 }
 
+/**
+ * Silent collection (`?perf=silent` or `globalThis.__rs3PerfSilent = true`)
+ * records `__rs3Perf` marks and counters for benchmarks without mounting or
+ * painting the HUD and without uploading anonymous browser timings.
+ */
+export function perfSilentRequested() {
+  if (globalThis.__rs3PerfSilent === true) return true;
+  try { return new URLSearchParams(globalThis.location?.search ?? '').get('perf') === 'silent'; } catch { return false; }
+}
+
 function readInitialHudFlag() {
+  if (perfSilentRequested()) return false;
   try {
     const params = new URLSearchParams(globalThis.location?.search ?? '');
     if (params.get('perf') === '1') { globalThis.localStorage?.setItem(PERF_HUD_STORAGE_KEY, '1'); return true; }
@@ -120,6 +131,12 @@ export function createScreenPerfHud(c) {
     return c.perfHud;
   }
 
+  const silent = perfSilentRequested();
+  if (silent) {
+    globalThis.__rs3PerfSilent = true;
+    // Marks and work counters still record; only the HUD stays unpainted.
+    if (!globalThis.__rs3Perf) globalThis.__rs3Perf = { enabled: true, events: [] };
+  }
   const pending = [];
   const recent = [];
   const load = { shellMs: null, tasksMs: null, duoMs: null, lcpMs: null, maxInteractionMs: 0, moduleCount: 0, transferKb: 0, warmReload: false };
@@ -131,7 +148,7 @@ export function createScreenPerfHud(c) {
   const sentLoad = new Set();
 
   function enqueue(action, durationMs, { cached = false, stages = {} } = {}) {
-    if (globalThis.__rs3BenchReadOnly || !Number.isFinite(durationMs) || durationMs < 0) return;
+    if (globalThis.__rs3BenchReadOnly || globalThis.__rs3PerfSilent === true || !Number.isFinite(durationMs) || durationMs < 0) return;
     if (pending.length >= MAX_PENDING) pending.shift();
     pending.push({
       action,
