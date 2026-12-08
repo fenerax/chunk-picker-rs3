@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 // Select the independent public dataset before importing application modules.
 process.env.RS3_DATASET ??= 'open-f2p';
 const { createGroupState, applyCommand, validatePreference } = await import('../app/core/state.mjs');
-const { isNewSave, shouldOfferSetupGuide, setupGuideDismissed, setupStartPools, SETUP_START } = await import('../app/core/setup-guide.mjs');
+const { isNewSave, shouldOfferSetupGuide, setupGuideDismissed, setupStartPools, startChunkCandidates, SETUP_START, CHOOSE_START } = await import('../app/core/setup-guide.mjs');
+const { createRuleRegistry, builtInRules } = await import('../app/core/rules.mjs');
+const f2pRegistry = createRuleRegistry(builtInRules.some(rule => rule.id === 'content.f2p') ? [] : [{ id: 'content.f2p', type: 'boolean', default: false }]);
 const { createSetupGuide } = await import('../app/web/setup-guide.mjs');
 const { describeHistoryEvent } = await import('../app/web/history-text.mjs');
 
@@ -18,6 +20,7 @@ const settingDefinitions = [{ id: 'roll2', type: 'boolean', default: true, label
 class Node {
   constructor(tag, text, className = '') { Object.assign(this, { tag, textContent: text ?? '', className, children: [], events: {}, attributes: {}, dataset: {}, value: '' }); }
   append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
   setAttribute(key, value) { this.attributes[key] = value; }
   addEventListener(key, callback) { this.events[key] = callback; }
   querySelector(tag) { return walk(this).find(node => node.tag === tag); }
@@ -28,7 +31,7 @@ class Node {
 const walk = node => node ? [node, ...node.children.flatMap(walk)] : [];
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-function harness({ guest = false, writable = true, sandbox = false, admin = false, data = { optionAF2PExtension: banks }, state: initial } = {}) {
+function harness({ guest = false, writable = true, sandbox = false, admin = false, data = { optionAF2PExtension: banks }, state: initial, world: shown = world, registry = createRuleRegistry() } = {}) {
   let state = initial ?? createGroupState([{ id: 'one', name: 'Ash' }, { id: 'two', name: 'Birch' }]);
   let content, title, generation = 0, open = false;
   const calls = [], errors = [], centred = [], dialog = new Node('dialog'), host = new Node('div');
@@ -42,11 +45,11 @@ function harness({ guest = false, writable = true, sandbox = false, admin = fals
     dialogCurrent: value => value === generation && open, isDialogOpen: () => open, dialog, dialogContent: () => host,
     guest: () => guest, state: () => state, memberId: () => 'one', canWrite: () => writable, sandboxActive: () => sandbox, advanced: () => false,
     preferences: id => ({ theme: 'dark', roll2: true, ...state.members.find(member => member.id === id)?.preferences }),
-    settingDefinitions, supportsFeature: () => true, world: () => world, showError: error => errors.push(error),
+    settingDefinitions, supportsFeature: () => true, world: () => shown, showError: error => errors.push(error), ruleSettings: () => registry.resolve(state.rules),
     centerOnChunk: id => centred.push(id), isAdmin: () => admin, openInvites: () => calls.push('invites'),
     control: id => ({ hidden: id === 'helper-open' }), random: () => 0,
     api: async path => { calls.push(path); if (!data) throw new Error('Unavailable'); return { data }; },
-    command: async command => { calls.push(structuredClone(command)); state = applyCommand(state, command, { world, membersStartBanks: data && { version: 'synthetic-v1', ...data }, random: () => 0 }); return { state }; },
+    command: async command => { calls.push(structuredClone(command)); state = applyCommand(state, command, { world: shown, registry, membersStartBanks: data && { version: 'synthetic-v1', ...data }, random: () => 0 }); return { state }; },
   };
   const guide = createSetupGuide(ctx);
   const nodes = () => walk(content);
@@ -272,6 +275,87 @@ test('setup-start seeds sections, keeps other maps, and refuses when it has noth
   assert.throws(() => applyCommand(fresh, { type: SETUP_START, memberId: 'one' }, { world, membersStartBanks: data, random: () => 0 }));
   assert.equal(describeHistoryEvent({ type: SETUP_START, command: { type: SETUP_START, starts: [{ memberId: 'one', chunkId: '101', place: 'North Town' }] } },
     { memberName: () => 'Ash' }), 'Rolled starting banks: Ash at North Town');
+});
+
+// Synthetic places: 104 is members-only and 105 is not walkable.
+const pickNames = { 100: 'Riverside', 101: 'North Town', 102: 'South Town', 103: 'Hilltop', 104: 'Members Isle', 105: 'Deep Lake' };
+const pickWorld = { chunks: new Map(Object.entries(pickNames).map(([id, name]) => [id, { id, name }])), surface: new Set(Object.keys(pickNames)),
+  walkable: new Set(['100', '101', '102', '103', '104']), f2p: new Set(['100', '101', '102', '103', '105']) };
+const f2pState = () => applyCommand(createGroupState([{ id: 'one', name: 'Ash' }, { id: 'two', name: 'Birch' }]), { type: 'set-rule', ruleId: 'content.f2p', value: true }, { world: pickWorld, registry: f2pRegistry });
+const searchFor = async (h, text) => {
+  const field = h.nodes().find(node => node.tag === 'input' && node.type === 'search');
+  field.value = text; await field.events.input();
+  return h.nodes().filter(node => node.tag === 'li' && node.className === 'start-chunk-result').map(node => node.children[0].textContent);
+};
+
+test('the starting step picks an exact chunk for the guide player in one choose-start command', async () => {
+  const state = f2pState(); state.members[0].blacklisted = ['102'];
+  const h = harness({ world: pickWorld, state, registry: f2pRegistry }); h.guide.open();
+  await h.button('Next').events.click(); await h.button('Next').events.click(); await settle();
+  assert.ok(h.button('Roll starting banks'), 'rolling a bank stays available alongside');
+  assert.ok(h.nodes().some(node => node.tag === 'summary' && node.textContent === 'Pick a specific chunk for Ash'));
+  assert.deepEqual(await searchFor(h, 'town'), ['North Town'], 'a blacklisted chunk is never offered');
+  assert.deepEqual(await searchFor(h, 'members'), [], 'members-only land stays out of an F2P game');
+  assert.ok(h.nodes().some(node => node.textContent === 'No starting chunk matches that search.'));
+  assert.deepEqual(await searchFor(h, 'lake'), [], 'unwalkable chunks are not starts');
+  assert.deepEqual(await searchFor(h, '103'), ['Hilltop'], 'a chunk number finds the chunk without showing IDs');
+  await searchFor(h, 'north');
+  const start = h.nodes().find(node => node.tag === 'button' && node.textContent === 'Start here');
+  assert.equal(start.attributes['aria-label'], 'Start at North Town');
+  await start.events.click(); await settle();
+  assert.deepEqual(h.commands(), [{ type: CHOOSE_START, memberId: 'one', chunkId: '101' }]);
+  assert.deepEqual(h.centred, ['101']);
+  const [one, two] = h.state().members;
+  assert.deepEqual([one.unlocked, one.preferences.startingChunk, two.unlocked], [['101'], '101', []]);
+  const event = h.state().history.at(-1);
+  assert.equal(event.type, CHOOSE_START); assert.ok(event.undo, 'one Undo reverts the unlock and the starting chunk');
+  assert.equal(describeHistoryEvent(event, { memberName: () => 'Ash', chunkName: id => pickNames[id] }).startsWith('Started at'), true);
+  assert.equal(h.step(), 'start');
+  assert.ok(h.nodes().some(node => node.textContent === 'Saved: Ash starts at North Town. Use Undo or History to change it.'));
+  assert.ok(h.nodes().some(node => node.textContent === 'Rolls for: Birch.'), 'other waiting players can still roll a bank');
+  assert.equal(h.nodes().some(node => node.tag === 'summary' && /Pick a specific chunk/.test(node.textContent)), false);
+  const undone = applyCommand(h.state(), { type: 'undo' }, { world: pickWorld, registry: f2pRegistry });
+  assert.deepEqual([undone.members[0].unlocked, undone.members[0].preferences?.startingChunk], [[], undefined]);
+});
+
+test('a solo starting step offers the pick as the plain option and hides it after a bank roll', async () => {
+  const state = createGroupState([{ id: 'one', name: 'Ash' }]);
+  const h = harness({ world: pickWorld, state }); h.guide.open();
+  await h.button('Next').events.click(); await h.button('Next').events.click(); await settle();
+  const pick = h.nodes().find(node => node.tag === 'details' && node.className === 'setup-guide-pick');
+  assert.equal(pick.children[0].textContent, 'Pick a specific chunk');
+  assert.deepEqual(await searchFor(h, 'members'), ['Members Isle'], 'a members game can start on members land');
+  await h.button('Roll a starting bank').events.click();
+  assert.deepEqual(h.commands(), [{ type: 'setup-start' }]);
+  assert.equal(pick.hidden, true, 'once a bank is rolled the exact pick is gone');
+});
+
+test('choose-start unlocks one valid start and records it, refusing anything a random start could not be', () => {
+  let state = f2pState();
+  state.members[0].selected = ['101', '103'];
+  const started = applyCommand(state, { type: CHOOSE_START, memberId: 'one', chunkId: '101' }, { world: pickWorld, registry: f2pRegistry });
+  const one = started.members[0];
+  assert.deepEqual([one.unlocked, one.preferences.startingChunk, one.selected.includes('101')], [['101'], '101', false]);
+  assert.deepEqual(started.members[1].unlocked, [], 'other maps are untouched');
+  assert.throws(() => applyCommand(started, { type: CHOOSE_START, memberId: 'one', chunkId: '103' }, { world: pickWorld, registry: f2pRegistry }), /only for an empty map/);
+  assert.throws(() => applyCommand(state, { type: CHOOSE_START, memberId: 'one', chunkId: '104' }, { world: pickWorld, registry: f2pRegistry }), /members-only/);
+  assert.throws(() => applyCommand(state, { type: CHOOSE_START, memberId: 'one', chunkId: '105' }, { world: pickWorld, registry: f2pRegistry }), /not walkable/);
+  assert.throws(() => applyCommand(state, { type: CHOOSE_START, memberId: 'one', chunkId: '999' }, { world: pickWorld, registry: f2pRegistry }), /outside the known surface world/);
+  assert.throws(() => applyCommand(state, { type: CHOOSE_START, memberId: 'one', chunkId: '101' }, { registry: f2pRegistry }), /world is required/);
+  const blocked = structuredClone(state); blocked.members[0].blacklisted = ['103'];
+  assert.throws(() => applyCommand(blocked, { type: CHOOSE_START, memberId: 'one', chunkId: '103' }, { world: pickWorld, registry: f2pRegistry }), /blacklisted/);
+  const rolling = structuredClone(state); rolling.members[0].pendingRoll = ['100', '102'];
+  assert.throws(() => applyCommand(rolling, { type: CHOOSE_START, memberId: 'one', chunkId: '101' }, { world: pickWorld, registry: f2pRegistry }), /only for an empty map/);
+  assert.throws(() => applyCommand(state, { type: CHOOSE_START, memberId: 'one', chunkId: '101', extra: true }, { world: pickWorld, registry: f2pRegistry }));
+  assert.deepEqual(startChunkCandidates(pickWorld, state.members[0], { 'content.f2p': true }).sort(), ['100', '101', '102', '103']);
+  assert.deepEqual(startChunkCandidates(pickWorld, blocked.members[0], {}).sort(), ['100', '101', '102', '104']);
+});
+
+test('chunks that share a place name are numbered so each start is distinct', async () => {
+  const twins = { ...pickWorld, chunks: new Map([...pickWorld.chunks].map(([id, chunk]) => [id, id === '103' ? { id, name: 'North Town' } : chunk])) };
+  const h = harness({ world: twins, state: createGroupState([{ id: 'one', name: 'Ash' }]) }); h.guide.open();
+  await h.button('Next').events.click(); await h.button('Next').events.click(); await settle();
+  assert.deepEqual(await searchFor(h, 'north'), ['North Town (area 1 of 2)', 'North Town (area 2 of 2)']);
 });
 
 test('skip and finish persist through the saved setupGuide preference', async () => {

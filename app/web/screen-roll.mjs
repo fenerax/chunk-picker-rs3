@@ -1,6 +1,7 @@
 import { memberDisplay } from './screen-ui.mjs';
 // Main-screen roll; shared values and callbacks live in the explicit screen context.
 export function createScreenRoll(c) {
+  c.rollPresentation = null;
   function renderRollControls() {
     const owner = c.member(), candidates = c.rollCandidateCount();
     const blocked = !c.canWrite() || c.sandbox.active || c.rollBusy || !owner || !!owner.pendingRoll.length;
@@ -56,6 +57,7 @@ export function createScreenRoll(c) {
         c.closeDialog(generation); await c.rollChunks(count, true);
       }), c.button('Cancel', () => c.closeDialog(generation))); return;
     }
+    c.rollPresentation?.close(false);
     const rollingMemberId = c.memberId, generation = c.dialogGeneration;
     const rollingName = owner.name, fancy = c.preferences().cinematicRoll;
     const rollType = c.preferences().randomStartAlways ? 'random-start' : 'roll';
@@ -69,9 +71,10 @@ export function createScreenRoll(c) {
       const picks = response.state.history.at(-1)?.command?.rolled ?? [];
       // The loop gives way to the saved result in the same task, so no frame shows neither.
       rolling?.stop();
-      if (rollingMemberId === c.memberId && fancy && picks.length) await c.presentRoll(picks, rollingName);
+      // Waits for the player to close the result; a replaced result skips the task popup.
+      const shown = rollingMemberId === c.memberId && fancy && picks.length ? await c.presentRoll(picks, rollingName, rollingMemberId) : true;
       const before = await baseline;
-      if (before && count === 1 && rollingMemberId === c.memberId) await c.newTaskPopup(before, generation);
+      if (shown !== false && before && count === 1 && rollingMemberId === c.memberId) await c.newTaskPopup(before, generation);
     }
     catch (error) { rolling?.stop(); c.showError(error); }
     finally { rolling?.stop(); releaseRollBusy(busy); c.renderState(); }
@@ -109,9 +112,14 @@ export function createScreenRoll(c) {
     return { overlay, stop() { if (stopped) return; stopped = true; clearTimeout(timer); overlay.remove(); } };
   }
 
-  async function presentRoll(ids, ownerName) {
+  // The result stays up until the player dismisses it (OK or Escape), so it
+  // can be read at any speed. Resolves true when the player dismissed it, or
+  // false when a member switch, Sandbox or a newer roll replaced it.
+  function presentRoll(ids, ownerName, memberId = c.memberId) {
+    c.rollPresentation?.close(false);
     const overlay = c.el('section', undefined, 'roll-presentation');
-    overlay.setAttribute('role', 'status');
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'false');
     overlay.setAttribute('aria-label', `${ownerName}’s roll result`);
     overlay.append(c.el('h2', ids.length > 1 ? `${ownerName}’s roll choices` : `${ownerName}’s new chunk`));
     const cards = c.el('div', undefined, 'roll-cards');
@@ -121,14 +129,42 @@ export function createScreenRoll(c) {
       cards.append(card);
     }
     overlay.append(cards);
+    if (ids.length > 1) overlay.append(c.el('p', 'Choose which one to unlock in the panel after you close this.', 'status-detail'));
+    const reduced = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? true;
+    let animation = null, settle;
+    const done = new Promise(resolve => { settle = resolve; });
+    const onKey = event => {
+      if (event.key !== 'Escape' || event.defaultPrevented || c.$('tool-dialog')?.open) return;
+      event.preventDefault?.(); close(true);
+    };
+    function close(dismissed) {
+      if (c.rollPresentation !== presentation) return;
+      c.rollPresentation = null;
+      try { animation?.finish(); } catch {}
+      globalThis.document?.removeEventListener?.('keydown', onKey);
+      const focused = overlay.contains?.(globalThis.document?.activeElement);
+      overlay.remove();
+      if (focused) c.$('pick')?.focus?.({ preventScroll: true });
+      settle(dismissed);
+    }
+    const dismiss = c.button('OK', () => close(true), 'primary-action roll-dismiss');
+    dismiss.setAttribute('aria-label', `Close ${ownerName}’s roll result`);
+    overlay.append(dismiss);
+    const presentation = { overlay, memberId, close, done };
+    c.rollPresentation = presentation;
     c.$('map-panel').append(overlay);
-    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const animation = reduced ? null : cards.animate([{ opacity: 0, transform: 'translateY(-18px) scale(.95)' }, { opacity: 1, transform: 'none' }], { duration: 800, easing: 'cubic-bezier(.2,.8,.2,1)', fill: 'both' });
-    const skip = c.button('Show result now', () => animation?.finish());
-    overlay.append(skip);
-    try { if (animation) await animation.finished.catch(() => {}); }
-    finally { overlay.remove(); }
+    if (!reduced) animation = cards.animate?.([{ opacity: 0, transform: 'translateY(-18px) scale(.95)' }, { opacity: 1, transform: 'none' }], { duration: 800, easing: 'cubic-bezier(.2,.8,.2,1)', fill: 'both' });
+    globalThis.document?.addEventListener?.('keydown', onKey);
+    // The map moves behind the card, so the new chunk is in view once it closes.
     if (ids.length === 1) c.map.centerOnChunk(ids[0]);
+    dismiss.focus?.({ preventScroll: true });
+    return done;
+  }
+
+  // Leaves no result card behind for another player's map or in Sandbox.
+  function syncRollPresentation() {
+    const shown = c.rollPresentation;
+    if (shown && (shown.memberId !== c.memberId || c.sandbox?.active)) shown.close(false);
   }
 
   async function newTaskPopup(before, generation = c.dialogGeneration) {
@@ -149,6 +185,7 @@ export function createScreenRoll(c) {
 
   async function acceptRoll(payload) {
     if (!c.canWrite() || c.rollBusy || c.hasPendingCommand?.()) return;
+    c.rollPresentation?.close(false);
     const generation = c.dialogGeneration;
     const busy = takeRollBusy(); c.renderState();
     try {
@@ -161,5 +198,5 @@ export function createScreenRoll(c) {
     } finally { releaseRollBusy(busy); c.renderState(); }
   }
 
-  Object.assign(c, { renderRollControls, rollCandidateCount, rollChunks, presentRoll, newTaskPopup, unpickDialog, acceptRoll });
+  Object.assign(c, { renderRollControls, rollCandidateCount, rollChunks, presentRoll, syncRollPresentation, newTaskPopup, unpickDialog, acceptRoll });
 }

@@ -23,8 +23,7 @@ import { taskRuleValueError, taskRuleDiagnostics } from '../data/settings.mjs';
 import { decodeLegacyText, resolveSavedTaskId, migrateTaskIdentities } from '../tasks/migration.mjs';
 import { isPermanentId, legacyTaskId, lookupPermanentId } from '../tasks/identity.mjs';
 import { normalizeMembersStartOptions, membersStartPools, rollMembersStarts } from './members-start.mjs';
-import { SETUP_START, setupStartPools } from './setup-guide.mjs';
-import { createSurfaceEligibility } from './cache-surface.mjs';
+import { SETUP_START, CHOOSE_START, MISSING_POLICY_START_ENTRIES, missingRandomStartCorrespondence, randomStartHasEntry, setupStartPools } from './setup-guide.mjs';
 import { validateFinishLine, validateFinishLineItemId, validateFinishLineOverride, validateFinishLineText,
   validateFinishLineChange, restoreFinishLineChange, MAX_FINISH_LINE_CUSTOM_ITEMS, finishLineCommandTypes } from './finish-line.mjs';
 import { groupGoalCommandKeys, groupGoalCommandTypes, applyGroupGoalCommand, validateGroupGoals,
@@ -80,6 +79,7 @@ const COMMAND_KEYS = new Map([
   ['random-start', new Set(['type', 'memberId', 'count'])],
   ['go-members', new Set(['type', 'options'])],
   [SETUP_START, new Set(['type'])],
+  [CHOOSE_START, new Set(['type', 'memberId', 'chunkId'])],
   ['unpick', new Set(['type', 'memberId'])],
   ['set-note', new Set(['type', 'memberId', 'chunkId', 'note'])],
   ['set-journal', new Set(['type', 'memberId', 'note'])],
@@ -1295,27 +1295,6 @@ function clearSelectedAfterUnlock(state, member, registry) {
   if (registryOrDefault(registry).resolve(state.rules)['roll.clearSelected']) member.selected = [];
 }
 
-// Start-only certificates, reviewed against exact boundary signatures and an
-// independently mapped reciprocal endpoint. These do not map saved selectors,
-// project resources, or make ordinary ownership an entry. See docs/qa/random-start-entry.md.
-const missingPolicyStartEntries = new Map([
-  ['9515', '9515-1000001'],
-  ['9771', '9771-1000001'],
-]);
-
-function missingRandomStartCorrespondence(world, id) {
-  const cache = world?.cacheWalking;
-  return !!cache && world.sectionTopology?.get(id)?.has('0') && !cache.fallback.has(id)
-    && !cache.legacyToComponents.has(`${id}-0`);
-}
-
-function randomStartHasEntry(world, id, member, settings) {
-  if (!missingRandomStartCorrespondence(world, id)) return true;
-  const entry = missingPolicyStartEntries.get(id);
-  return !!entry && world.cacheWalking.components.has(entry)
-    && createSurfaceEligibility(world, new Set([id]), member.sectionOverrides, { f2p: settings['content.f2p'] })(entry);
-}
-
 function knownRandomStartDestination(world, id, member, settings) {
   knownRollDestination(world, id);
   if (!randomStartHasEntry(world, id, member, settings)) fail(`Chunk ${id} has no certified random-start entry`);
@@ -1326,7 +1305,7 @@ export function seedRandomStartSections(member, ids, world) {
     // SFIX1's seeds (section 1 and certified banks) first; a reviewed
     // missing-policy entry only for a start with no other seed.
     let locations = startingSectionLocations(world, id);
-    const missing = missingRandomStartCorrespondence(world, id) ? missingPolicyStartEntries.get(id) : undefined;
+    const missing = missingRandomStartCorrespondence(world, id) ? MISSING_POLICY_START_ENTRIES.get(id) : undefined;
     if (!locations.length && missing) locations = [missing];
     for (const location of locations) member.sectionOverrides = { ...(member.sectionOverrides ?? {}), [location]: true };
   }
@@ -2337,6 +2316,25 @@ function applyCommandCopy(next, command, { expectedRevision, world, registry, ra
         member.preferences = { ...(member.preferences ?? {}), startingChunk: start.chunkId };
         seedRandomStartSections(member, [start.chunkId], world);
       }
+      break;
+    }
+    case 'choose-start': {
+      // An exact start for an empty map: unlock it and record it as the
+      // starting chunk in one History entry, so one Undo reverts both.
+      const member = findMember(next, payload.memberId);
+      chunk(payload.chunkId, 'chunkId');
+      if (member.unlocked.length || member.pendingRoll.length) fail('Choose a starting chunk only for an empty map');
+      if (!world) fail('A world is required to choose a starting chunk');
+      const settings = registryOrDefault(registry).resolve(next.rules);
+      knownRandomStartDestination(world, payload.chunkId, member, settings);
+      if (!world.walkable?.has(payload.chunkId)) fail(`Chunk ${payload.chunkId} is not walkable`);
+      if (settings['content.f2p'] && !world.f2p?.has(payload.chunkId)) fail(`Chunk ${payload.chunkId} is members-only and this game is F2P`);
+      if (member.blacklisted.includes(payload.chunkId)) fail(`Chunk ${payload.chunkId} is blacklisted`);
+      member.selected = member.selected.filter(id => id !== payload.chunkId);
+      member.unlocked = [payload.chunkId];
+      member.preferences = { ...(member.preferences ?? {}), startingChunk: payload.chunkId };
+      seedRandomStartSections(member, [payload.chunkId], world);
+      clearSelectedAfterUnlock(next, member, registry);
       break;
     }
     case 'random-start': {

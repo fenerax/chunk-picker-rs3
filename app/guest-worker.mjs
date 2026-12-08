@@ -29,7 +29,7 @@ import { buildXpChoiceCatalogue, buildXpChoiceView } from './core/xp-choices.mjs
 assertWorkerHeapLimit();
 const allowedCommands = new Set(['set-chunk', 'set-note', 'roll', 'unpick', 'unlock-selection', 'pick-for-me',
   'unlock-both', 'cancel-roll', 'undo', 'set-rule', 'set-task-rule', 'set-task-status', 'complete-task', 'set-skill-levels',
-  'set-preference', 'set-profile', 'reset-task-rule', 'set-task-alternative', 'set-primary-override', 'set-rule-review', 'setup-start',
+  'set-preference', 'set-profile', 'reset-task-rule', 'set-task-alternative', 'set-primary-override', 'set-rule-review', 'setup-start', 'choose-start',
   'clear-backlog', 'clear-challenge-ticks', 'tick-active-tasks', 'add-task', 'update-task', 'delete-task', 'set-journal',
   'set-starting-chunk', 'random-start', 'set-section', 'set-area', 'set-source-backlog', 'set-teleport', 'delete-teleport',
   'set-teleport-override', 'set-transport-facts', 'set-boss-unlock', 'set-slayer-lock', 'set-obtained-equipment',

@@ -45,7 +45,7 @@ function commandLabelFromBody(body) {
       return 'Task';
     }
     if (type === 'roll' || type === 'pick-for-me' || type === 'random-start') return 'Roll';
-    if (type === 'unlock-selection' || type === 'unlock-both' || type === 'set-chunk') return 'Chunk';
+    if (type === 'unlock-selection' || type === 'unlock-both' || type === 'set-chunk' || type === 'choose-start') return 'Chunk';
     if (type === 'undo') return 'Undo';
     if (type === 'set-note' || type === 'set-journal') return 'Note';
   } catch {}

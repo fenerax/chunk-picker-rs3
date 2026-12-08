@@ -18,7 +18,7 @@ export const historyChangeTypes = Object.freeze([
 ].map(Object.freeze));
 const changeTypes = new Map([
   ['tasks', groupGoalCommandTypes],
-  ['map', ['set-chunk', 'roll', 'unlock-selection', 'pick-for-me', 'unlock-both', 'cancel-roll', 'random-start', 'unpick', 'set-starting-chunk', 'setup-start']],
+  ['map', ['set-chunk', 'roll', 'unlock-selection', 'pick-for-me', 'unlock-both', 'cancel-roll', 'random-start', 'unpick', 'set-starting-chunk', 'setup-start', 'choose-start']],
   ['tasks', ['claim-task', 'clear-task-claim', 'prune-task-claims', 'set-task-status', 'clear-challenge-ticks', 'tick-active-tasks', 'clear-backlog', 'add-task', 'update-task', 'delete-task', 'set-task-alternative', 'set-source-backlog', 'set-boss-unlock', 'add-finish-line-custom', 'set-finish-line-custom', 'delete-finish-line-custom']],
   ['settings', ['set-task-rule', 'reset-task-rule', 'set-rule', 'set-rule-review', 'set-profile', 'set-preference', 'set-primary-override', 'set-skill-levels', 'set-slayer-lock', 'set-finish-line-item']],
   ['travel', ['set-section', 'set-area', 'set-teleport', 'set-teleport-override', 'delete-teleport', 'set-transport-facts']],
@@ -98,6 +98,7 @@ export function describeHistoryEvent(event = {}, { memberName = id => id, chunkN
     case 'setup-start': return `Rolled starting banks${c.starts?.length ? `: ${c.starts.map(start => `${player(start.memberId)} at ${start.place || chunk(start.chunkId)}`).join(', ')}` : ''}`;
     case 'go-members': return `Restarted ${c.starts?.length === 1 ? 'the map' : c.starts?.length > 2 ? 'group maps' : 'both maps'} for members${c.starts?.length ? `: ${c.starts.map(start => `${player(start.memberId)} at ${start.place || chunk(start.chunkId)}`).join('; ')}` : ''}`;
     case 'unpick': return `Forfeited ${c.unpicked ? chunk(c.unpicked) : 'an unlocked chunk'} at random${forWho}`;
+    case 'choose-start': return `Started at ${chunk(c.chunkId)}${forWho}`;
     case 'set-starting-chunk': return c.chunkId === null ? `Cleared the starting chunk${forWho}` : `Set the starting chunk to ${chunk(c.chunkId)}${forWho}`;
     case 'set-note': return `${c.note ? 'Edited' : 'Cleared'} the note on ${chunk(c.chunkId)}${forWho}`;
     case 'set-journal': return `${c.note ? 'Edited' : 'Cleared'} the journal${forWho}`;

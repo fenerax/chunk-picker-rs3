@@ -40,6 +40,8 @@ import { createTaskFocus } from '../app/web/task-focus.mjs';
 import { createVirtualTaskList, createRowHeights } from '../app/web/virtual-task-list.mjs';
 import { browserUUID, canSaveAddress } from '../app/web/save-address.mjs';
 import { resolveDeathSettings } from '../app/core/death-settings.mjs';
+import { CHOOSE_START } from '../app/core/setup-guide.mjs';
+import { startChunkSearch } from '../app/web/setup-guide.mjs';
 import { isSlayerLockShortcutTask } from '../app/data/slayer-unlock-gates.mjs';
 
 const entry = new URL('../app/web/main.mjs', import.meta.url);
@@ -66,6 +68,8 @@ export function runScreenGraph(context, modules) {
   context.memberDisplay ??= memberDisplay;
   context.memberSelect ??= memberSelect;
   context.resolveDeathSettings ??= resolveDeathSettings;
+  context.CHOOSE_START ??= CHOOSE_START;
+  context.startChunkSearch ??= startChunkSearch;
   context.createViewCache ??= () => createViewCache({ storage: null });
   context.replaceView ??= replaceView;
   context.setStartupSession ??= setStartupSession;

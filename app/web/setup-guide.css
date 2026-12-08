@@ -16,6 +16,9 @@
 .setup-guide-status:empty{display:none}
 .setup-guide-group .setup-guide-status{margin-top:var(--space-3);font-size:var(--type-sm);color:var(--panel-muted,var(--muted))}
 .setup-guide-banks summary{font-weight:var(--weight-semibold);cursor:pointer}
+.setup-guide-pick{margin-top:var(--space-5)}
+.setup-guide-pick summary{font-weight:var(--weight-semibold);cursor:pointer}
+.setup-guide-pick[hidden]{display:none}
 .setup-guide ul{margin:var(--space-4) 0 0;padding-left:var(--space-7)}
 .setup-guide-starts{font-weight:var(--weight-semibold)}
 .setup-guide-body>button{align-self:flex-start;white-space:normal}

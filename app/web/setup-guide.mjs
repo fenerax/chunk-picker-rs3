@@ -1,5 +1,5 @@
 import { settingDefinitions } from '../data/settings.mjs';
-import { SETUP_GUIDE_PREFERENCE, SETUP_START, setupGuideDismissed, shouldOfferSetupGuide, membersNeedingStart, setupStartPools } from '../core/setup-guide.mjs';
+import { SETUP_GUIDE_PREFERENCE, SETUP_START, CHOOSE_START, setupGuideDismissed, shouldOfferSetupGuide, membersNeedingStart, setupStartPools, startChunkCandidates } from '../core/setup-guide.mjs';
 
 const STEPS = Object.freeze(['roll', 'theme', 'start', 'tour']);
 const THEME_LABELS = Object.freeze({ light: 'Light', dark: 'Dark', gray: 'Gray', terminal: 'Terminal', neon: 'Neon', pumpkin: 'Pumpkin', mono: 'Monochrome', winter: 'Winter', autumn: 'Autumn', voyage: 'Voyage' });
@@ -17,8 +17,58 @@ const TOUR = Object.freeze([
   { id: 'settings-open', label: 'More → Settings', help: 'Change these choices later and reopen this guide.' },
 ]);
 
+const START_RESULTS = 25;
+
+// A searchable list of chunks a player may start in, by place name or chunk
+// number. Uses the random-start rules (walkable surface, F2P, not blacklisted).
+// pick(id) saves the choice; it may throw to show the message beside the list.
+export function startChunkSearch({ el, button, input, world, plain = value => value, advanced = () => false, settings = {}, member, pick }) {
+  const root = el('div', undefined, 'form-stack start-chunk-search'), label = el('label', 'Find a chunk'), search = input('search');
+  search.placeholder = advanced() ? 'Place name or chunk number…' : 'Place name, e.g. Lumbridge…';
+  search.autocomplete = 'off'; search.className = 'start-chunk-query';
+  label.append(search);
+  const status = el('p', 'Type a place name to see matching chunks.', 'status-detail'); status.setAttribute('role', 'status');
+  const results = el('ul', undefined, 'start-chunk-results');
+  const rows = startChunkCandidates(world, member, settings).map(id => {
+    const name = plain(world.chunks.get(id)?.name ?? '') || '';
+    return { id, name, label: advanced() ? `${name || 'Chunk'} (${id})` : name || `Chunk ${id}`, text: `${name} ${id}`.toLowerCase() };
+  }).sort((a, b) => a.label.localeCompare(b.label) || Number(a.id) - Number(b.id));
+  // Several chunks can share a place name; number them so each row is distinct.
+  const shared = new Map();
+  for (const row of rows) shared.set(row.label, (shared.get(row.label) ?? 0) + 1);
+  const seen = new Map();
+  for (const row of rows) if (shared.get(row.label) > 1) {
+    const index = (seen.get(row.label) ?? 0) + 1; seen.set(row.label, index);
+    row.label = `${row.label} (area ${index} of ${shared.get(row.label)})`;
+  }
+  let busy = false;
+  const render = () => {
+    const query = search.value.trim().toLowerCase();
+    results.replaceChildren();
+    if (!query) { status.textContent = rows.length ? 'Type a place name to see matching chunks.' : 'No chunk can be a start under the current rules.'; return; }
+    const found = rows.filter(row => row.text.includes(query));
+    status.textContent = !found.length ? 'No starting chunk matches that search.'
+      : `${found.length} matching ${found.length === 1 ? 'chunk' : 'chunks'}${found.length > START_RESULTS ? ` · showing the first ${START_RESULTS}, refine your search` : ''}`;
+    for (const row of found.slice(0, START_RESULTS)) {
+      const item = el('li', undefined, 'start-chunk-result'), choose = button('Start here', async () => {
+        if (busy) return;
+        busy = true; for (const node of results.querySelectorAll('button')) node.disabled = true;
+        status.textContent = `Saving ${row.label} as the start…`;
+        try { await pick(row.id, row.label); }
+        catch (error) { status.textContent = error?.message || String(error); }
+        finally { busy = false; for (const node of results.querySelectorAll?.('button') ?? []) node.disabled = false; }
+      });
+      choose.setAttribute('aria-label', `Start at ${row.label}`);
+      item.append(el('span', row.label), choose); results.append(item);
+    }
+  };
+  search.addEventListener('input', render);
+  root.append(label, status, results);
+  return { root, search, render };
+}
+
 // A short walkthrough for a new group. Every choice saves through the normal
-// set-preference, set-chunk and set-starting-chunk commands, so History and Undo apply.
+// set-preference, setup-start and choose-start commands, so History and Undo apply.
 export function createSetupGuide(ctx) {
   const { el, button, input } = ctx;
   let root, settled = true, memberId;
@@ -145,17 +195,43 @@ export function createSetupGuide(ctx) {
     body.append(list);
   }
 
-  async function startStep(body, current) {
-    body.append(el('h3', 'Your starting chunk'), el('p', 'Your start is always a bank. Rolling picks one from the reviewed F2P banks, with different banks for each of you where possible.', 'section-intro'));
+  // The exact-start option: one choose-start command for the guide's player,
+  // so History and Undo treat the unlock and starting chunk as one change.
+  function pickArea(owner, state, current, refresh) {
+    const area = el('details', undefined, 'setup-guide-pick');
+    area.append(el('summary', state.members.length === 1 ? 'Pick a specific chunk' : `Pick a specific chunk for ${owner.name}`));
+    const settings = ctx.ruleSettings?.() ?? {};
+    const picker = startChunkSearch({ el, button, input, world: ctx.world?.() ?? { surface: new Set(), chunks: new Map() }, plain: ctx.plain, advanced: ctx.advanced, settings, member: owner,
+      pick: async (chunkId, label) => {
+        if (!allowed() || !current()) return;
+        await ctx.command({ type: CHOOSE_START, memberId: owner.id, chunkId }, ctx.state().revision);
+        if (!current()) return;
+        ctx.centerOnChunk?.(chunkId);
+        refresh?.(`Saved: ${owner.name} starts at ${label}. Use Undo or History to change it.`);
+      } });
+    area.append(el('p', 'Search by place name. Only walkable chunks you could roll as a start are listed.', 'field-help'), picker.root);
+    area.addEventListener('toggle', () => { if (area.open) picker.search.focus?.(); });
+    return area;
+  }
+
+  async function startStep(body, current, notice, refresh) {
+    const solo = ctx.state().members.length === 1;
+    body.append(el('h3', 'Your starting chunk'), el('p', `Roll a start from the reviewed F2P banks${solo ? '' : ', with different banks for each of you where possible'}, or pick the exact chunk you want.`, 'section-intro'));
+    if (notice) { const saved = el('p', notice, 'setup-guide-status'); saved.setAttribute('role', 'status'); body.append(saved); }
     const state = ctx.state(), waiting = membersNeedingStart(state);
     if (!waiting.length) {
       body.append(el('p', 'Everyone already has a starting chunk.'));
       startResults(body, state.members.map(owner => ({ name: owner.name, place: chunkName(owner.preferences?.startingChunk || owner.unlocked[0]) })));
       return;
     }
-    const status = el('p', 'Loading starting banks…', 'setup-guide-status'); status.setAttribute('role', 'status'); body.append(status);
+    const rollArea = el('div', undefined, 'setup-guide-roll-start');
+    body.append(rollArea);
+    const own = waiting.find(owner => owner.id === memberId);
+    const pickNode = own ? pickArea(own, state, current, refresh) : null;
+    if (pickNode) body.append(pickNode);
+    const status = el('p', 'Loading starting banks…', 'setup-guide-status'); status.setAttribute('role', 'status'); rollArea.append(status);
     const retry = button('Retry', loadBanks);
-    retry.hidden = true; body.append(retry);
+    retry.hidden = true; rollArea.append(retry);
     return loadBanks();
 
     async function loadBanks() {
@@ -172,13 +248,13 @@ export function createSetupGuide(ctx) {
       }
       if (!current()) return;
       const pools = setupStartPools(data, state), banks = pools[0]?.banks ?? [];
-      if (!banks.length) { status.textContent = 'This game has no starting-bank list yet. Finish setup, then choose a random starting chunk or import a map on the main screen.'; return; }
+      if (!banks.length) { status.textContent = own ? 'This game has no starting-bank list yet. Pick a specific chunk below, or finish setup and choose a random starting chunk on the main screen.' : 'This game has no starting-bank list yet. Finish setup, then choose a random starting chunk or import a map on the main screen.'; return; }
       status.textContent = '';
-      body.append(el('p', `Rolls for: ${waiting.map(owner => owner.name).join(' and ')}.`));
+      rollArea.append(el('p', `Rolls for: ${waiting.map(owner => owner.name).join(' and ')}.`));
       const list = el('details', undefined, 'setup-guide-banks'), names = el('ul');
       list.append(el('summary', `${banks.length} ${banks.length === 1 ? 'bank' : 'banks'} in the pool`));
       for (const bank of banks) names.append(el('li', bankName(bank)));
-      list.append(names); body.append(list);
+      list.append(names); rollArea.append(list);
       const roll = button(waiting.length === 1 ? 'Roll a starting bank' : 'Roll starting banks', async () => {
         if (!allowed() || !current()) return;
         const latest = ctx.state(), latestPools = setupStartPools(data, latest);
@@ -193,12 +269,13 @@ export function createSetupGuide(ctx) {
           if (!starts.length) throw new Error('The starts were saved, but could not be shown. Check History.');
           const shown = starts.find(start => start.memberId === memberId) ?? starts[0];
           ctx.centerOnChunk?.(shown.chunkId);
+          if (pickNode) pickNode.hidden = true;
           status.textContent = 'Saved. Use Undo or History to change it.';
-          startResults(body, starts.map(start => ({ name: latest.members.find(owner => owner.id === start.memberId)?.name ?? start.memberId,
+          startResults(rollArea, starts.map(start => ({ name: latest.members.find(owner => owner.id === start.memberId)?.name ?? start.memberId,
             place: bankName(banks.find(bank => bank.chunkId === start.chunkId) ?? { place: start.place, chunkId: start.chunkId }) })));
         } catch (error) { if (current()) { status.textContent = error.message; roll.disabled = false; } }
       }, 'primary-action');
-      body.append(roll);
+      rollArea.append(roll);
     }
   }
 
@@ -235,7 +312,7 @@ export function createSetupGuide(ctx) {
     return render(index, focusStep);
   }
 
-  function render(index, focusStep = false) {
+  function render(index, focusStep = false, notice) {
     if (!allowed()) return;
     const stepList = steps(), step = stepList[index], node = el('div', undefined, 'setup-guide'), body = el('div', undefined, 'setup-guide-body');
     node.dataset.step = step;
@@ -256,7 +333,7 @@ export function createSetupGuide(ctx) {
     if (step === 'name') onNext = nameStep(body, nextButton, current, () => navigate(index + 1));
     else if (step === 'roll') rollStep(body);
     else if (step === 'theme') themeStep(body);
-    else if (step === 'start') pending = startStep(body, current);
+    else if (step === 'start') pending = startStep(body, current, notice, message => { if (current()) return render(index, true, message); });
     else tourStep(body);
     if (focusStep && current()) {
       const heading = body.querySelector('h3');
@@ -290,6 +367,7 @@ export function createScreenSetupGuide(c) {
     command: c.command, api: c.api, state: () => c.state, memberId: () => c.memberId, preferences: c.preferences,
     canWrite: c.canWrite, sandboxActive: () => !!c.sandbox?.active, advanced: c.advanced, supportsFeature: c.supportsFeature,
     world: () => c.world, plain: c.plain, centerOnChunk: id => c.map?.centerOnChunk(id), showError: c.showError,
+    ruleSettings: () => c.registry?.resolve?.(c.state.rules) ?? {},
     control: id => c.$(id), isPhone: () => !c.$('phone-tabs')?.hidden, isAdmin: () => c.sessionAdmin, guest: () => c.panelContext.guest === true,
     isGroupOwner: () => c.panelContext?.account?.isOwner?.() === true, isMultiPicker: () => c.panelContext?.account?.isMultiPicker?.() === true,
     canNameCharacter: id => c.panelContext?.account?.isMultiPicker?.() === true && c.panelContext?.canRenameMember?.(id) === true && c.supportsFeature?.('externalNames') !== false,
