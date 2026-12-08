@@ -3309,9 +3309,9 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     if (result.metrics.processingFallbacks === 0 && !result.metrics.playOnly && !isBaseline) howInputs.set(result.processing, eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics));
     return result;
   }
-  // budgetMs is a trusted operator/test override of the whole request's wall
-  // clock (eligibility capture plus replay); caller limits stay capped at 25 s.
   function how(state, memberId, taskId, { limits, context, cancelled, baseline, budgetMs } = {}) {
+    // budgetMs is a trusted operator/test override of the whole request's wall
+    // clock (eligibility capture plus replay); caller limits stay capped at 25 s.
     state = { ...state, members: state.members.map(owner => projectMemberTaskFacts(state, owner, catalogue)) };
     const inputKey = eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics);
     const closure = baseline?.processing && howInputs.get(baseline.processing) === inputKey ? baseline.processing : undefined;
