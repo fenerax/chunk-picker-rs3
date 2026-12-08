@@ -155,3 +155,16 @@ test('in-flight output budget counts shared senders once and survives cache evic
   const releaseB = leases.retain(b); releaseB();
   leases.retain(a)();
 });
+
+test('the static response cache holds a whole page load of browser files without evicting its own encodings', async () => {
+  const { readdir } = await import('node:fs/promises');
+  const { RESPONSE_CACHE_DEFAULTS } = await import('../app/http-response.mjs');
+  const files = (await readdir(new URL('../app/web/', import.meta.url), { recursive: true, withFileTypes: true })).filter(entry => entry.isFile());
+  assert.ok(files.length > 128, 'a page load serves more browser files than the former 128-row cap');
+  assert.ok(RESPONSE_CACHE_DEFAULTS.static.maxEntries >= files.length, `${files.length} browser files need distinct static cache rows`);
+  assert.equal(RESPONSE_CACHE_DEFAULTS.static.maxBytes, 48 * 1024 ** 2, 'the byte bound is unchanged');
+  const cache = createResponseCache(RESPONSE_CACHE_DEFAULTS.static);
+  for (let index = 0; index < files.length; index++) cache.set(`module-${index}`, createRepresentation(Buffer.from(`export default ${index};`), { type: 'text/javascript' }));
+  for (let index = 0; index < files.length; index++) assert.ok(cache.get(`module-${index}`), `module ${index} survived the page load`);
+  cache.clear();
+});

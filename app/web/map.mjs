@@ -133,6 +133,10 @@ export class ChunkMap {
     if (this.contexts.some(context => !context)) throw new Error('Canvas 2D rendering is unavailable.');
     this.hoverCanvas = hoverCanvas;
     this.tooltip = tooltip;
+    // Read once per text, resize, preference or font change; never per pointer frame.
+    this.tooltipSize = null;
+    // Pointer and wheel events reuse the stage position until layout can move it.
+    this.stageRect = null;
     this.onChunk = typeof onChunk === 'function' ? onChunk : () => {};
     this.onEmptyTap = typeof onEmptyTap === 'function' ? onEmptyTap : () => {};
     this.onContext = typeof onContext === 'function' ? onContext : () => {};
@@ -194,6 +198,7 @@ export class ChunkMap {
       if (typeof this.image.decode === 'function') this.image.decode().then(imageReady, () => this.image.onerror?.());
       else imageReady();
     };
+    this.bind(hoverCanvas, 'pointerenter', () => { this.stageRect = null; });
     this.bind(hoverCanvas, 'pointerdown', event => this.pointerDown(event));
     this.bind(hoverCanvas, 'contextmenu', event => {
       event.preventDefault();
@@ -218,6 +223,8 @@ export class ChunkMap {
     }, { passive: false });
     this.bind(hoverCanvas, 'keydown', event => this.keyDown(event));
     this.bind(window, 'resize', () => this.resize());
+    this.bind(window, 'scroll', () => { this.stageRect = null; }, { capture: true, passive: true });
+    if (globalThis.document?.fonts?.addEventListener) this.bind(document.fonts, 'loadingdone', () => { this.tooltipSize = null; });
     this.bind(window, 'blur', () => this.cancelTouchGesture());
     this.bind(window, 'pagehide', () => this.cancelTouchGesture());
     if (globalThis.document?.addEventListener) this.bind(document, 'visibilitychange', () => { if (document.hidden) this.cancelTouchGesture(); });
@@ -457,6 +464,7 @@ export class ChunkMap {
       this.dirty.base = true;
     }
     if (this.model?.preferences?.highvis !== preferences.highvis || this.model?.preferences?.theme !== preferences.theme) this.dirty.base = true;
+    if (this.model?.preferences !== preferences) this.tooltipSize = null;
     if (this.model?.state.revision !== state.revision || this.model?.memberId !== memberId) this.deathMarkers.clear();
     this.model = { world, state, memberId, groupView, pool, preferences };
     this.activityLayerRenderer?.setModel(this.activityLayers, this.cells);
@@ -516,7 +524,8 @@ export class ChunkMap {
     this.chunkHold?.cancel();
     if (this.disposed) return;
     if (this.touchPointers?.size) this.cancelTouchGesture();
-    const bounds = this.stage.getBoundingClientRect();
+    const bounds = this.stageRect = this.stage.getBoundingClientRect();
+    this.tooltipSize = null;
     const width = Math.max(1, Math.round(bounds.width));
     const height = Math.max(1, Math.round(bounds.height));
     const deviceDpr = Math.max(1, window.devicePixelRatio || 1);
@@ -624,7 +633,7 @@ export class ChunkMap {
   }
 
   localPoint(event) {
-    const bounds = this.stage.getBoundingClientRect();
+    const bounds = this.stageRect ??= this.stage.getBoundingClientRect();
     return { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
   }
 
@@ -639,6 +648,7 @@ export class ChunkMap {
 
   pointerDown(event) {
     if (this.pointerTool?.down(event)) { this.chunkHold.cancel(); return; }
+    this.stageRect = null; // One fresh read per press; its drag reuses it.
     const point = this.localPoint(event);
     if (event.pointerType === 'touch') {
       this.touchPointers.set(event.pointerId, point);
@@ -879,10 +889,20 @@ export class ChunkMap {
     if (this.tooltip.textContent !== text) {
       this.tooltip.textContent = text;
       this.hoverCanvas.setAttribute('aria-description', text);
+      this.tooltipSize = null;
     }
-    this.tooltip.style.whiteSpace = 'pre-line';
-    this.tooltip.style.left = `${clamp(this.pointer.x + 16, 6, Math.max(6, this.width - (this.tooltip.offsetWidth || 260) - 6))}px`;
-    this.tooltip.style.top = `${clamp(this.pointer.y + 16, 6, Math.max(6, this.height - (this.tooltip.offsetHeight || 60) - 6))}px`;
+    if (this.tooltip.style.whiteSpace !== 'pre-line') this.tooltip.style.whiteSpace = 'pre-line';
+    // Measure only new content, then write one composited transform per frame:
+    // interleaved offset reads and left/top writes forced a layout each move.
+    if (!this.tooltipSize) {
+      const width = this.tooltip.offsetWidth, height = this.tooltip.offsetHeight;
+      this.tooltipSize = width > 0 && height > 0 ? { width, height } : null;
+    }
+    const size = this.tooltipSize ?? { width: 260, height: 60 };
+    const x = clamp(this.pointer.x + 16, 6, Math.max(6, this.width - size.width - 6));
+    const y = clamp(this.pointer.y + 16, 6, Math.max(6, this.height - size.height - 6));
+    const transform = `translate3d(${x}px, ${y}px, 0)`;
+    if (this.tooltip.style.transform !== transform) this.tooltip.style.transform = transform;
   }
 
   invalidate(base, state, hover) {

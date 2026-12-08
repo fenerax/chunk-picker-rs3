@@ -58,3 +58,16 @@ test('full responses and retained baselines cannot reintroduce migration archive
   assert.deepEqual(mergeCommandState(baseline, { state: { revision: 2, provenance: { dataset: { id: 'new' } } } }).provenance, { dataset: { id: 'new' } });
   assert.equal(mergeCommandState({ ...baseline, revision: 0 }, { state: { revision: 2 }, baseRevision: 1, unchangedFields: ['provenance'] }), null);
 });
+
+test('a chosen roll previews as an unlock that closes the roll, and only for a pending choice', () => {
+  const member = { id: 'a', unlocked: ['1'], selected: ['5'], blacklisted: [], pendingRoll: ['4', '5'] };
+  const state = { revision: 3, members: [member] }, baseline = structuredClone(state);
+  const chosen = projectChunkState(state, [{ type: 'unlock-selection', memberId: 'a', chunkId: '5' }]).members[0];
+  assert.deepEqual(chosen.unlocked, ['1', '5']); assert.deepEqual(chosen.pendingRoll, []); assert.deepEqual(chosen.selected, []);
+  const stale = projectChunkState(state, [{ type: 'unlock-selection', memberId: 'a', chunkId: '9' }]).members[0];
+  assert.deepEqual(stale.unlocked, ['1']); assert.deepEqual(stale.pendingRoll, ['4', '5']);
+  const after = projectChunkState(state, [{ type: 'unlock-selection', memberId: 'a', chunkId: '4' }, { type: 'set-chunk', memberId: 'a', chunkId: '5', status: 'blacklisted' }]).members[0];
+  assert.deepEqual(after.unlocked, ['1', '4']); assert.deepEqual(after.blacklisted, ['5'], 'a closed roll no longer shields its other choice');
+  assert.deepEqual(projectChunkState(state, [{ type: 'cancel-roll', memberId: 'a', chunkId: '4', status: 'unlocked' }]).members[0].unlocked, ['1'], 'other commands are not chunk edits');
+  assert.deepEqual(state, baseline);
+});

@@ -1,6 +1,8 @@
 import { requestError } from './live-swap-client.mjs';
 
 // Main-screen loading; shared values and callbacks live in the explicit screen context.
+const rollCommandTypes = new Set(['roll', 'random-start', 'pick-for-me', 'unlock-selection', 'unlock-both']);
+
 export function createScreenLoading(c) {
   const startupIdentity = () => ({
     accountId: c.viewSession?.accountId ?? c.viewSession?.account?.id ?? null,
@@ -116,7 +118,10 @@ export function createScreenLoading(c) {
 
   // A gameplay save may ask its reply to carry the active foreground list, so
   // the following load needs no second round trip. Anything else falls back.
-  function inlineTaskRequest() {
+  // Rolls and roll choices skip it: the player watches that reply, and the
+  // server would compute the whole new list before sending it.
+  function inlineTaskRequest(command) {
+    if (rollCommandTypes.has(command?.type)) return undefined;
     if (!c.canWrite() || c.sandbox.active || !c.state || !c.state.members.some(owner => owner.id === c.memberId)) return undefined;
     const projection = c.foregroundProjection();
     const catalogue = c.taskCatalogue?.view() === 'play-v2' ? c.taskCatalogue.catalogueDigest?.() : undefined;

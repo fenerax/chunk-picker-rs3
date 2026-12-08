@@ -492,15 +492,29 @@ export function createScreenTasks(c) {
     c.duoDetails.set(key, value); return value;
   }
 
+  // Hover cards only read details already loaded for this member and revision.
+  // Opening the task loads the full result; a 250 ms hover never does.
+  function cachedFullResult() {
+    const revision = c.state?.revision;
+    if (c.fullResult?.memberId === c.memberId && c.fullResult.stateRevision === revision) return c.fullResult;
+    if (c.result?.format !== 'play-v1' && c.result?.memberId === c.memberId && c.result.stateRevision === revision) return c.result;
+  }
+  function cachedDuoDetails(ownerId) {
+    if (ownerId === c.memberId) return cachedFullResult();
+    const value = c.duoDetails.get(`${c.state.revision}:${ownerId}`);
+    return value?.memberId === ownerId && value.stateRevision === c.state.revision ? value : undefined;
+  }
+  const cachedHoverTask = (value, details) => details?.tasks?.find(item => item.id === value.id) ?? value;
+
   function attachDuoHover(row, label, task, ownerId) {
     if (!c.duoHovers.has(ownerId)) c.duoHovers.set(ownerId, createTaskHover({
       document, viewport: globalThis, setTimeout, clearTimeout,
       getScope: () => `${c.duoEnabled()}:${c.memberId}:${c.state.revision}:${c.sandbox.signature()}`,
       getContext: () => ({ result: c.duoDetails.get(`${c.state.revision}:${ownerId}`) ?? c.duoResults().results().get(ownerId), equipment: c.definitions.equipment,
         locationName: id => placeName(id) || id }),
-      // A checkbox can retain focus during refresh. Its tooltip must not start
-      // an expensive full-detail calculation for rows being replaced.
-      getDetails: async value => !c.duoRowsReady || value.record || isCustomTask(value) ? value : (await c.ensureDuoDetails(ownerId, false)).tasks.find(item => item.id === value.id) ?? value,
+      // A checkbox can retain focus during refresh, and pointer hovers pass
+      // over many rows: neither may start a full-detail download.
+      getDetails: async value => !c.duoRowsReady || value.record || isCustomTask(value) ? value : cachedHoverTask(value, cachedDuoDetails(ownerId)),
     }));
     c.duoHovers.get(ownerId).attach(row, label, task);
   }
@@ -756,10 +770,6 @@ export function createScreenTasks(c) {
     document, viewport: globalThis, setTimeout, clearTimeout,
     getScope: () => `${c.memberId}:${c.state?.revision}:${c.sandbox.signature()}`,
     getContext: () => ({ result: c.fullResult?.memberId === c.memberId && c.fullResult.stateRevision === c.state?.revision ? c.fullResult : c.result, equipment: c.definitions?.equipment, locationName: id => placeName(id) || id }),
-    getDetails: async task => {
-      if (task.record || task.id.startsWith('custom:') || task.id.startsWith('rs3:task:custom:')) return task;
-      const value = await c.ensureFullResult(false);
-      return value.tasks.find(row => row.id === task.id) ?? task;
-    },
+    getDetails: async task => task.record || task.id.startsWith('custom:') || task.id.startsWith('rs3:task:custom:') ? task : cachedHoverTask(task, cachedFullResult()),
   });
 }

@@ -212,6 +212,47 @@ test('hover changes never redraw terrain or state and repeated cell hover skips 
   assert.deepEqual(counters.slice(0, 2).map(counts => counts.clear), before.slice(0, 2));
 });
 
+test('pointer frames reuse tooltip size and stage position, moving the tooltip only by a clamped transform', t => {
+  const { map, stage, tooltip, flush } = harness(t);
+  let sizeReads = 0, stageReads = 0, width = 140;
+  Object.defineProperty(tooltip, 'offsetWidth', { configurable: true, get: () => { sizeReads++; return width; } });
+  Object.defineProperty(tooltip, 'offsetHeight', { configurable: true, get: () => { sizeReads++; return 50; } });
+  const bounds = stage.getBoundingClientRect;
+  stage.getBoundingClientRect = () => { stageReads++; return bounds(); };
+  map.stageRect = null;
+  map.pointerMove({ clientX: 160, clientY: 170 }); flush();
+  assert.match(tooltip.textContent, /^North/);
+  assert.equal(tooltip.style.transform, 'translate3d(166px, 166px, 0)');
+  assert.equal(tooltip.style.left, undefined); assert.equal(tooltip.style.top, undefined);
+  assert.equal(sizeReads, 2); assert.equal(stageReads, 1);
+  for (let step = 1; step <= 10; step++) { map.pointerMove({ clientX: 160 + step, clientY: 170 + step }); flush(); }
+  assert.equal(tooltip.style.transform, 'translate3d(176px, 176px, 0)');
+  assert.equal(sizeReads, 2, 'unchanged tooltip text is never re-measured while the pointer moves');
+  assert.equal(stageReads, 1, 'pointer moves reuse the stage position');
+  map.hoverCanvas.dispatchEvent(Object.assign(new Event('wheel'), { clientX: 200, clientY: 200, deltaY: 0, deltaMode: 0 }));
+  assert.equal(stageReads, 1, 'wheel points reuse it too');
+  map.pointerMove({ clientX: 250, clientY: 170 }); flush();
+  assert.doesNotMatch(tooltip.textContent, /^North/);
+  assert.equal(sizeReads, 4, 'new tooltip text is measured once');
+  // Clamped to the stage's right edge with the newly measured width.
+  width = 300;
+  map.pointerMove({ clientX: 160, clientY: 170 }); flush();
+  assert.equal(sizeReads, 6);
+  map.pointer = { x: 700, y: 150 }; map.setHover('7495');
+  assert.equal(tooltip.style.transform, `translate3d(${800 - 300 - 6}px, 166px, 0)`);
+  const measured = sizeReads;
+  window.dispatchEvent(new Event('scroll'));
+  map.pointerMove({ clientX: 161, clientY: 171 }); flush();
+  assert.equal(stageReads, 2, 'a scroll re-reads the stage position once');
+  map.hoverCanvas.dispatchEvent(new Event('pointerenter'));
+  map.pointerMove({ clientX: 162, clientY: 172 }); flush();
+  assert.equal(stageReads, 3, 'entering the map re-reads the stage position once');
+  assert.equal(sizeReads, measured);
+  map.setModel({ ...map.model, preferences: { ...map.model.preferences, theme: 'light' } });
+  map.pointerMove({ clientX: 163, clientY: 173 }); flush();
+  assert.equal(sizeReads, measured + 2, 'a preference change re-measures the tooltip once');
+});
+
 test('wheel-style zoom preserves the anchored world point and ignores invalid factors', t => {
   const { map } = harness(t);
   const anchor = { x: 390, y: 270 };

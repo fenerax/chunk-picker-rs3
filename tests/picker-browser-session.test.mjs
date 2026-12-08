@@ -65,7 +65,7 @@ test('departure drains saves with reversible admission and polling gates, withou
 });
 function fixture({ local = storage(), tab = storage(), initial = session(), transport, sessionTransport } = {}) {
   const notices = [], calls = [], listeners = {}, timers = [], disposed = [], rendered = { text: 'old view', replaceChildren() { this.text = ''; } };
-  let current = initial, status = 200, reloads = 0, offline = false;
+  let current = initial, status = 200, reloads = 0, offline = false, clock = 1000;
   const c = { state: { revision: 7, members: [{ id: 'owner' }] }, result: { memberId: 'owner', stateRevision: 7 },
     normalPlayResults: new Map([['owner', { stateRevision: 7, marker: 'old' }]]), planningResults: new Map([['owner:7', {}]]),
     viewerPreferences: { ids: true }, statePools: { owner: {} }, pendingChunkChanges: [{}], lastDuoResults: [{}],
@@ -77,16 +77,17 @@ function fixture({ local = storage(), tab = storage(), initial = session(), tran
     document: { querySelectorAll: () => [rendered], addEventListener: (type, listener) => { listeners[`document:${type}`] = listener; } },
     localStorage: local, sessionStorage: tab, addEventListener: (type, listener) => { listeners[type] = listener; },
   });
-  const exports = vm.runInContext(`(() => { ${sources.join('\n').replace(/^import .*\n/gm, '').replace(/^export /gm, '')}\nreturn { createScreenPickerSession, gameStorage, configurePickerStorage, clearPickerStorage }; })()`, context);
+  const exports = vm.runInContext(`(() => { ${sources.join('\n').replace(/^import .*\n/gm, '').replace(/^export /gm, '')}\nreturn { createScreenPickerSession, gameStorage, configurePickerStorage, clearPickerStorage, SESSION_FRESH_MS }; })()`, context);
   exports.createScreenPickerSession(c, { fetch: async (path, options) => {
     calls.push({ path, options });
     if (path === '/api/session') { if (sessionTransport) return sessionTransport(options); if (offline) throw new Error('Offline'); return response(current, status); }
     return transport ? transport(path, options) : response({ state: { revision: 7 } });
   }, storage: () => local, tabStorage: () => tab, notify: text => notices.push(text),
-    location: { reload: () => { reloads++; } }, schedule: callback => { timers.push(callback); return 1; }, cancel: () => disposed.push('poll') });
+    location: { reload: () => { reloads++; } }, schedule: callback => { timers.push(callback); return 1; }, cancel: () => disposed.push('poll'), now: () => clock });
   c.panelContext.pickerSession.initialize(initial);
   return { c, context, ...exports, siteStore: local, tab, calls, notices, timers, listeners, disposed, rendered,
-    setSession: value => { current = value; }, disconnect: () => { offline = true; }, expire: () => { status = 401; }, get reloads() { return reloads; } };
+    setSession: value => { current = value; }, disconnect: () => { offline = true; }, expire: () => { status = 401; }, get reloads() { return reloads; },
+    advance: ms => { clock += ms; }, stale: () => { clock += exports.SESSION_FRESH_MS; } };
 }
 
 test('picker switch stops admission before disposal and clears views, streams, preferences and recovery', async () => {
@@ -97,7 +98,7 @@ test('picker switch stops admission before disposal and clears views, streams, p
   f.tab.setItem(prefix(scopeA) + commandOutboxKey, JSON.stringify({ unsent: '{}' }));
   f.c.panelContext.pickerSession.registerCommands({ pending: () => true, stop() { order.push(f.c.panelContext.pickerSession.stopped); } });
   f.c.panelContext.pickerSession.registerStop(() => { order.push('stream'); });
-  f.setSession(session(scopeB, 'account-b'));
+  f.setSession(session(scopeB, 'account-b')); f.stale();
   await assert.rejects(f.c.panelContext.pickerSession.fetch('/api/command', { method: 'POST' }), { name: 'AbortError' });
   assert.deepEqual(order, [true, 'stream']);
   assert.equal(f.c.state, undefined); assert.equal(f.c.result, undefined);
@@ -166,7 +167,7 @@ for (const trigger of ['timer', 'focus', 'pageshow', 'storage']) test(`open-tab 
 });
 
 test('expired sessions stop old commands and reload before another game read', async () => {
-  const f = fixture(); f.expire();
+  const f = fixture(); f.expire(); f.stale();
   await assert.rejects(f.c.panelContext.pickerSession.fetch('/api/state'), { name: 'AbortError' });
   assert.equal(f.reloads, 1); assert.equal(f.calls.filter(call => call.path === '/api/state').length, 0);
 });
@@ -179,7 +180,7 @@ test('account switch inside the same picker still clears the old command namespa
 
 test('network failure checking session fails closed without deleting queued work', async () => {
   const f = fixture();
-  f.tab.setItem(prefix(scopeA) + commandOutboxKey, 'retained'); f.disconnect();
+  f.tab.setItem(prefix(scopeA) + commandOutboxKey, 'retained'); f.disconnect(); f.stale();
 
   await assert.rejects(f.c.panelContext.pickerSession.fetch('/api/command', { method: 'POST' }));
   assert.equal(f.calls.filter(call => call.path === '/api/command').length, 0);
@@ -206,6 +207,7 @@ test('a hung shared session preflight times out so startup can check again', asy
 
 test('session preflight preserves updating status and Retry-After for startup', async () => {
   const f = fixture({ sessionTransport: () => ({ ...response({ code: 'PICKER_UPDATING' }, 503), headers: new Headers({ 'Retry-After': '60' }) }) });
+  f.stale();
   await assert.rejects(f.c.panelContext.pickerSession.fetch('/api/state'), { status: 503, code: 'PICKER_UPDATING', retryAfterMs: 60000 });
 });
 
@@ -483,7 +485,7 @@ test('backup XHR uploads retain picker binding and stop on a changed session', a
   }
   globalThis.XMLHttpRequest = FakeXHR;
   try {
-    const f = fixture(), stages = [];
+    const f = fixture(), stages = []; f.stale();
     const upload = createBackupUpload(new File(['{}'], 'backup.json'), {}, { onStage: value => stages.push(value) });
     const pending = upload.sendBackupRequest('/api/restore/preview', undefined, undefined,
       (...args) => f.c.panelContext.pickerSession.fetch(...args));
@@ -495,9 +497,89 @@ test('backup XHR uploads retain picker binding and stop on a changed session', a
     xhr.upload.onload(); assert.equal(stages.at(-1), 'Checking replacement…');
     f.c.panelContext.pickerSession.stop(); await rejected;
     assert.equal(xhr.aborted, true);
-    const g = fixture(); g.setSession(session(scopeB)); xhr = undefined;
+    const g = fixture(); g.setSession(session(scopeB)); g.stale(); xhr = undefined;
     await assert.rejects(upload.sendBackupRequest('/api/restore', undefined, undefined,
       (...args) => g.c.panelContext.pickerSession.fetch(...args)), { name: 'AbortError' });
     assert.equal(xhr, undefined, 'a changed session refuses before XHR dispatch');
   } finally { globalThis.XMLHttpRequest = previous; }
+});
+
+test('a verified session lets requests dispatch without a preflight until the freshness window ends', async () => {
+  const f = fixture(), sessionCalls = () => f.calls.filter(call => call.path === '/api/session').length;
+  await f.c.panelContext.pickerSession.fetch('/api/state');
+  await f.c.panelContext.pickerSession.fetch('/api/command', { method: 'POST', body: '{}' });
+  assert.equal(sessionCalls(), 0, 'the startup session answer seeds the window');
+  assert.deepEqual(f.calls.map(call => call.path), ['/api/state', '/api/command']);
+  f.advance(f.SESSION_FRESH_MS - 1);
+  await f.c.panelContext.pickerSession.fetch('/api/tasks');
+  assert.equal(sessionCalls(), 0);
+  f.advance(1);
+  await f.c.panelContext.pickerSession.fetch('/api/tasks');
+  assert.deepEqual(f.calls.slice(-2).map(call => call.path), ['/api/session', '/api/tasks'], 'an expired window checks before dispatch');
+  await f.c.panelContext.pickerSession.fetch('/api/tasks');
+  assert.equal(sessionCalls(), 1, 'the successful check renews the window');
+  f.advance(f.SESSION_FRESH_MS); f.timers[0]();
+  await new Promise(resolve => setImmediate(resolve));
+  await f.c.panelContext.pickerSession.fetch('/api/tasks');
+  assert.equal(sessionCalls(), 2, 'the periodic check renews the window too');
+  f.advance(-1);
+  await f.c.panelContext.pickerSession.fetch('/api/tasks');
+  assert.equal(sessionCalls(), 3, 'a clock moving backwards is not treated as fresh');
+});
+
+for (const trigger of ['focus', 'pageshow', 'storage']) test(`a ${trigger} event discards the freshness window, so a fresh request waits for its check and never dispatches to a changed session`, async () => {
+  const answer = deferred();
+  let checks = 0;
+  const f = fixture({ sessionTransport: () => { checks++; return answer.promise; } });
+  f.setSession(session(scopeB, 'account-b'));
+  f.listeners[trigger]({ key: 'picker.session-change.v1' });
+  const request = f.c.panelContext.pickerSession.fetch('/api/command', { method: 'POST', body: '{}' });
+  const refused = assert.rejects(request, { name: 'AbortError' });
+  await new Promise(resolve => setImmediate(resolve));
+  answer.resolve(response(session(scopeB, 'account-b')));
+  await refused;
+  assert.equal(checks, 1, 'the request joins the event check instead of starting another');
+  assert.equal(f.calls.filter(call => call.path === '/api/command').length, 0);
+  assert.equal(f.reloads, 1);
+});
+
+test('an unrelated storage key keeps the freshness window', async () => {
+  const f = fixture();
+  f.listeners.storage({ key: 'rs3:unrelated' });
+  await f.c.panelContext.pickerSession.fetch('/api/state');
+  assert.deepEqual(f.calls.map(call => call.path), ['/api/state']);
+});
+
+for (const status of [401, 403]) test(`a ${status} answer inside the freshness window checks the session at once`, async () => {
+  const f = fixture({ transport: () => response({}, status) });
+  f.setSession(session(scopeB, 'account-b'));
+  await assert.rejects(f.c.panelContext.pickerSession.fetch('/api/state'), { name: 'AbortError' });
+  assert.deepEqual(f.calls.map(call => call.path), ['/api/state', '/api/session']);
+  assert.equal(f.reloads, 1); assert.equal(f.c.state, undefined);
+});
+
+test('a refused or failed check clears the freshness window', async () => {
+  let refuse = true;
+  const f = fixture({ sessionTransport: () => refuse ? response({ code: 'PICKER_UPDATING' }, 503) : response(session()) });
+  await assert.rejects(f.c.panelContext.pickerSession.check(), { status: 503 });
+  refuse = false;
+  await f.c.panelContext.pickerSession.fetch('/api/state');
+  assert.deepEqual(f.calls.map(call => call.path), ['/api/session', '/api/session', '/api/state'], 'the next request checks again before dispatch');
+});
+
+test('an account action still refuses requests inside the freshness window', async () => {
+  const f = fixture();
+  const release = await f.c.panelContext.pickerSession.beginAccountAction();
+  await assert.rejects(f.c.panelContext.pickerSession.fetch('/api/command', { method: 'POST' }), /account change is in progress/);
+  assert.equal(f.calls.length, 0);
+  release();
+  await f.c.panelContext.pickerSession.fetch('/api/command', { method: 'POST' });
+  assert.deepEqual(f.calls.map(call => call.path), ['/api/command']);
+});
+
+test('a retired document refuses synchronously before dispatch even inside the freshness window', async () => {
+  const f = fixture();
+  f.c.panelContext.pickerSession.stop();
+  await assert.rejects(f.c.panelContext.pickerSession.fetch('/api/state'), { name: 'AbortError' });
+  assert.equal(f.calls.length, 0);
 });

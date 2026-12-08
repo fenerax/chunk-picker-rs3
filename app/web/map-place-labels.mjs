@@ -172,6 +172,19 @@ class BadgeObstacleIndex extends RectangleIndex {
   blocked(rect) { return super.blocked(rect) || this.leaders.some(badge => placeLabelLeaderIntersects(rect, badge)); }
 }
 
+const panelNode = node => !!node && node.id !== 'map-tooltip' && node.tagName !== 'CANVAS'
+  && Boolean(node.matches?.(PANEL_SELECTOR) || node.querySelector?.(PANEL_SELECTOR));
+/** Whether a host mutation can move, open, close or replace a painted panel.
+ * The hover tooltip and canvases change on every pointer frame; their
+ * mutations never require reading panel geometry. Panel size changes reach
+ * the ResizeObserver instead. */
+export function placeLabelPanelMutation(record) {
+  const target = record?.target;
+  if (!target || target.tagName === 'CANVAS' || target.id === 'map-tooltip' || target.closest?.('#map-tooltip')) return false;
+  if (record.type === 'childList') return [...record.addedNodes ?? [], ...record.removedNodes ?? []].some(panelNode);
+  return panelNode(target);
+}
+
 /** Individual painted panels only; the dock's transparent gap remains usable. */
 export function placeLabelPanelBoxes(stage) {
   const host = stage?.parentElement;
@@ -225,7 +238,9 @@ export class MapPlaceLabels {
       }
       if (typeof MutationObserver === 'function') {
         this.panelMutation = new MutationObserver(records => {
-          if (records.some(record => record.type === 'childList')) this.observePanels?.();
+          const relevant = records.filter(placeLabelPanelMutation);
+          if (!relevant.length) return;
+          if (relevant.some(record => record.type === 'childList')) this.observePanels?.();
           changed();
         });
         this.panelMutation.observe(host, { subtree: true, childList: true, attributes: true,

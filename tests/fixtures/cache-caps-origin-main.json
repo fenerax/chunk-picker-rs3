@@ -9,6 +9,6 @@
     "generic": { "entries": 64, "bytes": 33554432 },
     "group": { "entries": 32, "bytes": 50331648 },
     "sandbox": { "entries": 32, "bytes": 4194304 },
-    "static": { "entries": 128, "bytes": 50331648 }
+    "static": { "entries": 512, "bytes": 50331648 }
   }
 }

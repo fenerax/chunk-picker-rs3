@@ -287,11 +287,12 @@ test('validation failures let related groups be selected, while stale and expire
 
 const graph = await readScreenGraph();
 const source = screenFunctionSources(graph);
-const helperSource = screenFunctionSource(graph, 'command');
+// command() closes over the queued-save list and the display-command helper.
+const helperSource = ['displayCommand', 'command'].map(name => screenFunctionSource(graph, name)).join('\n');
 function commandHarness() {
   const requests = [], statuses = [], errors = [];
   const ctx = createContext({
-    groupGoalCommandTypes, document: { activeElement: null }, canWrite: () => true, $: () => undefined, sandbox: { active: false }, queue: Promise.resolve(), state: { revision: 7, history: [] }, memberId: 'a', result: undefined,
+    groupGoalCommandTypes, queuedCommands: [], document: { activeElement: null }, canWrite: () => true, $: () => undefined, sandbox: { active: false }, queue: Promise.resolve(), state: { revision: 7, history: [] }, memberId: 'a', result: undefined,
     sessionMember: 'a', sessionAdmin: false, sessionReadOnly: false,
     saved: (...args) => statuses.push(args), showError: error => errors.push(error.message),
     reviewedNoteRevision: (_state, _payload, revision) => revision,

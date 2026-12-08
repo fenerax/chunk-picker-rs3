@@ -229,7 +229,9 @@ export const RESPONSE_CACHE_DEFAULTS = Object.freeze(Object.fromEntries(Object.e
   generic: { maxEntries: 64, maxBytes: 32 * 1024 ** 2 },
   group: { maxEntries: 32, maxBytes: 48 * 1024 ** 2 },
   sandbox: { maxEntries: 32, maxBytes: 4 * 1024 ** 2 },
-  static: { maxEntries: 128, maxBytes: 48 * 1024 ** 2 },
+  // One page load serves about 220 browser modules; 128 rows evicted its own
+  // Brotli encodings on every load. Bytes stay capped at 48 MiB.
+  static: { maxEntries: 512, maxBytes: 48 * 1024 ** 2 },
 }).map(([owner, limits]) => [owner, Object.freeze(limits)])));
 
 export function createResponseCache({ maxEntries = RESPONSE_CACHE_DEFAULTS.generic.maxEntries, maxBytes = RESPONSE_CACHE_DEFAULTS.generic.maxBytes,
