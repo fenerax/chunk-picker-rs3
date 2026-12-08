@@ -21,6 +21,14 @@ import { createTaskFocus } from './task-focus.mjs';
 import { createVirtualTaskList, createRowHeights } from './virtual-task-list.mjs';
 import { isSlayerLockShortcutTask } from '../data/slayer-unlock-gates.mjs';
 
+// Deterministic work counters for benchmarks; a no-op unless `__rs3Perf` is enabled.
+function perfCount(key) {
+  const probe = globalThis.__rs3Perf;
+  if (!probe?.enabled) return;
+  const counters = probe.counters ??= {};
+  counters[key] = (counters[key] ?? 0) + 1;
+}
+
 // Main-screen tasks; shared values and callbacks live in the explicit screen context.
 export function createScreenTasks(c) {
   const taskDisplayState = () => c.taskDisplayState?.() ?? c.state;
@@ -278,6 +286,7 @@ export function createScreenTasks(c) {
   function grouped(target, tasks, jobs = [], generation = c.taskRenderGeneration, fold = false, row = c.taskRow, keyOf = soloTaskFocusKey) {
     target.replaceChildren(); const list = c.taskWindows(target, tasks.length, generation);
     const trackReveal = target === c.$('active-tasks');
+    if (trackReveal && globalThis.__rs3Perf?.enabled) { perfCount('taskRebuilds'); const base = row; row = item => { perfCount('taskRows'); return base(item); }; }
     if (trackReveal) c.activeTaskRevealers = new Map();
     if (!tasks.length) { target.append(c.el('p', 'No tasks in this view.', 'empty-list')); return; }
     const groups = new Map(); for (const task of tasks) { if (!groups.has(task.category)) groups.set(task.category, []); groups.get(task.category).push(task); }
@@ -588,6 +597,8 @@ export function createScreenTasks(c) {
     c.copyActiveTasks = rows.map(entry => entry.task); c.activeDuoRows = rows;
     target.replaceChildren(); const list = c.taskWindows(target, rows.length, generation);
     c.activeTaskRevealers = new Map();
+    const countRows = target === c.$('active-tasks') && globalThis.__rs3Perf?.enabled;
+    if (countRows) perfCount('taskRebuilds');
     const loadError = inspect && baseReady ? c.duoInspectionError : c.duoLoadError;
     const waiting = loadError === 'waiting';
     // The status line above already carries the note when no list is saved yet.
@@ -601,7 +612,7 @@ export function createScreenTasks(c) {
       const section = c.el('section'), body = c.el('div', undefined, 'task-category-body'), heading = c.el('h3', `${category} (${rows.length})`, 'category-heading'); c.categoryIconPainter.append(heading, category); section.append(heading, body); target.append(section);
       const keyOf = entry => c.duoView().focusKey?.(entry) ?? entry.task?.id ?? entry.id;
       let shown = 0, limit = categoryDepth(target, category, rows, keyOf);
-      const page = categoryRows(list, body, entry => c.duoView().row(entry), keyOf);
+      const page = categoryRows(list, body, entry => { if (countRows) perfCount('taskRows'); return c.duoView().row(entry); }, keyOf);
       const appendMore = () => { if (shown < rows.length) { more.textContent = `Show more ${category} tasks (${rows.length - shown})`; body.append(more); } };
       const rowJobs = () => { const slice = rows.slice(shown, shown + limit); limit = 70; shown += slice.length; return [...page.jobs(slice), appendMore]; };
       const more = c.button('Show more', async () => { more.remove(); const next = rowJobs(); rememberDepth(target, category, shown); await c.paintTaskJobs([...next, ...page.tail()], generation); }, 'wide-button');

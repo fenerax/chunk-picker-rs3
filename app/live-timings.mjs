@@ -3,7 +3,8 @@ import { readFile, writeFile, rename, mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 const requests = new AsyncLocalStorage();
-export const serverActions = Object.freeze(['tasks-full', 'tasks-play', 'tasks-duo', 'tasks-sidebar', 'tasks-inspection', 'preview-first', 'preview-partner', 'how', 'why', 'roll-pool', 'pool-ranking', 'chunk-planning', 'sandbox', 'command', 'state-full', 'state-play', 'calculator-wake', 'worker-start']);
+export const serverActions = Object.freeze(['tasks-full', 'tasks-play', 'tasks-duo', 'tasks-sidebar', 'tasks-inspection', 'preview-first', 'preview-partner', 'how', 'why', 'roll-pool', 'pool-ranking', 'chunk-planning', 'sandbox', 'command', 'state-full', 'state-play', 'calculator-wake', 'worker-start',
+  'area-check', 'death-estimates', 'training-plan', 'history', 'backlog-search']);
 export const clientActions = Object.freeze([
   'client-load-shell', 'client-load-tasks', 'client-load-duo',
   'client-lcp', 'client-interaction-max', 'client-long-task',
@@ -12,7 +13,7 @@ export const actions = Object.freeze([...serverActions, ...clientActions]);
 const actionSet = new Set(actions);
 const clientActionSet = new Set(clientActions);
 const flags = ['cached', 'coalesced', 'calculatorStarted', 'eligibilitySeeded', 'coldSolverHit', 'failed'];
-const serverStages = new Set(['engineMs', 'collectionMs', 'equipmentMs', 'presentationMs', 'currentBiSMs', 'activityMs', 'predictionMs', 'deathMs', 'totalMs', 'sandboxInputMs', 'sandboxProjectionMs', 'sandboxDeltaMs', 'sandboxSerializationMs', 'preparationMs', 'rollPoolMs', 'howMs', 'areaCheckMs', 'sandboxValidationMs', 'sandboxPoolMs', 'saveMs', 'inlineTasksMs']);
+const serverStages = new Set(['engineMs', 'collectionMs', 'equipmentMs', 'presentationMs', 'currentBiSMs', 'activityMs', 'predictionMs', 'deathMs', 'totalMs', 'sandboxInputMs', 'sandboxProjectionMs', 'sandboxDeltaMs', 'sandboxSerializationMs', 'preparationMs', 'rollPoolMs', 'howMs', 'areaCheckMs', 'sandboxValidationMs', 'sandboxPoolMs', 'saveMs', 'inlineTasksMs', 'queueMs', 'wakeMs']);
 const clientStages = new Set(['transferKb', 'moduleCount']);
 const stages = new Set([...serverStages, ...clientStages]);
 const CLIENT_SAMPLE_KEYS = new Set(['action', 'durationMs', 'cached', 'stages']);
@@ -37,8 +38,19 @@ export function formatServerTiming(totalMs, state = {}) {
       .sort((a, b) => b[1] - a[1])
       .slice(0, 6);
     for (const [key, value] of entries) parts.push(`${SERVER_TIMING_TOKENS.get(key)};dur=${duration(value).toFixed(1)}`);
+    // Queue and calculator wake time reveal shared-calculator load, including
+    // other pickers' work. Only aggregate (private administrator) requests see them.
+    if (state.aggregate === true) {
+      if (Number.isFinite(state.stages.queueMs) && state.stages.queueMs > 0) parts.push(`queue;dur=${duration(state.stages.queueMs).toFixed(1)}`);
+      if (Number.isFinite(state.stages.wakeMs) && state.stages.wakeMs > 0) parts.push(`wake;dur=${duration(state.stages.wakeMs).toFixed(1)};desc="cold"`);
+    }
   }
   return parts.join(', ');
+}
+/** Marks whether the current request may see cross-picker queue and wake stages. */
+export function noteTimingAccess(aggregate) {
+  const current = requests.getStore();
+  if (current && !current.done) current.aggregate = aggregate === true;
 }
 export function noteTiming(metadata) {
   const current = requests.getStore();
@@ -54,6 +66,10 @@ export function noteTiming(metadata) {
       if (serverStages.has(key) && Number.isFinite(value)) current.stages[key] = (current.stages[key] ?? 0) + duration(value);
     }
   }
+  // A request's wait is the longest any of its calculations queued, not their sum.
+  if (metadata.source !== 'cache') for (const key of ['queueMs', 'wakeMs']) {
+    if (Number.isFinite(metadata[key]) && metadata[key] > 0) current.stages[key] = Math.max(current.stages[key] ?? 0, duration(metadata[key]));
+  }
 }
 function requestAction(request) {
   let url; try { url = new URL(request.url, 'http://localhost'); } catch { return; }
@@ -65,7 +81,8 @@ function requestAction(request) {
     return ['play-v1', 'play-v2'].includes(url.searchParams.get('view')) ? 'tasks-play' : 'tasks-full';
   }
   if (route === '/api/state') return url.searchParams.get('view') === 'play-v1' ? 'state-play' : 'state-full';
-  return ({ '/api/predict': 'preview-first', '/api/task-how': 'how', '/api/task-why': 'why', '/api/pool-ranking': 'pool-ranking', '/api/chunk-planning': 'chunk-planning', '/api/sandbox/evaluate': 'sandbox', '/api/command': 'command' })[route];
+  return ({ '/api/predict': 'preview-first', '/api/task-how': 'how', '/api/task-why': 'why', '/api/pool-ranking': 'pool-ranking', '/api/chunk-planning': 'chunk-planning', '/api/sandbox/evaluate': 'sandbox', '/api/command': 'command',
+    '/api/area-check': 'area-check', '/api/death-estimates': 'death-estimates', '/api/training-plan': 'training-plan', '/api/history': 'history', '/api/backlog-search': 'backlog-search' })[route];
 }
 export async function openLiveTimings(dataDir, { enabled = true, paused = false, now = Date.now, flushMs = 60000 } = {}) {
   const file = path.join(dataDir, 'live-timings.json');
@@ -196,7 +213,7 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
     async resume() { if (paused) { await restore(); paused = false; } },
     request(request, response, operation) {
       const action = enabled && !paused && requestAction(request); if (!action) return operation();
-      const start = performance.now(), current = { stages: {}, done: false };
+      const start = performance.now(), current = { stages: {}, done: false, aggregate: false };
       let wroteHeader = false;
       const attachHeader = () => {
         if (wroteHeader || response.headersSent) return;

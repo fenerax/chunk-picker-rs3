@@ -99,6 +99,21 @@ test('configured owner colours survive reversed saved member order and unknown o
   assert.equal(map.members[2].color, '#ffb878');
 });
 
+test('benchmark work counters record setModel and per-layer paints only while the perf probe is enabled', t => {
+  const { map, world, state, flush } = harness(t);
+  const previous = globalThis.__rs3Perf;
+  t.after(() => { if (previous === undefined) delete globalThis.__rs3Perf; else globalThis.__rs3Perf = previous; });
+  globalThis.__rs3Perf = { enabled: true, events: [], counters: {} };
+  map.setModel({ world, state, memberId: 'two', groupView: false }); flush();
+  const counters = globalThis.__rs3Perf.counters;
+  assert.equal(counters.mapSetModels, 1);
+  assert.ok(counters.mapPaintState >= 1, 'the model change repaints the state layer');
+  const before = { ...counters };
+  globalThis.__rs3Perf.enabled = false;
+  map.setModel({ world, state, memberId: 'one', groupView: false }); flush();
+  assert.deepEqual(globalThis.__rs3Perf.counters, before, 'a disabled probe records nothing');
+});
+
 test('sandbox map changes have distinct markers and returning to the saved model clears them', t => {
   const { map, world, state, flush } = harness(t);
   map.setModel({ world, state, memberId: 'one', sandbox: { unlockChunks: ['7494'], lockChunks: ['7495'] } }); flush();

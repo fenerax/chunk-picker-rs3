@@ -126,6 +126,7 @@ export function createScreenStartup(c) {
       canChunkHold: () => !document.documentElement.classList.contains('screenshot-mode'),
       onChunkHold: (id, point) => c.chunkMenu(id, point.clientX, point.clientY, 'touch'),
       onContext: (id, x, y, pointerType) => c.chunkMenu(id, x, y, pointerType) });
+    c.perfMark?.('map-constructed');
     loadIcons().then(loaded => { c.taskIconPainter.settle(loaded); c.categoryIconPainter.settle(loaded); });
     terrainManifest.then(async manifest => {
       c.map.setMapAssets(manifest, { pins: [] });

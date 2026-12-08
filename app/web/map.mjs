@@ -117,6 +117,14 @@ export function layoutStickerCluster(members, chunkId, size, scale = 1, flagLift
     y: pad + rows * (markerSize + ownerBar) + (rows - 1) * gap + gap, width, height: chipHeight } : null };
 }
 
+// Deterministic work counters for benchmarks; a no-op unless `__rs3Perf` is enabled.
+function perfCount(key) {
+  const probe = globalThis.__rs3Perf;
+  if (!probe?.enabled) return;
+  const counters = probe.counters ??= {};
+  counters[key] = (counters[key] ?? 0) + 1;
+}
+
 /** Viewport-sized terrain, model state, independent pins, and pointer feedback. */
 export class ChunkMap {
   constructor({ stage, baseCanvas, stateCanvas, pinCanvas, hoverCanvas, tooltip, onChunk, onEmptyTap, onContext, onChunkHold, canChunkHold, deferFallback = false }) {
@@ -447,6 +455,7 @@ export class ChunkMap {
   }
 
   setModel({ world, state, memberId, groupView = false, pool = null, preferences = {}, sandbox = null }) {
+    perfCount('mapSetModels');
     this.chunkHold?.cancel();
     if (!(world?.chunks instanceof Map) || !(world?.surface instanceof Set) || !Array.isArray(state?.members)) {
       throw new TypeError('ChunkMap model requires indexed world data and state.members.');
@@ -955,6 +964,12 @@ export class ChunkMap {
         if (this.pointer && this.hoverId) this.setHover(this.hoverId);
       }
       if (this.dirty.hover) this.drawHover();
+      if (probe?.enabled) {
+        if (this.dirty.base) perfCount('mapPaintBase');
+        if (this.dirty.state) perfCount('mapPaintState');
+        if (this.dirty.pins) perfCount('mapPaintPins');
+        if (this.dirty.hover) perfCount('mapPaintHover');
+      }
       this.dirty.base = this.dirty.state = this.dirty.pins = this.dirty.hover = false;
     } finally { this.painting = false; }
   }
