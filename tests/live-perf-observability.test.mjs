@@ -14,7 +14,7 @@ import { emptyMetadataDataset } from './helpers/server-dataset.mjs';
 import { parseServerTiming, classifyApiRequest, summarizeResources, createScreenPerfHud, perfSilentRequested } from '../app/web/perf-hud.mjs';
 import { parseServerTimingHeader, summarizeFrameTimes, assertWriteSafety, parseCli, scopedHeadersFromUrl, extractCommandReceiptRevision, selectSurfaceSearchRowIndex, attachNetworkTracker, compareSummaries, formatComparisonMarkdown,
   SAFE_POSTS, isSafeReadOnlyRequest, canonicalApiRoute, spread, aggregateRuns, buildReceipt, normalizeReceipt, detectStalls, STEP_BUDGETS, summarizeWorkerTransitions, attachWorkerObserver,
-  workDelta, metricDeltas, moduleWaterfallDepth, median, SCHEMA_VERSION } from '../scripts/perf/live-site-bench.mjs';
+  workDelta, metricDeltas, moduleWaterfallDepth, median, SCHEMA_VERSION, rollSettledEvent, rollTwoSkipReason, liveTimingsDelta, summarizeUx, advisorySurfaces } from '../scripts/perf/live-site-bench.mjs';
 
 const first = surfaceCoordinates('12344') ? 12341 : SURFACE_GRID.startId - 3;
 const ids = [String(first), String(first + 1)];
@@ -383,6 +383,78 @@ for (const maxCalculators of [undefined, 1]) test(`the scheduler reports queue a
   assert.ok(!Object.keys(value).includes('wakeMs'));
 });
 
+test('coalesced and queued followers report their wait as admin-only queue/coalesce Server-Timing', async t => {
+  const clock = manualClock(), workers = [];
+  const scheduler = await createTaskScheduler({ eligibilityProofSeeding: false, deadlineClock: clock, idleClock: clock, idleMs: 60000, maxRestarts: 3,
+    workerFactory() {
+      const worker = new EventEmitter();
+      worker.messages = [];
+      worker.postMessage = message => worker.messages.push(message);
+      worker.terminate = async () => { worker.terminated = true; worker.emit('exit', 0); };
+      workers.push(worker);
+      queueMicrotask(() => worker.emit('message', { type: 'ready', catalogue: [], supports: ['evaluate', 'predict', 'roll-pool', 'death-estimates'] }));
+      return worker;
+    } });
+  t.after(() => scheduler.close(50));
+  const settle = async predicate => { for (let i = 0; i < 400 && !predicate(); i++) await new Promise(resolve => setImmediate(resolve)); assert.ok(predicate()); };
+  const evaluations = () => workers.flatMap(worker => worker.messages.filter(message => message.type === 'evaluate').map(message => ({ worker, message })));
+  const reply = index => evaluations()[index].worker.emit('message', { id: evaluations()[index].message.id, result: { tasks: [] }, evaluationMs: 1, timingMs: { engineMs: 5 } });
+  const state = createGroupState([{ id: 'actor1', name: 'Synth 1', unlocked: [ids[0]] }]);
+
+  // A follower joins a calculation that is already running (prewarm-like work).
+  const owner = scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'shared');
+  await settle(() => evaluations().length === 1);
+  await clock.advance(300);
+  const follower = scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'shared');
+  await clock.advance(700);
+  reply(0);
+  const [ownerValue, followerValue] = await Promise.all([owner, follower]);
+  assert.equal(ownerValue.coalesceMs, undefined, 'the owner ran its own calculation');
+  assert.equal(followerValue.coalesced, true);
+  assert.equal(followerValue.queueMs, 0);
+  assert.equal(followerValue.coalesceMs, 700, 'the in-flight wait is reported, not hidden behind engine stages');
+  assert.ok(!Object.keys(followerValue).includes('coalesceMs'), 'metadata stays out of serialized payloads');
+
+  // A follower that joins queued work behind another calculation reports the queue.
+  const next = { ...structuredClone(state), revision: state.revision };
+  const blocker = scheduler.evaluate(next, 'actor1', 'evaluate', undefined, 'blocker');
+  await settle(() => evaluations().length === 2);
+  const queued = scheduler.evaluate(next, 'actor1', 'evaluate', 'c2', 'queued', undefined, undefined, [], 'full');
+  await clock.advance(100);
+  const queuedFollower = scheduler.evaluate(next, 'actor1', 'evaluate', 'c2', 'queued', undefined, undefined, [], 'full');
+  await clock.advance(400);
+  reply(1);
+  await blocker;
+  await settle(() => evaluations().length === 3);
+  await clock.advance(50);
+  reply(2);
+  const [queuedValue, queuedFollowerValue] = await Promise.all([queued, queuedFollower]);
+  assert.equal(queuedValue.queueMs, 500);
+  assert.equal(queuedFollowerValue.queueMs, 400);
+  assert.equal(queuedFollowerValue.coalesceMs, undefined, 'a follower that joined before dispatch is accounted as queue');
+
+  // Request-level Server-Timing: admin sees queue and coalesce; others see neither.
+  const dir = await mkdtemp(path.join(tmpdir(), 'live-timings-coalesce-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const timings = await openLiveTimings(dir, { now: () => 1800000000000 });
+  t.after(() => timings.close());
+  const work = aggregate => () => {
+    noteTimingAccess(aggregate);
+    noteTiming({ source: 'computed', coalesced: true, timingMs: { engineMs: 3010, predictionMs: 2346, presentationMs: 211 }, queueMs: 4100, coalesceMs: 3500 });
+  };
+  const adminHeader = await timedRequest(timings, '/api/predict?memberId=m1&chunkId=1', work(true));
+  const parsed = parseServerTimingHeader(adminHeader);
+  assert.equal(parsed.desc, 'coalesced');
+  assert.equal(parsed.stages.queue, 4100);
+  assert.equal(parsed.stages.coalesce, 3500);
+  assert.match(adminHeader, /coalesce;dur=3500\.0;desc="in-flight"/);
+  const editorHeader = await timedRequest(timings, '/api/predict?memberId=m1&chunkId=1', work(false));
+  assert.doesNotMatch(editorHeader, /queue|coalesce;/);
+  assert.match(editorHeader, /engine;dur=3010\.0/);
+  const row = timings.summary().windows['24h'].find(entry => entry.action === 'preview-first');
+  assert.ok(row.stages.coalesceMs.count >= 2, 'live timings keep the coalesce stage');
+});
+
 test('perf=silent keeps marks recording without HUD painting or uploads', t => {
   const prevLocation = globalThis.location, prevSilent = globalThis.__rs3PerfSilent;
   t.after(() => {
@@ -553,4 +625,81 @@ test('bench CLI accepts --suite and the read-only mode alias', () => {
   assert.equal(parseCli(['--mode', 'read-only']).mode, 'readonly');
   assert.throws(() => parseCli(['--suite', 'slow']), /--suite/);
   assert.throws(() => parseCli(['--mode', 'writes']), /--mode/);
+});
+
+test('roll settledMs only counts a task list painted for the committed roll revision', () => {
+  const events = [
+    { name: 'tasks-shown', time: 100, revision: 40 },      // lingering pre-roll paint
+    { name: 'state-adopted', time: 150, revision: 41 },
+    { name: 'duo-tasks-shown', time: 160, revision: 40 },  // stale group paint after the click
+    { name: 'tasks-shown', time: 210, revision: 41 },      // the roll's own task list
+    { name: 'tasks-shown', time: 260, revision: 42 },
+  ];
+  assert.equal(rollSettledEvent(events, 0, 4, 41).time, 210, 'a revision match wins even before the commit was observed');
+  assert.equal(rollSettledEvent(events, 0, 0, 41).time, 210, 'pre-commit revisions never match, wherever they sit');
+  assert.equal(rollSettledEvent(events.slice(0, 3), 0, 0, 41), null, 'no task list for the committed revision yet');
+  const unrevisioned = [{ name: 'tasks-shown', time: 100 }, { name: 'tasks-shown', time: 300 }];
+  assert.equal(rollSettledEvent(unrevisioned, 0, 1, 41).time, 300, 'without revisions only events at or after the commit index count');
+  assert.equal(rollSettledEvent(unrevisioned, 0, null, null), null, 'nothing counts before the commit is observed');
+  assert.equal(rollSettledEvent(events, 0, 1, null).time, 160, 'an unknown committed revision falls back to the commit index');
+  assert.equal(rollSettledEvent(events, 4, 0, 41).time, 260, 'events before the start index are ignored');
+  // The function is injected into the page with toString(); it must be self-contained.
+  const injected = new Function(`return (${rollSettledEvent.toString()})`)();
+  assert.equal(injected(events, 0, 0, 41).time, 210);
+});
+
+test('two-choice roll skips cleanly on single-chunk-roll pickers', () => {
+  assert.equal(rollTwoSkipReason({ present: true }), null);
+  assert.equal(rollTwoSkipReason({ present: false }), 'single-chunk-roll');
+  assert.equal(rollTwoSkipReason({ present: true, hidden: true }), 'single-chunk-roll');
+  assert.equal(rollTwoSkipReason({ present: true, disabled: true, pickDisabled: false }), 'single-chunk-roll', 'one candidate: a one-chunk roll is still possible');
+  assert.equal(rollTwoSkipReason({ present: true, disabled: true, pickDisabled: true }), 'roll-blocked');
+  assert.equal(rollTwoSkipReason({ present: true, pendingChoice: true, disabled: true }), 'pending-roll');
+  assert.equal(new Function(`return (${rollTwoSkipReason.toString()})`)()({ present: true }), null);
+});
+
+test('full-suite helpers: live-timings deltas, UX roll-up, surface specs and budgets', () => {
+  const window = (count, stages, extra = {}) => ({ windows: { '24h': [{ action: 'preview-first', count, cached: 0, coalesced: 0, stages, ...extra }, { action: 'command', count: 5, stages: {} }] } });
+  const before = window(10, { engine: { count: 8, totalMs: 800, maxMs: 200 } });
+  const after = window(13, { engine: { count: 10, totalMs: 1400, maxMs: 400 }, queue: { count: 1, totalMs: 4100, maxMs: 4100 } }, { coalesced: 2 });
+  assert.deepEqual(liveTimingsDelta(before, after), {
+    window: '24h', requests: 3, resetDetected: false,
+    actions: { 'preview-first': { count: 3, coalesced: 2, stages: { engine: { count: 2, totalMs: 600, meanMs: 300 }, queue: { count: 1, totalMs: 4100, meanMs: 4100 } } } },
+  });
+  assert.equal(liveTimingsDelta(after, before).resetDetected, true, 'a counter going backwards marks a reset');
+  assert.equal(liveTimingsDelta(null, after), null);
+
+  const ux = summarizeUx({
+    cold: { ux: { cls: 0.02 } }, warm: { ux: { cls: 0 } },
+    'surfaces.why': { ux: { cls: 0.004, loadingDwellMs: 420, loadingFlickers: 1 } },
+    'surfaces.helper': { ux: { cls: 0.1, loadingDwellMs: 80, loadingFlickers: 1 } },
+    search: { ux: { cls: 0, loadingDwellMs: 0, loadingFlickers: 0 } },
+  });
+  assert.deepEqual(ux.cls, { cold: 0.02, warm: 0, advisoryMax: 0.1, phoneWarm: null });
+  assert.equal(ux.loadingDwellMs, 500);
+  assert.equal(ux.loadingFlickers, 2);
+  assert.deepEqual(ux.worstLoadingStep, { step: 'surfaces.why', ms: 420 });
+
+  const surfaces = advisorySurfaces({ searchQuery: '12345' });
+  assert.deepEqual(surfaces.map(([name]) => name), ['comparePool', 'search', 'why', 'how', 'helper', 'activity', 'bis']);
+  for (const [name, spec] of surfaces) {
+    for (const key of ['trigger', 'ready', 'close', 'closed']) assert.equal(typeof spec[key], 'string', `${name}.${key}`);
+    assert.match(spec.prepare, /skipped/, `${name} records { skipped } when its surface is absent`);
+    assert.ok(STEP_BUDGETS[`surfaces.${name}`] > 0, `${name} has a stall budget`);
+  }
+  assert.match(surfaces.find(([name]) => name === 'search')[1].between, /"12345"/);
+  assert.ok(STEP_BUDGETS['writes.rollTwo'] && STEP_BUDGETS.chunkMenu && STEP_BUDGETS['phone.search']);
+
+  // Full-suite rows compare against a quick v1 receipt without inventing values.
+  const v1 = { schemaVersion: 1, label: 'rel64', runs: [{ cold: { tasksShownMs: 1000 } }] };
+  const v2 = buildReceipt([{ cold: { tasksShownMs: 900 }, surfaces: { search: { clickToPaintMs: 40 } }, ux: { cls: { cold: 0.01 } } }], { label: 'rel67', suite: 'full' });
+  const rows = compareSummaries(v1, v2);
+  assert.deepEqual(rows.find(row => row.label === 'Search dialog: open (ms)'), { label: 'Search dialog: open (ms)', before: null, after: 40, delta: null, pct: null });
+  assert.equal(rows.find(row => row.label === 'CLS: cold').after, 0.01);
+  assert.equal(detectStalls([{ steps: { 'surfaces.search': { ms: null, skipped: 'absent', worker: {} } } }]).stallCount, 0, 'a skipped surface is not a stall');
+  assert.match(surfaces.find(([name]) => name === 'comparePool')[1].between, /timeout:\s*'complete'/, 'comparePool completion timeout propagates through standard timeout field');
+  const poolTimeoutStalls = detectStalls([{ steps: { 'surfaces.comparePool': { ms: 100, timeout: 'complete', worker: {} } } }]);
+  assert.equal(poolTimeoutStalls.stallCount, 1, 'comparePool completion timeout is flagged as a stall even when initial open was fast');
+  assert.equal(poolTimeoutStalls.severeStallCount, 1);
+  assert.deepEqual(poolTimeoutStalls.stalls[0].reasons, ['timeout']);
 });

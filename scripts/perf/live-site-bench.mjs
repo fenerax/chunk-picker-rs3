@@ -26,7 +26,12 @@ const USAGE = `Usage: node scripts/perf/live-site-bench.mjs [options]
   --url URL                Target picker URL (e.g. https://example.invalid/ or http://127.0.0.1:PORT/)
   --mode readonly|full     Benchmark mode (default: readonly; read-only is accepted)
   --suite quick|full       Probe suite (default: quick). full adds a repeated warm
-                           load and a longer drag/zoom map sweep.
+                           load, a longer drag/zoom map sweep, advisory surfaces
+                           (Compare Roll Pool, Search, Why?, How?, Helper, Activity
+                           Info, Current BiS), chunk-menu and dialog-backdrop
+                           smoothness, a 390x844 phone pass at 4x CPU throttle,
+                           admin live-timings deltas when the session is an
+                           admin, and (with writes) the two-choice roll.
   --allow-writes           Explicit CLI opt-in required for --mode full
   --expect-picker ID       Required CLI flag with --allow-writes; must match /api/session pickerId
   --expect-character ID    Optional CLI flag; if set, must match /api/session memberId
@@ -181,7 +186,11 @@ export function aggregateRuns(runs = []) {
 // Per-step budgets (ms) for the stall gate; generous to flag only real stalls.
 export const STEP_BUDGETS = Object.freeze({
   chunkTasks: 1500, previewFirst: 2500, previewSecond: 2500, previewRevisit: 800, search: 400,
-  'writes.singleTick': 2500, 'writes.undoUi': 2500, 'writes.burst5': 4000, 'writes.postBurst': 2500, 'writes.roll': 5000,
+  'writes.singleTick': 2500, 'writes.undoUi': 2500, 'writes.burst5': 4000, 'writes.postBurst': 2500, 'writes.roll': 5000, 'writes.rollTwo': 6000,
+  // Full suite (Lane B): advisory surfaces, chunk menu and the throttled phone pass.
+  'surfaces.comparePool': 3000, 'surfaces.search': 800, 'surfaces.why': 2500, 'surfaces.how': 2500, 'surfaces.helper': 3000,
+  'surfaces.activity': 1500, 'surfaces.bis': 3000, chunkMenu: 250,
+  'phone.tabMap': 500, 'phone.tabTasks': 500, 'phone.search': 600, 'phone.why': 5000, 'phone.chunkTasks': 6000,
 });
 export const SEVERE_STALL_MS = 5000;
 
@@ -281,6 +290,32 @@ const COMPARE_METRICS = [
   ['Roll: dismiss to gone (ms)', r => r.writes?.roll?.dismissToGoneMs],
   ['Roll: settled (ms)', r => r.writes?.roll?.settledMs],
   ['Roll: task rebuilds', r => r.writes?.roll?.work?.taskRebuilds],
+  ['Roll 2: choices shown (ms)', r => r.writes?.rollTwo?.choicesShownMs],
+  ['Roll 2: choose to commit (ms)', r => r.writes?.rollTwo?.chooseToCommitMs],
+  ['Roll 2: choose to settled (ms)', r => r.writes?.rollTwo?.chooseToSettledMs],
+  ['Compare pool: first rows (ms)', r => r.surfaces?.comparePool?.clickToPaintMs],
+  ['Compare pool: all checked (ms)', r => r.surfaces?.comparePool?.completeMs],
+  ['Search dialog: open (ms)', r => r.surfaces?.search?.clickToPaintMs],
+  ['Search dialog: filter (ms)', r => r.surfaces?.search?.filterToResultsMs],
+  ['Why?: open (ms)', r => r.surfaces?.why?.clickToPaintMs],
+  ['How?: open (ms)', r => r.surfaces?.how?.clickToPaintMs],
+  ['Helper: open (ms)', r => r.surfaces?.helper?.clickToPaintMs],
+  ['Activity Info: open (ms)', r => r.surfaces?.activity?.clickToPaintMs],
+  ['Current BiS: open (ms)', r => r.surfaces?.bis?.clickToPaintMs],
+  ['Backdrop scroll: frame p95 (ms)', r => r.surfaces?.activity?.backdrop?.scrollFrames?.p95Ms],
+  ['Chunk menu: open (ms)', r => r.chunkMenu?.clickToPaintMs],
+  ['Chunk menu: frame max (ms)', r => r.chunkMenu?.openFrames?.maxMs],
+  ['CLS: cold', r => r.ux?.cls?.cold],
+  ['CLS: warm', r => r.ux?.cls?.warm],
+  ['CLS: advisory max', r => r.ux?.cls?.advisoryMax],
+  ['Loading dwell (ms)', r => r.ux?.loadingDwellMs],
+  ['Loading flickers (<300 ms)', r => r.ux?.loadingFlickers],
+  ['Phone: warm tasks shown (ms)', r => r.phone?.warm?.tasksShownMs],
+  ['Phone: map frame p95 (ms)', r => r.phone?.mapSweep?.p95Ms],
+  ['Phone: search filter (ms)', r => r.phone?.search?.inputToPaintMs],
+  ['Phone: Why? open (ms)', r => r.phone?.why?.clickToPaintMs],
+  ['Phone: Chunk Tasks (ms)', r => r.phone?.chunkTasks?.clickToPaintMs],
+  ['Live timings: requests', r => r.liveTimings?.requests],
   ['Env: /api/health RTT (ms)', r => r.environment?.rttMedianMs],
   ['Stalls (count)', r => r.stallCount],
 ];
@@ -327,7 +362,7 @@ export function formatComparisonMarkdown(baseline, current) {
   return lines.join('\n');
 }
 
-async function findChrome(explicit) {
+export async function findChrome(explicit) {
   const candidates = [
     explicit,
     process.env.CHROME_PATH,
@@ -632,6 +667,67 @@ export function pageBenchRuntime(readOnly) {
       for (const entry of list.getEntries()) if (entry.interactionId) keep(interactions, { start: entry.startTime, duration: entry.duration, name: entry.name });
     }).observe({ type: 'event', durationThreshold: 16, buffered: true });
   } catch {}
+  // Cumulative layout shift; shifts right after user input are expected and ignored.
+  const shifts = [];
+  try {
+    new PerformanceObserver(list => {
+      for (const entry of list.getEntries()) if (!entry.hadRecentInput) keep(shifts, { start: entry.startTime, value: entry.value });
+    }).observe({ type: 'layout-shift', buffered: true });
+  } catch {}
+  // Loading-text dwell: while a step runs, visible loading copy is sampled at
+  // most once per frame after DOM mutations. Segments shorter than 300 ms are
+  // flickers: loading text that appeared too briefly to read.
+  const loadingRoots = ['#active-tasks', '#task-engine-status', '#duo-tasks', '#chunk-info', '#tool-dialog', '#pool-ranking-panel', '#helper-page', '#pending-panel'];
+  const loadingText = /\b(?:Loading|Calculating|Working out|Checking|Opening)\b[^…\n]{0,60}…|Still checking/i;
+  const shown = node => Boolean(node) && !node.hidden && !node.closest('[hidden]') && (node.tagName !== 'DIALOG' || node.open);
+  const loadingVisible = () => loadingRoots.some(selector => { const node = document.querySelector(selector); return shown(node) && loadingText.test(node.textContent || ''); });
+  let loading = null;
+  const sampleLoading = now => {
+    if (!loading) return;
+    loading.scheduled = false;
+    const on = loadingVisible();
+    if (on && loading.since === null) loading.since = now;
+    else if (!on && loading.since !== null) { loading.segments.push(now - loading.since); loading.since = null; }
+  };
+  const stopLoading = () => {
+    if (!loading) return null;
+    const state = loading;
+    loading = null;
+    state.observer?.disconnect();
+    const segments = [...state.segments];
+    if (state.since !== null) segments.push(performance.now() - state.since);
+    const r1 = value => Math.round(value * 10) / 10;
+    return { loadingDwellMs: r1(segments.reduce((sum, value) => sum + value, 0)), loadingFlickers: segments.filter(value => value < 300).length,
+      loadingSegments: segments.length, loadingLongestMs: r1(segments.reduce((max, value) => Math.max(max, value), 0)), loadingAtEnd: state.since !== null };
+  };
+  const watchLoading = () => {
+    stopLoading();
+    if (!document.documentElement) return;
+    const state = loading = { segments: [], since: null, scheduled: false, observer: null };
+    const schedule = () => { if (loading === state && !state.scheduled) { state.scheduled = true; requestAnimationFrame(sampleLoading); } };
+    state.observer = new MutationObserver(schedule);
+    state.observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'open', 'aria-busy'] });
+    sampleLoading(performance.now());
+  };
+  // Start loading observation as soon as the new document root exists so
+  // navigation steps (cold/warm/phone loads, which bypass mark()) also capture
+  // startup loading dwell and flickers.
+  if (document.documentElement) watchLoading();
+  else {
+    let rootObserver = null;
+    const startOnRoot = () => {
+      if (!document.documentElement) return;
+      rootObserver?.disconnect();
+      rootObserver = null;
+      document.removeEventListener('DOMContentLoaded', startOnRoot);
+      if (!loading) watchLoading();
+    };
+    try {
+      rootObserver = new MutationObserver(startOnRoot);
+      rootObserver.observe(document, { childList: true });
+    } catch {}
+    document.addEventListener('DOMContentLoaded', startOnRoot, { once: true });
+  }
   const ensureObserver = () => {
     if (observer || !waiters.size || !document.documentElement) return;
     observer = new MutationObserver(notify);
@@ -676,9 +772,19 @@ export function pageBenchRuntime(readOnly) {
       });
     },
     eventAfter(index, names) { return events.slice(index).find(event => names.includes(event.name)) ?? null; },
+    /** Starts a requestAnimationFrame recorder; stopFrames(recorder) returns the frame deltas. */
+    startFrames() {
+      const recorder = { deltas: [], last: 0, running: true };
+      const tick = now => { if (recorder.last) recorder.deltas.push(now - recorder.last); recorder.last = now; if (recorder.running) requestAnimationFrame(tick); };
+      requestAnimationFrame(tick);
+      return recorder;
+    },
+    stopFrames(recorder) { if (!recorder) return []; recorder.running = false; return recorder.deltas; },
+    loadingVisible,
     mark() {
       // Keep the shared mark buffer below the app's 1000-event cap between steps.
       if (events.length > 600) events.splice(0, events.length - 50);
+      watchLoading();
       return { t: performance.now(), eventIndex: events.length, counters: { ...(globalThis.__rs3Perf?.counters ?? {}) } };
     },
     async since(mark) {
@@ -687,19 +793,21 @@ export function pageBenchRuntime(readOnly) {
       const frames = loaf.filter(entry => entry.start >= start);
       const worst = frames.reduce((max, entry) => (!max || entry.duration > max.duration ? entry : max), null);
       const inp = interactions.filter(entry => entry.start >= start).reduce((max, entry) => Math.max(max, entry.duration), 0);
+      const cls = shifts.filter(entry => entry.start >= start).reduce((sum, entry) => sum + entry.value, 0);
       return {
         maxLoafMs: worst ? Math.round(worst.duration * 10) / 10 : 0,
         longFrames: frames.filter(entry => entry.duration > 50).length,
         loafTopScript: worst?.script ?? null,
         inpMs: Math.round(inp * 10) / 10,
         counters: { ...(globalThis.__rs3Perf?.counters ?? {}) },
+        ux: { cls: Math.round(cls * 10000) / 10000, ...(stopLoading() ?? {}) },
       };
     },
   };
   globalThis.__bench = bench;
 }
 
-async function getMetricMap(chrome) {
+export async function getMetricMap(chrome) {
   const { metrics } = await chrome.send('Performance.getMetrics');
   return Object.fromEntries(metrics.map(m => [m.name, m.value]));
 }
@@ -767,7 +875,7 @@ const pageScopedHeaders = session => `(() => {
       return headers;
     })()`;
 
-async function readScopedJson(chrome, apiPath, session = null) {
+export async function readScopedJson(chrome, apiPath, session = null) {
   return chrome.evaluate(`(async () => {
     const headers = ${pageScopedHeaders(session)};
     const r = await fetch(${JSON.stringify(apiPath)}, { credentials: 'same-origin', headers });
@@ -775,7 +883,7 @@ async function readScopedJson(chrome, apiPath, session = null) {
   })().catch(() => null)`);
 }
 
-async function readRevision(chrome, session = null) {
+export async function readRevision(chrome, session = null) {
   const data = await readScopedJson(chrome, '/api/state?view=play-v1', session);
   return data?.state?.revision ?? data?.revision ?? null;
 }
@@ -786,7 +894,7 @@ async function readRevision(chrome, session = null) {
  * Returns { [phase]: { conditionMs, ms } } plus any `extra` object, or
  * { timeout: phaseName } when a phase never held.
  */
-async function pageStopwatch(chrome, { setup = '', action, phases, extra = '{}', timeoutMs = 45000 }) {
+export async function pageStopwatch(chrome, { setup = '', action, phases, extra = '{}', timeoutMs = 45000 }) {
   return chrome.evaluate(`(async () => {
     const B = globalThis.__bench;
     if (!B) return { missingRuntime: true };
@@ -809,7 +917,7 @@ async function pageStopwatch(chrome, { setup = '', action, phases, extra = '{}',
  * step's primary `ms` with worker lifecycle, main-thread, work-counter and
  * Server-Timing context. Returns null when the step was unavailable.
  */
-function createStepRunner(ctx) {
+export function createStepRunner(ctx) {
   return async function step(name, fn, { navigation = false, rethrow = false } = {}) {
     const { chrome, net, worker } = ctx;
     net.reset();
@@ -833,13 +941,14 @@ function createStepRunner(ctx) {
     const main = { maxLoafMs: page?.maxLoafMs ?? null, longFrames: page?.longFrames ?? null, loafTopScript: page?.loafTopScript ?? null, inpMs: page?.inpMs ?? null, ...metricDeltas(metricsBefore, metricsAfter) };
     const work = workDelta(pageMark?.counters ?? {}, page?.counters ?? {});
     const ms = Number.isFinite(primaryMs) ? primaryMs : null;
-    const result = { ...rest, ms, worker: workerSummary, main, work, serverTiming: apiTimings ?? [], network: networkSummary };
-    ctx.steps[name] = { ms, ...(rest.timeout ? { timeout: rest.timeout } : {}), worker: workerSummary, main, work };
+    const ux = page?.ux ?? null;
+    const result = { ...rest, ms, worker: workerSummary, main, work, ...(ux ? { ux } : {}), serverTiming: apiTimings ?? [], network: networkSummary };
+    ctx.steps[name] = { ms, ...(rest.timeout ? { timeout: rest.timeout } : {}), ...(rest.skipped ? { skipped: rest.skipped } : {}), worker: workerSummary, main, work, ...(ux ? { ux } : {}) };
     return result;
   };
 }
 
-async function captureEnvironment(chrome, session, worker) {
+export async function captureEnvironment(chrome, session, worker) {
   let chromeVersion = null;
   try { chromeVersion = (await chrome.send('Browser.getVersion'))?.product ?? null; } catch {}
   const page = await chrome.evaluate(`(async () => {
@@ -877,7 +986,7 @@ async function captureEnvironment(chrome, session, worker) {
   };
 }
 
-async function measureLoad(chrome, net, url, { clearCache, timeout }) {
+export async function measureLoad(chrome, net, url, { clearCache, timeout }) {
   if (clearCache) await chrome.send('Network.clearBrowserCache');
   net.reset();
   await chrome.send('Page.navigate', { url });
@@ -912,7 +1021,7 @@ async function measureLoad(chrome, net, url, { clearCache, timeout }) {
 }
 
 /** Real drag-pan and wheel zoom across #map-stage, crossing place-label bands. */
-async function measureMapSweep(chrome, { passes = 1 } = {}) {
+export async function measureMapSweep(chrome, { passes = 1 } = {}) {
   const box = await chrome.evaluate(`(() => {
     const el = document.getElementById('map-hover') || document.getElementById('map-stage') || document.querySelector('canvas');
     if (!el) return null;
@@ -971,7 +1080,7 @@ async function measureMapSweep(chrome, { passes = 1 } = {}) {
   };
 }
 
-async function openChunkBySearch(chrome, chunkId, timeout) {
+export async function openChunkBySearch(chrome, chunkId, timeout) {
   // Close any open chunk panel first so we never mistake a previously open panel for the new target.
   await chrome.evaluate(`document.getElementById('chunk-close')?.click()`);
   await until(() => chrome.evaluate(`Boolean(!document.getElementById('chunk-info') || document.getElementById('chunk-info').hidden)`), timeout, 50, 'chunk panel closed');
@@ -1012,7 +1121,7 @@ async function openChunkBySearch(chrome, chunkId, timeout) {
   await until(() => chrome.evaluate(`Boolean(document.getElementById('chunk-info') && !document.getElementById('chunk-info').hidden)`), timeout, 50, `chunk panel for ${chunkId}`);
 }
 
-async function measureChunkTab(chrome, tabId, timeout) {
+export async function measureChunkTab(chrome, tabId, timeout) {
   // If the target tab is already selected (e.g. saved defaultChunkinfo = 'challenges'),
   // switch to a neutral tab first so we measure a real tab activation rather than a
   // no-op click that reinserts the same cached section element.
@@ -1046,7 +1155,7 @@ async function measureChunkTab(chrome, tabId, timeout) {
 }
 
 /** Real input dispatch to the next paint after #active-tasks re-renders. */
-async function measureSearchFilter(chrome, timeout = 3000) {
+export async function measureSearchFilter(chrome, timeout = 3000) {
   return chrome.evaluate(`(async () => {
     const B = globalThis.__bench;
     const input = document.getElementById('task-filter');
@@ -1068,7 +1177,7 @@ async function measureSearchFilter(chrome, timeout = 3000) {
   })()`);
 }
 
-async function installCommandRecorder(chrome) {
+export async function installCommandRecorder(chrome) {
   await chrome.evaluate(`(() => {
     if (globalThis.__benchCmdSpyInstalled) return;
     globalThis.__benchCmdSpyInstalled = true;
@@ -1123,7 +1232,7 @@ async function installCommandRecorder(chrome) {
 }
 
 /** In-page wait until a state at or after `revision` is adopted; true, false or 'no-probe'. */
-async function waitForAdoption(chrome, revision, timeoutMs = 10000) {
+export async function waitForAdoption(chrome, revision, timeoutMs = 10000) {
   return chrome.evaluate(`(async () => {
     const B = globalThis.__bench;
     if (!B || !globalThis.__rs3Perf?.events) return 'no-probe';
@@ -1132,7 +1241,7 @@ async function waitForAdoption(chrome, revision, timeoutMs = 10000) {
   })()`);
 }
 
-async function undoExactRevisions(chrome, targetRevisions, session) {
+export async function undoExactRevisions(chrome, targetRevisions, session) {
   if (!targetRevisions.length) return;
   let lastRevision = -1;
   for (const undoRevision of [...targetRevisions].reverse()) {
@@ -1164,7 +1273,7 @@ async function undoExactRevisions(chrome, targetRevisions, session) {
   if (adopted === false) throw new Error(`Cleanup undo reached revision ${lastRevision}, but the page did not adopt it within 10 s.`);
 }
 
-async function drainCommittedCommands(chrome, settleMs = 10000) {
+export async function drainCommittedCommands(chrome, settleMs = 10000) {
   const res = await chrome.evaluate(`(async () => {
     const pending = [...(globalThis.__benchPendingCommands ?? [])];
     if (pending.length) {
@@ -1180,7 +1289,7 @@ async function drainCommittedCommands(chrome, settleMs = 10000) {
   return { revisions: res?.revisions ?? [], stillPending: res?.stillPending ?? 0 };
 }
 
-async function cleanupCommittedWrites(chrome, session, settleMs, { alreadyUndone = [] } = {}) {
+export async function cleanupCommittedWrites(chrome, session, settleMs, { alreadyUndone = [] } = {}) {
   const { revisions, stillPending } = await drainCommittedCommands(chrome, settleMs);
   await undoExactRevisions(chrome, revisions.filter(revision => !alreadyUndone.includes(revision)), session);
   if (stillPending > 0) {
@@ -1191,7 +1300,7 @@ async function cleanupCommittedWrites(chrome, session, settleMs, { alreadyUndone
 const TASKS_SHOWN = `['tasks-shown', 'duo-tasks-shown']`;
 
 /** Clicks the real #undo control; returns timing plus the undone revision, or null. */
-async function undoThroughUi(chrome, timeout) {
+export async function undoThroughUi(chrome, timeout) {
   for (let attempt = 1; attempt <= 3; attempt++) {
     const result = await pageStopwatch(chrome, {
       setup: `const button = document.getElementById('undo');
@@ -1217,25 +1326,68 @@ async function undoThroughUi(chrome, timeout) {
 }
 
 /**
+ * First task-list paint that belongs to the committed roll. With a known
+ * committed revision, only an event whose own revision reached it counts (an
+ * event that carries an older revision never matches, wherever it sits). An
+ * event without a revision counts only at or after commitIndex, the event
+ * index at which the commit was first observed. Self-contained: injected into
+ * the page with toString().
+ */
+export function rollSettledEvent(events, startIndex, commitIndex, committedRevision) {
+  const names = ['tasks-shown', 'duo-tasks-shown'];
+  const list = Array.isArray(events) ? events : [];
+  const knownRevision = Number.isInteger(committedRevision);
+  for (let index = Math.max(0, Number(startIndex) || 0); index < list.length; index++) {
+    const event = list[index];
+    if (!event || !names.includes(event.name)) continue;
+    if (knownRevision && Number.isInteger(event.revision)) {
+      if (event.revision >= committedRevision) return event;
+      continue;
+    }
+    if (Number.isInteger(commitIndex) && index >= commitIndex) return event;
+  }
+  return null;
+}
+
+/**
  * Real roll timeline from the click (or the "Roll now" confirmation):
  * commitMs (command receipt painted), cardShownMs (the persistent result card,
  * or commitMs when cinematicRoll is off), dismissToGoneMs (OK click to card gone)
- * and settledMs (refreshed task list shown).
+ * and settledMs (refreshed task list shown for the committed revision; a task
+ * list painted before the commit never counts).
+ *
+ * `rollTwo` clicks #roll-two instead: the roll stores a pending choice, then the
+ * first offered chunk is unlocked from #pending-panel. Adds choicesShownMs
+ * (choices painted), chooseToCommitMs and chooseToSettledMs; settledMs then
+ * belongs to the chosen unlock's revision.
  */
-async function measureRoll(chrome, timeout) {
+export async function measureRoll(chrome, timeout, { rollTwo = false } = {}) {
   return chrome.evaluate(`(async () => {
     const B = globalThis.__bench;
     if (!B) return null;
+    const settledEvent = ${rollSettledEvent.toString()};
+    const rollTwo = ${Boolean(rollTwo)};
     const r1 = v => Math.round(v * 10) / 10;
-    const eventIndex = globalThis.__rs3Perf.events.length;
-    const committed = () => (globalThis.__benchCommittedRevisions?.length ?? 0) >= 1;
-    const tasksShown = () => B.eventAfter(eventIndex, ${TASKS_SHOWN});
+    const events = globalThis.__rs3Perf.events;
+    const startIndex = events.length;
+    const revisions = () => globalThis.__benchCommittedRevisions ?? [];
+    const pending = () => (globalThis.__benchPendingCommands?.size ?? 0) > 0;
+    // The commit that settles the roll: the roll itself, or the chosen unlock after a two-choice roll.
+    let need = 1, commitIndex = null, committedRevision = null;
+    const committed = () => {
+      if (revisions().length < need) return false;
+      if (commitIndex === null) { commitIndex = events.length; const rev = revisions()[need - 1]; committedRevision = Number.isInteger(rev) ? rev : null; }
+      return true;
+    };
+    const tasksShown = () => commitIndex === null ? null : settledEvent(events, startIndex, commitIndex, committedRevision);
     const rollNowButton = () => [...(document.getElementById('tool-dialog')?.open ? document.querySelectorAll('#tool-dialog button') : [])].find(b => /Roll now/i.test(b.textContent || '') && !b.disabled);
+    const trigger = document.getElementById(rollTwo ? 'roll-two' : 'pick');
+    if (!trigger || trigger.hidden || trigger.disabled) return { skipped: 'roll control unavailable' };
     let t0 = performance.now(), confirmed = false;
-    document.getElementById('pick').click();
+    trigger.click();
     // "Ask before rolling": confirm, and time from the confirming click.
-    await B.waitUntil(() => (globalThis.__benchPendingCommands?.size ?? 0) > 0 || committed() || rollNowButton(), 1500);
-    const rollNow = !committed() && (globalThis.__benchPendingCommands?.size ?? 0) === 0 ? rollNowButton() : null;
+    await B.waitUntil(() => pending() || committed() || rollNowButton(), 1500);
+    const rollNow = !committed() && !pending() ? rollNowButton() : null;
     if (rollNow) { t0 = performance.now(); confirmed = true; rollNow.click(); }
     const commitHit = await B.waitUntil(committed, ${Number(timeout)});
     if (commitHit === null) return { timeout: 'commit', waitedMs: r1(performance.now() - t0), confirmed };
@@ -1253,7 +1405,24 @@ async function measureRoll(chrome, timeout) {
         if (gone !== null) dismissToGoneMs = r1((await B.afterPaint()) - start);
       }
     }
-    // A one-chunk roll follows the card with the new-task popup; the app re-renders after it closes.
+    const two = {};
+    let chooseStart = null;
+    if (rollTwo) {
+      // Nothing is unlocked until a choice is made; the chosen unlock is the settling commit.
+      const choiceButton = () => [...document.querySelectorAll('#pending-panel .pending-choice button.primary-action')].find(b => !b.disabled && /Unlock/i.test(b.textContent || ''));
+      const shown = await B.waitUntil(() => !document.getElementById('pending-panel')?.hidden && document.querySelectorAll('#pending-panel .pending-choice').length >= 2 && choiceButton(), ${Number(timeout)});
+      if (shown === null) return { timeout: 'choices', waitedMs: r1(performance.now() - t0), commitMs, confirmed };
+      two.choicesShownMs = r1((await B.afterPaint()) - t0);
+      two.choices = document.querySelectorAll('#pending-panel .pending-choice').length;
+      await B.waitUntil(() => !pending(), 5000);
+      need = revisions().length + 1; commitIndex = null; committedRevision = null;
+      chooseStart = performance.now();
+      choiceButton().click();
+      const chosen = await B.waitUntil(committed, ${Number(timeout)});
+      if (chosen === null) return { timeout: 'choose', waitedMs: r1(performance.now() - t0), commitMs, confirmed, ...two };
+      two.chooseToCommitMs = r1((await B.afterPaint()) - chooseStart);
+    }
+    // A one-chunk roll (or a chosen unlock) follows with the new-task popup; the app re-renders after it closes.
     let settled = await B.waitUntil(tasksShown, 1500);
     if (settled === null) {
       await B.waitUntil(() => document.getElementById('tool-dialog')?.open, 1000);
@@ -1263,12 +1432,36 @@ async function measureRoll(chrome, timeout) {
       await B.waitUntil(() => document.getElementById('tool-dialog')?.open, 1000);
       document.querySelector('#tool-dialog[open] .close-button')?.click();
     }
-    const settledMs = settled === null ? null : r1(Math.max(tasksShown().time ?? settled, t0) - t0);
-    return { commitMs, revealMs: commitMs, cardShownMs, card, dismissToGoneMs, settledMs, confirmed, ...(settled === null ? { timeout: 'settled', waitedMs: r1(performance.now() - t0) } : {}) };
+    const settledAt = tasksShown();
+    const settledMs = settled === null || !settledAt ? null : r1(Math.max(settledAt.time, t0) - t0);
+    if (rollTwo && settledAt && chooseStart !== null) two.chooseToSettledMs = r1(Math.max(settledAt.time, chooseStart) - chooseStart);
+    return { commitMs, revealMs: commitMs, cardShownMs, card, dismissToGoneMs, settledMs, committedRevision, settledRevision: Number.isInteger(settledAt?.revision) ? settledAt.revision : null, confirmed, ...two,
+      ...(settled === null ? { timeout: 'settled', waitedMs: r1(performance.now() - t0) } : {}) };
   })()`);
 }
 
-async function measureWrites(chrome, step, session, timeout) {
+/**
+ * Why the two-choice roll cannot run, or null when it can. A picker without a
+ * usable #roll-two control (absent, hidden, or fewer than two candidates while
+ * a one-chunk roll is still possible) is a single-chunk-roll picker.
+ */
+export function rollTwoSkipReason({ present = false, hidden = false, disabled = false, pendingChoice = false, pickDisabled = false } = {}) {
+  if (!present || hidden) return 'single-chunk-roll';
+  if (pendingChoice) return 'pending-roll';
+  if (disabled) return pickDisabled ? 'roll-blocked' : 'single-chunk-roll';
+  return null;
+}
+
+export async function rollTwoUnavailable(chrome) {
+  return chrome.evaluate(`(() => {
+    const reason = ${rollTwoSkipReason.toString()};
+    const button = document.getElementById('roll-two');
+    return reason({ present: Boolean(button), hidden: Boolean(button && (button.hidden || button.closest('[hidden]'))), disabled: Boolean(button?.disabled),
+      pendingChoice: document.getElementById('pending-panel')?.hidden === false, pickDisabled: document.getElementById('pick')?.disabled !== false });
+  })()`);
+}
+
+export async function measureWrites(chrome, step, session, timeout, { rollTwo = false } = {}) {
   await installCommandRecorder(chrome);
   const results = {};
 
@@ -1379,6 +1572,24 @@ async function measureWrites(chrome, step, session, timeout) {
         await cleanupCommittedWrites(chrome, session, timeout);
       }
     }
+
+    // 4. Two-choice roll (full suite): roll two, unlock the first choice, then undo both revisions.
+    if (rollTwo) {
+      const unavailable = await rollTwoUnavailable(chrome);
+      if (unavailable) results.rollTwo = { skipped: unavailable };
+      else {
+        await drainCommittedCommands(chrome, 2000);
+        try {
+          results.rollTwo = await step('writes.rollTwo', async () => {
+            const r = await measureRoll(chrome, timeout, { rollTwo: true });
+            if (!r) return null;
+            return { ...r, primaryMs: r.settledMs ?? r.waitedMs ?? null };
+          }, { rethrow: true });
+        } finally {
+          await cleanupCommittedWrites(chrome, session, timeout);
+        }
+      }
+    }
   } finally {
     if (wasGroupView) {
       await chrome.evaluate(`(() => { const g = document.getElementById('group-view'); if (g && !g.checked) g.click(); })()`).catch(() => {});
@@ -1387,7 +1598,295 @@ async function measureWrites(chrome, step, session, timeout) {
   return results;
 }
 
-function applyCookies(chrome, cookie, origin) {
+/**
+ * Advisory surface probe: click `trigger`, time to the first paint where
+ * `ready` holds (no loading copy), run `between`, then close and time until
+ * `closed` holds. `prepare` may return { skipped } when the surface is absent.
+ * All expressions run in the page; returns { skipped } instead of failing.
+ */
+export async function measureSurface(chrome, { prepare = '', trigger, ready, between = '', close, closed, after = '' }, timeout = 45000) {
+  return chrome.evaluate(`(async () => {
+    const B = globalThis.__bench;
+    if (!B) return null;
+    const r1 = v => Math.round(v * 10) / 10;
+    const frameSummary = ${summarizeFrameTimes.toString()};
+    ${prepare}
+    const control = (() => ${trigger})();
+    if (!control) return { skipped: 'absent' };
+    if (control.disabled) return { skipped: 'disabled' };
+    let recorder = B.startFrames();
+    const t0 = performance.now();
+    control.click();
+    const opened = await B.waitUntil(() => (${ready}), ${Number(timeout)});
+    if (opened === null) {
+      B.stopFrames(recorder);
+      try { ${close} } catch {}
+      ${after}
+      return { timeout: 'open', waitedMs: r1(performance.now() - t0), primaryMs: null };
+    }
+    const openMs = r1((await B.afterPaint()) - t0);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const openFrames = frameSummary(B.stopFrames(recorder));
+    const extra = await (async () => { ${between} return {}; })().catch(error => ({ betweenError: String(error?.message ?? error).slice(0, 160) }));
+    const closeStart = performance.now();
+    ${close}
+    const gone = await B.waitUntil(() => (${closed}), 5000);
+    const closeMs = gone === null ? null : r1((await B.afterPaint()) - closeStart);
+    ${after}
+    return { clickToPaintMs: openMs, closeToGoneMs: closeMs, closedCleanly: gone !== null, openFrames, ...extra, primaryMs: openMs };
+  })()`);
+}
+
+// Shared in-page helpers for dialog-backed surfaces.
+const DIALOG_PREPARE = `const dialog = document.getElementById('tool-dialog');
+    const closeDialog = async () => { if (dialog?.open) { dialog.querySelector('.close-button')?.click(); await B.waitUntil(() => !dialog.open, 2000); if (dialog.open) dialog.close(); } };
+    await closeDialog();`;
+const DIALOG_READY = `dialog?.open && (document.getElementById('dialog-content')?.childElementCount ?? 0) > 0 && !B.loadingVisible()`;
+const DIALOG_CLOSE = `dialog.querySelector('.close-button')?.click();`;
+// Backdrop smoothness: frames while the modal's blurred backdrop scrolls under real content.
+const BACKDROP_SCROLL = `const scroller = [document.getElementById('dialog-content'), dialog].find(node => node && node.scrollHeight > node.clientHeight + 4) ?? null;
+    let backdropFilter = null;
+    try { backdropFilter = getComputedStyle(dialog, '::backdrop').backdropFilter || null; } catch {}
+    if (!scroller) return { backdrop: { filter: backdropFilter, modal: dialog.matches(':modal'), scrollable: false } };
+    const scrollRecorder = B.startFrames();
+    for (let i = 0; i < 30; i++) {
+      scroller.scrollBy({ top: i < 15 ? 60 : -60, behavior: 'instant' });
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+    return { backdrop: { filter: backdropFilter, modal: dialog.matches(':modal'), scrollable: true, scrollFrames: frameSummary(B.stopFrames(scrollRecorder)) } };`;
+
+/** Advisory surface specs for the full suite, in run order. */
+export function advisorySurfaces({ searchQuery = '1' } = {}) {
+  const infoTool = id => ({
+    prepare: `${DIALOG_PREPARE}
+    const tools = document.getElementById('info-tools');
+    const opener = document.getElementById(${JSON.stringify(id)});
+    if (!opener || opener.hidden || opener.closest('[hidden]:not(details)')) return { skipped: 'absent' };
+    const wasOpen = tools?.open ?? null;
+    if (tools && !tools.open) tools.open = true;`,
+    trigger: 'opener',
+    ready: DIALOG_READY,
+    between: BACKDROP_SCROLL,
+    close: DIALOG_CLOSE,
+    closed: '!dialog.open',
+    after: 'if (tools && wasOpen === false) tools.open = false;',
+  });
+  const taskToggle = (selector, match) => ({
+    prepare: `const toggle = [...document.querySelectorAll(${JSON.stringify(selector)})].find(node => node.offsetParent !== null && !node.closest('dialog') && node.getAttribute('aria-expanded') !== 'true' && ${match});
+    if (!toggle) return { skipped: 'no-task-row' };
+    const panel = () => document.getElementById(toggle.getAttribute('aria-controls') || '');`,
+    trigger: 'toggle',
+    ready: `panel() && !panel().hidden && panel().getAttribute('aria-busy') !== 'true' && panel().childElementCount > 0 && !/Checking…|Loading|Working out|Calculating/i.test(panel().textContent || '')`,
+    close: 'toggle.click();',
+    closed: '!panel() || panel().hidden',
+  });
+  return [
+    ['comparePool', {
+      prepare: `const toggle = document.getElementById('pool-ranking-toggle');
+    const panel = document.getElementById('pool-ranking-panel');
+    if (!toggle || !panel || toggle.hidden || toggle.closest('[hidden]')) return { skipped: 'absent' };
+    if (!panel.hidden) { toggle.click(); await B.waitUntil(() => panel.hidden, 2000); }
+    const status = document.getElementById('pool-ranking-status');`,
+      trigger: 'toggle',
+      ready: `!panel.hidden && (panel.querySelector('.pool-ranking-row') || /\\S/.test(status?.textContent || '')) && !/Loading/i.test(status?.textContent || '')`,
+      // First rows painted is clickToPaintMs; every row checked is completeMs.
+      between: `const done = await B.waitUntil(() => !/Still checking|Loading/i.test(panel.textContent || ''), ${45000});
+    return { completeMs: done === null ? null : r1((await B.afterPaint()) - t0), rows: panel.querySelectorAll('.pool-ranking-row').length, ...(done === null ? { completeTimeout: true, timeout: 'complete' } : {}) };`,
+      close: 'toggle.click();',
+      closed: 'panel.hidden',
+    }],
+    ['search', {
+      prepare: `${DIALOG_PREPARE}
+    const opener = document.getElementById('search-open');
+    if (!opener) return { skipped: 'absent' };
+    const input = () => dialog?.querySelector('input[type="search"], input');
+    const settledResults = () => dialog.querySelector('.search-results')?.getAttribute('aria-busy') !== 'true';
+    const signature = () => { const rows = [...dialog.querySelectorAll('.search-result')]; return rows.length + '|' + (rows[0]?.textContent || ''); };`,
+      trigger: 'opener',
+      ready: `dialog?.open && input() && settledResults()`,
+      between: `const type = async value => {
+      const before = signature();
+      const start = performance.now();
+      const field = input();
+      field.value = value;
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      const hit = await B.waitUntil(() => settledResults() && signature() !== before, 3000);
+      return hit === null ? null : r1((await B.afterPaint()) - start);
+    };
+    const filterToResultsMs = await type(${JSON.stringify(String(searchQuery))});
+    const resultRows = dialog.querySelectorAll('.search-result').length;
+    const clearToResultsMs = await type('');
+    return { filterToResultsMs, clearToResultsMs, resultRows };`,
+      close: DIALOG_CLOSE,
+      closed: '!dialog.open',
+    }],
+    ['why', taskToggle('button.task-why', 'true')],
+    ['how', taskToggle('button.task-how[aria-controls]', "/How\\?/.test(node.textContent || '')")],
+    ['helper', {
+      prepare: `const opener = document.getElementById('helper-open');
+    if (!opener || opener.hidden || opener.closest('[hidden]')) return { skipped: 'absent' };
+    const page = () => document.getElementById('helper-page');
+    const content = () => document.getElementById('helper-content');`,
+      trigger: 'opener',
+      ready: `page() && !page().hidden && content() && content().getAttribute('aria-busy') !== 'true' && content().childElementCount > 0 && !B.loadingVisible()`,
+      close: `[...(page()?.querySelectorAll('button') ?? [])].find(node => /Back to picker/i.test(node.textContent || ''))?.click();`,
+      closed: '!page() || page().hidden',
+    }],
+    ['activity', infoTool('activity-open')],
+    ['bis', infoTool('bis-open')],
+  ];
+}
+
+/** Right-click a map chunk: context menu open/close time and frame smoothness. */
+export async function measureChunkMenu(chrome, timeout = 5000) {
+  const box = await chrome.evaluate(`(() => {
+    const el = document.getElementById('map-hover');
+    const menu = document.getElementById('map-menu');
+    if (!el || !menu) return null;
+    const r = el.getBoundingClientRect();
+    if (r.width < 50 || r.height < 50) return null;
+    if (!menu.hidden) { menu.hidden = true; menu.replaceChildren(); }
+    globalThis.__benchMenuFrames = globalThis.__bench.startFrames();
+    globalThis.__benchMenuT0 = performance.now();
+    return { x: Math.round(r.left + r.width * 0.5), y: Math.round(r.top + r.height * 0.5) };
+  })()`);
+  if (!box) return { skipped: 'absent', primaryMs: null };
+  await chrome.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y, buttons: 0 });
+  await chrome.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'right', buttons: 2, clickCount: 1 });
+  await chrome.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'right', buttons: 0, clickCount: 1 });
+  return chrome.evaluate(`(async () => {
+    const B = globalThis.__bench;
+    const r1 = v => Math.round(v * 10) / 10;
+    const frameSummary = ${summarizeFrameTimes.toString()};
+    const menu = document.getElementById('map-menu');
+    const t0 = globalThis.__benchMenuT0;
+    const open = await B.waitUntil(() => !menu.hidden && menu.querySelector('[role="menuitem"]'), ${Number(timeout)});
+    if (open === null) { B.stopFrames(globalThis.__benchMenuFrames); return { timeout: 'open', skipped: 'no-chunk-under-pointer', primaryMs: null }; }
+    const openMs = r1((await B.afterPaint()) - t0);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const openFrames = frameSummary(B.stopFrames(globalThis.__benchMenuFrames));
+    const closeStart = performance.now();
+    menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    let gone = await B.waitUntil(() => menu.hidden, 1000);
+    const viaEscape = gone !== null;
+    if (!viaEscape) { menu.hidden = true; menu.replaceChildren(); gone = performance.now(); }
+    const closeMs = r1((await B.afterPaint()) - closeStart);
+    return { clickToPaintMs: openMs, closeToGoneMs: closeMs, closedViaEscape: viaEscape, openFrames, primaryMs: openMs };
+  })()`);
+}
+
+/** Reads the admin live-timings summary in the page; null-safe for non-admin sessions. */
+export async function readLiveTimings(chrome) {
+  return chrome.evaluate(`(async () => {
+    try {
+      const response = await fetch('/api/admin/live-timings', { credentials: 'same-origin', cache: 'no-store' });
+      if (!response.ok) return { skipped: 'HTTP ' + response.status };
+      const body = await response.json().catch(() => null);
+      return body && body.windows ? { body } : { skipped: 'unreadable' };
+    } catch (error) { return { skipped: 'fetch failed' }; }
+  })()`).catch(() => ({ skipped: 'evaluate failed' }));
+}
+
+const LIVE_TIMING_FLAGS = ['cached', 'coalesced', 'calculatorStarted', 'failed'];
+
+/**
+ * Per-action deltas between two /api/admin/live-timings summaries (24h window):
+ * request counts, flags and stage totals added during the run, with mean stage
+ * time per counted stage. resetDetected marks a counter that went backwards
+ * (process restart without persistence, or the window rolled past an hour).
+ */
+export function liveTimingsDelta(before, after, windowName = '24h') {
+  if (!before?.windows || !after?.windows) return null;
+  const rows = list => new Map((list?.windows?.[windowName] ?? []).map(row => [row.action, row]));
+  const was = rows(before), now = rows(after);
+  const actions = {};
+  let resetDetected = false;
+  for (const [action, row] of now) {
+    const prior = was.get(action) ?? { count: 0, stages: {} };
+    const count = (row.count ?? 0) - (prior.count ?? 0);
+    if (count < 0) { resetDetected = true; continue; }
+    if (!count) continue;
+    const entry = { count };
+    for (const flag of LIVE_TIMING_FLAGS) {
+      const value = (row[flag] ?? 0) - (prior[flag] ?? 0);
+      if (value) entry[flag] = Math.max(0, value);
+    }
+    const stages = {};
+    for (const [key, stage] of Object.entries(row.stages ?? {})) {
+      const base = prior.stages?.[key] ?? { count: 0, totalMs: 0 };
+      const stageCount = (stage.count ?? 0) - (base.count ?? 0);
+      const totalMs = round1((stage.totalMs ?? 0) - (base.totalMs ?? 0));
+      if (stageCount < 0 || totalMs < 0) { resetDetected = true; continue; }
+      if (stageCount > 0) stages[key] = { count: stageCount, totalMs, meanMs: round1(totalMs / stageCount) };
+    }
+    if (Object.keys(stages).length) entry.stages = stages;
+    actions[action] = entry;
+  }
+  const requests = Object.values(actions).reduce((sum, entry) => sum + entry.count, 0);
+  return { window: windowName, requests, actions, resetDetected };
+}
+
+// openChrome's default desktop override; the phone pass restores it so later steps keep the same viewport.
+export const DESKTOP_VIEWPORT = Object.freeze({ width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+
+/**
+ * Phone pass (full suite): 390x844 mobile viewport with 4x CPU throttling.
+ * Read-only: warm load, map pan/zoom, task search filter, tab switches, a Why?
+ * advisory open and the Chunk Tasks tab. Viewport and throttle are always reset.
+ */
+export async function measurePhonePass(chrome, step, { appUrl, net, candidate = null, timeout = 45000 }) {
+  const phone = {};
+  try {
+    await chrome.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+    await chrome.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+    phone.viewport = '390x844';
+    phone.cpuThrottle = 4;
+    phone.warm = await step('phone.warm', () => measureLoad(chrome, net, appUrl, { clearCache: false, timeout }), { navigation: true });
+    const isPhone = await chrome.evaluate(`Boolean(document.getElementById('phone-tabs') && !document.getElementById('phone-tabs').hidden)`).catch(() => false);
+    phone.phoneLayout = isPhone;
+    const tabSwitch = tab => pageStopwatch(chrome, {
+      setup: `const button = document.getElementById('phone-tab-${tab}');
+      if (!button || button.offsetParent === null) return null;`,
+      action: 'button.click();',
+      phases: [['paint', `document.documentElement.dataset.phoneTab === '${tab}' || button.getAttribute('aria-selected') === 'true' || button.getAttribute('aria-current') === 'page'`]],
+      timeoutMs: Math.min(timeout, 5000),
+    });
+    phone.tabMap = await step('phone.tabMap', async () => { const r = await tabSwitch('map'); return r ? { clickToPaintMs: r.paint?.ms ?? null, primaryMs: r.paint?.ms ?? null, ...(r.timeout ? { timeout: r.timeout } : {}) } : { skipped: 'no-phone-tabs', primaryMs: null }; });
+    phone.mapSweep = await step('phone.mapSweep', async () => { const sweep = await measureMapSweep(chrome, { passes: 1 }); return sweep ? { ...sweep, primaryMs: sweep.p95Ms } : { skipped: 'map-hidden', primaryMs: null }; });
+    phone.tabTasks = await step('phone.tabTasks', async () => { const r = await tabSwitch('tasks'); return r ? { clickToPaintMs: r.paint?.ms ?? null, primaryMs: r.paint?.ms ?? null, ...(r.timeout ? { timeout: r.timeout } : {}) } : { skipped: 'no-phone-tabs', primaryMs: null }; });
+    phone.search = await step('phone.search', async () => (await measureSearchFilter(chrome, timeout)) ?? { skipped: 'no-task-filter', primaryMs: null });
+    const [, why] = advisorySurfaces().find(([name]) => name === 'why');
+    phone.why = await step('phone.why', async () => measureSurface(chrome, why, timeout));
+    if (candidate) {
+      phone.chunkTasks = await step('phone.chunkTasks', async () => {
+        await openChunkBySearch(chrome, candidate, timeout);
+        return (await measureChunkTab(chrome, 'tasks', timeout)) ?? { skipped: 'no-chunk-panel', primaryMs: null };
+      });
+    }
+  } finally {
+    await chrome.send('Emulation.setCPUThrottlingRate', { rate: 1 }).catch(() => {});
+    await chrome.send('Emulation.setDeviceMetricsOverride', DESKTOP_VIEWPORT).catch(() => {});
+  }
+  return phone;
+}
+
+/** Run-level UX roll-up: CLS per load and advisory opens, loading dwell and flicker totals. */
+export function summarizeUx(steps = {}) {
+  const entries = Object.entries(steps).filter(([, step]) => step?.ux);
+  const cls = name => steps[name]?.ux?.cls ?? null;
+  const advisory = entries.filter(([name]) => name.startsWith('surfaces.') || name === 'chunkMenu').map(([, step]) => step.ux.cls).filter(Number.isFinite);
+  const dwell = entries.map(([, step]) => step.ux.loadingDwellMs).filter(Number.isFinite);
+  const flickers = entries.map(([, step]) => step.ux.loadingFlickers).filter(Number.isFinite);
+  return {
+    cls: { cold: cls('cold'), warm: cls('warm'), advisoryMax: advisory.length ? Math.max(...advisory) : null, phoneWarm: cls('phone.warm') },
+    loadingDwellMs: dwell.length ? round1(dwell.reduce((sum, value) => sum + value, 0)) : null,
+    loadingFlickers: flickers.length ? flickers.reduce((sum, value) => sum + value, 0) : null,
+    worstLoadingStep: entries.reduce((worst, [name, step]) => (step.ux.loadingDwellMs ?? 0) > (worst?.ms ?? 0) ? { step: name, ms: step.ux.loadingDwellMs } : worst, null),
+  };
+}
+
+export function applyCookies(chrome, cookie, origin) {
   return Promise.all(cookie.split(';').map(part => part.trim()).filter(Boolean).map(pair => {
     const eq = pair.indexOf('=');
     return eq > 0 ? chrome.send('Network.setCookie', { name: pair.slice(0, eq), value: pair.slice(eq + 1), url: origin }) : null;
@@ -1434,6 +1933,9 @@ async function runSingleIteration(cfg, opts) {
     const step = createStepRunner(ctx);
     const load = clearCache => measureLoad(chrome, net, appUrl, { clearCache, timeout: opts.timeout });
     const cold = await step('cold', () => load(true), { navigation: true, rethrow: true });
+    const full = opts.suite === 'full';
+    // Best-effort admin counters; a non-admin session records { skipped } and never fails the run.
+    const timingsBefore = full ? await readLiveTimings(chrome) : null;
     const session = await readScopedJson(chrome, '/api/session');
     const environment = await captureEnvironment(chrome, session, worker);
     const warm = await step('warm', () => load(false), { navigation: true, rethrow: true });
@@ -1482,11 +1984,27 @@ async function runSingleIteration(cfg, opts) {
       });
       // Write probes reopen the first candidate so post-burst Chunk Tasks has a panel.
       if (candidates.length >= 1) await openChunkBySearch(chrome, candidates[0], opts.timeout).catch(() => {});
-      writes = await measureWrites(chrome, step, session, opts.timeout);
+      writes = await measureWrites(chrome, step, session, opts.timeout, { rollTwo: full });
+    }
+
+    let fullSuite = {};
+    if (full) {
+      const surfaces = {};
+      for (const [name, spec] of advisorySurfaces({ searchQuery: candidates[0] ?? '1' })) {
+        surfaces[name] = (await step(`surfaces.${name}`, () => measureSurface(chrome, spec, opts.timeout))) ?? { skipped: 'error' };
+      }
+      const chunkMenu = (await step('chunkMenu', () => measureChunkMenu(chrome, Math.min(opts.timeout, 5000)))) ?? { skipped: 'error' };
+      const phone = await measurePhonePass(chrome, step, { appUrl, net, candidate: candidates[0] ?? null, timeout: opts.timeout });
+      const timingsAfter = timingsBefore?.body ? await readLiveTimings(chrome) : null;
+      const liveTimings = !timingsBefore?.body ? { skipped: timingsBefore?.skipped ?? 'unavailable' }
+        : !timingsAfter?.body ? { skipped: timingsAfter?.skipped ?? 'unavailable' }
+        : liveTimingsDelta(timingsBefore.body, timingsAfter.body);
+      fullSuite = { surfaces, chunkMenu, phone, liveTimings };
     }
     return {
       environment, cold, warm, ...(warmRepeat !== undefined ? { warmRepeat } : {}), mapSweep, search,
-      chunkTasks, previewFirst, previewSecond, previewRevisit, writes,
+      chunkTasks, previewFirst, previewSecond, previewRevisit, writes, ...fullSuite,
+      ux: summarizeUx(ctx.steps),
       steps: ctx.steps, ...(ctx.errors.length ? { errors: ctx.errors } : {}),
     };
   } finally {
