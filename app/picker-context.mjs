@@ -1316,7 +1316,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       const writeHead = response.writeHead;
       response.writeHead = function (status, ...args) { if (status < 400 || status === 409) currentScope(); return writeHead.call(this, status, ...args); };
       // Aggregate usage is the sole viewer POST exception; gameplay stays read only.
-      const usageWrite = (route === '/api/usage' || route === '/api/client-timings') && request.method === 'POST';
+      const usageWrite = route === '/api/usage' && request.method === 'POST';
       if (identity.readOnly && !['GET', 'HEAD'].includes(request.method) && !usageWrite) throw httpError(403, 'This link is view only.');
       function requireAdmin() {
         if (security.publicRequest && !identity.publicAdmin) throw httpError(403, 'Administrator access requires a private connection.');

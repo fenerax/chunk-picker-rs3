@@ -114,7 +114,7 @@ test('HTTP server emits Server-Timing with real saveMs on /api/command and enfor
   const parsedCmd = parseServerTiming(cmdResp.headers.get('server-timing'));
   assert.ok(parsedCmd && parsedCmd.totalMs >= 0 && typeof parsedCmd.stages.save === 'number');
 
-  // 2. POST /api/client-timings requires auth & same-origin, enforces closed schema, allows viewers, rejects GET & plugin keys.
+  // 2. POST /api/client-timings requires auth & same-origin, enforces closed schema, denies read-only viewers, rejects GET & plugin keys.
   assert.equal((await fetch(`${origin}/api/client-timings`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: '{"samples":[]}' })).status, 401);
   assert.equal((await fetch(`${origin}/api/client-timings`, { method: 'GET', headers: admin })).status, 405);
   assert.equal((await fetch(`${origin}/api/client-timings`, { method: 'POST', headers: { ...admin, Origin: 'https://evil.example', 'Content-Type': 'application/json' }, body: '{"samples":[]}' })).status, 403);
@@ -142,8 +142,24 @@ test('HTTP server emits Server-Timing with real saveMs on /api/command and enfor
     headers: { cookie: viewerCookie, Origin: origin, 'Content-Type': 'application/json' },
     body: JSON.stringify({ samples: [{ action: 'client-lcp', durationMs: 610 }] }),
   });
-  assert.equal(viewerPost.status, 200);
-  assert.deepEqual(await viewerPost.json(), { accepted: 1, rejected: 0 });
+  assert.equal(viewerPost.status, 403);
+
+  // Regular writable editor invite CAN submit client timings.
+  const editorResp = await fetch(`${origin}/api/invites`, {
+    method: 'POST',
+    headers: { ...admin, Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label: 'Editor', memberId: 'p1' }),
+  });
+  const editorInvite = await editorResp.json();
+  const joinedEditor = await fetch(editorInvite.link, { redirect: 'manual' });
+  const editorCookie = joinedEditor.headers.get('set-cookie').split(';')[0];
+  const editorPost = await fetch(`${origin}/api/client-timings`, {
+    method: 'POST',
+    headers: { cookie: editorCookie, Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ samples: [{ action: 'client-lcp', durationMs: 610 }] }),
+  });
+  assert.equal(editorPost.status, 200);
+  assert.deepEqual(await editorPost.json(), { accepted: 1, rejected: 0 });
 
   // Plugin key cannot submit client timings.
   const keyResp = await fetch(`${origin}/api/game-plugin/keys`, {

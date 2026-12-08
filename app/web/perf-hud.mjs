@@ -148,7 +148,7 @@ export function createScreenPerfHud(c) {
   }
 
   async function flush(onHide = false) {
-    if (globalThis.__rs3BenchReadOnly || !pending.length || (!onHide && sending) || !c.state) return;
+    if (globalThis.__rs3BenchReadOnly || c.sessionReadOnly || c.canWrite?.() === false || !pending.length || (!onHide && sending) || !c.state) return;
     const samples = pending.splice(0, MAX_PENDING);
     const body = JSON.stringify({ samples });
     const useScoped = Boolean(c.panelContext?.pickerSession?.enabled);
