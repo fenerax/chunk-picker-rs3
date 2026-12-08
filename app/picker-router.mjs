@@ -557,8 +557,14 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
           if (!request.complete) response.setHeader('Connection', 'close');
           if (error.retryAfter) response.setHeader('Retry-After', error.retryAfter);
           const badInput = error instanceof SyntaxError || error instanceof TypeError || error instanceof RangeError;
-          const pathname = new URL(request.url, 'http://localhost').pathname;
-          if ([403, 410].includes(error.status) && ['GET', 'HEAD'].includes(request.method) && (pathname.startsWith('/characters/') || pathname.startsWith('/pickers/'))) {
+          const parsedUrl = new URL(request.url, 'http://localhost');
+          const pathname = parsedUrl.pathname;
+          const isPageNavigation = /^\/characters\/[^/]+\/?$/.test(pathname) || /^\/pickers\/[^/]+\/?$/.test(pathname);
+          if (error.status === 403 && error.code === 'REAUTH_REQUIRED' && ['GET', 'HEAD'].includes(request.method) && isPageNavigation) {
+            response.writeHead(303, { Location: `/auth/signin?reason=switch&returnTo=${encodeURIComponent(pathname + parsedUrl.search)}`, 'Cache-Control': 'private, no-store' });
+            response.end(); return;
+          }
+          if ([403, 410].includes(error.status) && ['GET', 'HEAD'].includes(request.method) && isPageNavigation) {
             const text = pathname.startsWith('/characters/') ? 'This character was deleted, moved, or is unavailable to this login.' : 'You are no longer a member of this group, or the group was deleted.';
             response.writeHead(error.status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'private, no-store' }); response.end(`<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Map unavailable</title><main><h1>Map unavailable</h1><p>${text}</p><a href="/characters">Open your character menu</a></main></html>`); return;
           }

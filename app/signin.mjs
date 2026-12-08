@@ -335,7 +335,8 @@ export async function openSignIn({ publicOrigin, mode = 'off', accounts, invites
         take(request, response);
         const query = new URL(request.url, publicOrigin).searchParams;
         const returnTo = returnTarget(query.getAll('returnTo').length === 1 ? query.get('returnTo') : null, publicOrigin);
-        page(response, { providers, returnTo, heading: 'Sign in', message: providers.length ? 'Use your linked account to open this game.' : 'No sign-in providers are configured. Ask the game administrator for help.' }); return true;
+        const switchReason = query.get('reason') === 'switch';
+        page(response, { providers, returnTo, heading: 'Sign in', message: providers.length ? (switchReason ? 'Sign in again to switch characters.' : 'Use your linked account to open this game.') : 'No sign-in providers are configured. Ask the game administrator for help.' }); return true;
       }
       if (request.method === 'POST' && route === '/auth/signout') {
         take(request, response); request.resume();
