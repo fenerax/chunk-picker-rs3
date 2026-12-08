@@ -9,7 +9,7 @@ import { createGroupState } from '../app/core/state.mjs';
 import { surfaceCoordinates, SURFACE_GRID } from '../app/data/surface-grid.mjs';
 import { emptyMetadataDataset } from './helpers/server-dataset.mjs';
 import { parseServerTiming, classifyApiRequest, summarizeResources, createScreenPerfHud } from '../app/web/perf-hud.mjs';
-import { parseServerTimingHeader, summarizeFrameTimes, assertWriteSafety, parseCli, scopedHeadersFromUrl, extractCommandReceiptRevision, selectSurfaceSearchRowIndex, compareSummaries, formatComparisonMarkdown } from '../scripts/perf/live-site-bench.mjs';
+import { parseServerTimingHeader, summarizeFrameTimes, assertWriteSafety, parseCli, scopedHeadersFromUrl, extractCommandReceiptRevision, selectSurfaceSearchRowIndex, attachNetworkTracker, compareSummaries, formatComparisonMarkdown } from '../scripts/perf/live-site-bench.mjs';
 
 const first = surfaceCoordinates('12344') ? 12341 : SURFACE_GRID.startId - 3;
 const ids = [String(first), String(first + 1)];
@@ -236,4 +236,22 @@ test('live-site-bench CLI and write safety fences require explicit CLI flags and
   assert.match(md, /\| Metric \| rel64 \| rel65 \| Delta \|/);
   assert.match(md, /Cold: Tasks shown \(ms\) \| 1200 \| 800 \| -400 \(-33\.3%\)/);
   assert.equal(compareSummaries({ cold: { ttfbMs: 100 } }, { cold: { ttfbMs: 80 } })[0].delta, -20);
+
+  // Wire 304 from Network.responseReceivedExtraInfo must win over cached 200 in either event order.
+  const fakeChrome = { listeners: new Set(), send: async () => {} };
+  const tracker = attachNetworkTracker(fakeChrome, { blockWrites: false });
+  const emit = msg => { for (const fn of fakeChrome.listeners) fn(msg); };
+  emit({ method: 'Network.requestWillBeSent', params: { requestId: 'r1', request: { url: 'https://example.invalid/main.mjs' } } });
+  emit({ method: 'Network.responseReceived', params: { requestId: 'r1', response: { url: 'https://example.invalid/main.mjs', status: 200, headers: {} } } });
+  emit({ method: 'Network.responseReceivedExtraInfo', params: { requestId: 'r1', statusCode: 304 } });
+  emit({ method: 'Network.responseReceivedExtraInfo', params: { requestId: 'r2', statusCode: 304 } });
+  emit({ method: 'Network.requestWillBeSent', params: { requestId: 'r2', request: { url: 'https://example.invalid/map.mjs' } } });
+  emit({ method: 'Network.responseReceived', params: { requestId: 'r2', response: { url: 'https://example.invalid/map.mjs', status: 200, headers: {} } } });
+  emit({ method: 'Network.requestWillBeSent', params: { requestId: 'r3', request: { url: 'https://example.invalid/api/state' } } });
+  emit({ method: 'Network.responseReceived', params: { requestId: 'r3', response: { url: 'https://example.invalid/api/state', status: 200, headers: {} } } });
+  const snap = tracker.snapshot();
+  assert.equal(snap.http304, 2);
+  assert.equal(snap.http200, 1);
+  assert.equal(snap.jsModules, 2);
+  tracker.detach();
 });

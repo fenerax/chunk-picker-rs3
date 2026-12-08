@@ -191,74 +191,123 @@ export function parseCli(args) {
   return opts;
 }
 
-function attachNetworkTracker(chrome, { blockWrites = false } = {}) {
-  const pending = new Map();
-  let state = reset();
+export function attachNetworkTracker(chrome, { blockWrites = false } = {}) {
+  let requests = new Map();
+  let pendingWireStatus = new Map();
+  let sessionCalls = 0;
+  let blockedWrites = 0;
+  let apiTimings = [];
+
   function reset() {
-    pending.clear();
-    return {
-      totalRequests: 0, jsModules: 0, http200: 0, http304: 0, fromDiskCache: 0,
-      transferBytes: 0, jsTransferBytes: 0, sessionCalls: 0, blockedWrites: 0, apiTimings: [],
-    };
+    requests = new Map();
+    pendingWireStatus = new Map();
+    sessionCalls = 0;
+    blockedWrites = 0;
+    apiTimings = [];
   }
+
   const onEvent = message => {
     const { method, params } = message;
     if (method === 'Fetch.requestPaused') {
       const reqMethod = String(params.request?.method ?? 'GET').toUpperCase();
       if (blockWrites && reqMethod !== 'GET' && reqMethod !== 'HEAD') {
-        state.blockedWrites++;
+        blockedWrites++;
         void chrome.send('Fetch.failRequest', { requestId: params.requestId, errorReason: 'Aborted' }).catch(() => {});
       } else {
         void chrome.send('Fetch.continueRequest', { requestId: params.requestId }).catch(() => {});
       }
       return;
     }
+    if (method === 'Network.responseReceivedExtraInfo') {
+      // Chromium can expose the cached 200 response in responseReceived while
+      // responseReceivedExtraInfo carries the actual wire 304 (in either order).
+      if (!Number.isInteger(params?.statusCode)) return;
+      const item = requests.get(params.requestId);
+      if (item) item.wireStatus = params.statusCode;
+      else pendingWireStatus.set(params.requestId, params.statusCode);
+      return;
+    }
     if (method === 'Network.requestWillBeSent') {
-      pending.set(params.requestId, { url: params.request?.url ?? '', isJs: /\.mjs(?:$|\?)/.test(params.request?.url ?? '') });
-      if (/\/api\/(?:pickers\/[^/]+\/)?session(?:$|\?)/.test(params.request?.url ?? '')) state.sessionCalls++;
+      const url = params.request?.url ?? '';
+      const item = {
+        url,
+        isJs: /\.mjs(?:$|\?)/.test(url),
+        wireStatus: pendingWireStatus.get(params.requestId) ?? null,
+        responseStatus: null,
+        received: false,
+        fromDiskCache: false,
+        fromServiceWorker: false,
+        transferBytes: 0,
+      };
+      pendingWireStatus.delete(params.requestId);
+      requests.set(params.requestId, item);
+      if (/\/api\/(?:pickers\/[^/]+\/)?session(?:$|\?)/.test(url)) sessionCalls++;
+    } else if (method === 'Network.requestServedFromCache') {
+      const item = requests.get(params.requestId);
+      if (item) item.fromDiskCache = true;
     } else if (method === 'Network.responseReceived') {
-      const req = pending.get(params.requestId) ?? { url: params.response?.url ?? '', isJs: false };
       const resp = params.response ?? {};
-      state.totalRequests++;
-      if (req.isJs) state.jsModules++;
-      if (resp.fromDiskCache || resp.fromServiceWorker) state.fromDiskCache++;
-      else if (resp.status === 304) state.http304++;
-      else if (resp.status >= 200 && resp.status < 300) state.http200++;
+      let item = requests.get(params.requestId);
+      if (!item) {
+        const url = resp.url ?? '';
+        item = {
+          url,
+          isJs: /\.mjs(?:$|\?)/.test(url),
+          wireStatus: pendingWireStatus.get(params.requestId) ?? null,
+          responseStatus: null,
+          received: false,
+          fromDiskCache: false,
+          fromServiceWorker: false,
+          transferBytes: 0,
+        };
+        pendingWireStatus.delete(params.requestId);
+        requests.set(params.requestId, item);
+      }
+      item.received = true;
+      item.responseStatus = resp.status ?? null;
+      item.fromDiskCache ||= Boolean(resp.fromDiskCache || resp.fromPrefetchCache);
+      item.fromServiceWorker ||= Boolean(resp.fromServiceWorker);
       const headers = Object.fromEntries(Object.entries(resp.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
       const st = parseServerTimingHeader(headers['server-timing']);
-      if (st && /\/api\//.test(req.url)) {
-        const pathname = new URL(req.url).pathname.replace(/^\/api\/pickers\/[^/]+(?=\/)/, '/api');
-        state.apiTimings.push({ route: pathname, status: resp.status, ...st });
+      if (st && /\/api\//.test(item.url)) {
+        const pathname = new URL(item.url).pathname.replace(/^\/api\/pickers\/[^/]+(?=\/)/, '/api');
+        apiTimings.push({ route: pathname, status: item.wireStatus ?? resp.status, ...st });
       }
-      req.fromDiskCache = Boolean(resp.fromDiskCache);
-      pending.set(params.requestId, req);
     } else if (method === 'Network.loadingFinished') {
-      const req = pending.get(params.requestId);
+      const item = requests.get(params.requestId);
       const len = Number(params.encodedDataLength) || 0;
-      if (!req?.fromDiskCache && len > 0) {
-        state.transferBytes += len;
-        if (req?.isJs) state.jsTransferBytes += len;
-      }
-      pending.delete(params.requestId);
-    } else if (method === 'Network.loadingFailed') {
-      pending.delete(params.requestId);
+      if (item && !item.fromDiskCache && len > 0) item.transferBytes = len;
     }
   };
   chrome.listeners.add(onEvent);
   return {
-    reset() { state = reset(); },
+    reset,
     snapshot() {
+      let totalRequests = 0, jsModules = 0, http200 = 0, http304 = 0, fromDiskCache = 0, transferBytes = 0, jsTransferBytes = 0;
+      for (const item of requests.values()) {
+        if (!item.received) continue;
+        totalRequests++;
+        if (item.isJs) jsModules++;
+        const status = item.wireStatus ?? item.responseStatus;
+        if (status === 304) http304++;
+        else if (item.fromDiskCache || item.fromServiceWorker) fromDiskCache++;
+        else if (status >= 200 && status < 300) http200++;
+        if (!item.fromDiskCache && item.transferBytes > 0) {
+          transferBytes += item.transferBytes;
+          if (item.isJs) jsTransferBytes += item.transferBytes;
+        }
+      }
       return {
-        totalRequests: state.totalRequests,
-        jsModules: state.jsModules,
-        http200: state.http200,
-        http304: state.http304,
-        fromDiskCache: state.fromDiskCache,
-        transferKb: Math.round(state.transferBytes / 102.4) / 10,
-        jsTransferKb: Math.round(state.jsTransferBytes / 102.4) / 10,
-        sessionCalls: state.sessionCalls,
-        blockedWrites: state.blockedWrites,
-        apiTimings: state.apiTimings.slice(-20),
+        totalRequests,
+        jsModules,
+        http200,
+        http304,
+        fromDiskCache,
+        transferKb: Math.round(transferBytes / 102.4) / 10,
+        jsTransferKb: Math.round(jsTransferBytes / 102.4) / 10,
+        sessionCalls,
+        blockedWrites,
+        apiTimings: apiTimings.slice(-20),
       };
     },
     detach() { chrome.listeners.delete(onEvent); },
@@ -648,8 +697,24 @@ async function measureWrites(chrome, net, session, timeout) {
       try {
         net.reset();
         const beforeEvents = await chrome.evaluate(`(globalThis.__rs3Perf?.events ?? []).length`);
-        const t0 = performance.now();
+        let t0 = performance.now();
         await chrome.evaluate(`document.getElementById('pick').click()`);
+        // If the "Ask before rolling" preference is enabled, confirm the dialog before waiting on commit.
+        const confirmDeadline = Date.now() + 600;
+        while (Date.now() < confirmDeadline) {
+          const state = await chrome.evaluate(`(() => {
+            if ((globalThis.__benchCommittedRevisions?.length ?? 0) >= 1 || (globalThis.__benchPendingCommands?.size ?? 0) > 0) return 'started';
+            const dialog = document.getElementById('tool-dialog');
+            if (dialog?.open) {
+              const btn = [...dialog.querySelectorAll('button')].find(b => /Roll now/i.test(b.textContent || ''));
+              if (btn && !btn.disabled) { btn.click(); return 'confirmed'; }
+            }
+            return 'waiting';
+          })()`);
+          if (state === 'confirmed') { t0 = performance.now(); break; }
+          if (state === 'started') break;
+          await sleep(40);
+        }
         await until(() => chrome.evaluate(`(globalThis.__benchCommittedRevisions?.length ?? 0) >= 1`), timeout, 80, 'roll commit');
         const revealMs = Math.round((performance.now() - t0) * 10) / 10;
         await until(() => chrome.evaluate(`(globalThis.__rs3Perf?.events ?? []).slice(${beforeEvents}).some(e => e.name === 'tasks-shown' || e.name === 'duo-tasks-shown')`), timeout, 80, 'roll tasks settled');
@@ -711,10 +776,14 @@ async function runSingleIteration(cfg, opts) {
     const mapSweep = await measureMapSweep(chrome);
     const search = await measureSearchFilter(chrome);
 
-    // Pick 2 eligible candidate chunks from /api/state (using resolved session scope, matching screen-save-status.mjs).
+    // Pick 2 eligible candidate chunks from the displayed member's pool (using resolved session scope).
     const st = await readScopedJson(chrome, '/api/state?view=play-v1', session);
-    const firstMember = st?.pools ? Object.keys(st.pools)[0] : null;
-    const candidates = firstMember ? (st.pools[firstMember]?.eligible ?? []).slice(0, 2).map(item => item.id ?? item) : [];
+    const displayedMember = await chrome.evaluate(`document.getElementById('member')?.value || null`);
+    const poolKeys = st?.pools ? Object.keys(st.pools) : [];
+    const activeMember = (displayedMember && st?.pools?.[displayedMember]) ? displayedMember
+      : (session?.memberId && st?.pools?.[session.memberId]) ? session.memberId
+      : (poolKeys[0] ?? null);
+    const candidates = activeMember ? (st.pools[activeMember]?.eligible ?? []).slice(0, 2).map(item => item.id ?? item) : [];
     let chunkTasks = null, previewFirst = null, previewSecond = null, previewRevisit = null;
     if (candidates.length >= 1) {
       await openChunkBySearch(chrome, candidates[0], opts.timeout);

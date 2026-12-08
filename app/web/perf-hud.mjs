@@ -167,11 +167,18 @@ export function createScreenPerfHud(c) {
     finally { sending = false; }
   }
 
-  function snapshot() {
+  function refreshResources() {
     const res = summarizeResources(globalThis.performance?.getEntriesByType?.('resource') ?? []);
-    load.moduleCount = res.moduleCount;
-    load.transferKb = res.transferKb;
-    load.warmReload = res.warmReload;
+    if (res.moduleCount || res.transferKb) {
+      load.moduleCount = res.moduleCount;
+      load.transferKb = res.transferKb;
+      load.warmReload = res.warmReload;
+    }
+    return res;
+  }
+
+  function snapshot() {
+    refreshResources();
     return {
       capturedAt: new Date().toISOString(),
       load: { ...load },
@@ -181,8 +188,7 @@ export function createScreenPerfHud(c) {
 
   function renderHud() {
     if (!hudEl || !open) return;
-    const res = summarizeResources(globalThis.performance?.getEntriesByType?.('resource') ?? []);
-    if (res.moduleCount) { load.moduleCount = res.moduleCount; load.transferKb = res.transferKb; load.warmReload = res.warmReload; }
+    refreshResources();
     if (loadEl) {
       const parts = [
         load.warmReload ? 'Warm' : 'Cold',
@@ -311,11 +317,12 @@ export function createScreenPerfHud(c) {
       enqueue('client-load-shell', time, { cached: true });
     } else if (name === 'tasks-shown' && !sentLoad.has(name)) {
       sentLoad.add(name); load.tasksMs = time;
-      const res = summarizeResources(globalThis.performance?.getEntriesByType?.('resource') ?? []);
+      const res = refreshResources();
       enqueue('client-load-tasks', time, { cached: res.warmReload || detail.cached === true, stages: { moduleCount: res.moduleCount, transferKb: res.transferKb } });
     } else if (name === 'duo-tasks-shown' && !sentLoad.has(name)) {
       sentLoad.add(name); load.duoMs = time;
-      enqueue('client-load-duo', time, { cached: load.warmReload });
+      refreshResources();
+      enqueue('client-load-duo', time, { cached: load.warmReload || detail.cached === true });
     }
     if (open && !collapsed) renderHud();
   }
@@ -375,7 +382,11 @@ export function createScreenPerfHud(c) {
   globalThis.setInterval(() => { void flush(false); }, 30000);
   globalThis.document.addEventListener('visibilitychange', () => {
     if (globalThis.document.visibilityState === 'hidden') {
-      if (load.lcpMs !== null && !sentLoad.has('lcp')) { sentLoad.add('lcp'); enqueue('client-lcp', load.lcpMs, { cached: load.warmReload }); }
+      if (load.lcpMs !== null && !sentLoad.has('lcp')) {
+        refreshResources();
+        sentLoad.add('lcp');
+        enqueue('client-lcp', load.lcpMs, { cached: load.warmReload });
+      }
       if (load.maxInteractionMs > 0) { enqueue('client-interaction-max', load.maxInteractionMs); load.maxInteractionMs = 0; }
       void flush(true);
     }

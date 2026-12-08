@@ -155,6 +155,8 @@ export function runScreenGraph(context, modules) {
   context.createMapControlDiscovery ??= () => ({ mount() {}, close() {}, isOpen: () => false });
   // The top bar layout and its Settings rows are covered by top-bar-buttons.test.mjs.
   context.createScreenTopBar ??= () => {};
+  // Perf HUD & browser RUM transport are covered by live-perf-observability.test.mjs.
+  context.createScreenPerfHud ??= () => ({ isOpen: () => false, setOpen() {}, snapshot: () => ({}), flush: async () => {} });
   const loaded = new Map();
   function load(url) {
     if (loaded.has(url.href)) return loaded.get(url.href);
