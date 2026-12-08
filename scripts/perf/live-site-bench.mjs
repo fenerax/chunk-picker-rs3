@@ -135,25 +135,24 @@ export function spread(values) {
 // Run-level keys that are descriptive or per-run lists, never medianed.
 const NON_METRIC_KEYS = new Set(['schemaVersion', 'runsCount', 'runs', 'spread', 'stalls', 'stallCount', 'severeStallCount', 'errors']);
 
-function numericLeaves(value, prefix = '', out = new Map()) {
+function numericLeaves(value, segments = [], out = []) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
   for (const [key, child] of Object.entries(value)) {
-    if (!prefix && NON_METRIC_KEYS.has(key)) continue;
-    const at = prefix ? `${prefix}.${key}` : key;
-    if (typeof child === 'number' && Number.isFinite(child)) out.set(at, child);
-    else if (child && typeof child === 'object' && !Array.isArray(child)) numericLeaves(child, at, out);
+    if (!segments.length && NON_METRIC_KEYS.has(key)) continue;
+    const next = [...segments, key];
+    if (typeof child === 'number' && Number.isFinite(child)) out.push([next, child]);
+    else if (child && typeof child === 'object' && !Array.isArray(child)) numericLeaves(child, next, out);
   }
   return out;
 }
 
-function setPath(target, dotted, value) {
-  const parts = dotted.split('.');
+function setPathSegments(target, segments, value) {
   let node = target;
-  for (const part of parts.slice(0, -1)) {
+  for (const part of segments.slice(0, -1)) {
     if (!node[part] || typeof node[part] !== 'object' || Array.isArray(node[part])) node[part] = {};
     node = node[part];
   }
-  node[parts.at(-1)] = value;
+  node[segments.at(-1)] = value;
 }
 
 /**
@@ -166,14 +165,15 @@ export function aggregateRuns(runs = []) {
   const metrics = structuredClone(list.at(-1));
   for (const key of NON_METRIC_KEYS) delete metrics[key];
   const paths = new Map();
-  for (const run of list) for (const [at, value] of numericLeaves(run)) {
-    if (!paths.has(at)) paths.set(at, []);
-    paths.get(at).push(value);
+  for (const run of list) for (const [segments, value] of numericLeaves(run)) {
+    const id = segments.join('\0');
+    if (!paths.has(id)) paths.set(id, { segments, values: [] });
+    paths.get(id).values.push(value);
   }
   const spreads = {};
-  for (const [at, values] of paths) {
-    setPath(metrics, at, median(values));
-    spreads[at] = spread(values);
+  for (const { segments, values } of paths.values()) {
+    setPathSegments(metrics, segments, median(values));
+    spreads[segments.join('.')] = spread(values);
   }
   return { metrics, spread: spreads };
 }
@@ -1013,15 +1013,31 @@ async function openChunkBySearch(chrome, chunkId, timeout) {
 }
 
 async function measureChunkTab(chrome, tabId, timeout) {
+  // If the target tab is already selected (e.g. saved defaultChunkinfo = 'challenges'),
+  // switch to a neutral tab first so we measure a real tab activation rather than a
+  // no-op click that reinserts the same cached section element.
+  await chrome.evaluate(`(async () => {
+    const panel = document.getElementById('chunk-info');
+    const tab = document.querySelector('#chunk-info [data-tab=${JSON.stringify(tabId)}]');
+    if (!panel || panel.hidden || !tab || tab.getAttribute('aria-selected') !== 'true') return;
+    const neutral = panel.querySelector('[data-tab="contents"]')
+      || [...panel.querySelectorAll('[data-tab]')].find(t => t !== tab);
+    if (neutral && neutral !== tab) {
+      neutral.click();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    }
+  })()`);
   const result = await pageStopwatch(chrome, {
     setup: `const panel = document.getElementById('chunk-info');
     const tab = document.querySelector('#chunk-info [data-tab=${JSON.stringify(tabId)}]');
     if (!panel || panel.hidden || !tab) return null;
     const view = document.getElementById(tab.getAttribute('aria-controls') || '') || panel;
-    const before = view.firstElementChild;`,
+    const before = view.firstElementChild;
+    const alreadySelected = tab.getAttribute('aria-selected') === 'true';`,
     action: 'tab.click();',
-    // The tab panel must hold a freshly rendered view and show no loading copy.
-    phases: [['paint', `!panel.hidden && view.firstElementChild && view.firstElementChild !== before && !/Working out|Loading|Checking|Calculating/i.test(panel.textContent || '')`]],
+    // When switching from another tab, require a newly attached view; when no neutral tab
+    // existed and this tab stayed selected, wait only for its content to finish loading.
+    phases: [['paint', `!panel.hidden && view.firstElementChild && (alreadySelected || view.firstElementChild !== before) && !/Working out|Loading|Checking|Calculating/i.test(panel.textContent || '')`]],
     timeoutMs: timeout,
   });
   if (!result) return null;

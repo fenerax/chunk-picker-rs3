@@ -913,8 +913,15 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     if (!Number.isFinite(entry.startedAt)) return {};
     const from = Math.max(entry.queuedAt, waiter?.joinedAt ?? entry.queuedAt), to = entry.startedAt;
     if (to <= from) return { queueMs: 0, wakeMs: 0 };
-    let wakeMs = 0;
-    for (const [start, end] of outages) wakeMs += Math.max(0, Math.min(end, to) - Math.max(start, from));
+    const clipped = outages
+      .map(([start, end]) => [Math.max(start, from), Math.min(end, to)])
+      .filter(([start, end]) => end > start)
+      .sort((a, b) => a[0] - b[0]);
+    let wakeMs = 0, cursor = from;
+    for (const [start, end] of clipped) {
+      const s = Math.max(start, cursor);
+      if (end > s) { wakeMs += end - s; cursor = end; }
+    }
     return { queueMs: to - from, wakeMs };
   }
   function wake() {
@@ -1275,6 +1282,14 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     try { loadInput(entry); }
     catch (error) { settle(entry, error); worker.releaseUnused?.(); pump(); return; }
     residentPickers.add(entry.pickerId);
+    if (Array.isArray(worker.calculatorWakeInterval)) {
+      const [wStart, wEnd] = worker.calculatorWakeInterval;
+      worker.calculatorWakeInterval = undefined;
+      if (Number.isFinite(wStart) && Number.isFinite(wEnd) && wEnd > wStart) {
+        outages.push([wStart, wEnd]);
+        if (outages.length > 8) outages.shift();
+      }
+    }
     if (wakeStarted !== undefined) { liveTimings?.record('calculator-wake', idleClock.now() - wakeStarted, { source: 'computed', calculatorStarted: !calculatorPool || !!worker.startedCalculator }); wakeStarted = undefined; }
     entry.calculatorStarted ||= !!worker.startedCalculator;
     active = entry; entry.startedAt = idleClock.now(); entry.id = ++sequence;

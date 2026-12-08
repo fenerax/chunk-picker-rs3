@@ -339,10 +339,11 @@ test('advisory routes carry Server-Timing under their own live-timings actions',
   assert.equal(await timedRequest(timings, '/api/feedback'), null, 'untimed routes stay untimed');
 });
 
-test('the scheduler reports queue and calculator wake time as non-enumerable evaluation metadata', async t => {
+for (const maxCalculators of [undefined, 1]) test(`the scheduler reports queue and calculator wake time (${maxCalculators ? `pooled maxCalculators=${maxCalculators}` : 'non-pooled'})`, async t => {
   const clock = manualClock(), workers = [];
   let holdReady = false;
   const scheduler = await createTaskScheduler({ eligibilityProofSeeding: false, deadlineClock: clock, idleClock: clock, idleMs: 1000, maxRestarts: 3,
+    ...(maxCalculators ? { maxCalculators } : {}),
     workerFactory() {
       const worker = new EventEmitter();
       worker.messages = [];
@@ -461,6 +462,14 @@ test('schemaVersion 2 receipts report medians, spread and stalls across runs', (
   assert.deepEqual(receipt.stalls.map(stall => [stall.run, stall.step, stall.severe]), [[1, 'chunkTasks', true], [2, 'chunkTasks', false]]);
   assert.deepEqual(receipt.stalls[0].reasons, ['over-budget', 'cold-start', 'restart']);
   assert.equal(receipt.runs.length, 3);
+  // Literal dotted step keys (e.g. "writes.singleTick") stay flat inside steps{} and still median cleanly.
+  const dotted = buildReceipt([
+    { steps: { 'writes.singleTick': { ms: 100 } } },
+    { steps: { 'writes.singleTick': { ms: 300 } } },
+  ], { label: 'dotted' });
+  assert.equal(dotted.steps['writes.singleTick'].ms, 200);
+  assert.equal(dotted.steps.writes, undefined);
+  assert.deepEqual(dotted.spread['steps.writes.singleTick.ms'], { min: 100, max: 300, mad: 100, n: 2 });
   assert.equal(detectStalls([{ steps: { search: { ms: STEP_BUDGETS.search - 1, worker: {} } } }]).stallCount, 0);
   assert.equal(detectStalls([{ steps: { search: { ms: null, timeout: 'filter', worker: {} } } }]).severeStallCount, 1);
   assert.equal(median([3, 1, 2, 10]), 2.5);

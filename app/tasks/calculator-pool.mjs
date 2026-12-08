@@ -111,7 +111,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     slot.timer?.unref?.();
   }
   function allocate(pendingOwner, cold = true) {
-    const slot = { worker: workerFactory(workerData(!ready, pendingOwner?.group)), ready: false, idleAt: clock.now(), cold: cold && !!pendingOwner, pendingOwner, group: pendingOwner?.group, createdForMaintenance: !!pendingOwner?.maintenance, bookkeepingPending: false, snapshots: new Map(), ownedBases: new Set() };
+    const slot = { worker: workerFactory(workerData(!ready, pendingOwner?.group)), ready: false, idleAt: clock.now(), allocatedAt: clock.now(), readyAt: undefined, cold: cold && !!pendingOwner, pendingOwner, group: pendingOwner?.group, createdForMaintenance: !!pendingOwner?.maintenance, bookkeepingPending: false, snapshots: new Map(), ownedBases: new Set() };
     if (onCalculatorLifecycle && pendingOwner) slot.lastLane = new WeakRef(pendingOwner);
     slot.exit = new Promise(resolve => { slot.resolveExit = resolve; });
     onWorker?.(slot.worker);
@@ -150,7 +150,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         // The control protocol belongs to the physical calculator, not the
         // logical lane endpoint that borrows it for individual jobs.
         if (PROFILE_ENABLED) profile.attach(slot.worker);
-        clearTimeout(slot.startupTimer); slot.pendingOwner = undefined; slot.ready = true;
+        clearTimeout(slot.startupTimer); slot.pendingOwner = undefined; slot.ready = true; slot.readyAt = clock.now();
         slot.supportsFlush = Array.isArray(message.supports) && message.supports.includes('flush-bookkeeping');
         ready ??= message;
         slot.resolve(ready);
@@ -251,7 +251,10 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         waiting.delete(endpoint); clock.clearTimeout(slot.timer);
         slot.owner = endpoint; slot.pickerId = selected.pickerId; endpoint.slot = slot;
         if (!endpoint.maintenance) slot.createdForMaintenance = false;
-        endpoint.startedCalculator = slot.cold; slot.cold = false;
+        endpoint.startedCalculator = slot.cold;
+        endpoint.calculatorWakeInterval = slot.cold && Number.isFinite(slot.allocatedAt) && Number.isFinite(slot.readyAt)
+          ? [slot.allocatedAt, slot.readyAt] : undefined;
+        slot.cold = false;
         request.run();
       }
     } finally { pumping = false; }
