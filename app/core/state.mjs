@@ -2318,7 +2318,7 @@ function applyCommandCopy(next, command, { expectedRevision, world, registry, ra
       }
       break;
     }
-    case CHOOSE_START: {
+    case 'choose-start': {
       // An exact start for an empty map: unlock it and record it as the
       // starting chunk in one History entry, so one Undo reverts both.
       const member = findMember(next, payload.memberId);
