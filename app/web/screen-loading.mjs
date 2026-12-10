@@ -278,6 +278,10 @@ export function createScreenLoading(c) {
       // After a failed load only the transition retries, once per recovery.
       const loadingCurrent = c.foregroundTaskLoad?.memberId === c.memberId && c.foregroundTaskLoad.revision === c.state?.revision;
       if (!c.taskInFlight && !loadingCurrent && (previouslyReady === false || (!c.result && !c.syncTimer && !c.taskLoadError))) c.scheduleTasks();
+      // The calculator finished compiling while this load is still running.
+      const status = c.$('task-engine-status');
+      if (c.taskInFlight && status.textContent === 'Waking up the calculator…')
+        status.textContent = c.result || c.shownResult?.memberId === c.memberId ? 'Updating… · Last known tasks' : 'Calculating tasks…';
       return;
     }
     // Keep a failed load's message and Retry instead of generic health text.

@@ -295,8 +295,44 @@ test('Possible Tasks shows the map tasks the browser already knows while the chu
   assert.equal(body.children[0].textContent, 'Updating… · Tasks on the map here');
   assert.ok(texts(body).includes('Known synthetic task'), 'the known map task is listed at once');
   assert.ok(!texts(body).includes('Elsewhere'));
+  assert.ok(texts(body).includes('Extra · checking…'), 'a provisional row does not claim to be doable');
+  assert.ok(!texts(body).some(text => /doable now|^(All|Doable|Blocked|Highest level|On the map) \d+$|^No /.test(text)), 'no counts, filters or empty states before the plan');
   plan.resolve({ format: 'chunk-planning-v1', stateRevision: 4, rows: [{ task: known }, { task: { id: 'task:blocked', label: 'Blocked here', category: 'Extra', status: 'blocked', blockers: [{ detail: 'Needs a quest.' }] } }], clueLocations: [] });
   for (let i = 0; i < 20 && body.children[0].textContent !== 'Tasks that use something in this chunk.'; i++) await new Promise(resolve => setImmediate(resolve));
   assert.equal(body.children[0].textContent, 'Tasks that use something in this chunk.');
   assert.ok(texts(body).some(text => /^All 2$/.test(text)), 'the full plan replaces the provisional rows');
+});
+
+test('last-known chunk tasks from an older save show no status, counts or empty states until the current plan arrives', async () => {
+  class Node {
+    constructor(tag, text) { Object.assign(this, { tag, textContent: text ?? '', children: [], events: {}, attributes: {}, value: '' }); }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = nodes; }
+    setAttribute(key, value) { this.attributes[key] = value; }
+    addEventListener(name, action) { this.events[name] = action; }
+  }
+  const texts = node => [node.textContent, ...node.children.flatMap(texts)].filter(Boolean);
+  const el = (tag, text) => new Node(tag, text), state = { revision: 5, members: [{ id: 'a', name: 'Synth A' }] };
+  // Doable at revision 4; the save at revision 5 blocked it.
+  const old = { id: 'task:old', label: 'Old synthetic task', category: 'Extra', status: 'available' };
+  const remembered = { format: 'chunk-planning-v1', stateRevision: 4, rows: [{ task: old }], clueLocations: [] };
+  const plan = Promise.withResolvers(), stored = [];
+  const viewCache = { token: () => 1, current: () => true, remember: (...args) => stored.push(args),
+    peek: (kind, key, revision) => kind === 'planning' && revision === 5 ? { value: remembered, revision: 4 } : undefined };
+  const planning = createChunkPlanning({ el, button: (text, action) => { const node = el('button', text); node.events.click = action; return node; },
+    details: (title, ...nodes) => { const node = el('details'); node.append(el('summary', title), ...nodes); return node; }, list: () => el('ul'), plain: value => value,
+    state: () => state, memberId: () => 'a', selectedChunkId: () => '12342', definitions: fixture, preferences: () => ({ defaultChunkinfo: 'challenges' }),
+    viewCache, result: () => undefined, mapTasksAt: () => [], ensurePlanningResult: () => plan.promise, showTask() {} });
+  const section = planning.render('12342').children[1], body = section.children[1];
+  section.events.toggle();
+  assert.equal(body.children[0].textContent, 'Updating… · Last known chunk tasks');
+  assert.ok(texts(body).includes('Old synthetic task'), 'the last-known row is shown at once');
+  assert.ok(texts(body).includes('Extra · checking…'));
+  assert.ok(!texts(body).some(text => /doable now|^(All|Doable|Blocked|Highest level) \d+$|^No /.test(text)), 'nothing from revision 4 is presented as current');
+  plan.resolve({ format: 'chunk-planning-v1', stateRevision: 5, rows: [{ task: { ...old, status: 'blocked', blockers: [{ detail: 'Needs a quest.' }] } }], clueLocations: [] });
+  for (let i = 0; i < 20 && body.children[0].textContent !== 'Tasks that use something in this chunk.'; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(body.children[0].textContent, 'Tasks that use something in this chunk.');
+  assert.ok(texts(body).includes('Blocked 1') && texts(body).includes('Doable 0'), 'counts appear with the current plan');
+  assert.ok(texts(body).includes('Nothing doable uses this chunk yet. Try Blocked or All.'), 'empty states wait for the current plan');
+  assert.ok(!texts(body).includes('Extra · checking…'));
 });

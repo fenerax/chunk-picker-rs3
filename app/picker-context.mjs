@@ -1186,6 +1186,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       if (!memorySleeping) { memorySleeping = true; idleMemory.sleep(); }
     } else { memorySleeping = false; idleMemory.wake(); }
   });
+  const unsubscribeClientHealth = taskWorker?.subscribeClientHealth?.(() => broadcastWorker());
   const unsubscribeWorker = taskWorker?.subscribe(worker => {
     if (worker.status === 'sleeping') {
       schedulingClock.clearTimeout(prewarmTimer);
@@ -2776,7 +2777,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         await readinessPrepared; readinessPrepared = undefined;
         closeTiming('closePreparationMs', phaseStarted); phaseStarted = performance.now();
         startupWarmup = undefined;
-        unsubscribe(); unsubscribeWorker?.(); unsubscribeResidency?.(); unsubscribePredictions?.(); unsubscribePrepared?.();
+        unsubscribe(); unsubscribeWorker?.(); unsubscribeClientHealth?.(); unsubscribeResidency?.(); unsubscribePredictions?.(); unsubscribePrepared?.();
         await overlays.close();
         await Promise.all([signInFlow.close(), accounts.close(), invites.close(), closeOwnedFeedback(), usage.close(), gamePlugin.close()]);
         closeTiming('closeSidecarsMs', phaseStarted); phaseStarted = performance.now();

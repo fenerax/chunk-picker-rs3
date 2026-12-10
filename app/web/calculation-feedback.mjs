@@ -1,25 +1,29 @@
 // Feedback only: this never changes input availability or the command queue.
 // A label appears after `delay`; from one second on it also counts elapsed
-// seconds. `health` returns the server's latest calculator status for this
-// picker; while it reports a wake, calculations (not saves) say so. It is read
-// on every repaint.
+// seconds, repainting on each elapsed-second boundary. `health` returns the
+// server's latest calculator status for this picker; while it reports a wake
+// for the lane serving a calculation, that calculation (never a save) says so.
+// It is read on every repaint.
 export function createCalculationFeedback({ show, delay = 1000, setTimer = setTimeout, clearTimer = clearTimeout, now = () => Date.now(), health = () => undefined }) {
   const pending = new Set();
   let ticker;
   function text(item) {
-    const label = (item.waking && calculationStage(health())) || item.label, seconds = Math.floor((now() - item.started) / 1000);
+    const label = (item.lane && calculationStage(health(), item.lane)) || item.label, seconds = Math.floor((now() - item.started) / 1000);
     return seconds >= 1 ? `${label} ${seconds}\u00a0s` : label;
   }
   function paint() {
     const item = [...pending].findLast(value => value.visible);
     show(item ? text(item) : '');
-    if (item && ticker === undefined) ticker = setTimer(() => { ticker = undefined; paint(); }, 1000);
-    else if (!item && ticker !== undefined) { clearTimer(ticker); ticker = undefined; }
+    if (ticker !== undefined) { clearTimer(ticker); ticker = undefined; }
+    // The count changes exactly when the next whole second has elapsed.
+    if (item) ticker = setTimer(() => { ticker = undefined; paint(); }, 1000 - Math.max(0, now() - item.started) % 1000);
   }
   return {
-    begin(label, { waking = true } = {}) {
+    // `path` selects the calculator lane serving the request; a save, or a
+    // label without a path, never claims to wait on a wake.
+    begin(label, { path } = {}) {
       if (!label) return () => {};
-      const item = { label, waking, visible: false, started: now() };
+      const item = { label, lane: calculationLane(path), visible: false, started: now() };
       pending.add(item);
       const timer = setTimer(() => { if (pending.has(item)) { item.visible = true; paint(); } }, delay);
       return () => { clearTimer(timer); pending.delete(item); paint(); };
@@ -31,7 +35,15 @@ export function createCalculationFeedback({ show, delay = 1000, setTimer = setTi
 
 export const WAKING_LABEL = 'Waking up the calculator…';
 // Only the server knows whether a calculator is compiling for this picker.
-export const calculationStage = health => ['waking', 'starting'].includes(health?.status) ? WAKING_LABEL : undefined;
+// Previews, chunk planning and Sandbox checks run on the advisory lane, which
+// the server reports separately.
+export const calculationStage = (health, lane = 'foreground') => (lane === 'advisory' ? health?.advisoryWaking
+  : ['waking', 'starting'].includes(health?.status)) ? WAKING_LABEL : undefined;
+// The calculator lane serving a request path, if any.
+export function calculationLane(path) {
+  if (typeof path !== 'string' || path === '/api/command') return undefined;
+  return /^\/api\/(?:predict|chunk-planning|sandbox\/evaluate)(?:\?|$)/.test(path) ? 'advisory' : 'foreground';
+}
 
 export function calculationLabel(path, payload, state, memberId, groupView) {
   const name = state?.members.find(owner => owner.id === (payload?.memberId ?? memberId))?.name ?? 'this player';

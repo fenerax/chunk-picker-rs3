@@ -75,7 +75,7 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     if (c.sandbox.active && body !== undefined && path !== '/api/sandbox/evaluate'
       && !(path === '/api/pool-ranking-intent' && body.visible === false)) throw new Error('Exit Sandbox before saving changes. Nothing here is saved.');
     // Saves stay independent of a waking calculator; only calculations wait on it.
-    const finishFeedback = feedback.begin(calculationLabel(path, body?.command, c.state, c.memberId, c.duoEnabled?.()), { waking: path !== '/api/command' });
+    const finishFeedback = feedback.begin(calculationLabel(path, body?.command, c.state, c.memberId, c.duoEnabled?.()), { path });
     try {
     const baseline = c.state;
     // Any of these routes can return authoritative state, including conflicts

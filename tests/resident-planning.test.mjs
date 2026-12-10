@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { once, EventEmitter } from 'node:events';
-import { createTaskScheduler, RESIDENT_CANCELLED_GRACE_MS } from '../app/tasks/scheduler.mjs';
+import { createTaskScheduler, CANCELLED_HANDOFF_MS, RESIDENT_CANCELLED_GRACE_MS } from '../app/tasks/scheduler.mjs';
 import { createCalculatorPool } from '../app/tasks/calculator-pool.mjs';
 import { ProcessWorker } from '../app/tasks/process-worker.mjs';
 import { createGroupState } from '../app/core/state.mjs';
@@ -179,7 +179,7 @@ for (const pool of [undefined, 1]) test(`pending deferred bookkeeping skips resi
   const sentBefore = f.sent.length;
   // Run planning and another picker's foreground evaluation concurrently while
   // bookkeeping is pending: the scheduler skips the resident attempt cleanly,
-  // arms no resident-cancelled-grace watchdog, and never restarts.
+  // arms no 25 ms resident-cancelled-grace watchdog, and never restarts.
   const [planned] = await Promise.all([
     f.planning(),
     f.evaluate({ scope: f.scheduler.forPicker(B) }),
@@ -187,7 +187,7 @@ for (const pool of [undefined, 1]) test(`pending deferred bookkeeping skips resi
   assert.equal(planned.result.format, 'chunk-planning-v1');
   assert.equal(f.sent.slice(sentBefore).filter(({ worker, message }) => worker === f.workers[0] && message.residentOnly).length, 0,
     'scheduler skipped resident dispatch while bookkeeping was pending');
-  assert.equal([...clock.timers].filter(timer => timer.ms === RESIDENT_CANCELLED_GRACE_MS).length, 0, 'no resident-cancelled-grace timer was armed');
+  assert.equal([...clock.timers].filter(timer => [CANCELLED_HANDOFF_MS, RESIDENT_CANCELLED_GRACE_MS].includes(timer.ms)).length, 0, 'no resident-cancelled-grace timer was armed');
   assert.equal(f.scheduler.getDiagnostics().counts.retired, 0, 'foreground worker was not retired');
   assert.equal(f.scheduler.getDiagnostics().worker.restarts, 0, 'foreground worker was not restarted');
   // Defense in depth: a direct residentOnly message while bookkeeping is still
@@ -266,11 +266,41 @@ for (const pool of [undefined, 1]) test(`an abandoned resident request arms reti
   const planning = f.planning({ signal: controller.signal });
   const rejected = assert.rejects(planning, { name: 'AbortError' });
   await paused; controller.abort(); await rejected;
+  // Nothing waits for this calculator, so a healthy reply has the full
+  // watchdog to arrive in; no short handoff timer is armed.
   assert.equal([...clock.timers].filter(timer => timer.ms === RESIDENT_CANCELLED_GRACE_MS).length, 1);
+  assert.equal([...clock.timers].filter(timer => timer.ms === CANCELLED_HANDOFF_MS).length, 0);
   balanced((await cancelled).probe);
-  assert.equal([...clock.timers].filter(timer => timer.ms === RESIDENT_CANCELLED_GRACE_MS).length, 0);
+  assert.equal(clock.timers.size, 0);
   assert.equal(f.workers.length, 1);
   assert.equal(f.scheduler.getHealth().prediction.status, 'idle');
+});
+
+// The long watchdog never becomes queue time: once Tasks waits, the stuck
+// read keeps its calculator for at most the handoff budget from its cancel.
+for (const pool of [undefined, 1]) for (const waitedMs of [1000, 10]) test(`Tasks queued behind an abandoned stuck resident read waits only the handoff budget, pool=${pool ?? 'none'}, after ${waitedMs} ms`, async t => {
+  let now = 0;
+  const clock = Object.assign(retirementClock(), { now: () => now }), f = await fixture(t, { pool, pause: true, stuck: true, deadlineClock: clock });
+  await f.evaluate();
+  const old = f.workers[0], controller = new AbortController();
+  const paused = new Promise(resolve => old.on('message', message => { if (message.planningPaused) resolve(); }));
+  const planning = f.planning({ signal: controller.signal });
+  const rejected = assert.rejects(planning, { name: 'AbortError' });
+  await paused; controller.abort(); await rejected;
+  assert.equal([...clock.timers].filter(timer => timer.ms === RESIDENT_CANCELLED_GRACE_MS).length, 1);
+  now = waitedMs;
+  const exited = once(old, 'exit');
+  const next = f.evaluate({ scope: f.scheduler.forPicker(B) });
+  assert.equal([...clock.timers].filter(timer => timer.ms === RESIDENT_CANCELLED_GRACE_MS).length, 0, 'the long watchdog is replaced');
+  if (waitedMs < CANCELLED_HANDOFF_MS) {
+    const handoff = [...clock.timers].filter(timer => timer.ms === CANCELLED_HANDOFF_MS - waitedMs);
+    assert.equal(handoff.length, 1, 'the rest of the handoff budget, measured from the cancel');
+    handoff[0].fire();
+  } else assert.equal([...clock.timers].filter(timer => timer.ms <= RESIDENT_CANCELLED_GRACE_MS).length, 0, 'the handoff budget has already passed, so the read is retired at once');
+  await exited;
+  await next;
+  assert.equal(f.scheduler.getDiagnostics().counts.retired, 1);
+  assert.ok(f.sent.some(({ worker, message }) => worker !== old && message.pickerId === B && message.type === 'evaluate'));
 });
 
 test('cancellation is checked between locations within one task and incremental output is identical', async () => {
@@ -313,7 +343,7 @@ for (const pool of [undefined, 1]) for (const stage of ['scan', 'projection']) {
     const planning = f.planning();
     assert.equal((await paused).stage, stage);
     const next = f.evaluate({ scope: f.scheduler.forPicker(B) });
-    const grace = [...clock.timers].filter(timer => timer.ms === RESIDENT_CANCELLED_GRACE_MS);
+    const grace = [...clock.timers].filter(timer => timer.ms === 25);
     assert.equal(grace.length, 1, 'every resident cancellation has a short retirement watchdog');
     if (stuck) {
       const exited = once(old, 'exit');
@@ -325,11 +355,11 @@ for (const pool of [undefined, 1]) for (const stage of ['scan', 'projection']) {
     }
     await next;
     assert.equal((await planning).result.format, 'chunk-planning-v1');
-    assert.equal([...clock.timers].filter(timer => timer.ms === RESIDENT_CANCELLED_GRACE_MS).length, 0);
+    assert.equal([...clock.timers].filter(timer => timer.ms === 25).length, 0);
     assert.equal(f.scheduler.getDiagnostics().counts.retired, stuck ? 1 : 0);
     if (stuck) {
       assert.ok(f.sent.some(({ worker, message }) => worker !== old && message.pickerId === B && message.type === 'evaluate'),
-        'the other picker dispatches after one resident grace, without a resident reply or ordinary deadline');
+        'the other picker dispatches after one 25 ms grace, without a resident reply or ordinary deadline');
     }
     for (const { message } of finalMessages(f)) balanced(message.probe);
   });

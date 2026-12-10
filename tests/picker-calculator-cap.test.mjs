@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createCalculatorPool } from '../app/tasks/calculator-pool.mjs';
-import { createTaskScheduler, CANCELLED_GRACE_MS } from '../app/tasks/scheduler.mjs';
+import { createTaskScheduler } from '../app/tasks/scheduler.mjs';
 import { createPickerContext } from '../app/picker-context.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { createRuleRegistry } from '../app/core/rules.mjs';
@@ -397,7 +397,7 @@ test('cooperative cancellation retains the pooled host and dispatches a quiet pi
   const retained=!old.worker.terminated;
   finish(old,'discarded');const next=await f.next();finish(next,'quiet');
   assert.equal((await quiet).result.marker,'quiet');assert.equal(retained,true);
-  assert.equal(next.worker,old.worker);assert.equal([...clock.timers].filter(x=>x.ms===CANCELLED_GRACE_MS).length,0);
+  assert.equal(next.worker,old.worker);assert.equal([...clock.timers].filter(x=>x.ms===25).length,0);
   assert.ok(scheduler.getDiagnostics().calculators.peak<=2);
 });
 test('an uncooperative cancelled job retires after the finite grace and replacement waits for real exit', async t => {
@@ -406,7 +406,7 @@ test('an uncooperative cancelled job retires after the finite grace and replacem
   const cancelled=a.evaluate(state(),'one','sandbox',{},'abandoned','input',controller.signal),rejected=assert.rejects(cancelled,{name:'AbortError'});
   const old=await f.next(),quiet=evaluate(b,'quiet','sandbox');await tick();
   controller.abort();await rejected;await tick();
-  const grace=[...clock.timers].find(x=>x.ms===CANCELLED_GRACE_MS);assert.ok(grace);assert.equal(old.worker.terminated,false);
+  const grace=[...clock.timers].find(x=>x.ms===25);assert.ok(grace);assert.equal(old.worker.terminated,false);
   grace.callback();await tick();assert.equal(old.worker.terminated,true);assert.equal(f.live,2);assert.equal(f.workers.length,2);
   old.worker.exit();const next=await f.next();assert.notEqual(next.worker,old.worker);
   finish(old,'late');finish(next,'quiet');assert.equal((await quiet).result.marker,'quiet');assert.ok(f.peak<=2);
@@ -417,9 +417,9 @@ test('shutdown clears cancellation grace and a late grace callback cannot resurr
   const cancelled=a.evaluate(state(),'one','sandbox',{},'abandoned','input',controller.signal),rejected=assert.rejects(cancelled,{name:'AbortError'});
   await f.next();controller.abort();await rejected;
   const quiet=evaluate(b,'quiet','sandbox'),quietRejected=assert.rejects(quiet,{status:503});await tick();
-  const grace=[...clock.timers].find(x=>x.ms===CANCELLED_GRACE_MS);assert.ok(grace);await scheduler.close();await quietRejected;
+  const grace=[...clock.timers].find(x=>x.ms===25);assert.ok(grace);await scheduler.close();await quietRejected;
   const count=f.workers.length;grace.callback();await tick();assert.equal(f.workers.length,count);assert.equal(f.live,0);
-  assert.equal([...clock.timers].filter(x=>x.ms===CANCELLED_GRACE_MS).length,0);
+  assert.equal([...clock.timers].filter(x=>x.ms===25).length,0);
 });
 
 
@@ -437,7 +437,7 @@ test('deferred owned context eviction releases response bodies, pending jobs and
   const abandoned=a.evaluate(state(),'one','sandbox',{},'evicted','input'),rejected=assert.rejects(abandoned,{status:503});
   const old=await f.next(),quiet=evaluate(b,'quiet-after-evict','sandbox');
   await context.close();await rejected;await tick();
-  assert.equal([...clock.timers].filter(x=>x.ms===CANCELLED_GRACE_MS).length,1);
+  assert.equal([...clock.timers].filter(x=>x.ms===25).length,1);
   finish(old,'late-cancelled');const next=await f.next();finish(next,'quiet');assert.equal((await quiet).result.marker,'quiet');
   await Promise.all(opened.map(value=>value.close()));await tick();
   for(const value of opened)assert.deepEqual(value.getRetentionCounts(),{requests:0,jobs:0,bodies:0,clients:0,responses:0,responseBytes:0,savedResults:0,parsedEvidence:0,parsedEvidenceBytes:0,readiness:0,store:0});
@@ -445,6 +445,6 @@ test('deferred owned context eviction releases response bodies, pending jobs and
     assert.equal(lane.queue.depth,0);assert.equal(lane.queue.active,0);assert.equal(lane.cache.entries,0);assert.equal(lane.cache.bytes,0);
     assert.deepEqual(lane.retainedWork,{pending:0,cancellationGrace:0,stateInputs:0});
   }
-  assert.equal([...clock.timers].filter(x=>x.ms===CANCELLED_GRACE_MS).length,0);
+  assert.equal([...clock.timers].filter(x=>x.ms===25).length,0);
   await assert.rejects(evaluate(a,'closed-retry'),{status:503});
 });

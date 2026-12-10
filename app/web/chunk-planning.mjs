@@ -60,7 +60,9 @@ export function createChunkPlanning(context) {
       && context.isChunkOpen?.() !== false;
     const assertCurrent = () => { if (!current()) throw new Error('The player, save or viewed chunk changed. Reopen Chunk Info before viewing this task.'); };
     // Compact rows: what the task is and whether it is doable now; the full evidence lives in the task view.
-    const taskView = (row, result, index) => {
+    // A provisional row comes from an older or partial calculation, so it
+    // names the task without claiming whether it is doable.
+    const taskView = (row, result, index, provisional = false) => {
       const task = row.task, node = button('', async () => {
         assertCurrent(); const generation = context.dialogGeneration?.(), wasOpen = context.isDialogOpen?.();
         const refreshed = await ensureResult(); assertCurrent();
@@ -68,12 +70,12 @@ export function createChunkPlanning(context) {
         const latest = refreshed.tasks?.find(value => value.id === task.id);
         if (!latest) throw new Error('This task is no longer in your current task list. Refresh Chunk Info.');
         showTask(latest);
-      }, `linked-task ${task.status === 'available' ? 'is-doable' : 'is-blocked'}`);
+      }, `linked-task ${provisional ? 'is-provisional' : task.status === 'available' ? 'is-doable' : 'is-blocked'}`);
       const picture = taskIcon(task, context);
       if (picture) { const img = el('img', undefined, 'task-icon'); img.src = picture; img.alt = ''; img.width = img.height = 22; img.loading = 'lazy'; node.append(img); }
       const text = el('span', undefined, 'linked-task-text');
-      text.append(el('span', plain(task.label), 'linked-task-label'), el('span', task.status === 'available' ? `${task.category} · doable now` : `${task.category} · ${plain(task.blockers?.[0]?.detail ?? task.status)}`, 'linked-task-meta'));
-      node.append(text); node.setAttribute?.('aria-label', `${plain(task.label)}: ${task.status === 'available' ? 'doable now' : 'blocked'}. Open task details.`);
+      text.append(el('span', plain(task.label), 'linked-task-label'), el('span', provisional ? `${task.category} · checking…` : task.status === 'available' ? `${task.category} · doable now` : `${task.category} · ${plain(task.blockers?.[0]?.detail ?? task.status)}`, 'linked-task-meta'));
+      node.append(text); node.setAttribute?.('aria-label', `${plain(task.label)}: ${provisional ? 'still checking' : task.status === 'available' ? 'doable now' : 'blocked'}. Open task details.`);
       return node;
     };
     // A predicted task is not in the current calculation yet, so it is shown, not opened.
@@ -97,7 +99,14 @@ export function createChunkPlanning(context) {
       const rows = ids.size ? result.tasks.filter(task => ids.has(task.id)).map(task => ({ task })) : [];
       return rows.length ? { format: 'chunk-planning-v1', rows, clueLocations: [] } : undefined;
     };
-    function derivedSection(title, category, build, provisional) {
+    // Last-known rows only: no counts, filters or empty states until the
+    // current plan arrives, because those would describe an older save.
+    const provisionalRows = (rows, result, index) => {
+      const list = el('div', undefined, 'info-list');
+      list.append(...rows.map(row => taskView(row, result, index, true)));
+      return list;
+    };
+    function derivedSection(title, category, build, provisional, preview) {
       const body = el('div', undefined, 'form-stack'), section = details(title, body); section.className = 'chunk-section'; let loaded = false, loading = false;
       const load = async () => {
         if (loaded || loading) return; loading = true;
@@ -108,7 +117,7 @@ export function createChunkPlanning(context) {
         hint.setAttribute('role', 'status'); hint.setAttribute('aria-live', 'polite');
         body.replaceChildren(hint);
         const compactIndex = result => ({ canonical: String, byLocation: new Map([[snapshot.chunkId, new Map(result.rows.map(row => [row.task.id, row]))]]), clueLocations: new Map([[snapshot.chunkId, result.clueLocations]]) });
-        if (cached) body.append(build(cached.value, compactIndex(cached.value)));
+        if (cached) body.append(preview(cached.value, compactIndex(cached.value)));
         try {
           const result = await (context.ensurePlanningResult ? context.ensurePlanningResult(snapshot.chunkId) : ensureResult());
           if (!current() || section.isConnected === false || context.viewCache && !context.viewCache.current(token)) return;
@@ -118,8 +127,7 @@ export function createChunkPlanning(context) {
             : await indexForView(result, current);
           if (!current() || section.isConnected === false || context.viewCache && !context.viewCache.current(token)) return;
           if (result.format === 'chunk-planning-v1') context.viewCache?.remember('planning', key, context.state().revision, result);
-          if (!cached || JSON.stringify(cached.value) !== JSON.stringify(result)) replaceView(body, () => body.replaceChildren(note('Tasks that use something in this chunk.'), build(result, index)));
-          else hint.textContent = 'Tasks that use something in this chunk.';
+          replaceView(body, () => body.replaceChildren(note('Tasks that use something in this chunk.'), build(result, index)));
           loaded = true;
         } catch (error) { if (current()) body.replaceChildren(note(error.message, 'error'), button('Retry chunk tasks', load)); }
         finally { loading = false; }
@@ -134,6 +142,15 @@ export function createChunkPlanning(context) {
         if (advanced()) row.append(note(`Location ID: ${declaration.location} · Reference marker: ${typeof declaration.marker === 'boolean' ? String(declaration.marker) : 'unknown'}`));
         return row;
       }, 'clue locations'), el('h3', 'Clue steps'), paged(rows, row => taskView(row, result, index), 'clue steps')); return node;
+    }, undefined, (result, index) => {
+      const node = el('div', undefined, 'form-stack'), declarations = index.clueLocations.get(snapshot.chunkId) ?? [], rows = [...(index.byLocation.get(snapshot.chunkId)?.values() ?? [])].filter(row => row.task.record?.ClueTier);
+      if (declarations.length) {
+        const places = el('div', undefined, 'info-list');
+        places.append(...declarations.map(declaration => el('div', `${plain(declaration.tier)} · ${plain(locationName(declaration.location))}`, 'info-row')));
+        node.append(el('h3', 'Clue locations'), places);
+      }
+      if (rows.length) node.append(el('h3', 'Clue steps'), provisionalRows(rows, result, index));
+      return node;
     }), derivedSection('Possible Tasks', 'challenges', (result, index) => {
       const rows = [...(index.byLocation.get(snapshot.chunkId)?.values() ?? [])].sort((a, b) => Number(b.task.status === 'available') - Number(a.task.status === 'available'));
       // "Highest level": per skill, only the top doable task this chunk supports (a level-50
@@ -196,7 +213,7 @@ export function createChunkPlanning(context) {
       // A view this chunk lacks falls back for now without forgetting the player's choice.
       if (filters.some(([id]) => id === taskFilter)) show(taskFilter); else show('highest', false);
       return node;
-    }, knownMapRows)); return container;
+    }, knownMapRows, (result, index) => provisionalRows([...(index.byLocation.get(snapshot.chunkId)?.values() ?? [])], result, index))); return container;
   }
   return { render, prime: indexFor };
 }

@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { createTaskScheduler, COOPERATIVE_CANCELLED_GRACE_MS } from '../app/tasks/scheduler.mjs';
+import { createTaskScheduler, CANCELLED_HANDOFF_MS, RESIDENT_CANCELLED_GRACE_MS } from '../app/tasks/scheduler.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { manualClock } from './helpers/process-lifecycle.mjs';
 
 // Calculator churn regressions from real chunk-click and idle-wake traces.
 // Fake pooled calculators answer only what each test tells them to; both the
 // deadline and idle clocks are manual, so nothing waits on wall-clock time.
-const SUPPORTS = ['evaluate', 'predict', 'roll-pool', 'death-estimates', 'sandbox', 'chunk-planning', 'resident-chunk-planning'];
+const SUPPORTS = ['evaluate', 'prepare-rules', 'predict', 'roll-pool', 'death-estimates', 'sandbox', 'chunk-planning', 'resident-chunk-planning'];
 async function poolFixture(t, { holdReady = false, ...options } = {}) {
   const clock = manualClock(), workers = [], retirements = [];
   const fixture = { holdReady };
@@ -51,69 +51,78 @@ async function warmForeground(f, state, key = 'first-list') {
 
 // A native engine checks its cancel flag between solver segments. One
 // segment routinely outlasts 25 ms; a healthy calculator must not be killed
-// (and cold-started for 5-10 s) merely for being mid-segment.
-test('a healthy resident read that answers its cancel after a slow segment keeps the foreground calculator', async t => {
+// (and cold-started for 5-10 s) merely for being mid-segment, as long as no
+// other work waits for it.
+test('a resident read whose requester left keeps its calculator through a slow cooperative segment', async t => {
+  const f = await poolFixture(t);
+  const state = synthetic();
+  const foreground = await warmForeground(f, state);
+  const controller = new AbortController();
+  const plan = f.scheduler.evaluate(state, 'actor1', 'chunk-planning', '12342', 'plan', 'tick-1', controller.signal).catch(error => error);
+  await until(() => f.sent('chunk-planning').length === 1, () => 'resident planning was not dispatched');
+  const read = f.sent('chunk-planning')[0];
+  assert.equal(read.worker, foreground); assert.equal(read.message.residentOnly, true);
+  controller.abort(); assert.equal((await plan).name, 'AbortError');
+  await until(() => f.sent('cancel').length === 1, () => 'the resident read was not cancelled');
+  await f.clock.advance(250);
+  assert.equal(foreground.terminated, undefined, 'a calculator still inside its cooperative segment is kept');
+  read.worker.emit('message', { id: read.message.id, pickerId: read.message.pickerId, residentPlanningMiss: true, evaluationMs: 250 });
+  await settle();
+  const list = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'next-list', 'tick-1', undefined, [], 'full');
+  await until(() => f.sent('evaluate').length === 2, () => 'the list never reached the released calculator');
+  const next = f.sent('evaluate')[1];
+  assert.equal(next.worker, foreground, 'the list reuses the warm calculator');
+  next.worker.reply(next.message); await list;
+  assert.deepEqual(f.retirements, []);
+});
+
+test('an uncontended resident read that never answers is retired after its watchdog', async t => {
+  const f = await poolFixture(t);
+  const state = synthetic();
+  const foreground = await warmForeground(f, state);
+  const controller = new AbortController();
+  const plan = f.scheduler.evaluate(state, 'actor1', 'chunk-planning', '12342', 'plan', 'tick-1', controller.signal).catch(error => error);
+  await until(() => f.sent('chunk-planning').length === 1, () => 'resident planning was not dispatched');
+  controller.abort(); await plan;
+  await f.clock.advance(RESIDENT_CANCELLED_GRACE_MS - 1);
+  assert.equal(foreground.terminated, undefined);
+  await f.clock.advance(1);
+  await until(() => foreground.terminated, () => 'a calculator that never answered was not retired');
+  assert.deepEqual(f.retirements, ['resident-cancelled-grace']);
+});
+
+// The watchdog must never become foreground queue time: a list waiting for
+// the calculator bounds the cancelled read to the handoff budget, as on main.
+for (const answers of [true, false]) test(`a list queued behind a preempted resident read waits at most the handoff budget, ${answers ? 'healthy' : 'wedged'} read`, async t => {
   const f = await poolFixture(t);
   const state = synthetic();
   const foreground = await warmForeground(f, state);
   const plan = f.scheduler.evaluate(state, 'actor1', 'chunk-planning', '12342', 'plan', 'tick-1').catch(error => error);
   await until(() => f.sent('chunk-planning').length === 1, () => 'resident planning was not dispatched');
   const read = f.sent('chunk-planning')[0];
-  assert.equal(read.worker, foreground); assert.equal(read.message.residentOnly, true);
-  // A task list preempts the optional resident read.
   const list = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'next-list', 'tick-1', undefined, [], 'full');
   await until(() => f.sent('cancel').length === 1, () => 'the resident read was not cancelled');
-  await f.clock.advance(250);
-  assert.equal(foreground.terminated, undefined, 'a calculator still inside its cooperative segment is kept');
-  read.worker.emit('message', { id: read.message.id, pickerId: read.message.pickerId, residentPlanningMiss: true, evaluationMs: 250 });
-  await until(() => f.sent('evaluate').length === 2, () => 'the list never reached the released calculator');
-  const next = f.sent('evaluate')[1];
-  assert.equal(next.worker, foreground, 'the list reuses the warm calculator');
+  await f.clock.advance(CANCELLED_HANDOFF_MS - 1);
+  assert.equal(foreground.terminated, undefined, 'inside the handoff budget');
+  if (answers) {
+    // A healthy reply inside the budget keeps the warm calculator.
+    read.worker.emit('message', { id: read.message.id, pickerId: read.message.pickerId, residentPlanningMiss: true, evaluationMs: 20 });
+    await until(() => f.sent('evaluate').length === 2, () => 'the list never reached the released calculator');
+    assert.equal(f.sent('evaluate')[1].worker, foreground);
+    assert.deepEqual(f.retirements, []);
+  } else {
+    await f.clock.advance(1);
+    await until(() => foreground.terminated, () => 'the wedged read kept the calculator past the handoff budget');
+    assert.deepEqual(f.retirements, ['resident-cancelled-grace']);
+    await until(() => f.sent('evaluate').some(value => value.worker !== foreground), () => 'the list never reached a replacement');
+  }
+  const next = f.sent('evaluate').at(-1);
   next.worker.reply(next.message); await list;
-  assert.deepEqual(f.retirements, []);
-  // The preempted read fell back to the advisory lane; finish it there.
+  // The preempted read falls back to the advisory lane; finish it there.
   await until(() => f.sent('chunk-planning').length === 2, () => 'the preempted read did not fall back');
   const fallback = f.sent('chunk-planning')[1];
   fallback.worker.reply(fallback.message, { result: { format: 'chunk-planning-v1', rows: [] } });
   assert.equal((await plan).result.format, 'chunk-planning-v1');
-});
-
-test('a wedged resident read is still retired after the cooperative grace', async t => {
-  const f = await poolFixture(t);
-  const state = synthetic();
-  const foreground = await warmForeground(f, state);
-  const plan = f.scheduler.evaluate(state, 'actor1', 'chunk-planning', '12342', 'plan', 'tick-1').catch(error => error);
-  await until(() => f.sent('chunk-planning').length === 1, () => 'resident planning was not dispatched');
-  const list = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'next-list', 'tick-1', undefined, [], 'full');
-  await until(() => f.sent('cancel').length === 1, () => 'the resident read was not cancelled');
-  await f.clock.advance(COOPERATIVE_CANCELLED_GRACE_MS - 1);
-  assert.equal(foreground.terminated, undefined);
-  await f.clock.advance(1);
-  await until(() => foreground.terminated, () => 'a calculator that never answered was not retired');
-  assert.deepEqual(f.retirements, ['resident-cancelled-grace']);
-  await until(() => f.sent('evaluate').some(value => value.worker !== foreground), () => 'the list never reached a replacement');
-  const replacement = f.sent('evaluate').find(value => value.worker !== foreground);
-  replacement.worker.reply(replacement.message); await list;
-  void plan;
-});
-
-test('an abandoned pooled job that answers its cancel after a slow segment keeps its calculator', async t => {
-  const f = await poolFixture(t, { maxCalculators: 1 });
-  const state = synthetic();
-  const controller = new AbortController();
-  const sandbox = f.scheduler.evaluate(state, 'actor1', 'sandbox', '12342', 'sandbox', 'tick-1', controller.signal).catch(error => error);
-  await until(() => f.sent('sandbox').length === 1, () => 'the sandbox was not dispatched');
-  const { worker, message } = f.sent('sandbox')[0];
-  controller.abort(); assert.equal((await sandbox).name, 'AbortError');
-  const list = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'list', 'tick-1', undefined, [], 'play-v1');
-  await settle();
-  await f.clock.advance(250);
-  assert.equal(worker.terminated, undefined, 'the cooperative calculator is kept');
-  worker.reply(message, { result: { cancelled: true } });
-  await until(() => f.sent('evaluate').length === 1, () => 'the list never reached the released calculator');
-  assert.equal(f.sent('evaluate')[0].worker, worker);
-  worker.reply(f.sent('evaluate')[0].message); await list;
-  assert.deepEqual(f.retirements, []); assert.equal(f.workers.length, 1);
 });
 
 // The pool can retire an idle calculator underneath a lane that still reports
@@ -140,11 +149,48 @@ test('the first job on a freshly started pooled calculator gets the first-calcul
   assert.equal(f.scheduler.getDiagnostics().worker.failures, 0);
 });
 
+// Rules preparation can be the first job to acquire a fresh calculator. It
+// must not use up the cold-start allowance of the calculation that follows.
+for (const wedged of [true, false]) test(`after rules preparation on a fresh calculator, the first calculation gets 120 s and the next warm one 30 s (${wedged ? 'wedged first' : 'warm second'})`, async t => {
+  const f = await poolFixture(t, { deadlineMs: 30000, firstCalculationDeadlineMs: 120000 });
+  const state = synthetic();
+  const first = await warmForeground(f, state);
+  first.emit('exit', 1);
+  await settle();
+  const prepared = f.scheduler.prepareRules({}, state.revision);
+  await until(() => f.sent('prepare-rules').length === 1, () => 'rules preparation was not dispatched');
+  const preparation = f.sent('prepare-rules')[0];
+  assert.notEqual(preparation.worker, first);
+  preparation.worker.reply(preparation.message, { result: { prepared: true } }); await prepared;
+  const timed = async (key, count, deadlineMs) => {
+    const list = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, key, 'tick-1', undefined, [], 'play-v1');
+    let outcome;
+    list.then(value => { outcome = value; }, error => { outcome = error; });
+    await until(() => f.sent('evaluate').length === count, () => `${key} was not dispatched`);
+    const job = f.sent('evaluate')[count - 1];
+    assert.equal(job.worker, preparation.worker, 'the same physical calculator');
+    await f.clock.advance(deadlineMs - 1); await settle();
+    assert.equal(outcome, undefined, `${key} is still inside its ${deadlineMs} ms deadline`);
+    return { job, list, outcome: () => outcome };
+  };
+  const cold = await timed('first-after-prepare', 2, 120000);
+  if (wedged) {
+    await f.clock.advance(1); await settle();
+    assert.ok(cold.outcome() instanceof Error, 'a wedged first calculation still expires at 120 s');
+    return;
+  }
+  cold.job.worker.reply(cold.job.message); await cold.list;
+  const warm = await timed('warm-second', 3, 30000);
+  await f.clock.advance(1); await settle();
+  assert.ok(warm.outcome() instanceof Error, 'a warm calculation keeps the ordinary 30 s deadline');
+});
+
 // A chunk click asks for a Preview and the chunk's own planning together. When
 // the resident read is refused (here: the foreground calculator is still
-// filing its last reply), planning used to queue on the advisory lane behind
-// the whole Preview and its partner pair.
-test('chunk planning for the selected chunk does not queue behind an in-flight Preview', async t => {
+// filing its last reply), planning queues on the advisory lane behind the
+// Preview, as on main. A Tasks list sent before either calculator answers
+// must still dispatch at once on the foreground calculator.
+test('a list sent while a Preview and refused chunk planning are pending dispatches at once on the foreground calculator', async t => {
   const f = await poolFixture(t);
   const state = synthetic();
   const foreground = await warmForeground(f, state);
@@ -154,28 +200,21 @@ test('chunk planning for the selected chunk does not queue behind an in-flight P
   const running = f.sent('predict')[0];
   assert.notEqual(running.worker, foreground);
   const plan = f.scheduler.evaluate(state, 'actor1', 'chunk-planning', '12342', 'plan', 'tick-1');
-  await until(() => f.sent('chunk-planning').length === 1, () => 'chunk planning waited for the Preview');
-  const planning = f.sent('chunk-planning')[0];
-  assert.equal(planning.worker, foreground, 'planning runs on the idle foreground calculator');
-  assert.notEqual(planning.message.residentOnly, true);
-  planning.worker.reply(planning.message, { result: { format: 'chunk-planning-v1', rows: [] } });
-  assert.equal((await plan).result.format, 'chunk-planning-v1');
+  await settle();
+  const list = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'list', 'tick-1', undefined, [], 'play-v1');
+  await until(() => f.sent('evaluate').length === 2, () => 'the list waited for the Preview or the planning');
+  const job = f.sent('evaluate')[1];
+  assert.equal(job.worker, foreground, 'the list runs on the foreground calculator');
+  assert.ok(!f.sent('chunk-planning').some(value => value.worker === foreground && !value.message.residentOnly), 'planning never occupies the foreground calculator');
+  job.worker.reply(job.message); await list;
   running.worker.reply(running.message, { result: { tasks: [] } });
   await preview;
-  assert.deepEqual(f.retirements, []);
-});
-
-test('chunk planning still uses the advisory lane when the Preview lane is free', async t => {
-  const f = await poolFixture(t);
-  const state = synthetic();
-  const foreground = await warmForeground(f, state);
-  foreground.emit('message', { type: 'bookkeeping-state', pending: true });
-  const plan = f.scheduler.evaluate(state, 'actor1', 'chunk-planning', '12342', 'plan', 'tick-1');
-  await until(() => f.sent('chunk-planning').length === 1, () => 'chunk planning was not dispatched');
-  const planning = f.sent('chunk-planning')[0];
-  assert.notEqual(planning.worker, foreground, 'the foreground calculator stays free for lists');
+  await until(() => f.sent('chunk-planning').length >= 1, () => 'planning never ran');
+  const planning = f.sent('chunk-planning').at(-1);
+  assert.notEqual(planning.worker, foreground);
   planning.worker.reply(planning.message, { result: { format: 'chunk-planning-v1', rows: [] } });
   assert.equal((await plan).result.format, 'chunk-planning-v1');
+  assert.deepEqual(f.retirements, []);
 });
 
 // The browser shows "Waking up" only from server state. A pooled lane stays

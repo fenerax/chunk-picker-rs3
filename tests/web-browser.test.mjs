@@ -1515,6 +1515,19 @@ test('sleeping task calculator retains the list and waking shows a normal loadin
   assert.equal(h.nodes.get('task-engine-status').textContent, 'Waking up the calculator…');
 });
 
+test('a ready event during a waking task load replaces the waking status at once', async () => {
+  const h = harness(), response = deferred();
+  h.route(path => path.startsWith('/api/tasks') ? response.promise : {});
+  h.run("workerStatus({ ready: false, status: 'waking' })");
+  const loading = h.run('loadTasks()');
+  assert.equal(h.nodes.get('task-engine-status').textContent, 'Waking up the calculator…');
+  h.run('workerStatus({ ready: true })');
+  assert.match(h.nodes.get('task-engine-status').textContent, /^(Calculating tasks…|Updating… · Last known tasks)$/,
+    'compilation ended, so the in-flight load is calculating, not waking');
+  response.resolve(taskResult(h.run('state.revision'))); await loading;
+  assert.notEqual(h.nodes.get('task-engine-status').textContent, 'Waking up the calculator…');
+});
+
 test('revision events avoid fetching our pending save and still synchronize remote changes after a failed save', async () => {
   const h = harness(), acknowledgement = deferred(), failure = deferred();
   const baselineTasks = h.run('state.tasks');
