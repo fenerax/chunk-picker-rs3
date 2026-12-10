@@ -37,17 +37,24 @@ test('a long calculation counts seconds and names the waking stage only while th
   const end = feedback.begin('Calculating chunk tasks for Synth A…');
   advance(299); assert.deepEqual(shown, []);
   advance(1); assert.equal(shown.at(-1), 'Calculating chunk tasks for Synth A…');
-  advance(1000); assert.equal(shown.at(-1), 'Calculating chunk tasks for Synth A… 1 s');
+  advance(1000); assert.equal(shown.at(-1), 'Calculating chunk tasks for Synth A… 1\u00a0s');
   health = { status: 'waking', ready: false }; feedback.refresh();
-  assert.equal(shown.at(-1), `${WAKING_LABEL} 1 s`);
-  advance(1000); assert.equal(shown.at(-1), `${WAKING_LABEL} 2 s`);
+  assert.equal(shown.at(-1), `${WAKING_LABEL} 1\u00a0s`);
+  advance(1000); assert.equal(shown.at(-1), `${WAKING_LABEL} 2\u00a0s`);
   health = { status: 'ready', ready: true };
-  advance(1000); assert.equal(shown.at(-1), 'Calculating chunk tasks for Synth A… 3 s');
+  advance(1000); assert.equal(shown.at(-1), 'Calculating chunk tasks for Synth A… 3\u00a0s');
   health = { status: 'waking', ready: false };
   const save = feedback.begin('Saving task progress for Synth A…', { waking: false });
   advance(300); assert.equal(shown.at(-1), 'Saving task progress for Synth A…', 'a save never claims to wait on the calculator');
-  save(); assert.equal(shown.at(-1), `${WAKING_LABEL} 3 s`);
+  save(); assert.equal(shown.at(-1), `${WAKING_LABEL} 3\u00a0s`);
   end(); assert.equal(shown.at(-1), ''); assert.equal(timers.size, 0, 'no ticker outlives the work');
   assert.equal(calculationStage({ status: 'restarting' }), undefined);
   assert.match(calculationLabel('/api/chunk-planning?memberId=a&chunkId=12342', undefined, { members: [{ id: 'a', name: 'Synth A' }] }, 'a'), /^Calculating chunk tasks for Synth A…$/);
+});
+
+test('a Preview request with its query string still gets a calculation label', () => {
+  const state = { members: [{ id: 'a', name: 'Synth A' }] };
+  assert.equal(calculationLabel('/api/predict?memberId=a&chunkId=12342', undefined, state, 'a'), 'Calculating the chunk preview for Synth A…');
+  assert.equal(calculationLabel('/api/predict', undefined, state, 'a'), 'Calculating the chunk preview for Synth A…');
+  assert.equal(calculationLabel('/api/prediction-intent', {}, state, 'a'), '');
 });

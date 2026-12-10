@@ -8,7 +8,7 @@ export function createCalculationFeedback({ show, delay = 1000, setTimer = setTi
   let ticker;
   function text(item) {
     const label = (item.waking && calculationStage(health())) || item.label, seconds = Math.floor((now() - item.started) / 1000);
-    return seconds >= 1 ? `${label} ${seconds} s` : label;
+    return seconds >= 1 ? `${label} ${seconds}\u00a0s` : label;
   }
   function paint() {
     const item = [...pending].findLast(value => value.visible);
@@ -36,7 +36,7 @@ export const calculationStage = health => ['waking', 'starting'].includes(health
 export function calculationLabel(path, payload, state, memberId, groupView) {
   const name = state?.members.find(owner => owner.id === (payload?.memberId ?? memberId))?.name ?? 'this player';
   if (/^\/api\/tasks(?:\?|$)/.test(path)) return groupView ? `Updating tasks for ${state?.members.length === 1 ? name : state?.members.length === 2 ? 'both players' : 'all players'}…` : `Updating tasks for ${name}…`;
-  if (path === '/api/predict') return `Calculating the chunk preview for ${name}…`;
+  if (/^\/api\/predict(?:\?|$)/.test(path)) return `Calculating the chunk preview for ${name}…`;
   if (/^\/api\/chunk-planning(?:\?|$)/.test(path)) return `Calculating chunk tasks for ${name}…`;
   if (path === '/api/sandbox/evaluate') return 'Calculating Sandbox tasks…';
   if (path !== '/api/command') return '';
