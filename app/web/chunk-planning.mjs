@@ -123,9 +123,15 @@ export function createChunkPlanning(context) {
         hint.setAttribute('role', 'status'); hint.setAttribute('aria-live', 'polite');
         body.replaceChildren(hint);
         const compactIndex = result => ({ canonical: String, byLocation: new Map([[snapshot.chunkId, new Map(result.rows.map(row => [row.task.id, row]))]]), clueLocations: new Map([[snapshot.chunkId, result.clueLocations]]) });
-        if (cached) body.append(preview(cached.value, compactIndex(cached.value)));
+        // Start (or join) the current plan request before building any
+        // provisional rows, so showing them never delays the calculation.
+        let request;
+        try { request = Promise.resolve(context.ensurePlanningResult ? context.ensurePlanningResult(snapshot.chunkId) : ensureResult()); }
+        catch (error) { request = Promise.reject(error); }
+        request.catch(() => {});
         try {
-          const result = await (context.ensurePlanningResult ? context.ensurePlanningResult(snapshot.chunkId) : ensureResult());
+          if (cached) body.append(preview(cached.value, compactIndex(cached.value)));
+          const result = await request;
           if (!current() || section.isConnected === false || context.viewCache && !context.viewCache.current(token)) return;
           if (result.stateRevision != null && result.stateRevision !== snapshot.revision && !sameTasks(result.stateRevision)) throw new Error('Your task list changed. Reopen Chunk Info to refresh this location.');
           const index = result.format === 'chunk-planning-v1'

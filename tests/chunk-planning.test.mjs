@@ -377,7 +377,7 @@ test('a focused provisional row keeps keyboard focus when the current plan repla
   assert.equal(document.activeElement, final, 'focus moves to the same task in the current plan');
 });
 
-test('a large last-known plan builds at most one page of provisional rows before the plan request', async () => {
+test('the plan request starts before any provisional row is built, and at most one page is built', async () => {
   class Node {
     constructor(tag, text) { Object.assign(this, { tag, textContent: text ?? '', children: [], events: {}, attributes: {}, dataset: {}, value: '' }); }
     append(...nodes) { this.children.push(...nodes); }
@@ -400,7 +400,8 @@ test('a large last-known plan builds at most one page of provisional rows before
     ensurePlanningResult: () => { requestedWith = walk(body).filter(node => node.tag === 'button').length; return plan.promise; } });
   const section = planning.render('12342').children[1], body = section.children[1];
   section.events.toggle();
-  assert.equal(requestedWith, 60, 'one page of provisional rows before the plan request');
+  assert.equal(requestedWith, 0, 'the current plan is requested before any provisional row is built');
+  assert.equal(walk(body).filter(node => node.tag === 'button').length, 60, 'one page of provisional rows');
   assert.ok(walk(body).some(node => node.textContent === 'More rows appear with the current plan.'));
   assert.ok(!walk(body).some(node => /\b1000\b/.test(node.textContent)), 'no count from the older plan');
   plan.resolve({ format: 'chunk-planning-v1', stateRevision: 5, rows: [], clueLocations: [] });
