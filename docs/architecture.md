@@ -280,7 +280,7 @@ available, ahead of an unfinished peer, and labels the combined list as updating
 The complete-duo milestone waits for both current results and their rendered rows.
 Task-row actions remain guarded until the combined view is current. Sleeping keeps
 the browser's existing list visible; a request that wakes a calculator shows
-“Waking up the task calculator…” while saves remain independent.
+“Waking up the calculator…” while saves remain independent.
 
 Authenticated `POST /api/shutdown` acknowledges stopping, rejects new mutations and closes the listener. Already queued saves drain before the store releases its lock; their connections stay protected during the durable transaction, then have a separate ten-second transmission deadline. Other unfinished connections and worker termination have a 10-second deadline. The Windows Stop helper requests this shutdown and waits up to 20 seconds before an explicitly reported forced stop.
 

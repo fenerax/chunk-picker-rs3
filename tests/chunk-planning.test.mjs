@@ -271,3 +271,32 @@ test('producer planning bounds match validated accounting and cover joint native
     assert.equal(chunkPlanningIndexBytes(index, { ...result }), undefined);
   }
 });
+
+test('Possible Tasks shows the map tasks the browser already knows while the chunk plan loads', async () => {
+  class Node {
+    constructor(tag, text) { Object.assign(this, { tag, textContent: text ?? '', children: [], events: {}, attributes: {}, value: '' }); }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = nodes; }
+    setAttribute(key, value) { this.attributes[key] = value; }
+    addEventListener(name, action) { this.events[name] = action; }
+  }
+  const texts = node => [node.textContent, ...node.children.flatMap(texts)].filter(Boolean);
+  const el = (tag, text) => new Node(tag, text), state = { revision: 4, members: [{ id: 'a', name: 'Synth A' }] };
+  const known = { id: 'task:known', label: 'Known synthetic task', category: 'Extra', status: 'available' };
+  const plan = Promise.withResolvers();
+  const planning = createChunkPlanning({ el, button: (text, action) => { const node = el('button', text); node.events.click = action; return node; },
+    details: (title, ...nodes) => { const node = el('details'); node.append(el('summary', title), ...nodes); return node; }, list: () => el('ul'), plain: value => value,
+    state: () => state, memberId: () => 'a', selectedChunkId: () => '12342', definitions: fixture, preferences: () => ({ defaultChunkinfo: 'challenges' }),
+    result: () => ({ memberId: 'a', stateRevision: 4, tasks: [known, { id: 'task:elsewhere', label: 'Elsewhere', category: 'Extra', status: 'available' }] }),
+    mapTasksAt: id => id === '12342' ? [{ memberIds: ['a'], taskIdByMember: { a: 'task:known' } }] : [],
+    ensurePlanningResult: () => plan.promise, showTask() {} });
+  const section = planning.render('12342').children[1], body = section.children[1];
+  section.events.toggle();
+  assert.equal(body.children[0].textContent, 'Updating… · Tasks on the map here');
+  assert.ok(texts(body).includes('Known synthetic task'), 'the known map task is listed at once');
+  assert.ok(!texts(body).includes('Elsewhere'));
+  plan.resolve({ format: 'chunk-planning-v1', stateRevision: 4, rows: [{ task: known }, { task: { id: 'task:blocked', label: 'Blocked here', category: 'Extra', status: 'blocked', blockers: [{ detail: 'Needs a quest.' }] } }], clueLocations: [] });
+  for (let i = 0; i < 20 && body.children[0].textContent !== 'Tasks that use something in this chunk.'; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(body.children[0].textContent, 'Tasks that use something in this chunk.');
+  assert.ok(texts(body).some(text => /^All 2$/.test(text)), 'the full plan replaces the provisional rows');
+});

@@ -86,13 +86,25 @@ export function createChunkPlanning(context) {
       text.append(el('span', plain(task.label), 'linked-task-label'), el('span', `${task.category}${level} · new if unlocked`, 'linked-task-meta'));
       node.append(text); return node;
     };
-    function derivedSection(title, category, build) {
+    // The map already counts this member's active tasks here, from the task
+    // list the browser holds. Show those rows at once, marked as updating,
+    // while the chunk's full planning is still on its way.
+    const knownMapRows = () => {
+      const result = context.result?.();
+      if (!Array.isArray(result?.tasks) || result.memberId !== undefined && result.memberId !== snapshot.memberId) return;
+      const ids = new Set((context.mapTasksAt?.(snapshot.chunkId) ?? []).filter(entry => entry.memberIds?.includes(snapshot.memberId))
+        .map(entry => entry.taskIdByMember?.[snapshot.memberId]));
+      const rows = ids.size ? result.tasks.filter(task => ids.has(task.id)).map(task => ({ task })) : [];
+      return rows.length ? { format: 'chunk-planning-v1', rows, clueLocations: [] } : undefined;
+    };
+    function derivedSection(title, category, build, provisional) {
       const body = el('div', undefined, 'form-stack'), section = details(title, body); section.className = 'chunk-section'; let loaded = false, loading = false;
       const load = async () => {
         if (loaded || loading) return; loading = true;
         const key = JSON.stringify([snapshot.memberId, snapshot.chunkId]), token = context.viewCache?.token();
-        const cached = context.viewCache?.peek('planning', key, snapshot.revision);
-        const hint = note(cached ? 'Updating… · Last known chunk tasks' : 'Loading tasks for this chunk…');
+        const remembered = context.viewCache?.peek('planning', key, snapshot.revision), known = remembered ? undefined : provisional?.();
+        const cached = remembered ?? (known && { value: known });
+        const hint = note(remembered ? 'Updating… · Last known chunk tasks' : known ? 'Updating… · Tasks on the map here' : 'Loading tasks for this chunk…');
         hint.setAttribute('role', 'status'); hint.setAttribute('aria-live', 'polite');
         body.replaceChildren(hint);
         const compactIndex = result => ({ canonical: String, byLocation: new Map([[snapshot.chunkId, new Map(result.rows.map(row => [row.task.id, row]))]]), clueLocations: new Map([[snapshot.chunkId, result.clueLocations]]) });
@@ -184,7 +196,7 @@ export function createChunkPlanning(context) {
       // A view this chunk lacks falls back for now without forgetting the player's choice.
       if (filters.some(([id]) => id === taskFilter)) show(taskFilter); else show('highest', false);
       return node;
-    })); return container;
+    }, knownMapRows)); return container;
   }
   return { render, prime: indexFor };
 }

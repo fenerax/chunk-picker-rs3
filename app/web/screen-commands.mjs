@@ -55,7 +55,8 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
       document.querySelector('.connection-status').append(node);
     }
     if (node) { node.textContent = text; node.hidden = !text; }
-  }, delay: 300 });
+  }, delay: 300, health: () => c.taskHealth });
+  c.calculationFeedback = feedback;
   let checks = [], displayState, displaySource, displayChecks;
   // Saves still waiting in the queue. A later gameplay save supersedes the
   // task list an earlier one could carry, so only the last of a burst asks for it.
@@ -73,7 +74,8 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     if (!c.canWrite() && (body !== undefined || /^\/api\/(?:predict|death-estimates|chunk-planning|training-plan|teleports)(?:[/?]|$)/.test(path))) throw new Error('This link is view only.');
     if (c.sandbox.active && body !== undefined && path !== '/api/sandbox/evaluate'
       && !(path === '/api/pool-ranking-intent' && body.visible === false)) throw new Error('Exit Sandbox before saving changes. Nothing here is saved.');
-    const finishFeedback = feedback.begin(calculationLabel(path, body?.command, c.state, c.memberId, c.duoEnabled?.()));
+    // Saves stay independent of a waking calculator; only calculations wait on it.
+    const finishFeedback = feedback.begin(calculationLabel(path, body?.command, c.state, c.memberId, c.duoEnabled?.()), { waking: path !== '/api/command' });
     try {
     const baseline = c.state;
     // Any of these routes can return authoritative state, including conflicts

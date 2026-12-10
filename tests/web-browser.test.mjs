@@ -1512,7 +1512,7 @@ test('sleeping task calculator retains the list and waking shows a normal loadin
   assert.equal(h.nodes.get('task-engine-status').textContent, 'Your tasks are ready');
   assert.equal(h.timers.size, 0);
   h.run("workerStatus({ ready: false, status: 'waking' })");
-  assert.equal(h.nodes.get('task-engine-status').textContent, 'Waking up the task calculator…');
+  assert.equal(h.nodes.get('task-engine-status').textContent, 'Waking up the calculator…');
 });
 
 test('revision events avoid fetching our pending save and still synchronize remote changes after a failed save', async () => {

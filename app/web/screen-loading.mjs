@@ -270,6 +270,7 @@ export function createScreenLoading(c) {
   function workerStatus(health) {
     const previouslyReady = c.taskHealth?.ready;
     c.taskHealth = health;
+    c.calculationFeedback?.refresh();
     if (!c.canWrite()) return;
     if (health.ready) {
       // Advisory-worker events also carry foreground readiness. Only a recovery
@@ -281,7 +282,7 @@ export function createScreenLoading(c) {
     }
     // Keep a failed load's message and Retry instead of generic health text.
     if (health.status === 'sleeping' || c.taskLoadError) return;
-    c.$('task-engine-status').textContent = ['waking', 'starting'].includes(health.status) ? 'Waking up the task calculator…'
+    c.$('task-engine-status').textContent = ['waking', 'starting'].includes(health.status) ? 'Waking up the calculator…'
       : health.restartRequired ? 'Task calculator needs a server restart. Saves remain available.' : 'Task calculator recovering… Saves remain available.';
   }
 
@@ -330,7 +331,7 @@ export function createScreenLoading(c) {
     const cached = c.viewCache?.peek('play', projection ?? 'personal', c.state.revision);
     if (!c.result && cached?.value.memberId === c.memberId) { c.shownResult = cached.value; c.renderTasks(); }
     c.$('task-engine-status').textContent = !c.canWrite() ? 'Loading saved tasks…' : ['sleeping', 'waking', 'starting'].includes(c.taskHealth?.status)
-      ? 'Waking up the task calculator…' : c.result || c.shownResult?.memberId === c.memberId ? 'Updating… · Last known tasks' : 'Calculating tasks…';
+      ? 'Waking up the calculator…' : c.result || c.shownResult?.memberId === c.memberId ? 'Updating… · Last known tasks' : 'Calculating tasks…';
     try { const inlineValue = c.takeInlineTasks(requestedMember, c.state.revision, projection, undefined, controller.signal); const foregroundResponse = inlineValue ? Promise.resolve(inlineValue) : c.fetchSavedTasks(requestedMember, c.state.revision, projection, controller.signal); c.startDuoTaskLoad(true); const value = await foregroundResponse; if (inlineValue && c.latestEventRevision > value.stateRevision) { if (request === c.taskRequest && requestedMember === c.memberId) c.scheduleTasks(); return; } if (!await c.alignTaskResult(value, requestedMember, () => request === c.taskRequest && (!projection || c.duoEnabled()) && (!inlineValue || c.latestEventRevision <= value.stateRevision), controller.signal)) { if (request === c.taskRequest && requestedMember === c.memberId) c.scheduleTasks(); return; } await c.acceptTaskResult(value, { inline: !!inlineValue }); if (request !== c.taskRequest || requestedMember !== c.memberId || c.result !== value || value.stateRevision !== c.state.revision || (inlineValue && c.latestEventRevision > value.stateRevision)) return; c.$('task-engine-status').replaceChildren(c.el('span', c.taskEngineCount(value)), ...(c.advanced() ? [c.button('Details', c.engineDetails)] : [])); if (c.taskHealth && !c.taskHealth.ready) c.workerStatus(c.taskHealth); } catch (error) { if (request === c.taskRequest && error.code === 'TASK_RESULTS_UNAVAILABLE') { c.$('task-engine-status').replaceChildren(c.el('span', c.viewerTaskWait())); return; } if (request === c.taskRequest && error.name !== 'AbortError') c.showTaskLoadError(error); }
     finally { if (c.taskController === controller) c.taskInFlight = false; }
   }

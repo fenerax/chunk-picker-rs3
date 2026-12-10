@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createCalculationFeedback, calculationLabel } from '../app/web/calculation-feedback.mjs';
+import { createCalculationFeedback, calculationLabel, calculationStage, WAKING_LABEL } from '../app/web/calculation-feedback.mjs';
 
 test('quick operations stay quiet; long operations clear on success or failure', () => {
   const timers = new Map(), shown = [];
@@ -25,4 +25,29 @@ test('messages name the requested player and distinguish roll, save and task cal
   assert.match(calculationLabel('/api/command', { type: 'set-chunk', memberId: 'b' }, state, 'a'), /Player B’s chunk/);
   assert.match(calculationLabel('/api/tasks?memberId=a', undefined, state, 'a', true), /both players/);
   assert.equal(calculationLabel('/api/prediction-intent', {}, state, 'a'), '');
+});
+
+test('a long calculation counts seconds and names the waking stage only while the server reports it', () => {
+  let time = 0, health = { status: 'ready', ready: true };
+  const timers = new Set(), shown = [];
+  const feedback = createCalculationFeedback({ show: text => shown.push(text), delay: 300, now: () => time,
+    health: () => health,
+    setTimer: (fn, ms) => { const timer = { fn, at: time + ms }; timers.add(timer); return timer; }, clearTimer: timer => timers.delete(timer) });
+  const advance = ms => { time += ms; for (const timer of [...timers]) if (timer.at <= time) { timers.delete(timer); timer.fn(); } };
+  const end = feedback.begin('Calculating chunk tasks for Synth A…');
+  advance(299); assert.deepEqual(shown, []);
+  advance(1); assert.equal(shown.at(-1), 'Calculating chunk tasks for Synth A…');
+  advance(1000); assert.equal(shown.at(-1), 'Calculating chunk tasks for Synth A… 1 s');
+  health = { status: 'waking', ready: false }; feedback.refresh();
+  assert.equal(shown.at(-1), `${WAKING_LABEL} 1 s`);
+  advance(1000); assert.equal(shown.at(-1), `${WAKING_LABEL} 2 s`);
+  health = { status: 'ready', ready: true };
+  advance(1000); assert.equal(shown.at(-1), 'Calculating chunk tasks for Synth A… 3 s');
+  health = { status: 'waking', ready: false };
+  const save = feedback.begin('Saving task progress for Synth A…', { waking: false });
+  advance(300); assert.equal(shown.at(-1), 'Saving task progress for Synth A…', 'a save never claims to wait on the calculator');
+  save(); assert.equal(shown.at(-1), `${WAKING_LABEL} 3 s`);
+  end(); assert.equal(shown.at(-1), ''); assert.equal(timers.size, 0, 'no ticker outlives the work');
+  assert.equal(calculationStage({ status: 'restarting' }), undefined);
+  assert.match(calculationLabel('/api/chunk-planning?memberId=a&chunkId=12342', undefined, { members: [{ id: 'a', name: 'Synth A' }] }, 'a'), /^Calculating chunk tasks for Synth A…$/);
 });
