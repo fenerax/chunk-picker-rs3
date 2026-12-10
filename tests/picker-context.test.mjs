@@ -235,6 +235,55 @@ test('an affected non-admin picker receives crash, recovery and exhausted-restar
   assert.deepEqual(workerEvents().at(-1), exhausted);
 });
 
+test('a picker whose Preview waits on a cold calculator hears the wake and its end through worker SSE; another picker hears nothing', { timeout: 10000 }, async t => {
+  const { scheduler, workers, taskWorker } = await calculatorFixture(t, { autoReady: false });
+  const { a, b } = await fixture(t, { runtimeOptions: { taskWorker } });
+  const cookie = await viewer(a, false), otherCookie = await viewer(b, false);
+  const open = async (context, cookie) => {
+    const stream = await send(context, '/api/events', { cookie, stream: true });
+    stream.request.on('error', () => {}); t.after(() => stream.response.destroy());
+    return () => stream.text().split('\n\n').filter(event => event.startsWith('event: worker\n')).map(event => JSON.parse(event.slice(event.indexOf('data: ') + 6)));
+  };
+  const events = await open(a, cookie), otherEvents = await open(b, otherCookie);
+  const ready = { status: 'ready', ready: true, restartRequired: false }, waking = { ...ready, advisoryWaking: true };
+  const until = async predicate => { while (!predicate()) { t.signal.throwIfAborted(); await nextTurn(); } };
+  const before = otherEvents().length;
+  const preview = taskWorker.forPicker('a').evaluate({ revision: 0, members: [{ id: 'one' }], rules: {} }, 'one', 'predict', '12341', 'preview', 'input');
+  const settled = preview.catch(() => {});
+  await until(() => workers.length === 2);
+  await until(() => events().some(event => event.advisoryWaking));
+  assert.deepEqual(events().at(-1), waking);
+  assert.deepEqual((await send(a, '/api/health', { cookie })).body.worker, waking);
+  workers[1].ready();
+  await until(() => !events().at(-1).advisoryWaking);
+  assert.deepEqual(events().at(-1), ready, 'the end of compilation reaches the browser without another request');
+  assert.deepEqual((await send(a, '/api/health', { cookie })).body.worker, ready);
+  assert.equal(otherEvents().length, before, "another picker's Preview wake is private");
+  await scheduler.close(); await settled;
+});
+
+test('admin health includes picker-specific advisoryWaking alongside aggregate diagnostics and clears it on cancel', { timeout: 10000 }, async t => {
+  const { scheduler, workers, taskWorker } = await calculatorFixture(t, { autoReady: false });
+  const { a } = await fixture(t, { runtimeOptions: { taskWorker } });
+  const stream = await send(a, '/api/events', { stream: true });
+  stream.request.on('error', () => {}); t.after(() => stream.response.destroy());
+  const events = () => stream.text().split('\n\n').filter(event => event.startsWith('event: worker\n')).map(event => JSON.parse(event.slice(event.indexOf('data: ') + 6)));
+  const until = async predicate => { while (!predicate()) { t.signal.throwIfAborted(); await nextTurn(); } };
+  const controller = new AbortController();
+  const preview = taskWorker.forPicker('a').evaluate({ revision: 0, members: [{ id: 'one' }], rules: {} }, 'one', 'predict', '12341', 'preview', 'input', controller.signal);
+  const settled = preview.catch(() => {});
+  await until(() => workers.length === 2);
+  await until(() => events().some(event => event.advisoryWaking));
+  const healthDuring = (await send(a, '/api/health')).body.worker;
+  assert.equal(healthDuring.advisoryWaking, true, 'admin health reports advisoryWaking');
+  assert.ok(healthDuring.prediction && healthDuring.idleStops !== undefined, 'admin health retains aggregate diagnostics');
+  controller.abort();
+  await settled;
+  await until(() => !events().at(-1).advisoryWaking);
+  assert.equal((await send(a, '/api/health')).body.worker.advisoryWaking, undefined);
+  await scheduler.close();
+});
+
 for (const route of ['/api/area-check?memberId=one&chunks=12342&revision=0', '/api/helper-drops?memberId=one']) {
   test(`viewer calculation leaves residency empty: ${route.split('?')[0]}`, { timeout: 10000 }, async t => {
     const { scheduler, workers, taskWorker } = await calculatorFixture(t);

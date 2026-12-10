@@ -188,12 +188,13 @@ export function replaceView(host, render, document = globalThis.document) {
   render();
   [...(host.querySelectorAll?.('details') ?? [])].forEach((node, index) => { if (folds[index] !== undefined) node.open = folds[index]; });
   if (inside) {
-    const next = controls().find(node => identity(node) === key);
+    const matched = controls().find(node => identity(node) === key);
+    const next = matched ?? controls().find(node => node.dataset?.viewFallback === 'true');
     if (next) {
-      if (filterValue !== undefined) { next.value = filterValue; next.dispatchEvent?.(new Event('input')); }
+      if (matched && filterValue !== undefined) { next.value = filterValue; next.dispatchEvent?.(new Event('input')); }
       next.focus?.({ preventScroll: true });
     } else { host.tabIndex = -1; host.focus?.({ preventScroll: true }); }
-    if (Number.isInteger(selection[0])) try { next?.setSelectionRange?.(...selection); } catch { /* Non-text controls. */ }
+    if (matched && Number.isInteger(selection[0])) try { next?.setSelectionRange?.(...selection); } catch { /* Non-text controls. */ }
   }
   host.scrollTop = scroll;
 }

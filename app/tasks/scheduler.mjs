@@ -304,6 +304,9 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
   const residencyListeners = new Set();
   const predictionListeners = new Set();
   const preparationListeners = new Set();
+  const clientHealthListeners = new Set();
+  // Picker-scoped health also covers a Preview waiting on a cold calculator.
+  const announceClientHealth = () => { for (const listener of clientHealthListeners) { try { listener(); } catch { /* Observers cannot interrupt a wake. */ } } };
   const announceResidency = () => { for (const listener of residencyListeners) { try { listener(scheduler.getHealth()); } catch { /* Observers cannot interrupt retirement. */ } } };
   const announce = () => { announceResidency(); for (const listener of listeners) { try { listener(scheduler.getHealth()); } catch { /* Observers cannot interrupt recovery. */ } } };
   foreground.subscribe(announce);
@@ -354,7 +357,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
       },
       onSleep: clearUnlockResults,
       // Background readiness must not announce a new foreground-ready event.
-      onCreated(lane) { prediction = lane; lane.subscribe(announceResidency); announceResidency(); },
+      onCreated(lane) { prediction = lane; lane.subscribe(() => { announceResidency(); announceClientHealth(); }); announceResidency(); },
     }).catch(() => {});
     return prediction;
   }
@@ -436,6 +439,8 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
     supports: type => foreground.supports(type),
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     subscribeResidency(listener) { residencyListeners.add(listener); return () => residencyListeners.delete(listener); },
+    // Advisory-lane changes that can alter getClientHealth for some picker.
+    subscribeClientHealth(listener) { clientHealthListeners.add(listener); return () => clientHealthListeners.delete(listener); },
     subscribePrepared(listener) { preparationListeners.add(listener); return () => preparationListeners.delete(listener); },
     subscribePredictions(listener) { predictionListeners.add(listener); return () => predictionListeners.delete(listener); },
     peekPrediction(state, memberId, chunkId, input, pickerId = 'legacy-shared') {
@@ -672,7 +677,13 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
       return prediction?.retireWarm(pickerId) ?? false;
     },
     resumePrewarm() { prediction?.noteInteractiveUse(); },
-    getClientHealth(pickerId = 'legacy-shared') { return foreground.getClientHealth(pickerJobId(pickerId)); },
+    getClientHealth(pickerId = 'legacy-shared') {
+      const id = pickerJobId(pickerId), health = foreground.getClientHealth(id);
+      // Only this picker's own advisory work (a Preview, chunk planning or a
+      // sandbox check) waiting on a cold calculator is reported.
+      const advisory = prediction?.getClientHealth(id)?.status;
+      return advisory === 'waking' || advisory === 'starting' ? { ...health, advisoryWaking: true } : health;
+    },
     getHealth() {
       const health = foreground.getHealth(), lanes = { death: death?.getHealth() ?? { status: 'idle', ready: false },
         prediction: prediction?.getHealth() ?? { status: 'idle', ready: false }, duo: duo?.getHealth() ?? { status: 'idle', ready: false } };
@@ -1132,6 +1143,10 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     entry.waiters.clear();
     entry.discarded = !!error;
     if (error) settleReuse(entry, error);
+    // If this picker's last waiting request settled while a calculator is still
+    // compiling, publish the cleared picker-scoped wake state at once.
+    const stillWaiting = active?.pickerId === entry.pickerId || [...pending.values()].some(item => item.pickerId === entry.pickerId);
+    if (!stillWaiting && (['waking', 'starting'].includes(status) || (!!calculatorPool && !!worker?.waitingForStart))) announce();
   }
   function settleReuse(entry, error, value, partial = false) {
     const values = Array.isArray(value) ? value : value ? [value] : [];
@@ -1430,6 +1445,8 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       : error?.code === 'ERR_WORKER_OUT_OF_MEMORY' ? 'worker-memory' : 'worker-error', error); });
     worker.on('exit', () => { drainSource(launchedWorker); if (ownGeneration === generation && !closed) failure(launchedWorker.profileRetiring ? 'profile-retired' : 'worker-exit'); });
     worker.on('profile-retiring', () => { if (ownGeneration === generation && !closed) pump(); });
+    // A pooled lane stays ready while its own job waits on a cold calculator.
+    worker.on('calculator-state', () => { if (ownGeneration === generation && !closed) announce(); });
     worker.on('profile-retired', () => { if (ownGeneration === generation && !closed) failure('profile-retired'); });
     worker.on('message', message => {
       if (message.type === 'bookkeeping-state') { if (ownGeneration === generation && !closed) workerBookkeepingPending = !!message.pending; return; }
@@ -2015,7 +2032,11 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     getClientHealth(pickerId) {
       const ownWork = [...pending.values()].some(entry => entry.pickerId === pickerId)
         || active?.pickerId === pickerId;
-      const clientStatus = closed ? 'closed' : recovering ? status === 'restart-required' ? status : 'restarting' : ownWork ? status : 'ready';
+      // A pooled lane stays ready while the pool compiles a calculator for it;
+      // the picker that is waiting on that start is told it is waking.
+      const coldStart = ownWork && status === 'ready' && !!calculatorPool && !!worker?.waitingForStart;
+      const clientStatus = closed ? 'closed' : recovering ? status === 'restart-required' ? status : 'restarting'
+        : coldStart ? 'waking' : ownWork ? status : 'ready';
       return { status: clientStatus, ready: clientStatus === 'ready', restartRequired: clientStatus === 'restart-required' };
     },
     getHealth() {
