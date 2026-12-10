@@ -579,7 +579,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
         });
       }
       if (type !== 'death-estimates') return raceSavedPrediction(foreground.evaluate(state, memberId, type, chunkId, key, input, requestSignal, chunkIds, resultView, stateInput, duoSidebarProjection, pickerId, false, undefined, playV2Deadline));
-      if (state.revision < picker.latestRevision) return Promise.reject(Object.assign(new Error('Calculation superseded by a newer save. Request the current tasks.'), { status: 409 }));
+      if (state.revision < picker.latestRevision) return Promise.reject(superseded());
       if (!death) {
         // Expose the lane before it is ready: startup admissions use its bounded
         // queue and request watchdog, rather than accumulating promise waiters.
@@ -1878,7 +1878,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       for (const entry of [...pending.values()]) {
         if (entry.pickerId !== pickerId || entry.revision >= revision || (memberId && entry.memberId !== memberId) || (entry.type === 'evaluate' && entry.input === input)) continue;
         counts.superseded++;
-        cancel(entry, Object.assign(new Error('Calculation superseded by a newer save. Request the current tasks.'), { status: 409 }));
+        cancel(entry, superseded());
       }
     },
     supersedeDisplay(revision, pickerId) {

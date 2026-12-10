@@ -52,15 +52,18 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
   }
   // Observe-only physical transitions for timing telemetry. Unlike the opt-in
   // lifecycle diagnostics this never samples RSS or scheduler state, so it
-  // cannot change admission inputs. Each physical calculator retires once; the
-  // next start in the same group names that retirement as its cause.
+  // cannot change admission inputs. Each physical calculator retires once. The
+  // group's retirement causes queue in order, so each later start in the same
+  // group names one of them and no cause overwrites another.
   const previousRetirement = new Map();
   const transitionGroup = group => limit === 1 ? 'all' : group;
   function transition(slot, event, initiator, reason) {
     if (slot.transitioned) return;
     slot.transitioned = true;
     const cause = { event, initiator, reason };
-    previousRetirement.set(transitionGroup(slot.group), cause);
+    const group = transitionGroup(slot.group);
+    if (!previousRetirement.has(group)) previousRetirement.set(group, []);
+    previousRetirement.get(group).push(cause);
     try { (slot.owner ?? slot.pendingOwner ?? slot.lastLane?.deref())?.noteRetirement?.(cause); } catch { /* Observe only. */ }
     try { onCalculatorTransition?.({ worker: slot.worker, event, initiator, reason }); } catch { /* Observe only. */ }
   }
@@ -128,7 +131,8 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     const slot = { worker: workerFactory(workerData(!ready, pendingOwner?.group)), ready: false, idleAt: clock.now(), allocatedAt: clock.now(), readyAt: undefined, cold: cold && !!pendingOwner, pendingOwner, group: pendingOwner?.group, createdForMaintenance: !!pendingOwner?.maintenance, bookkeepingPending: false, snapshots: new Map(), ownedBases: new Set() };
     if ((onCalculatorLifecycle || onCalculatorTransition) && pendingOwner) slot.lastLane = new WeakRef(pendingOwner);
     slot.exit = new Promise(resolve => { slot.resolveExit = resolve; });
-    const previous = previousRetirement.get(transitionGroup(slot.group)); previousRetirement.delete(transitionGroup(slot.group));
+    const causes = previousRetirement.get(transitionGroup(slot.group)), previous = causes?.shift();
+    if (causes && !causes.length) previousRetirement.delete(transitionGroup(slot.group));
     onWorker?.(slot.worker, { previous });
     slots.add(slot); peak = Math.max(peak, slots.size);
     slot.initial = new Promise((resolve, reject) => { slot.resolve = resolve; slot.reject = reject; });

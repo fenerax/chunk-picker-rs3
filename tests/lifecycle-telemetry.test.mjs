@@ -66,6 +66,63 @@ test('only server-known supersession counts as superseded; other 409s stay failu
   await timings.close();
 });
 
+test('the scheduler\'s own newer-save 409s count as superseded through live timings', async t => {
+  // Reviewer round 3: "Calculation superseded by a newer save" 409s from the
+  // real scheduler carried no superseded flag, so they counted as failures.
+  const idleWorker = () => { const worker = new EventEmitter(); worker.messages = []; worker.postMessage = message => worker.messages.push(message); worker.terminate = async () => { worker.emit('exit', 1); }; queueMicrotask(() => worker.emit('message', { type: 'ready', catalogue: [], compileMs: 1, supports: [] })); return worker; };
+  const booting = new EventEmitter(); booting.messages = []; booting.postMessage = message => booting.messages.push(message); booting.terminate = async () => {};
+  const scheduler = await createTaskScheduler({ workerFactory: idleWorker, deathWorkerFactory: () => booting });
+  t.after(() => scheduler.close());
+  const death = (revision, key) => scheduler.evaluate({ revision }, 'actor1', 'death-estimates', undefined, key, key, undefined, ['12342']);
+  const queued = death(0, 'old').catch(error => error);
+  scheduler.supersede(1, 'new');
+  const errors = [await queued, await death(0, 'late-old').catch(error => error)];
+  for (const error of errors) assert.deepEqual([error.status, error.superseded], [409, true], error.message);
+  // Through the server's rule (picker-context: superseded errors note it), live timings counts them as superseded.
+  const dir = await temporary(t), timings = await openLiveTimings(dir);
+  for (const error of errors) {
+    const response = new EventEmitter(); response.statusCode = error.status; response.writableFinished = true;
+    await timings.request({ url: '/api/chunk-planning?chunkId=1' }, response, async () => {
+      if (error.superseded === true) noteTiming({ superseded: true });
+      response.emit('finish'); response.emit('close');
+    });
+  }
+  const planning = row(timings, 'chunk-planning');
+  assert.deepEqual([planning.count, planning.superseded, planning.failed], [2, 2, 0]);
+  await timings.close();
+});
+
+test('two retirements in one pool group each reach one replacement start', async t => {
+  // Reviewer round 3: two foreground calculators; one crashes, the other
+  // idle-retires, then two replacements start. A single slot per group let
+  // the idle cause overwrite the crash, giving 'idle-sleep' and 'initial'.
+  const clock = createManualClock(), { workers, factory } = poolWorkers(), starts = [];
+  const pool = createCalculatorPool({ limit: 3, clock, idleMs: 50, workerData: () => ({}), workerFactory: factory,
+    onWorker: (worker, start) => starts.push(start?.previous ? lifecycleCause(start.previous) : 'initial'), onCalculatorTransition: () => {} });
+  t.after(() => pool.close());
+  const first = endpointFor(pool, true), second = endpointFor(pool, true);
+  await tick();
+  const runBoth = async (a, b) => {
+    a.schedule(() => ({ pickerId: SYNTHETIC_PICKER, interactive: true }), () => a.postMessage({ id: 1, pickerId: SYNTHETIC_PICKER }));
+    b.schedule(() => ({ pickerId: SYNTHETIC_PICKER, interactive: true }), () => b.postMessage({ id: 2, pickerId: SYNTHETIC_PICKER }));
+    // Both jobs must hold a calculator at once, or the second reuses the first.
+    const busy = () => workers.filter(worker => worker.last);
+    for (let i = 0; i < 40 && busy().length < 2; i++) await tick();
+    const running = busy();
+    assert.equal(running.length, 2, 'two foreground calculators run at once');
+    for (const worker of running) { worker.finish(); worker.last = undefined; }
+    await tick();
+  };
+  await runBoth(first, second);
+  assert.equal(workers.length, 2, 'two foreground calculators');
+  workers[0].emit('error', new Error('synthetic crash')); workers[0].emit('exit', 1); await tick();
+  await clock.advance(50); await tick();
+  assert.equal(workers[1].terminated, true);
+  await runBoth(first, second);
+  assert.equal(workers.length, 4);
+  assert.deepEqual(starts, ['initial', 'initial', 'failure', 'idle-sleep']);
+});
+
 test('retirements, wakes and starts keep closed causes across restart', async t => {
   const dir = await temporary(t);
   let timings = await openLiveTimings(dir);

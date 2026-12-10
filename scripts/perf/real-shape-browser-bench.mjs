@@ -77,6 +77,9 @@ export function parseCli(args, env = process.env) {
     const items = String(value ?? '').split(',').map(item => item.trim()).filter(Boolean);
     const bad = items.filter(item => !allowed.includes(item));
     if (!items.length || bad.length) throw new TypeError(`${name} must be a subset of ${allowed.join(', ')}`);
+    // A repeated name would run that pass twice, and the second pass would replace the first's results (failures included).
+    const repeated = items.filter((item, index) => items.indexOf(item) !== index);
+    if (repeated.length) throw new TypeError(`${name} lists ${[...new Set(repeated)].join(', ')} more than once`);
     return items;
   };
   const positive = (value, name) => { const number = Number(value); if (!Number.isFinite(number) || number <= 0) throw new TypeError(`${name} must be a positive number`); return number; };
@@ -138,6 +141,7 @@ async function startServerProcess(workspace, timeoutMs = 180000) {
     start: config => call('start', { config }),
     stop: () => call('stop'),
     warmStore: () => call('warm-store', {}, 10000).catch(() => ({ packs: null })),
+    clock: () => call('clock', {}, 5000),
     async exit() {
       if (child.exitCode !== null) return;
       const exited = new Promise(resolve => child.once('exit', resolve));
@@ -186,16 +190,18 @@ export function liveCalculators(events, at = Infinity) {
 
 /**
  * Pure: calculator state for a step window [from, to] from per-calculator IPC
- * events. A start in the window, or a calculator still loading at `from` that
- * became ready in the window, is a cold start; a calculator that became ready
- * after `since` (a confirmed idle retirement) and before the window was woken
- * for this visit; a calculator ready at `from` is ready; every calculator
- * exited and none running is retired. Anything else is unknown: a spawn alone
- * does not prove readiness.
+ * events. A calculator started in the window that reported ready by `to`, or
+ * one still loading at `from` that became ready in the window, is a cold
+ * start; a calculator that became ready after `since` (a confirmed idle
+ * retirement) and before the window was woken for this visit; a calculator
+ * ready at `from` is ready; every calculator exited and none running is
+ * retired. Anything else is unknown: a spawn alone does not prove readiness,
+ * so a start in the window with no ready event makes the step unknown.
  */
 export function ipcWorkerState(events, from, to, since = undefined) {
   const atFrom = calculatorStates(events, from);
-  if (events.some(event => event.event === 'start' && event.at >= from && event.at <= to)) return 'cold-start';
+  const started = events.filter(event => event.event === 'start' && event.at >= from && event.at <= to);
+  if (started.length) return started.every(start => events.some(event => event.event === 'ready' && event.worker === start.worker && event.at >= start.at && event.at <= to)) ? 'cold-start' : 'unknown';
   const ready = [...atFrom.values()].filter(state => state.readyAt !== null);
   const loading = [...atFrom.entries()].filter(([, state]) => state.readyAt === null).map(([worker]) => worker);
   if (loading.some(worker => events.some(event => event.event === 'ready' && event.worker === worker && event.at > from && event.at <= to))) return 'cold-start';
@@ -216,12 +222,32 @@ export function retirementsBetween(events, from, to) {
 export const isIdleRetirement = event => event.event === 'retirement' && (event.initiator === 'idle' || event.reason === 'pool-idle' || event.reason === 'idle-sleep');
 
 /**
- * Pure: a break is confirmed only by an idle retirement in the window and no
- * calculator left running. Other retirements (failure, restart, eviction) do
- * not model a player's break.
+ * Pure: a break is confirmed only when no calculator is left running and every
+ * calculator that exited in the window exited because it idle-retired: its own
+ * last retirement or failure before the exit is an idle retirement. One
+ * calculator idling out while another crashed, restarted or was evicted is not
+ * a player's break, and neither is a window with no idle retirement at all.
  */
 export function breakConfirmed(events, since, at) {
-  return liveCalculators(events, at) === 0 && events.some(event => isIdleRetirement(event) && event.at >= since && event.at <= at);
+  if (liveCalculators(events, at) !== 0) return false;
+  const window = events.filter(event => event.at >= since && event.at <= at);
+  const exits = window.filter(event => event.event === 'exit');
+  if (!exits.length || !window.some(isIdleRetirement)) return false;
+  return exits.every(exit => {
+    const cause = events.filter(event => (event.event === 'retirement' || event.event === 'failure' || event.event === 'restart') && event.worker === exit.worker && event.at <= exit.at).at(-1);
+    return Boolean(cause) && isIdleRetirement(cause) && cause.at >= since;
+  });
+}
+
+/**
+ * Pure: what supplied the task list on a reload, from the Server-Timing of its
+ * 2xx /api/tasks replies. Asset caching (304s, disk cache) is reported apart
+ * and never makes the task result 'warm'. Mixed or missing labels are unknown.
+ */
+export function loadTaskCacheState(serverTiming) {
+  const labels = [...new Set((Array.isArray(serverTiming) ? serverTiming : []).filter(entry => entry?.route === '/api/tasks' && entry.status >= 200 && entry.status < 300).map(entry => entry.desc ?? null))];
+  if (labels.length !== 1) return 'unknown';
+  return { computed: 'computed', wasm: 'computed', coalesced: 'coalesced', cache: 'server-cache' }[labels[0]] ?? 'unknown';
 }
 
 /**
@@ -241,13 +267,51 @@ export function previewRequestOutcome(requests, { chunkId, since, cancelAt = sin
   return { ...base, outcome: end.at >= cancelAt ? 'cancelled' : 'closed-before-cancel' };
 }
 
+/**
+ * Pure: offset of a remote clock from the local one, from one round trip.
+ * The remote reading happened between `before` and `after` (local clock), so
+ * offset = remote - midpoint, uncertain by half the round trip.
+ */
+export function clockOffset({ before, remote, after }) {
+  if (![before, remote, after].every(Number.isFinite) || after < before) return null;
+  return { offset: remote - (before + after) / 2, uncertainty: (after - before) / 2 };
+}
+/** Pure: the tightest of several round trips. */
+export const bestOffset = readings => readings.filter(Boolean).sort((a, b) => a.uncertainty - b.uncertainty)[0] ?? null;
+
+/**
+ * Pure: whether the held Preview really ran across the Chunk Tasks click, on
+ * the server's clock. Only 'completed' (the same request finished after the
+ * click) is what tab-switch measures; a Preview that ended or was cancelled
+ * before the click, never ended, or whose span cannot be separated from the
+ * click by more than the clock uncertainty does not qualify.
+ */
+export function previewSpansClick(requests, { chunkId, since, clickAt, uncertainty }) {
+  if (!Number.isFinite(clickAt) || !Number.isFinite(uncertainty)) return { ok: false, reason: 'click-time-unknown', evidence: previewRequestOutcome(requests, { chunkId, since }) };
+  const evidence = previewRequestOutcome(requests, { chunkId, since, cancelAt: clickAt });
+  if (evidence.outcome !== 'completed') return { ok: false, reason: evidence.outcome, evidence };
+  if (!(evidence.inFlightAt < clickAt - uncertainty)) return { ok: false, reason: 'started-after-click', evidence };
+  if (!(evidence.endedAt > clickAt + uncertainty)) return { ok: false, reason: 'ended-before-click', evidence };
+  return { ok: true, reason: null, evidence };
+}
+
+/**
+ * Pure: hands out each chunk once. When none is left it returns null, so a
+ * scenario that needs an unopened (uncached) chunk records a missing sample
+ * instead of reusing one.
+ */
+export function freshChunks(chunks) {
+  let next = 0;
+  return () => next < chunks.length ? chunks[next++] : null;
+}
+
 /** Pure: one verdict sample from a measureChunkTab step result. */
 export function clickSample(step, { lifecycle = [], from, to, since, attempt = 1 } = {}) {
   if (!step) return { ms: null, ackMs: null, attempt, ok: false, failure: 'step-error', cacheState: 'unknown', workerState: 'unknown' };
   const ok = step.outcome === 'settled' && Number.isFinite(step.clickToPaintMs);
   const sse = stepWorkerState(step.worker), ipc = ipcWorkerState(lifecycle, from, to, since);
   return { ms: ok ? step.clickToPaintMs : null, ackMs: step.ackMs ?? null, attempt, ok, ...(ok ? {} : { failure: step.failed ?? step.timeout ?? step.outcome ?? 'failed' }),
-    cacheState: stepCacheState(step), workerState: ipc !== 'unknown' ? ipc : sse, sseWorkerState: sse, source: step.source ?? null,
+    cacheState: stepCacheState(step), workerState: ipc !== 'unknown' ? ipc : sse, sseWorkerState: sse, source: step.source ?? null, applied: step.applied ?? null,
     revisionOk: step.revisionOk ?? null, sawStale: step.sawStale ?? false, states: step.states ?? [], serverTiming: (step.serverTiming ?? []).map(entry => ({ route: entry.route, status: entry.status, totalMs: entry.totalMs, desc: entry.desc })) };
 }
 
@@ -294,7 +358,7 @@ export function realShapeEvidence(results, { runs = 3 } = {}) {
 export function formatMarkdown(receipt) {
   const lines = [`## Real-shape browser bench (${DISCLAIMER})`, '',
     `Label \`${receipt.label}\`, ${receipt.capturedAt}. Chrome ${receipt.emulation.latencyMs} ms added latency, ${receipt.emulation.cpuThrottle}x CPU slowdown; calculator idle deadline ${receipt.idleMs} ms.`, '',
-    receipt.source?.sourceSha256 ? `Measured source: commit \`${receipt.source.commit.slice(0, 12)}\`${receipt.source.dirty ? ' with local changes' : ''}, ${receipt.source.paths.join(' + ')} SHA-256 \`${receipt.source.sourceSha256.slice(0, 16)}\` (${receipt.source.files} files).`
+    receipt.source?.sourceSha256 ? `Measured source: commit \`${receipt.source.commit.slice(0, 12)}\`${receipt.source.dirty ? ' with local changes' : ''}, ${receipt.source.paths.join(' + ')} SHA-256 \`${receipt.source.sourceSha256.slice(0, 16)}\` (${receipt.source.files} files${!Array.isArray(receipt.source.untracked) ? '; tracked files only, untracked files were not hashed' : receipt.source.untracked.length ? `, ${receipt.source.untracked.length} untracked` : ''}).`
       : `Measured source: unknown${receipt.source?.error ? ` (${receipt.source.error})` : ''}.`, '',
     ...(receipt.appSource?.sourceSha256 ? [`App code: ${receipt.appSource.dirty ? 'local changes against' : 'unchanged from'} commit \`${receipt.appSource.commit.slice(0, 12)}\`, SHA-256 \`${receipt.appSource.sourceSha256.slice(0, 16)}\` (${receipt.appSource.files} files).${receipt.retirementObserver ? ` Retirements reported by the ${receipt.retirementObserver} observer.` : ''}`, ''] : []),
     `**Goal verdict (≤${receipt.verdict.goalMs} ms ${receipt.verdict.statistic}): ${receipt.verdict.verdict}.** ${receipt.verdict.note}`];
@@ -473,6 +537,23 @@ async function startHeldPreview(run, browser, server, chunkId) {
   return { since, ...previewRequestOutcome(server.requests, { chunkId, since }) };
 }
 
+// Added to the measured clock uncertainty: timer resolution and drift between readings.
+const CLOCK_MARGIN_MS = 5;
+/** Page and server clock offsets from the bench clock, each the tightest of three round trips. */
+async function calibrateClocks(chrome, server) {
+  const page = [], remote = [];
+  for (let i = 0; i < 3; i++) {
+    let before = now();
+    const pageAt = await chrome.evaluate('performance.timeOrigin + performance.now()').catch(() => null);
+    page.push(clockOffset({ before, remote: pageAt, after: now() }));
+    before = now();
+    const serverAt = (await server.clock().catch(() => null))?.at;
+    remote.push(clockOffset({ before, remote: serverAt, after: now() }));
+  }
+  const best = { page: bestOffset(page), server: bestOffset(remote) };
+  return best.page && best.server ? best : null;
+}
+
 /** A Chunk Tasks sample that failed because its precondition was not met. */
 function unprovenSample(sample, failure, evidence) {
   return { ...sample, ok: false, ms: null, failure, preview: evidence };
@@ -486,7 +567,10 @@ function unprovenSample(sample, failure, evidence) {
  * the reload began, or the sample fails. Then Chunk Tasks on that chunk.
  * tab-switch: Chunk Tasks is clicked while the Preview is in flight; the
  * Preview keeps running (the client does not cancel it on a tab switch). The
- * sample fails if the Preview ended before the click.
+ * sample counts only if the server shows that same request in flight before
+ * the page's real click time and finishing after it (clocks calibrated, outside
+ * their uncertainty). Each run needs a chunk not opened before; when none is
+ * left the sample is missing rather than reusing a possibly cached chunk.
  */
 async function scenarioContention(run, fixture, { supersession, tabSwitch }) {
   const out = { supersession: supersession ? { chunkTasks: [], predictionPrewarm: false } : null, tabSwitch: tabSwitch ? { chunkTasks: [], predictionPrewarm: false } : null };
@@ -499,10 +583,10 @@ async function scenarioContention(run, fixture, { supersession, tabSwitch }) {
       const [warmup, ...others] = started.candidates;
       // Warm-up (not a sample): start the calculator so runs measure contention, not startup.
       await measureChunk(run, browser, run.server, `${name}:warmup`, warmup);
-      let next = 0;
-      const fresh = () => others[next++ % others.length];
+      const fresh = freshChunks(others);
       if (supersession) for (let i = 0; i < run.opts.runs; i++) {
         const target = fresh();
+        if (!target) { out.supersession.chunkTasks.push(missingSample('no-unopened-chunk')); continue; }
         const held = await startHeldPreview(run, browser, run.server, target);
         if (held.outcome !== 'in-flight') { out.supersession.chunkTasks.push({ ...clickSample(null), failure: `preview-${held.outcome}`, preview: held }); continue; }
         // Cancel: reloading the page aborts the in-flight Preview request.
@@ -521,17 +605,22 @@ async function scenarioContention(run, fixture, { supersession, tabSwitch }) {
       }
       if (tabSwitch) for (let i = 0; i < run.opts.runs; i++) {
         const target = fresh();
+        if (!target) { out.tabSwitch.chunkTasks.push(missingSample('no-unopened-chunk')); continue; }
         const held = await startHeldPreview(run, browser, run.server, target);
         if (held.outcome !== 'in-flight') { out.tabSwitch.chunkTasks.push({ ...clickSample(null), failure: `preview-${held.outcome}`, preview: held }); continue; }
+        // Clock calibration: the click time comes from the page, the request span from the server.
+        const clocks = await calibrateClocks(browser.chrome, run.server);
         const from = now();
         const tasks = await browser.step(`${name}:tab-switch-${i + 1}:chunkTasks`, () => measureChunkTab(browser.chrome, 'tasks', timeout, { chunkId: target }));
         const to = now();
+        const clickAt = clocks && Number.isFinite(tasks?.clickedAtEpoch) ? tasks.clickedAtEpoch - clocks.page.offset + clocks.server.offset : null;
+        const uncertainty = clocks ? clocks.page.uncertainty + clocks.server.uncertainty + CLOCK_MARGIN_MS : null;
         // The Preview keeps running; record how it ended without cancelling it.
-        await until(() => previewRequestOutcome(run.server.requests, { chunkId: target, since: held.since, cancelAt: from }).outcome !== 'in-flight', timeout, 50, 'Preview request end').catch(() => {});
-        const evidence = previewRequestOutcome(run.server.requests, { chunkId: target, since: held.since, cancelAt: from });
+        await until(() => previewRequestOutcome(run.server.requests, { chunkId: target, since: held.since }).outcome !== 'in-flight', timeout, 50, 'Preview request end').catch(() => {});
+        const span = previewSpansClick(run.server.requests, { chunkId: target, since: held.since, clickAt, uncertainty });
+        const evidence = { ...span.evidence, clickAt: round1(clickAt), uncertaintyMs: round1(uncertainty) };
         const sample = { ...clickSample(tasks, { lifecycle: run.server.lifecycle, from, to }), preview: evidence };
-        // finished-before-cancel / closed-before-cancel: it was no longer running at the click.
-        out.tabSwitch.chunkTasks.push(['completed', 'in-flight', 'cancelled'].includes(evidence.outcome) ? sample : unprovenSample(sample, `preview-not-in-flight (${evidence.outcome})`, evidence));
+        out.tabSwitch.chunkTasks.push(span.ok ? sample : unprovenSample(sample, `preview-not-running-at-click (${span.reason})`, evidence));
         await browser.chrome.evaluate(`document.getElementById('chunk-close')?.click()`).catch(() => {});
       }
     });
@@ -569,9 +658,10 @@ async function scenarioIdle(run, fixture, { wake, breakReload }) {
         const network = load?.network ?? {};
         if (out.breakReload) {
           out.breakReload.loads.push({ tasksShownMs: ms, stateAdoptedMs: load?.stateAdoptedMs ?? null, http304: network.http304 ?? null, jsWaterfallDepth: network.jsWaterfallDepth ?? null, fromDiskCache: network.fromDiskCache ?? null, transferKb: network.transferKb ?? null });
-          const cached = (network.http304 ?? 0) + (network.fromDiskCache ?? 0) > 0;
+          // Task-result cache from the task list's own replies; asset caching is reported separately.
           out.breakReload.load.push({ ms: Number.isFinite(ms) ? ms : null, ackMs: load?.stateAdoptedMs ?? null, attempt: 1, ok: Number.isFinite(ms), ...(Number.isFinite(ms) ? {} : { failure: 'no-task-list' }),
-            cacheState: !load ? 'unknown' : cached ? 'warm' : 'cold', workerState: ipcWorkerState(run.server.lifecycle, from, now(), pause.at) });
+            cacheState: load ? loadTaskCacheState(load.serverTiming) : 'unknown', assetCache: { http304: network.http304 ?? null, fromDiskCache: network.fromDiskCache ?? null },
+            workerState: ipcWorkerState(run.server.lifecycle, from, now(), pause.at) });
         }
         if (!out.wake) continue;
         if (!load) { out.wake.chunkTasks.push({ ...clickSample(null), failure: 'reload-failed' }); out.wake.preview.push({ ...clickSample(null), failure: 'reload-failed' }); continue; }

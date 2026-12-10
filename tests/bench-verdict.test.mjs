@@ -66,20 +66,20 @@ test('fixture shape, cache state and worker state come from counts and step evid
   assert.equal(fixtureShape({ members: [{ unlocked: ['1'], completedTasks: ['t'], skillProgress: { Attack: { level: 40 } } }] }).fixture, 'progressed');
   assert.equal(fixtureShape({ members: [{ unlocked: ['1'] }] }).fixture, 'unknown');
   assert.equal(fixtureShape(null).fixture, 'unknown');
-  const tab = (serverTiming, extra = {}) => ({ source: 'server', route: '/api/chunk-planning', chunkId: '12', serverTiming, ...extra });
-  const timing = (desc, extra = {}) => ({ route: '/api/chunk-planning', chunkId: '12', status: 200, desc, ...extra });
-  assert.equal(stepCacheState(tab([timing('cache')])), 'server-cache');
-  assert.equal(stepCacheState(tab([timing('cache'), timing('computed')])), 'computed', 'the last supplying reply decides');
-  assert.equal(stepCacheState({ source: 'browser-memory', serverTiming: [] }), 'browser-memory');
-  assert.equal(stepCacheState(tab([])), 'unknown');
-  // An unrelated /api/tasks computation in the same step says nothing about Chunk Tasks.
-  assert.equal(stepCacheState(tab([timing('cache'), { route: '/api/tasks', status: 200, desc: 'computed' }])), 'server-cache');
-  assert.equal(stepCacheState(tab([{ route: '/api/tasks', status: 200, desc: 'computed' }])), 'unknown');
-  // Another chunk's reply, or a refused one, is not the supplying request either.
-  assert.equal(stepCacheState(tab([timing('computed', { chunkId: '13' })])), 'unknown');
-  assert.equal(stepCacheState(tab([timing('computed', { status: 409 })])), 'unknown');
+  // The cache label is the applied reply's own (bound by settleTimeline), never another reply's.
+  const tab = (cache, extra = {}) => ({ source: 'server', route: '/api/chunk-planning', chunkId: '12', applied: cache === undefined ? null : { seq: 4, chunkId: '12', memberId: 'm1', stateRevision: 41, status: 200, cache }, ...extra });
+  assert.equal(stepCacheState(tab('cache')), 'server-cache');
+  assert.equal(stepCacheState(tab('computed')), 'computed');
+  assert.equal(stepCacheState(tab('wasm')), 'computed');
+  assert.equal(stepCacheState(tab('coalesced')), 'coalesced');
+  assert.equal(stepCacheState(tab(null)), 'unknown', 'an applied reply without a cache label');
+  assert.equal(stepCacheState(tab(undefined)), 'unknown', 'no identified applied reply');
+  assert.equal(stepCacheState({ source: 'browser-memory', applied: { seq: 1, cache: 'computed' } }), 'browser-memory');
+  assert.equal(stepCacheState({ source: 'browser-memory' }), 'unknown');
+  // Step-wide Server-Timing (other replies in the step) never decides it.
+  assert.equal(stepCacheState(tab(undefined, { serverTiming: [{ route: '/api/chunk-planning', chunkId: '12', status: 200, desc: 'computed' }] })), 'unknown');
   // Without a verified server source the cache state is unknown.
-  assert.equal(stepCacheState({ serverTiming: [timing('computed')] }), 'unknown');
+  assert.equal(stepCacheState({ applied: { cache: 'computed' } }), 'unknown');
   assert.equal(stepWorkerState({ coldStart: true, restartsDelta: 0 }), 'cold-start');
   assert.equal(stepWorkerState({ coldStart: false, restartsDelta: 1 }), 'restarted');
   assert.equal(stepWorkerState({ coldStart: false, restartsDelta: 0, lastStatus: 'ready' }), 'ready');
@@ -106,7 +106,7 @@ test('the rel66-style live receipt (legacy predicate, zero-level save) cannot cl
 // A fast, settled, fully attributed live run.
 const ready = { coldStart: false, restartsDelta: 0, lastStatus: 'ready' };
 const liveStep = (route, ms) => ({ predicate: 'settled-v2', outcome: 'settled', source: 'server', route, chunkId: '12', clickToPaintMs: ms,
-  serverTiming: [{ route, chunkId: '12', status: 200, desc: 'cache' }], worker: ready });
+  applied: { seq: 1, chunkId: '12', memberId: 'm1', stateRevision: 3, status: 200, cache: 'cache' }, worker: ready });
 const fastRun = () => ({ fixture: { fixture: 'progressed' }, chunkTasks: liveStep('/api/chunk-planning', 200), previewFirst: liveStep('/api/predict', 150) });
 
 test('a skipped, failed or missing live attempt stays in the verdict', () => {
@@ -149,4 +149,31 @@ test('the measured-source hash changes with any byte or path and ignores entry o
   assert.equal(typeof identity.dirty, 'boolean');
   assert.deepEqual(identity.paths, ['app', 'scripts/perf']);
   assert.ok(identity.files > 0);
+  assert.ok(Array.isArray(identity.untracked));
+});
+
+test('an untracked harness file copied into a checkout is hashed and named', async t => {
+  // Reviewer scenario: a bench overlay copied into an older checkout without
+  // staging. Tracked-only hashing left those files out of the source hash.
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises');
+  const os = await import('node:os'), path = await import('node:path');
+  const { sourceIdentity } = await import('../scripts/perf/source-identity.mjs');
+  const root = await mkdtemp(path.join(os.tmpdir(), 'rs3-source-identity-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'ignore' });
+  try { git('init', '-q'); } catch { t.skip('git unavailable'); return; }
+  await mkdir(path.join(root, 'scripts/perf'), { recursive: true });
+  await writeFile(path.join(root, 'scripts/perf/tracked.mjs'), 'export const a = 1;\n');
+  await writeFile(path.join(root, '.gitignore'), 'scripts/perf/ignored.log\n');
+  git('add', '.'); git('-c', 'user.name=t', '-c', 'user.email=nobody', '-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-q', '-m', 'base');
+  const clean = sourceIdentity({ root, paths: ['scripts/perf'] });
+  assert.deepEqual([clean.dirty, clean.files, clean.untracked], [false, 1, []]);
+  await writeFile(path.join(root, 'scripts/perf/bench.mjs'), 'export const bench = 1;\n');
+  await writeFile(path.join(root, 'scripts/perf/ignored.log'), 'noise');
+  const overlay = sourceIdentity({ root, paths: ['scripts/perf'] });
+  assert.deepEqual([overlay.dirty, overlay.files, overlay.untracked], [true, 2, ['scripts/perf/bench.mjs']]);
+  assert.notEqual(overlay.sourceSha256, clean.sourceSha256);
+  await writeFile(path.join(root, 'scripts/perf/bench.mjs'), 'export const bench = 2;\n');
+  assert.notEqual(sourceIdentity({ root, paths: ['scripts/perf'] }).sourceSha256, overlay.sourceSha256, 'a change to the untracked harness changes the hash');
 });

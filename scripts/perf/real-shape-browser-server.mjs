@@ -141,6 +141,8 @@ process.on('message', async message => {
     else if (message.type === 'stop') value = await stop();
     // Published cold-solver packs: the warm store a restarted production server would reuse.
     else if (message.type === 'warm-store') value = { packs: dataDirectory ? (await readdir(path.join(dataDirectory, 'warm-store', 'cold-solver')).catch(() => [])).filter(name => name.endsWith('.warm')).length : null };
+    // This process's event clock, for calibrating against the bench and the page.
+    else if (message.type === 'clock') value = { at: origin + performance.now() };
     else if (message.type === 'exit') { await stop(); process.send({ id: message.id, value: {} }, () => process.exit(0)); return; }
     else throw new Error('UNKNOWN_MESSAGE');
     process.send({ id: message.id, value });

@@ -335,8 +335,10 @@ const COMPARE_METRICS = [
 /** True when a receipt's tab timings came from the pre-settled-v2 predicate. */
 export function usesLegacyTabPredicate(receipt) {
   const runs = Array.isArray(receipt?.runs) && receipt.runs.length ? receipt.runs : [receipt];
-  const tabSteps = run => [run?.chunkTasks, run?.previewFirst, run?.previewSecond, run?.previewRevisit, run?.phone?.chunkTasks];
-  return runs.some(run => tabSteps(run).some(step => Number.isFinite(step?.clickToPaintMs) && step.predicate !== 'settled-v2'));
+  const tabSteps = run => [run?.chunkTasks, run?.previewFirst, run?.previewSecond, run?.previewRevisit, run?.phone?.chunkTasks, run?.writes?.postBurst];
+  // Post-burst stores its tab time as chunkTasksMs; any tab time without the settled-v2 predicate is legacy.
+  const tabMs = step => step?.clickToPaintMs ?? step?.chunkTasksMs;
+  return runs.some(run => tabSteps(run).some(step => Number.isFinite(tabMs(step)) && step.predicate !== 'settled-v2'));
 }
 // Every metric timed by a Chunk Info tab click. With the legacy predicate on
 // either side these are different measurements, so neither value nor delta is shown.
@@ -776,7 +778,9 @@ export function pageBenchRuntime(readOnly) {
           if (['/api/chunk-planning', '/api/predict', '/api/tasks'].includes(route)) keep(responses, { seq: ++responseSeq, route, at: performance.now(), status: this.status,
             chunkId: value?.chunkId ?? url.searchParams.get('chunkId'), memberId: value?.memberId ?? url.searchParams.get('memberId'),
             pickerOk: url.origin === location.origin && pickerOf(url.pathname) === pickerOf(location.pathname),
-            stateRevision: Number.isFinite(value?.stateRevision) ? value.stateRevision : null });
+            stateRevision: Number.isFinite(value?.stateRevision) ? value.stateRevision : null,
+            // This reply's own cache label (Server-Timing total;desc), so a verdict binds to the reply that was applied.
+            cache: /(?:^|,)\s*total\b[^,]*?;\s*desc="?([\w-]+)/i.exec(this.headers?.get?.('server-timing') ?? '')?.[1] ?? null });
         }
       } catch {}
       return value;
@@ -1211,10 +1215,11 @@ export async function measureChunkTab(chrome, tabId, timeout, { chunkId = null }
  */
 export function chunkTabResult(raw) {
   const timeline = settleTimeline({ tabId: raw.tabId, chunkId: raw.chunkId, memberId: raw.memberId ?? null, samples: raw.samples, responses: raw.responses,
-    history: raw.history ?? [], expectedRevision: raw.expectedRevision, paintedAt: raw.paintedAt, afterPaintState: raw.afterPaintState ?? null });
+    history: raw.history ?? [], expectedRevision: raw.expectedRevision, revisionAtPaint: raw.revisionAtPaint ?? null, paintedAt: raw.paintedAt, afterPaintState: raw.afterPaintState ?? null });
   const waitedMs = Number.isFinite(raw.waitedMs) ? Math.round(raw.waitedMs * 10) / 10 : null;
   const base = { predicate: 'settled-v2', route: TAB_ROUTES[raw.tabId] ?? null, chunkId: raw.chunkId ?? null, ackMs: timeline.ackMs, settledMs: timeline.settledMs, outcome: timeline.outcome, source: timeline.source,
-    revisionOk: timeline.revisionOk, expectedRevision: timeline.expectedRevision, responseRevision: timeline.responseRevision,
+    revisionOk: timeline.revisionOk, expectedRevision: timeline.expectedRevision, revisionAtPaint: timeline.revisionAtPaint, responseRevision: timeline.responseRevision, applied: timeline.applied,
+    clickedAtEpoch: Number.isFinite(raw.clickedAtEpoch) ? raw.clickedAtEpoch : null,
     responseStatus: timeline.responseStatus, requests: timeline.requests, sawStale: timeline.sawStale, afterPaintState: timeline.afterPaintState,
     reusedView: raw.alreadySelected === true, states: timeline.states.slice(0, 24) };
   if (timeline.outcome === 'settled') return { ...base, clickToPaintMs: timeline.settledMs, primaryMs: timeline.settledMs };
@@ -1615,7 +1620,7 @@ export async function measureWrites(chrome, step, session, timeout, { rollTwo = 
           if (!open) return { chunkTasksMs: null, skipped: 'chunk panel closed', primaryMs: null };
           const tab = await measureChunkTab(chrome, 'tasks', timeout, { chunkId });
           await chrome.evaluate(`document.querySelector('#chunk-info [data-tab="contents"]')?.click()`).catch(() => {});
-          return { chunkTasksMs: tab?.clickToPaintMs ?? null, primaryMs: tab?.primaryMs ?? null, ...(tab?.timeout ? { timeout: tab.timeout } : {}) };
+          return { chunkTasksMs: tab?.clickToPaintMs ?? null, primaryMs: tab?.primaryMs ?? null, predicate: tab?.predicate ?? null, ...(tab?.timeout ? { timeout: tab.timeout } : {}) };
         });
         if (results.postBurst) {
           const queue = results.postBurst.serverTiming.map(timing => timing.stages?.queue).filter(Number.isFinite);

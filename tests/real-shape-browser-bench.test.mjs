@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { DISCLAIMER, FIXTURES, SCENARIOS, SCENARIO_ROWS, breakConfirmed, clickSample, formatMarkdown, ipcWorkerState, liveCalculators, parseCli,
   previewRequestOutcome, realShapeEvidence, retirementsBetween, summarizeSamples } from '../scripts/perf/real-shape-browser-bench.mjs';
 import { evaluateGoal } from '../scripts/perf/bench-verdict.mjs';
+// Namespace import: helpers added in review round 3 are looked up per test.
+import * as bench from '../scripts/perf/real-shape-browser-bench.mjs';
 
 // Calculator 1 starts, is ready at 15, idle-retires and exits; after the
 // break, calculator 2 starts at 100 and is ready at 104; calculator 3 starts
@@ -95,6 +97,7 @@ test('the held Preview is tracked from the chunk open, because opening a chunk s
 
 test('a click sample is ok only when settled, and keeps its states and server timing', () => {
   const settled = { outcome: 'settled', clickToPaintMs: 420, ackMs: 18, source: 'server', route: '/api/chunk-planning', chunkId: '42', revisionOk: true, states: ['loading@18', 'settled@420'],
+    applied: { seq: 3, at: 400, chunkId: '42', memberId: 'm1', stateRevision: 7, status: 200, cache: 'computed' },
     serverTiming: [{ route: '/api/chunk-planning', chunkId: '42', status: 200, totalMs: 380, desc: 'computed', extra: 'dropped' }], worker: { coldStart: false, restartsDelta: 0, lastStatus: 'ready' } };
   const sample = clickSample(settled, { lifecycle: events, from: 20, to: 40 });
   assert.deepEqual([sample.ok, sample.ms, sample.ackMs, sample.cacheState, sample.workerState], [true, 420, 18, 'computed', 'ready']);
@@ -161,7 +164,7 @@ test('the markdown receipt carries the disclaimer, the verdict and the break-rel
   const results = { progressed: { cold: { chunkTasks: [ok(4200)], preview: [ok(900)] }, 'break-reload': { load: [ok(9000)], loads: [{ tasksShownMs: 9000, http304: 240, jsWaterfallDepth: 6, fromDiskCache: 4 }] }, warm: { skipped: 'scenario not selected' } } };
   results.progressed.supersession = { chunkTasks: [{ ...ok(300), preview: { outcome: 'cancelled' } }, { ...fail('preview-not-cancelled (completed)'), preview: { outcome: 'completed' } }] };
   const receipt = { label: 'before', capturedAt: '2026-12-09T00:00:00.000Z', emulation: { latencyMs: 75, cpuThrottle: 4 }, idleMs: 5000, results,
-    source: { commit: 'c11b3e58'.padEnd(40, '0'), dirty: true, sourceSha256: 'ab'.repeat(32), paths: ['app', 'scripts/perf'], files: 3 },
+    source: { commit: 'c11b3e58'.padEnd(40, '0'), dirty: true, sourceSha256: 'ab'.repeat(32), paths: ['app', 'scripts/perf'], files: 3, untracked: [] },
     appSource: { commit: 'c11b3e58'.padEnd(40, '0'), dirty: false, sourceSha256: 'cd'.repeat(32), paths: ['app'], files: 2 }, retirementObserver: 'lifecycle',
     verdict: evaluateGoal(realShapeEvidence(results)) };
   const markdown = formatMarkdown(receipt);
@@ -175,4 +178,93 @@ test('the markdown receipt carries the disclaimer, the verdict and the break-rel
   assert.match(markdown, /\| progressed \| supersession \| cancelled ×1, completed ×1 \|/);
   assert.match(markdown, /\| zero-level \| cold \| .* not run \|/);
   assert.match(formatMarkdown({ ...receipt, source: { error: 'git unavailable' } }), /Measured source: unknown \(git unavailable\)/);
+});
+
+// ------------------------------------------------------------ review round 3
+
+test('tab-switch counts only a Preview the server shows running across the real click', () => {
+  // Reviewer scenario: `from` was taken before the CDP calls (90); the Preview
+  // finished at 100; the page clicked Chunk Tasks at 120. The old check
+  // compared the end with `from`, so this counted as 'completed'.
+  const finishedBeforeClick = [{ at: 50, event: 'predict-in-flight', request: 1, chunkId: '7' }, { at: 100, event: 'predict-end', request: 1, chunkId: '7', finished: true, status: 200 }];
+  const before = bench.previewSpansClick(finishedBeforeClick, { chunkId: '7', since: 40, clickAt: 120, uncertainty: 3 });
+  assert.equal(before.ok, false);
+  assert.equal(before.reason, 'finished-before-cancel');
+  // The same request finishing after the click, outside the clock uncertainty, qualifies.
+  const spanning = [finishedBeforeClick[0], { ...finishedBeforeClick[1], at: 400 }];
+  assert.deepEqual([bench.previewSpansClick(spanning, { chunkId: '7', since: 40, clickAt: 120, uncertainty: 3 }).ok], [true]);
+  // Inside the uncertainty it cannot be told apart from the click.
+  assert.equal(bench.previewSpansClick([finishedBeforeClick[0], { ...finishedBeforeClick[1], at: 122 }], { chunkId: '7', since: 40, clickAt: 120, uncertainty: 3 }).reason, 'ended-before-click');
+  assert.equal(bench.previewSpansClick([{ ...finishedBeforeClick[0], at: 119 }, { ...finishedBeforeClick[1], at: 400 }], { chunkId: '7', since: 40, clickAt: 120, uncertainty: 3 }).reason, 'started-after-click');
+  // A cancelled Preview is supersession's outcome, not tab-switch's; one that never ended is not proven either.
+  const cancelled = [finishedBeforeClick[0], { ...finishedBeforeClick[1], at: 400, finished: false }];
+  assert.equal(bench.previewSpansClick(cancelled, { chunkId: '7', since: 40, clickAt: 120, uncertainty: 3 }).reason, 'cancelled');
+  assert.equal(bench.previewSpansClick(finishedBeforeClick.slice(0, 1), { chunkId: '7', since: 40, clickAt: 120, uncertainty: 3 }).reason, 'in-flight');
+  // Without a calibrated click time nothing qualifies.
+  assert.equal(bench.previewSpansClick(spanning, { chunkId: '7', since: 40, clickAt: null, uncertainty: 3 }).reason, 'click-time-unknown');
+});
+
+test('clock offsets come from one round trip, with half the round trip as uncertainty', () => {
+  assert.deepEqual(bench.clockOffset({ before: 1000, remote: 5010, after: 1020 }), { offset: 4000, uncertainty: 10 });
+  assert.equal(bench.clockOffset({ before: 1000, remote: null, after: 1020 }), null);
+  assert.deepEqual(bench.bestOffset([{ offset: 1, uncertainty: 9 }, null, { offset: 2, uncertainty: 1 }]), { offset: 2, uncertainty: 1 });
+});
+
+test('contention scenarios never reuse a chunk once the unopened ones run out', () => {
+  // Reviewer scenario: fresh() wrapped around, so a later run could hold a cached Preview.
+  const fresh = bench.freshChunks(['1', '2']);
+  assert.deepEqual([fresh(), fresh(), fresh(), fresh()], ['1', '2', null, null]);
+});
+
+test('a repeated fixture or scenario is refused instead of erasing the first pass', () => {
+  // Reviewer scenario: --fixtures progressed,progressed,zero-level reset the first pass's results.
+  assert.throws(() => parseCli(['--fixtures', 'progressed,progressed,zero-level'], {}), /progressed more than once/);
+  assert.throws(() => parseCli(['--scenarios', 'cold,warm,cold'], {}), /cold more than once/);
+  assert.deepEqual(parseCli(['--fixtures', 'zero-level,progressed'], {}).fixtures, ['zero-level', 'progressed']);
+});
+
+test('a calculator spawned in the step without a ready event is not a cold start', () => {
+  // Reviewer scenario: a spawn with no ready event was counted as cold-start.
+  const spawnOnly = [{ at: 10, event: 'start', worker: 1 }];
+  assert.equal(ipcWorkerState(spawnOnly, 5, 50), 'unknown');
+  const readyLater = [...spawnOnly, { at: 60, event: 'ready', worker: 1 }];
+  assert.equal(ipcWorkerState(readyLater, 5, 50), 'unknown', 'ready only after the step ended');
+  assert.equal(ipcWorkerState(readyLater, 5, 70), 'cold-start');
+  // Two spawns, only one ready: still unknown.
+  assert.equal(ipcWorkerState([...readyLater, { at: 20, event: 'start', worker: 2 }], 5, 70), 'unknown');
+});
+
+test('a break needs every exited calculator to have idle-retired', () => {
+  // Reviewer scenario: one calculator idles out, the last one crashes.
+  const mixed = [
+    { at: 10, event: 'start', worker: 1 }, { at: 11, event: 'ready', worker: 1 }, { at: 12, event: 'start', worker: 2 }, { at: 13, event: 'ready', worker: 2 },
+    { at: 50, event: 'retirement', worker: 1, initiator: 'idle', reason: 'pool-idle' }, { at: 51, event: 'exit', worker: 1 },
+    { at: 60, event: 'failure', worker: 2, initiator: 'crash', reason: 'worker-error' }, { at: 61, event: 'exit', worker: 2 },
+  ];
+  assert.equal(breakConfirmed(mixed, 0, 70), false);
+  // An exit with no cause at all is not a break either.
+  assert.equal(breakConfirmed([...mixed.slice(0, 6), { at: 61, event: 'exit', worker: 2 }], 0, 70), false);
+  // Both idle-retired: a break.
+  const both = [...mixed.slice(0, 6), { at: 60, event: 'retirement', worker: 2, initiator: 'idle', reason: 'idle-sleep' }, { at: 61, event: 'exit', worker: 2 }];
+  assert.equal(breakConfirmed(both, 0, 70), true);
+  // An idle retirement before the break window does not explain an exit inside it.
+  assert.equal(breakConfirmed(both, 60.5, 70), false);
+});
+
+test('break-reload task-result cache comes from the task list replies, not asset caching', () => {
+  // Reviewer scenario: any 304 or disk-cache asset labelled the sample 'warm' although the tasks were computed.
+  const computed = [{ route: '/api/tasks', status: 200, desc: 'computed' }, { route: '/api/state', status: 200, desc: 'cache' }];
+  assert.equal(bench.loadTaskCacheState(computed), 'computed');
+  assert.equal(bench.loadTaskCacheState([{ route: '/api/tasks', status: 200, desc: 'cache' }]), 'server-cache');
+  assert.equal(bench.loadTaskCacheState([{ route: '/api/tasks', status: 200, desc: 'cache' }, { route: '/api/tasks', status: 200, desc: 'computed' }]), 'unknown', 'mixed labels');
+  assert.equal(bench.loadTaskCacheState([]), 'unknown');
+  assert.equal(bench.loadTaskCacheState([{ route: '/api/tasks', status: 409, desc: 'computed' }]), 'unknown');
+});
+
+test('the markdown says when a source hash left untracked files out', () => {
+  const base = { label: 'x', capturedAt: '2026-12-10T00:00:00.000Z', emulation: { latencyMs: 75, cpuThrottle: 4 }, idleMs: 5000, results: {}, verdict: evaluateGoal(realShapeEvidence({})) };
+  const old = { commit: 'c11b3e58'.padEnd(40, '0'), dirty: true, sourceSha256: 'ab'.repeat(32), paths: ['app', 'scripts/perf'], files: 3 };
+  assert.match(formatMarkdown({ ...base, source: old }), /\(3 files; tracked files only, untracked files were not hashed\)/);
+  assert.match(formatMarkdown({ ...base, source: { ...old, files: 5, untracked: ['scripts/perf/a.mjs', 'scripts/perf/b.mjs'] } }), /\(5 files, 2 untracked\)/);
+  assert.match(formatMarkdown({ ...base, source: { ...old, untracked: [] } }), /\(3 files\)\./);
 });

@@ -4,6 +4,8 @@ import {
   LOADING_TEXT, LOADING_TEXT_SOURCE, SETTLED_PLANNING_NOTE, snapshotTabView, classifyTabView, legacyTabPredicate, settleTimeline, clickTabAndSettleExpression,
 } from '../scripts/perf/bench-settle.mjs';
 import { pageBenchRuntime, chunkTabResult, compareSummaries, usesLegacyTabPredicate, formatComparisonMarkdown } from '../scripts/perf/live-site-bench.mjs';
+import { evaluateGoal, liveBenchEvidence, stepCacheState } from '../scripts/perf/bench-verdict.mjs';
+import { SCENARIO_ROWS, clickSample, realShapeEvidence } from '../scripts/perf/real-shape-browser-bench.mjs';
 
 // A minimal element tree: enough selector support for the Chunk Info markup.
 class Node {
@@ -135,9 +137,70 @@ test('a reply for another chunk at an older revision is not a browser-memory set
     responses: [], history: [reply({ at: -9000, chunkId: '12', stateRevision: 41 })], expectedRevision: 41, paintedAt: 20, afterPaintState: 'settled' });
   assert.deepEqual([remembered.outcome, remembered.source, remembered.settledMs], ['settled', 'browser-memory', 20]);
   // A remembered result from an older revision, or for another member, is not evidence.
-  for (const old of [reply({ chunkId: '12', stateRevision: 40 }), reply({ chunkId: '12', memberId: 'm2' })]) {
-    assert.equal(settleTimeline({ tabId: 'tasks', chunkId: '12', memberId: 'm1', samples: [{ at: 4, state: 'settled' }], history: [old], expectedRevision: 41, afterPaintState: 'settled' }).outcome, 'unverified-result');
+  for (const [old, why] of [[reply({ chunkId: '12', stateRevision: 40 }), 'stale-revision'], [reply({ chunkId: '12', memberId: 'm2' }), 'wrong-member']]) {
+    assert.equal(settleTimeline({ tabId: 'tasks', chunkId: '12', memberId: 'm1', samples: [{ at: 4, state: 'settled' }], history: [old], expectedRevision: 41, afterPaintState: 'settled' }).outcome, why);
   }
+});
+
+// Reviewer round 3, P1: a matching reply the page held from before the click,
+// then a current reply for the same chunk but another member, then a settled
+// frame. The painted result is the other member's, so nothing may vouch for it.
+const wrongPaint = (tabId = 'tasks') => {
+  const route = tabId === 'unlock' ? '/api/predict' : '/api/chunk-planning';
+  return { tabId, chunkId: '12850', memberId: 'm1', alreadySelected: false, expectedRevision: 41, revisionAtPaint: 41, paintedAt: 33, afterPaintState: 'settled', waitedMs: 40,
+    samples: [{ at: 2, state: 'loading' }, { at: 30, state: 'settled' }],
+    history: [reply({ seq: 1, at: -5000, route, cache: 'computed' })],
+    responses: [reply({ seq: 2, at: 25, route, memberId: 'm2', cache: 'cache' })] };
+};
+
+test('a matching earlier reply cannot validate a paint of another member\'s result', () => {
+  const step = chunkTabResult(wrongPaint());
+  assert.equal(step.outcome, 'wrong-member');
+  assert.equal(step.clickToPaintMs, null);
+  assert.notEqual(step.source, 'browser-memory');
+  assert.equal(step.applied, null);
+});
+
+test('a full matrix of wrong-member paints cannot meet the goal', () => {
+  const worker = { coldStart: false, restartsDelta: 0, lastStatus: 'ready' };
+  const run = () => ({ fixture: { fixture: 'progressed' }, chunkTasks: { ...chunkTabResult(wrongPaint('tasks')), worker }, previewFirst: { ...chunkTabResult(wrongPaint('unlock')), worker } });
+  const live = evaluateGoal(liveBenchEvidence([run(), run(), run()], { expectedRuns: 3 }));
+  assert.notEqual(live.verdict, 'meets-goal');
+  for (const row of live.rows) assert.equal(row.failures, 3, row.id);
+  // The real-shape lane builds its samples the same way.
+  const sample = step => clickSample({ ...step, worker }, { lifecycle: [], from: 0, to: 1 });
+  const results = {};
+  for (const fixture of ['progressed', 'zero-level']) {
+    results[fixture] = {};
+    for (const [metric, scenario] of SCENARIO_ROWS) {
+      const entry = results[fixture][scenario] ??= {};
+      entry[metric] = Array.from({ length: 3 }, () => metric === 'load' ? { ms: 33, attempt: 1, ok: true, cacheState: 'server-cache', workerState: 'ready' } : sample(chunkTabResult(wrongPaint(metric === 'preview' ? 'unlock' : 'tasks'))));
+    }
+  }
+  assert.notEqual(evaluateGoal(realShapeEvidence(results)).verdict, 'meets-goal');
+});
+
+test('the cache label comes from the applied reply, not a later reply for the same chunk', () => {
+  // The applied reply was computed; a later 2xx for the same route and chunk
+  // (after the paint) was a cache hit. Step-wide Server-Timing lists both.
+  const raw = { tabId: 'tasks', chunkId: '12850', memberId: 'm1', expectedRevision: 41, revisionAtPaint: 41, paintedAt: 3216, afterPaintState: 'settled', waitedMs: 3300,
+    samples: settledSamples, history: [],
+    responses: [reply({ seq: 7, cache: 'computed' }), reply({ seq: 8, at: 3290, cache: 'cache' })] };
+  const step = { ...chunkTabResult(raw), serverTiming: [{ route: '/api/chunk-planning', chunkId: '12850', status: 200, desc: 'computed' }, { route: '/api/chunk-planning', chunkId: '12850', status: 200, desc: 'cache' }] };
+  assert.equal(step.outcome, 'settled');
+  assert.deepEqual([step.applied.seq, step.applied.cache], [7, 'computed']);
+  assert.equal(stepCacheState(step), 'computed');
+});
+
+test('the applied reply must be current at paint time, and a later non-matching reply before the paint fails', () => {
+  // The state moved on (revision 42) between the click and the paint; a reply for 41 is stale when painted.
+  const atPaint = timeline({ revisionAtPaint: 42 });
+  assert.deepEqual([atPaint.outcome, atPaint.revisionOk, atPaint.revisionAtPaint], ['stale-revision', false, 42]);
+  // Between the settled frame (3200) and the paint (3216) another member's reply for the chunk arrived.
+  const replaced = timeline({ responses: [reply(), reply({ at: 3205, memberId: 'm2' })] });
+  assert.equal(replaced.outcome, 'replaced-before-paint');
+  // A matching reply that arrived first does not vouch for a later one at the settled frame.
+  assert.equal(timeline({ responses: [reply({ at: 3000 }), reply({ at: 3150, memberId: 'm2' })] }).outcome, 'wrong-member');
 });
 
 test('a matching 409 with no revision does not settle', () => {
@@ -201,4 +264,15 @@ test('comparisons flag receipts measured with the legacy predicate', () => {
     const row = rows.find(entry => entry.label === label);
     assert.deepEqual([row.before, row.after, row.delta, row.incomparable], [null, null, null, true], label);
   }
+});
+
+test('a receipt whose only legacy tab time is post-burst Chunk Tasks gives no tab deltas', () => {
+  // Reviewer round 3, P3: only writes.postBurst carries a tab time, from the legacy predicate.
+  const legacy = { label: 'old', writes: { postBurst: { chunkTasksMs: 12 } } };
+  const current = { label: 'now', writes: { postBurst: { chunkTasksMs: 2400, predicate: 'settled-v2' } } };
+  assert.equal(usesLegacyTabPredicate(legacy), true);
+  assert.equal(usesLegacyTabPredicate(current), false);
+  const row = compareSummaries(legacy, current).find(entry => entry.label === 'Post-burst: Chunk Tasks (ms)');
+  assert.deepEqual([row.before, row.after, row.delta, row.incomparable], [null, null, null, true]);
+  assert.doesNotMatch(formatComparisonMarkdown(legacy, current), /\b12\b|2400|\+2388/);
 });

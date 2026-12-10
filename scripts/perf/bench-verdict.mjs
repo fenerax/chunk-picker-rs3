@@ -104,18 +104,16 @@ export function evaluateGoal(evidence, { goalMs = GOAL_MS, statistic = 'p90', mi
 }
 
 /**
- * Pure. Cache state of one tab click, from the Server-Timing of the request
- * that supplied the applied result: same route and chunk, 2xx, the last one
- * before settlement. Unrelated API calls in the same step never decide it.
+ * Pure. Cache state of one tab click, from the cache label of the exact reply
+ * the page applied (step.applied, bound by settleTimeline). Other replies in
+ * the same step, even a later 2xx for the same route and chunk, never decide
+ * it. A step without an identified applied reply is unknown.
  */
 export function stepCacheState(step) {
   if (!step || typeof step !== 'object') return 'unknown';
-  if (step.source === 'browser-memory') return 'browser-memory';
-  if (step.source !== 'server' || !step.route) return 'unknown';
-  const supplying = (Array.isArray(step.serverTiming) ? step.serverTiming : []).filter(entry => entry?.route === step.route
-    && (step.chunkId == null || entry.chunkId != null && String(entry.chunkId) === String(step.chunkId))
-    && (entry.status == null || entry.status >= 200 && entry.status < 300)).at(-1);
-  const desc = supplying?.desc;
+  if (step.source === 'browser-memory') return step.applied ? 'browser-memory' : 'unknown';
+  if (step.source !== 'server' || !step.route || !step.applied) return 'unknown';
+  const desc = step.applied.cache;
   if (desc === 'computed' || desc === 'wasm') return 'computed';
   if (desc === 'coalesced') return 'coalesced';
   return desc === 'cache' ? 'server-cache' : 'unknown';

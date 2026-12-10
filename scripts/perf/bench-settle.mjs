@@ -87,57 +87,74 @@ export function responseMatches(response, { route, chunkId, memberId, expectedRe
   return !Number.isFinite(expectedRevision) || response.stateRevision >= expectedRevision;
 }
 
-// Why the replies for the clicked chunk could not be the applied result.
-function mismatch(responses, { chunkId, memberId, expectedRevision }) {
-  const same = responses.filter(response => chunkId != null && response.chunkId != null && String(response.chunkId) === String(chunkId));
-  const last = same.at(-1);
-  if (!last) return null;
-  if (!(last.status >= 200 && last.status < 300)) return 'error-response';
-  if (memberId == null || last.memberId == null || String(last.memberId) !== String(memberId)) return 'wrong-member';
-  if (last.pickerOk !== true) return 'wrong-picker';
-  if (!Number.isFinite(last.stateRevision)) return 'unverified-revision';
-  if (Number.isFinite(expectedRevision) && last.stateRevision < expectedRevision) return 'stale-revision';
+// Why one reply cannot be the applied result.
+function mismatch(response, { memberId, expectedRevision }) {
+  if (!(response.status >= 200 && response.status < 300)) return 'error-response';
+  if (memberId == null || response.memberId == null || String(response.memberId) !== String(memberId)) return 'wrong-member';
+  if (response.pickerOk !== true) return 'wrong-picker';
+  if (!Number.isFinite(response.stateRevision)) return 'unverified-revision';
+  if (Number.isFinite(expectedRevision) && response.stateRevision < expectedRevision) return 'stale-revision';
   return null;
 }
+const sameChunk = (response, chunkId) => chunkId != null && response.chunkId != null && String(response.chunkId) === String(chunkId);
+const round = value => value == null ? null : Math.round(value * 10) / 10;
 
 /**
  * Pure: turns a click's state samples and the API replies into acknowledgement
- * and settlement times. A settled view counts only with positive evidence that
- * the applied result is the clicked chunk's, for the current picker and member,
- * at a compatible revision: a matching 2xx reply after the click ('server'), or
- * one this page already received ('browser-memory'). The view must still be
- * settled after the paint.
+ * and settlement times. A settled view counts only when the result the page
+ * applied is identified and verified. The applied result is the LAST reply for
+ * the tab's route and the clicked chunk that the page held when the view
+ * settled: a reply after the click ('server'), or, when none arrived after the
+ * click, the last one the page already held ('browser-memory'). That one reply
+ * must be 2xx, for this picker and the current member, at a revision at or
+ * after both the click's and the paint's. An earlier matching reply never
+ * vouches for a later one that does not match, and a reply for the chunk that
+ * arrives between the settled frame and the paint must match too. The view must
+ * still be settled after the paint.
  * samples: [{ at, state }] in ms since the click.
- * responses / history: [{ at, route, chunkId, memberId, pickerOk, stateRevision, status }] after / before the click.
+ * responses / history: [{ seq, at, route, chunkId, memberId, pickerOk, stateRevision, status, cache }] after / before the click.
+ * Returns the applied reply's identity, timing and cache label as `applied`.
  */
-export function settleTimeline({ tabId, chunkId = null, memberId = null, samples = [], responses = [], history = [], expectedRevision = null, paintedAt = null, afterPaintState = null }) {
+export function settleTimeline({ tabId, chunkId = null, memberId = null, samples = [], responses = [], history = [], expectedRevision = null, revisionAtPaint = null, paintedAt = null, afterPaintState = null }) {
   const ack = samples.find(sample => ACK_STATES.includes(sample.state));
   const end = samples.find(sample => TERMINAL_STATES.includes(sample.state));
   const route = TAB_ROUTES[tabId];
-  const want = { route, chunkId, memberId, expectedRevision };
+  const requiredRevision = [expectedRevision, revisionAtPaint].filter(Number.isFinite).reduce((a, b) => Math.max(a, b), -Infinity);
+  const want = { route, chunkId, memberId, expectedRevision: Number.isFinite(requiredRevision) ? requiredRevision : null };
   const relevant = route ? responses.filter(response => response.route === route) : [];
-  const applied = end ? relevant.filter(response => response.at <= end.at) : relevant;
-  const matched = applied.filter(response => responseMatches(response, want)).at(-1);
-  const remembered = route && !matched ? history.filter(response => responseMatches(response, want)).at(-1) : undefined;
-  const evidence = matched ?? remembered;
+  const forChunk = relevant.filter(response => sameChunk(response, chunkId));
+  const held = end ? forChunk.filter(response => response.at <= end.at) : forChunk;
+  const latestNew = held.at(-1);
+  const latestOld = route && !latestNew ? history.filter(response => response.route === route && sameChunk(response, chunkId)).at(-1) : undefined;
+  const candidate = latestNew ?? latestOld;
+  // Replies for this chunk after the settled frame but by the paint could have replaced what was painted.
+  const paintCut = Number.isFinite(paintedAt) ? paintedAt : end?.at;
+  const late = end ? forChunk.filter(response => response.at > end.at && response.at <= paintCut) : [];
   let source = null, failure = null;
   if (!route) source = 'static';
-  else if (matched) source = 'server';
-  else if (remembered) source = 'browser-memory';
-  else failure = chunkId == null ? 'unverified-chunk' : memberId == null ? 'unverified-member' : mismatch(applied, want) ?? 'unverified-result';
+  else if (chunkId == null) failure = 'unverified-chunk';
+  else if (memberId == null) failure = 'unverified-member';
+  else if (!candidate) failure = 'unverified-result';
+  else if ((failure = mismatch(candidate, want))) { /* the applied reply is not the clicked result */ }
+  else if (late.some(response => !responseMatches(response, want))) failure = 'replaced-before-paint';
+  else source = latestNew ? 'server' : 'browser-memory';
+  const evidence = source === 'server' || source === 'browser-memory' ? candidate : null;
   const revisionOk = !route ? null : evidence ? true : failure === 'stale-revision' ? false : null;
   const outcome = !end ? 'timeout' : end.state !== 'settled' ? end.state
     : afterPaintState !== null && afterPaintState !== 'settled' ? 'regressed' : failure ?? 'settled';
-  const round = value => value == null ? null : Math.round(value * 10) / 10;
   return {
     outcome,
     ackMs: round(ack?.at ?? null),
     settledMs: outcome === 'settled' ? round(paintedAt ?? end.at) : null,
     settledConditionMs: outcome === 'settled' ? round(end.at) : null,
     source, revisionOk, expectedRevision: Number.isFinite(expectedRevision) ? expectedRevision : null,
+    revisionAtPaint: Number.isFinite(revisionAtPaint) ? revisionAtPaint : null,
     responseRevision: Number.isFinite(evidence?.stateRevision) ? evidence.stateRevision : null,
-    responseStatus: evidence?.status ?? relevant.at(-1)?.status ?? null,
-    requests: relevant.filter(response => chunkId != null && String(response.chunkId) === String(chunkId)).length,
+    responseStatus: evidence?.status ?? candidate?.status ?? relevant.at(-1)?.status ?? null,
+    // The one reply the verdict rests on: its identity, timing and cache label.
+    applied: evidence ? { seq: evidence.seq ?? null, at: round(evidence.at), chunkId: evidence.chunkId ?? null, memberId: evidence.memberId ?? null,
+      stateRevision: evidence.stateRevision, status: evidence.status, cache: evidence.cache ?? null } : null,
+    requests: forChunk.length,
     sawStale: samples.some(sample => sample.state === 'stale'),
     afterPaintState,
     states: samples.map(sample => `${sample.state}@${round(sample.at)}`),
@@ -177,6 +194,8 @@ export async function clickTabAndSettle(tabId, chunkId, timeoutMs, loadingSource
   tab.click();
   const hit = await B.waitUntil(sample, timeoutMs);
   const paintedAt = hit === null ? null : (await B.afterPaint()) - t0;
+  // The newest state revision the page knew of when the result was painted.
+  const revisionAtPaint = hit === null ? null : B.latestRevision?.() ?? null;
   // The painted view must still be the settled one: a view that went back to
   // loading before the paint did not deliver the result.
   const afterPaintState = hit === null ? null : classify(tabId, snapshot(tabId, loadingSource, settledNote));
@@ -184,6 +203,6 @@ export async function clickTabAndSettle(tabId, chunkId, timeoutMs, loadingSource
   const all = B.responses ?? [];
   const history = all.filter(response => response.seq <= seqAtClick).slice(-200).map(response => ({ ...response, at: response.at - t0 }));
   const responses = all.filter(response => response.seq > seqAtClick).map(response => ({ ...response, at: response.at - t0 }));
-  return { tabId, chunkId, alreadySelected, expectedRevision, memberId: memberAtClick === memberAfterPaint ? memberAfterPaint : null,
+  return { tabId, chunkId, alreadySelected, expectedRevision, revisionAtPaint, clickedAtEpoch: performance.timeOrigin + t0, memberId: memberAtClick === memberAfterPaint ? memberAfterPaint : null,
     samples, responses, history, paintedAt, afterPaintState, timedOut: hit === null, waitedMs: performance.now() - t0 };
 }

@@ -81,8 +81,13 @@ Scenarios:
   report that same request closed unfinished, or the sample fails
   (`preview-not-cancelled`). Then Chunk Tasks on that chunk.
 - `tab-switch`: an uncached Preview the server reports in flight, then Chunk
-  Tasks while it keeps running. A tab switch does not cancel a Preview; the
-  sample fails if the Preview had already ended at the click.
+  Tasks while it keeps running. A tab switch does not cancel a Preview. The
+  sample counts only when that request completed and the server shows it
+  running across the real Chunk Tasks click: it started before and ended after
+  the page's click timestamp, mapped to the server's clock by round-trip
+  calibration and widened by the calibration uncertainty plus 5 ms. A Preview
+  that ended first, started later or was cancelled fails the sample
+  (`preview-not-running-at-click`).
 - `break-reload`: the tab leaves the site, every calculator retires, and the
   page reloads. The lane reports the first task list, the 304 revalidations and
   the module waterfall depth.
@@ -90,6 +95,8 @@ Scenarios:
 
 `supersession` and `tab-switch` share a server started with Preview prewarm off,
 so each held Preview is uncached, and each run uses a chunk not opened before.
+When the unopened chunks run out, the sample is recorded as missing
+(`no-unopened-chunk`) instead of reusing a chunk.
 Opening a chunk already sends its Preview request, which the Preview tab
 reuses, so the held request is tracked from the chunk open, not the tab click.
 The server process reports Preview requests (chunk id, in flight, finished or
@@ -101,20 +108,35 @@ navigates away and waits for an idle retirement with no calculator left
 running, confirmed by calculator lifecycle events sent from the server process.
 App code without `onCalculatorTransition` (an older `main`) reports retirements
 through `onCalculatorLifecycle` instead; the receipt names the observer used.
-A failure, restart or eviction does not confirm a break. The idle deadline comes
-from `--idle-ms` (default `RS3_WORKER_IDLE_MS` or 5000).
+A failure, restart or eviction does not confirm a break: every calculator that
+exited during the break must have idle-retired as its own last cause, so one
+idle retirement cannot cover a crash. The idle deadline comes from `--idle-ms`
+(default `RS3_WORKER_IDLE_MS` or 5000).
 
 Calculator state per sample comes from per-calculator start, ready and exit
 events: a calculator counts as ready only after it reports ready, not when it
-is spawned.
+is spawned, and a calculator spawned in the step counts as a cold start only
+when that same calculator reported ready before the step ended (otherwise the
+state is `unknown`).
+
+`break-reload` reports the task-result cache (`cacheState`, from the
+`Server-Timing` of the 2xx task list replies) separately from asset caching
+(`assetCache`: 304 revalidations and disk-cache hits). A cached asset does not
+make the task list warm.
+
+`--fixtures` and `--scenarios` refuse a repeated name, because a repeat would
+replace the first pass's samples, failures included.
 
 Receipts go to `.local/perf/real-shape-runs/`. Each one holds:
 
 - the measured source: commit, whether `app/` or `scripts/perf/` had local
-  changes, and a SHA-256 over those tracked files as checked out
+  changes, and a SHA-256 over those files as they are on disk, tracked or
+  untracked (ignored files excluded), with the untracked ones named
   (`scripts/perf/source-identity.mjs`; Lane A/B receipts carry it as
   `benchSource`), and the same for `app/` alone (`appSource`), so a baseline
-  run with this bench on an older commit still proves its app code unchanged;
+  run with this bench copied onto an older commit hashes the copied harness and
+  still proves its app code unchanged. Receipts written before untracked files
+  were hashed are labelled "tracked files only";
 - the raw samples and their failures, plus the held Preview's request outcome
   for `supersession` and `tab-switch`;
 - fixture shape counts;
@@ -147,14 +169,20 @@ p90). A receipt cannot claim the goal in any of these cases:
   samples);
 - only the zero-level control was measured;
 - the cache or calculator state of a sample is unknown. Cache state comes from
-  the request that supplied the shown result (same route and chunk, 2xx), and a
-  sleeping calculator is never counted as ready.
+  the `Server-Timing` of the exact reply whose result was painted (the
+  `applied` reply), never from another reply for the same route and chunk, and
+  a sleeping calculator is never counted as ready.
 
-A tab measurement also checks what was painted: the supplying response must be
-for the clicked chunk, the current player and this picker, with a state
-revision at or after the click's, and the panel must still be settled after the
-paint (`regressed` otherwise). Without such a response, only an earlier
-matching response the page already held (`browser-memory`) counts.
+A tab measurement also checks what was painted. The applied reply is the
+latest reply for that route and chunk received by the paint; without one, the
+latest such reply the page already held (`browser-memory`). It must be for the
+clicked chunk, the current player and this picker, with a state revision at or
+after both the click's and the page's revision at paint time. Any reply for the
+same route and chunk arriving between the settled frame and the paint must also
+match (`replaced-before-paint` otherwise), and the panel must still be settled
+after the paint (`regressed` otherwise). The receipt records the applied
+reply's sequence, time, identity and cache label. An earlier matching reply
+never vouches for a later, different one.
 
 When the control passes and the progressed fixture misses, the receipt says so.
 
