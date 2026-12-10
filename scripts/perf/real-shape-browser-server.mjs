@@ -5,7 +5,8 @@
 // Calculator start, ready, retirement and exit events, and Preview request
 // in-flight/end events, are reported over IPC (ids, chunk ids and causes only).
 import path from 'node:path';
-import { readdir } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 
 if (!process.send) throw new Error('Launch through scripts/perf/real-shape-browser-bench.mjs.');
 const workspace = path.resolve(process.argv[2] ?? '');
@@ -24,6 +25,11 @@ const inputs = await loadDatasetInputs(selectedDataset, { loadDefinitions: true,
 const definitions = JSON.parse(inputs.definitionBytes.toString('utf8'));
 const world = buildWorld(definitions, { dataset: selectedDataset });
 const catalogueTasks = createTaskEngine(definitions).catalogue;
+// The lightweight transition observer exists from the honest-bench change on.
+// Older app code (a baseline on an earlier main) only offers the diagnostic
+// lifecycle observer; receipts record which one reported retirements.
+const schedulerSource = await readFile(fileURLToPath(new URL('../../app/tasks/scheduler.mjs', import.meta.url)), 'utf8');
+const retirementObserver = schedulerSource.includes('onCalculatorTransition') ? 'transition' : 'lifecycle';
 const membersMode = selectedDataset.id === 'duo-legacy';
 
 /** Progressed: the real-shape duo (skills, quests, completions, travel rules, overrides). */
@@ -105,7 +111,9 @@ async function start(config) {
     taskWorkerOptions: { idleMs, startupDeadlineMs: 180000,
       // The lightweight observer production uses: one event per retirement,
       // attributed to the calculator that retired.
-      onCalculatorTransition: ({ worker, event, initiator, reason }) => report({ event, worker: worker ? workerId(worker) : null, initiator, reason }),
+      ...(retirementObserver === 'transition'
+        ? { onCalculatorTransition: ({ worker, event, initiator, reason }) => report({ event, worker: worker ? workerId(worker) : null, initiator, reason }) }
+        : { onCalculatorLifecycle: ({ worker, event, initiator, reason }) => report({ event, worker: worker ? workerId(worker) : null, initiator, reason }) }),
       onWorker: watchWorker },
     runeMetrics: { fetchImpl: async () => { throw new Error('Offline'); } },
     originalSync: { fetchImpl: async () => { throw new Error('Offline'); } },
@@ -115,7 +123,7 @@ async function start(config) {
   await app.listen();
   if (new URL(app.inviteUrl).hostname !== '127.0.0.1') throw new Error('SERVER_ORIGIN');
   return { inviteUrl: app.inviteUrl, privateBase: `http://127.0.0.1:${app.address().port}`, accessToken: app.store.getAccessToken(),
-    shape: shape(initialState), candidates: frontier(initialState.members[0].unlocked), dataset: selectedDataset.id };
+    shape: shape(initialState), candidates: frontier(initialState.members[0].unlocked), dataset: selectedDataset.id, retirementObserver };
 }
 
 async function stop() {

@@ -80,6 +80,19 @@ test('Preview cancellation needs the same request to close unfinished after the 
   assert.equal(previewRequestOutcome(finished, { chunkId: '42', since: 8, cancelAt: 12 }).outcome, 'completed');
 });
 
+test('the held Preview is tracked from the chunk open, because opening a chunk starts its prediction', () => {
+  // Chunk planning sends /api/predict when the chunk opens; the Preview tab
+  // click at 20 reuses that request. Tracking from the click would miss it.
+  const opened = 8, tabClick = 20, reload = 30;
+  const requests = [
+    { at: 12, event: 'predict-in-flight', request: 5, chunkId: '42' },
+    { at: 34, event: 'predict-end', request: 5, chunkId: '42', finished: false, status: 200 },
+  ];
+  assert.equal(previewRequestOutcome(requests, { chunkId: '42', since: tabClick }).outcome, 'not-sent');
+  assert.equal(previewRequestOutcome(requests.slice(0, 1), { chunkId: '42', since: opened }).outcome, 'in-flight');
+  assert.equal(previewRequestOutcome(requests, { chunkId: '42', since: opened, cancelAt: reload }).outcome, 'cancelled');
+});
+
 test('a click sample is ok only when settled, and keeps its states and server timing', () => {
   const settled = { outcome: 'settled', clickToPaintMs: 420, ackMs: 18, source: 'server', route: '/api/chunk-planning', chunkId: '42', revisionOk: true, states: ['loading@18', 'settled@420'],
     serverTiming: [{ route: '/api/chunk-planning', chunkId: '42', status: 200, totalMs: 380, desc: 'computed', extra: 'dropped' }], worker: { coldStart: false, restartsDelta: 0, lastStatus: 'ready' } };
@@ -148,7 +161,8 @@ test('the markdown receipt carries the disclaimer, the verdict and the break-rel
   const results = { progressed: { cold: { chunkTasks: [ok(4200)], preview: [ok(900)] }, 'break-reload': { load: [ok(9000)], loads: [{ tasksShownMs: 9000, http304: 240, jsWaterfallDepth: 6, fromDiskCache: 4 }] }, warm: { skipped: 'scenario not selected' } } };
   results.progressed.supersession = { chunkTasks: [{ ...ok(300), preview: { outcome: 'cancelled' } }, { ...fail('preview-not-cancelled (completed)'), preview: { outcome: 'completed' } }] };
   const receipt = { label: 'before', capturedAt: '2026-12-09T00:00:00.000Z', emulation: { latencyMs: 75, cpuThrottle: 4 }, idleMs: 5000, results,
-    source: { commit: 'c11b3e58'.padEnd(40, '0'), dirty: false, sourceSha256: 'ab'.repeat(32), paths: ['app', 'scripts/perf'], files: 3 },
+    source: { commit: 'c11b3e58'.padEnd(40, '0'), dirty: true, sourceSha256: 'ab'.repeat(32), paths: ['app', 'scripts/perf'], files: 3 },
+    appSource: { commit: 'c11b3e58'.padEnd(40, '0'), dirty: false, sourceSha256: 'cd'.repeat(32), paths: ['app'], files: 2 }, retirementObserver: 'lifecycle',
     verdict: evaluateGoal(realShapeEvidence(results)) };
   const markdown = formatMarkdown(receipt);
   assert.match(markdown, new RegExp(DISCLAIMER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -156,7 +170,8 @@ test('the markdown receipt carries the disclaimer, the verdict and the break-rel
   assert.match(markdown, /\| progressed \| cold \| Chunk Tasks click → rows settled \| 1 \| 0 \| 4200 \| 4200 \| 10 \|/);
   assert.match(markdown, /\| progressed \| warm \| .* skipped: scenario not selected/);
   assert.match(markdown, /\| progressed \| #1 \| 9000 \| 240 \| 6 \| 4 \|/);
-  assert.match(markdown, /Measured source: commit `c11b3e580000`, app \+ scripts\/perf SHA-256 `abababababababab` \(3 files\)/);
+  assert.match(markdown, /Measured source: commit `c11b3e580000` with local changes, app \+ scripts\/perf SHA-256 `abababababababab` \(3 files\)/);
+  assert.match(markdown, /App code: unchanged from commit `c11b3e580000`, SHA-256 `cdcdcdcdcdcdcdcd` \(2 files\)\. Retirements reported by the lifecycle observer\./);
   assert.match(markdown, /\| progressed \| supersession \| cancelled ×1, completed ×1 \|/);
   assert.match(markdown, /\| zero-level \| cold \| .* not run \|/);
   assert.match(formatMarkdown({ ...receipt, source: { error: 'git unavailable' } }), /Measured source: unknown \(git unavailable\)/);

@@ -90,6 +90,8 @@ Scenarios:
 
 `supersession` and `tab-switch` share a server started with Preview prewarm off,
 so each held Preview is uncached, and each run uses a chunk not opened before.
+Opening a chunk already sends its Preview request, which the Preview tab
+reuses, so the held request is tracked from the chunk open, not the tab click.
 The server process reports Preview requests (chunk id, in flight, finished or
 closed unfinished) over IPC; it observes them without delaying them.
 
@@ -97,6 +99,8 @@ An open tab's event stream keeps its calculator resident, so a calculator
 idle-retires only after the tab closes or loses its stream. The break therefore
 navigates away and waits for an idle retirement with no calculator left
 running, confirmed by calculator lifecycle events sent from the server process.
+App code without `onCalculatorTransition` (an older `main`) reports retirements
+through `onCalculatorLifecycle` instead; the receipt names the observer used.
 A failure, restart or eviction does not confirm a break. The idle deadline comes
 from `--idle-ms` (default `RS3_WORKER_IDLE_MS` or 5000).
 
@@ -109,7 +113,8 @@ Receipts go to `.local/perf/real-shape-runs/`. Each one holds:
 - the measured source: commit, whether `app/` or `scripts/perf/` had local
   changes, and a SHA-256 over those tracked files as checked out
   (`scripts/perf/source-identity.mjs`; Lane A/B receipts carry it as
-  `benchSource`);
+  `benchSource`), and the same for `app/` alone (`appSource`), so a baseline
+  run with this bench on an older commit still proves its app code unchanged;
 - the raw samples and their failures, plus the held Preview's request outcome
   for `supersession` and `tab-switch`;
 - fixture shape counts;

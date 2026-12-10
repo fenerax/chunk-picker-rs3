@@ -296,6 +296,7 @@ export function formatMarkdown(receipt) {
     `Label \`${receipt.label}\`, ${receipt.capturedAt}. Chrome ${receipt.emulation.latencyMs} ms added latency, ${receipt.emulation.cpuThrottle}x CPU slowdown; calculator idle deadline ${receipt.idleMs} ms.`, '',
     receipt.source?.sourceSha256 ? `Measured source: commit \`${receipt.source.commit.slice(0, 12)}\`${receipt.source.dirty ? ' with local changes' : ''}, ${receipt.source.paths.join(' + ')} SHA-256 \`${receipt.source.sourceSha256.slice(0, 16)}\` (${receipt.source.files} files).`
       : `Measured source: unknown${receipt.source?.error ? ` (${receipt.source.error})` : ''}.`, '',
+    ...(receipt.appSource?.sourceSha256 ? [`App code: ${receipt.appSource.dirty ? 'local changes against' : 'unchanged from'} commit \`${receipt.appSource.commit.slice(0, 12)}\`, SHA-256 \`${receipt.appSource.sourceSha256.slice(0, 16)}\` (${receipt.appSource.files} files).${receipt.retirementObserver ? ` Retirements reported by the ${receipt.retirementObserver} observer.` : ''}`, ''] : []),
     `**Goal verdict (≤${receipt.verdict.goalMs} ms ${receipt.verdict.statistic}): ${receipt.verdict.verdict}.** ${receipt.verdict.note}`];
   if (receipt.verdict.reasons.length) lines.push('', ...receipt.verdict.reasons.map(reason => `- ${reason}`));
   lines.push('', '| Fixture | Scenario | Measure | n | fail | p50 ms | p90 ms | ack p50 ms |', '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |');
@@ -392,6 +393,7 @@ async function withServer(run, config, fn) {
   run.server.requests.length = 0;
   const startedAt = now();
   const started = await run.server.start({ idleMs: 3600000, predictionPrewarm: run.opts.predictionPrewarm, ...config });
+  run.retirementObserver ??= started.retirementObserver ?? null;
   const before = await adminTimings(started.privateBase, started.accessToken);
   let browser;
   try {
@@ -403,6 +405,8 @@ async function withServer(run, config, fn) {
     run.warmStore[config.name] = await run.server.warmStore();
     // Calculator transitions for this server, relative to its start (closed reasons only).
     run.lifecycle[config.name] = run.server.lifecycle.map(event => ({ ...event, at: round1(event.at - startedAt) }));
+    // Preview request in-flight/end events (request id and chunk id only), relative to server start.
+    run.previewRequests[config.name] = run.server.requests.map(event => ({ ...event, at: round1(event.at - startedAt) }));
     if (browser) { run.errors.push(...browser.ctx.errors.map(error => ({ ...error, server: config.name }))); }
     await closeBrowser(run, browser);
     await run.server.stop();
@@ -455,12 +459,15 @@ async function scenarioWarm(run, fixture) {
 }
 
 /**
- * Clicks Preview on `chunkId` and waits until the server reports that Preview
- * request in flight. Returns the request outcome so far (not-sent, in-flight,
- * or already ended).
+ * Opens `chunkId`, clicks Preview and waits until the server reports that
+ * chunk's Preview request in flight. Opening a chunk already starts its Preview
+ * request (chunk planning asks for the unlock delta) and the Preview tab reuses
+ * it, so the request is tracked from the open, not from the tab click. Returns
+ * the request outcome so far (not-sent, in-flight, or already ended).
  */
 async function startHeldPreview(run, browser, server, chunkId) {
   const since = now();
+  await openChunkBySearch(browser.chrome, chunkId, run.opts.timeout);
   await browser.chrome.evaluate(`document.querySelector('#chunk-info [data-tab="unlock"]')?.click()`);
   await until(() => previewRequestOutcome(server.requests, { chunkId, since }).outcome !== 'not-sent', 15000, 10, 'Preview request in flight').catch(() => {});
   return { since, ...previewRequestOutcome(server.requests, { chunkId, since }) };
@@ -496,7 +503,6 @@ async function scenarioContention(run, fixture, { supersession, tabSwitch }) {
       const fresh = () => others[next++ % others.length];
       if (supersession) for (let i = 0; i < run.opts.runs; i++) {
         const target = fresh();
-        await openChunkBySearch(browser.chrome, target, timeout);
         const held = await startHeldPreview(run, browser, run.server, target);
         if (held.outcome !== 'in-flight') { out.supersession.chunkTasks.push({ ...clickSample(null), failure: `preview-${held.outcome}`, preview: held }); continue; }
         // Cancel: reloading the page aborts the in-flight Preview request.
@@ -515,7 +521,6 @@ async function scenarioContention(run, fixture, { supersession, tabSwitch }) {
       }
       if (tabSwitch) for (let i = 0; i < run.opts.runs; i++) {
         const target = fresh();
-        await openChunkBySearch(browser.chrome, target, timeout);
         const held = await startHeldPreview(run, browser, run.server, target);
         if (held.outcome !== 'in-flight') { out.tabSwitch.chunkTasks.push({ ...clickSample(null), failure: `preview-${held.outcome}`, preview: held }); continue; }
         const from = now();
@@ -594,10 +599,12 @@ async function scenarioIdle(run, fixture, { wake, breakReload }) {
 export async function runBench(opts) {
   const chromeExe = await findChrome(opts.chrome);
   const workspace = assertIsolatedWorkspace(await mkdtemp(path.join(os.tmpdir(), 'rs3-real-shape-browser-')), { prefix: 'rs3-real-shape-browser-' });
-  const run = { opts, chromeExe, workspace, browsers: new Set(), server: null, current: null, fixtures: {}, liveTimings: {}, warmStore: {}, lifecycle: {}, errors: [] };
+  const run = { opts, chromeExe, workspace, browsers: new Set(), server: null, current: null, fixtures: {}, liveTimings: {}, warmStore: {}, lifecycle: {}, previewRequests: {}, errors: [] };
   const capturedAt = new Date().toISOString();
   // What actually ran: commit, local changes and a hash of app/ and scripts/perf/.
-  const source = sourceIdentity();
+  // The app alone, too: a baseline on an older commit can run this branch's
+  // bench (scripts/perf dirty) while app/ stays exactly as committed.
+  const source = sourceIdentity(), appSource = sourceIdentity({ paths: ['app'] });
   const results = {};
   let cleaned = false;
   const cleanup = async () => {
@@ -644,10 +651,10 @@ export async function runBench(opts) {
   for (const byScenario of Object.values(results)) for (const scenario of SCENARIOS) if (!opts.scenarios.includes(scenario)) byScenario[scenario] = { skipped: 'scenario not selected' };
   const verdict = evaluateGoal(realShapeEvidence(results, { runs: Math.max(3, opts.runs) }), { minSamples: 3 });
   return {
-    kind: RECEIPT_KIND, schemaVersion: 2, label: opts.label, capturedAt, disclaimer: DISCLAIMER, source,
+    kind: RECEIPT_KIND, schemaVersion: 2, label: opts.label, capturedAt, disclaimer: DISCLAIMER, source, appSource,
     emulation: { latencyMs: opts.latencyMs, cpuThrottle: opts.cpuThrottle }, idleMs: opts.idleMs, predictionPrewarm: opts.predictionPrewarm, runs: opts.runs,
     environment: { node: process.version, platform: process.platform, cpuCount: os.cpus().length, chrome: path.basename(chromeExe) },
-    fixtures: run.fixtures, verdict, results, liveTimings: run.liveTimings, warmStore: run.warmStore, lifecycle: run.lifecycle, errors: run.errors,
+    fixtures: run.fixtures, verdict, results, liveTimings: run.liveTimings, warmStore: run.warmStore, retirementObserver: run.retirementObserver ?? null, lifecycle: run.lifecycle, previewRequests: run.previewRequests, errors: run.errors,
   };
 }
 
