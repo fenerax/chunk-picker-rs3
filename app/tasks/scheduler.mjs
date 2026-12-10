@@ -832,7 +832,10 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       deadlineMs: active.diagnosticDeadlineMs ?? deadlineMs,
       deadlineAgeMs: active.deadlineStartedAt === undefined ? null : Math.max(0, time - active.deadlineStartedAt) } : null };
   }
+  // The last retirement or failure, so the next calculator wake can say why it was asleep.
+  let lastRetirement;
   function observeLifecycle(event, initiator, reason, error) {
+    lastRetirement = { event, initiator, reason };
     if (!onCalculatorLifecycle) return;
     try {
       const physical = calculatorPool ? worker?.lifecycleWorker : worker;
@@ -1296,7 +1299,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         if (outages.length > 8) outages.shift();
       }
     }
-    if (wakeStarted !== undefined) { liveTimings?.record('calculator-wake', idleClock.now() - wakeStarted, { source: 'computed', calculatorStarted: !calculatorPool || !!worker.startedCalculator }); wakeStarted = undefined; }
+    if (wakeStarted !== undefined) { liveTimings?.record('calculator-wake', idleClock.now() - wakeStarted, { source: 'computed', calculatorStarted: !calculatorPool || !!worker.startedCalculator, retirement: lastRetirement }); wakeStarted = undefined; lastRetirement = undefined; }
     entry.calculatorStarted ||= !!worker.startedCalculator;
     active = entry; entry.startedAt = idleClock.now(); entry.id = ++sequence;
     if (entry.sourceDrain) {

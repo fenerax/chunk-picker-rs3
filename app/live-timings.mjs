@@ -4,7 +4,7 @@ import path from 'node:path';
 
 const requests = new AsyncLocalStorage();
 export const serverActions = Object.freeze(['tasks-full', 'tasks-play', 'tasks-duo', 'tasks-sidebar', 'tasks-inspection', 'preview-first', 'preview-partner', 'how', 'why', 'roll-pool', 'pool-ranking', 'chunk-planning', 'sandbox', 'command', 'state-full', 'state-play', 'calculator-wake', 'worker-start',
-  'area-check', 'death-estimates', 'training-plan', 'history', 'backlog-search']);
+  'calculator-retire', 'area-check', 'death-estimates', 'training-plan', 'history', 'backlog-search']);
 export const clientActions = Object.freeze([
   'client-load-shell', 'client-load-tasks', 'client-load-duo',
   'client-lcp', 'client-interaction-max', 'client-long-task',
@@ -12,7 +12,34 @@ export const clientActions = Object.freeze([
 export const actions = Object.freeze([...serverActions, ...clientActions]);
 const actionSet = new Set(actions);
 const clientActionSet = new Set(clientActions);
-const flags = ['cached', 'coalesced', 'calculatorStarted', 'eligibilitySeeded', 'coldSolverHit', 'failed'];
+// superseded: the server answered 409 because a newer save or click replaced the
+// work. aborted: the client closed the request before the reply finished. Both
+// are counted apart from failed, so cancelled work never reads as an outage.
+const flags = ['cached', 'coalesced', 'calculatorStarted', 'eligibilitySeeded', 'coldSolverHit', 'superseded', 'aborted', 'failed'];
+// Closed calculator lifecycle causes. Retirement events and the wake/start that
+// follows them carry one of these, never a free-form reason or error text.
+export const lifecycleCauses = Object.freeze(['initial', 'idle-sleep', 'capacity-eviction', 'memory-ceiling', 'cancelled-grace', 'resident-cancelled-grace',
+  'profile-retirement', 'superseded-generation', 'maintenance', 'failure', 'restart', 'shutdown', 'other', 'unknown']);
+const lifecycleCauseSet = new Set(lifecycleCauses);
+const reasonActions = new Set(['calculator-wake', 'worker-start', 'calculator-retire']);
+/** Maps a scheduler/pool lifecycle observation ({ event, initiator, reason }) to a closed cause. */
+export function lifecycleCause(observation) {
+  if (!observation || typeof observation !== 'object') return 'unknown';
+  const { event, initiator, reason } = observation;
+  if (event === 'failure') return 'failure';
+  if (event === 'restart' || initiator === 'explicit-restart') return 'restart';
+  if (reason === 'idle-sleep' || reason === 'pool-idle' || initiator === 'idle') return 'idle-sleep';
+  if (initiator === 'capacity-eviction') return 'capacity-eviction';
+  if (initiator === 'memory-ceiling') return 'memory-ceiling';
+  if (reason === 'resident-cancelled-grace') return 'resident-cancelled-grace';
+  if (reason === 'cancelled-grace') return 'cancelled-grace';
+  if (initiator === 'profile-retirement') return 'profile-retirement';
+  if (reason === 'obsolete-generation') return 'superseded-generation';
+  if (initiator === 'maintenance') return 'maintenance';
+  if (initiator === 'shutdown') return 'shutdown';
+  return 'other';
+}
+const cleanCause = value => lifecycleCauseSet.has(value) ? value : undefined;
 const serverStages = new Set(['engineMs', 'collectionMs', 'equipmentMs', 'presentationMs', 'currentBiSMs', 'activityMs', 'predictionMs', 'deathMs', 'totalMs', 'sandboxInputMs', 'sandboxProjectionMs', 'sandboxDeltaMs', 'sandboxSerializationMs', 'preparationMs', 'rollPoolMs', 'howMs', 'areaCheckMs', 'sandboxValidationMs', 'sandboxPoolMs', 'saveMs', 'inlineTasksMs', 'queueMs', 'wakeMs', 'coalesceMs']);
 const clientStages = new Set(['transferKb', 'moduleCount']);
 const stages = new Set([...serverStages, ...clientStages]);
@@ -101,13 +128,18 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
       cached: metadata.source === 'cache', coalesced: !!metadata.coalesced, calculatorStarted: !!metadata.calculatorStarted,
       eligibilitySeeded: metadata.eligibilitySeeded === true,
       coldSolverHit: metadata.source !== 'cache' && metadata.coldSolverHit === true,
+      superseded: !!metadata.superseded, aborted: !!metadata.aborted,
       failed: !!metadata.failed, stages: {} };
+    // Lifecycle actions keep one closed cause; other actions never carry one.
+    const reason = reasonActions.has(action) ? cleanCause(typeof metadata.reason === 'string' ? metadata.reason : metadata.retirement ? lifecycleCause(metadata.retirement) : 'initial') ?? 'unknown' : undefined;
+    if (reason) event.reason = reason;
     const allowStages = clientActionSet.has(action) ? clientStages : serverStages;
     const rawStages = clientActionSet.has(action) ? (metadata.stages ?? {}) : (metadata.source === 'cache' ? {} : metadata.stages ?? {});
     for (const [key, value] of Object.entries(rawStages)) if (allowStages.has(key) && Number.isFinite(value)) event.stages[key] = duration(value);
     let row = hours.get(hour); if (!row) hours.set(hour, row = {});
     const cell = row[action] ??= { count: 0, ...Object.fromEntries(flags.map(flag => [flag, 0])), max: 0, histogram: {}, stages: {} };
     cell.count++; for (const flag of flags) cell[flag] += Number(event[flag]);
+    if (reason) { cell.reasons ??= {}; cell.reasons[reason] = (cell.reasons[reason] ?? 0) + 1; }
     cell.max = Math.max(cell.max, event.durationMs);
     const bin = bucket(event.durationMs); cell.histogram[bin] = (cell.histogram[bin] ?? 0) + 1;
     for (const [key, value] of Object.entries(event.stages)) { const stage = cell.stages[key] ??= { count: 0, totalMs: 0, maxMs: 0 }; stage.count++; stage.totalMs += value; stage.maxMs = Math.max(stage.maxMs, value); }
@@ -130,6 +162,9 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
           for (const flag of flags) cell[flag] = Math.min(cell.count, Math.max(0, Number.isSafeInteger(value[flag]) ? value[flag] : 0));
           for (let i = 0; i <= 422; i++) if (Number.isSafeInteger(value.histogram?.[i]) && value.histogram[i] > 0) cell.histogram[i] = value.histogram[i];
           for (const key of stages) if (value.stages?.[key]) cell.stages[key] = { count: Math.min(cell.count, Math.max(0, Number(value.stages[key].count) || 0)), totalMs: Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Number(value.stages[key].totalMs) || 0)), maxMs: duration(value.stages[key].maxMs) };
+          if (reasonActions.has(action) && value.reasons && typeof value.reasons === 'object') for (const cause of lifecycleCauses) {
+            if (Number.isSafeInteger(value.reasons[cause]) && value.reasons[cause] > 0) (cell.reasons ??= {})[cause] = Math.min(cell.count, value.reasons[cause]);
+          }
           clean[action] = cell;
         }
         hours.set(hour, clean);
@@ -139,6 +174,7 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
         if (!actionSet.has(event?.action) || !Number.isFinite(event.time) || event.time > now() || event.time < now() - HOURS * HOUR) continue;
         const clean = { action: event.action, time: event.time, durationMs: duration(event.durationMs), stages: {} };
         for (const flag of flags) clean[flag] = event[flag] === true;
+        if (reasonActions.has(event.action) && lifecycleCauseSet.has(event.reason)) clean.reason = event.reason;
         for (const key of stages) if (Number.isFinite(event.stages?.[key])) clean.stages[key] = duration(event.stages[key]);
         recent[cursor] = clean; cursor = (cursor + 1) % RECENT; size++;
       }
@@ -157,7 +193,9 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
         row.max = Math.max(row.max, cell.max);
         for (const [key, count] of Object.entries(cell.histogram)) hist[key] = (hist[key] ?? 0) + count;
         for (const [key, value] of Object.entries(cell.stages)) { const s = row.stages[key] ??= { count: 0, totalMs: 0, maxMs: 0 }; s.count += value.count; s.totalMs += value.totalMs; s.maxMs = Math.max(s.maxMs, value.maxMs); }
+        for (const [cause, count] of Object.entries(cell.reasons ?? {})) { row.reasons ??= {}; row.reasons[cause] = (row.reasons[cause] ?? 0) + count; }
       }
+      if (reasonActions.has(action)) row.reasons ??= {};
       for (const percentile of [50, 90, 99]) { let count = 0; row[`p${percentile}`] = 0; for (const key of Object.keys(hist).map(Number).sort((a, b) => a - b)) { count += hist[key]; if (count >= Math.ceil(row.count * percentile / 100)) { row[`p${percentile}`] = Math.min(row.max, upper(key)); break; } } }
       row.cacheHitShare = row.count ? row.cached / row.count : 0; return row;
     });
@@ -209,8 +247,18 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
     }
     return { accepted, rejected };
   }
+  // The cause of the most recent retirement or failure, consumed by the next
+  // calculator start. A start with no retirement before it is the initial one.
+  let pendingStartCause;
+  function recordLifecycle(observation, { lifetimeMs = 0 } = {}) {
+    if (!observation || !['retirement', 'failure', 'restart'].includes(observation.event)) return;
+    const cause = lifecycleCause(observation);
+    pendingStartCause = cause;
+    if (observation.event !== 'restart') record('calculator-retire', Number.isFinite(lifetimeMs) ? lifetimeMs : 0, { source: 'computed', reason: cause, failed: observation.event === 'failure' });
+  }
+  function takeStartCause() { const cause = pendingStartCause ?? 'initial'; pendingStartCause = undefined; return cause; }
   const timer = enabled ? setInterval(() => { void flush(); }, flushMs) : undefined; timer?.unref();
-  return { record, recordClientBatch, summary, flush,
+  return { record, recordClientBatch, recordLifecycle, takeStartCause, summary, flush,
     async pause() { paused = true; await flush({ allowPaused: true }); },
     async resume() { if (paused) { await restore(); paused = false; } },
     request(request, response, operation) {
@@ -236,7 +284,12 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
         current.done = true;
         if (originalWriteHead && response.writeHead !== originalWriteHead) response.writeHead = originalWriteHead;
         response.off('finish', finish); response.off('close', finish);
-        record(action, performance.now() - start, { ...current, failed: !response.writableFinished || response.statusCode >= 400 });
+        // A reply the client abandoned (a newer click, a closed tab) is aborted;
+        // a 409 from a calculation route is superseded work. Neither is a failure.
+        // A refused save (command 409) stays a failure: the change did not apply.
+        const aborted = !response.writableFinished;
+        const superseded = !aborted && response.statusCode === 409 && action !== 'command';
+        record(action, performance.now() - start, { ...current, aborted, superseded, failed: !aborted && !superseded && response.statusCode >= 400 });
       };
       response.once('finish', finish); response.once('close', finish);
       return requests.run(current, operation);

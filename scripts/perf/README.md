@@ -56,6 +56,81 @@ Scenarios:
 Each scenario writes a JSON receipt and a markdown table under
 `.local/perf/synthetic-runs/`. The combined receipt sits beside them.
 
+### Real-shape browser lane
+
+`real-shape-browser-bench.mjs` measures the clicks a progressed duo player makes,
+on an isolated server forked from `real-shape-browser-server.mjs` (scrubbed
+environment, `127.0.0.1:0`, fresh OS temp workspace, synthetic saves only).
+Chrome runs with ~75 ms added latency and a 4× CPU slowdown. Every receipt and
+table is labelled "synthetic fixture, ~75 ms RTT, not live".
+
+```sh
+node scripts/perf/real-shape-browser-bench.mjs                    # 3 runs, every scenario, both fixtures
+node scripts/perf/real-shape-browser-bench.mjs --runs 1 --fixtures zero-level --scenarios cold   # smoke
+```
+
+It runs two fixtures: the progressed real-shape duo (skills, quests,
+completions, travel rules, overrides) and a zero-level control on the same map.
+
+Scenarios:
+
+- `cold`: a fresh server with an empty warm store and a fresh browser profile.
+- `warm`: the same chunk again after a reload.
+- `supersession`: Preview, then Chunk Tasks before Preview settles.
+- `break-reload`: the tab leaves the site, every calculator retires, and the
+  page reloads. The lane reports the first task list, the 304 revalidations and
+  the module waterfall depth.
+- `idle-wake`: the first Chunk Tasks and Preview clicks after that reload.
+
+An open tab's event stream keeps its calculator resident, so a calculator
+idle-retires only after the tab closes or loses its stream. The break therefore
+navigates away and waits for the retirement, confirmed by calculator lifecycle
+events sent from the server process. The idle deadline comes from `--idle-ms`
+(default `RS3_WORKER_IDLE_MS` or 5000).
+
+Receipts go to `.local/perf/real-shape-runs/`. Each one holds:
+
+- the raw samples and their failures;
+- fixture shape counts;
+- cache and calculator state per sample;
+- calculator lifecycle events with closed reasons;
+- live-timings deltas, including superseded and aborted requests and
+  retirement and wake causes;
+- warm-store pack counts.
+
+### What each lane proves
+
+A tab measurement (`predicate: 'settled-v2'`, `scripts/perf/bench-settle.mjs`)
+runs from the click until the panel shows result rows for the current state
+revision, after a paint. Loading copy, last-known rows ("Updating…"), the empty
+frame before an async section load starts, errors and "map changed" never count
+as done. The acknowledgement time (`ackMs`, first loading or result frame) is
+reported separately.
+
+Receipts from the earlier predicate stopped at that empty frame: the rel66 Chunk
+Tasks reading of 11.8 ms was one of them. `--compare` flags those receipts as not
+comparable.
+
+`scripts/perf/bench-verdict.mjs` gives every receipt a goal verdict (≤500 ms
+p90). A receipt cannot claim the goal in any of these cases:
+
+- a required scenario is missing or skipped;
+- a first attempt failed (failures count as infinitely slow, never as dropped
+  samples);
+- only the zero-level control was measured;
+- the cache or calculator state of a sample is unknown.
+
+When the control passes and the progressed fixture misses, the receipt says so.
+
+| Lane | Proves | Cannot prove |
+| --- | --- | --- |
+| A/B `live-site-bench.mjs` | How the live build behaves for the measured save and network. | The goal for anyone else's save; any receipt on a zero-level or synthetic save. |
+| C `synthetic-scale-bench.mjs` | Scaling, stale-response and soak regressions on synthetic worlds. | Real-save latency: no real network, no progressed save. |
+| Real-shape browser | Whether a progressed save's clicks regress, cold, warm, superseded and after a break, with emulated latency. | The live goal. Emulated latency and CPU are not the VPS, its disk, its other pickers or a real phone. |
+
+Only the owner's real save on the live site proves the ≤0.5 s goal. Every
+synthetic receipt says `provesLiveGoal: false`.
+
 ## Server-only route and save measurements
 
 Run `server-routes.mjs` through the shared heavy-work wrapper with an explicit

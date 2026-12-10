@@ -158,12 +158,21 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
   timings = await openLiveTimings(dataDir, { ...liveTimingOptions, paused: !!liveSwap?.standby });
   deepProfiles = await createDeepProfiles(dataDir, { pruneOnOpen: !liveSwap?.standby, enabled: deepProfilesEnabled });
   const originalOnWorker = taskWorkerOptions?.onWorker;
-  taskWorkerOptions = { ...taskWorkerOptions, timings, onWorker(worker) {
+  const originalOnLifecycle = taskWorkerOptions?.onCalculatorLifecycle;
+  // Calculator lifetimes keep their closed retirement cause, and the next start names it.
+  const workerStartedAt = new WeakMap();
+  taskWorkerOptions = { ...taskWorkerOptions, timings, onCalculatorLifecycle(observation) {
+    try { originalOnLifecycle?.(observation); } finally {
+      const startedAt = observation?.worker && workerStartedAt.get(observation.worker);
+      timings.recordLifecycle(observation, { lifetimeMs: startedAt === undefined ? 0 : performance.now() - startedAt });
+    }
+  }, onWorker(worker) {
     originalOnWorker?.(worker); deepProfiles.attach(worker); noteTiming({ calculatorStarted: true });
-    const started = performance.now(); let finished = false;
+    const started = performance.now(); let finished = false; const cause = timings.takeStartCause();
+    if (worker && typeof worker === 'object') workerStartedAt.set(worker, started);
     const complete = failed => {
       if (finished) return; finished = true; worker.off('message', ready); worker.off('exit', exited);
-      timings.record('worker-start', performance.now() - started, { source: 'computed', calculatorStarted: true, failed });
+      timings.record('worker-start', performance.now() - started, { source: 'computed', calculatorStarted: true, failed, reason: cause });
     };
     const ready = message => { if (message.type === 'ready') complete(false); };
     const exited = () => complete(true);

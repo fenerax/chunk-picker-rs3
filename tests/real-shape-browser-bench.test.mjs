@@ -1,0 +1,93 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DISCLAIMER, FIXTURES, SCENARIOS, clickSample, formatMarkdown, ipcWorkerState, liveCalculators, parseCli, realShapeEvidence, retirementsBetween, summarizeSamples } from '../scripts/perf/real-shape-browser-bench.mjs';
+import { evaluateGoal } from '../scripts/perf/bench-verdict.mjs';
+
+const events = [
+  { at: 10, event: 'start' }, { at: 50, event: 'retirement', initiator: 'idle', reason: 'pool-idle' }, { at: 55, event: 'exit' },
+  { at: 100, event: 'start' }, { at: 120, event: 'start' },
+];
+const ok = (ms, extra = {}) => ({ ms, ackMs: 10, attempt: 1, ok: true, cacheState: 'computed', workerState: 'ready', ...extra });
+const fail = failure => ({ ms: null, ackMs: null, attempt: 1, ok: false, failure, cacheState: 'unknown', workerState: 'unknown' });
+
+test('CLI defaults to every scenario on both fixtures, with the idle deadline from the environment', () => {
+  const opts = parseCli([], { RS3_WORKER_IDLE_MS: '7000' });
+  assert.deepEqual([opts.runs, opts.idleMs, opts.latencyMs, opts.cpuThrottle, opts.predictionPrewarm], [3, 7000, 75, 4, true]);
+  assert.deepEqual(opts.scenarios, [...SCENARIOS]);
+  assert.deepEqual(opts.fixtures, [...FIXTURES]);
+  assert.equal(parseCli(['--idle-ms', '2500'], {}).idleMs, 2500);
+  assert.equal(parseCli(['--no-prediction-prewarm'], {}).predictionPrewarm, false);
+  assert.throws(() => parseCli(['--scenarios', 'cold,live'], {}), /subset/);
+  assert.throws(() => parseCli(['--runs', '0'], {}), /positive/);
+  assert.throws(() => parseCli(['--allow-writes'], {}), /Unknown argument/);
+  assert.equal(parseCli(['--label', '../x y'], {}).label, '..xy');
+});
+
+test('calculator state comes from IPC lifecycle events', () => {
+  assert.equal(liveCalculators(events, 20), 1);
+  assert.equal(liveCalculators(events, 60), 0);
+  assert.equal(liveCalculators(events), 2);
+  assert.equal(ipcWorkerState(events, 5, 15), 'cold-start');
+  assert.equal(ipcWorkerState(events, 20, 40), 'ready');
+  assert.equal(ipcWorkerState(events, 60, 90), 'retired', 'all exited and none started');
+  assert.equal(ipcWorkerState(events, 110, 115, 60), 'woken', 'started after the confirmed break, before the click');
+  assert.equal(ipcWorkerState(events, 110, 115), 'ready');
+  assert.equal(ipcWorkerState([], 0, 10), 'unknown');
+  assert.deepEqual(retirementsBetween(events, 0, 200), { 'pool-idle': 1 });
+  assert.deepEqual(retirementsBetween(events, 60, 200), {});
+});
+
+test('a click sample is ok only when settled, and keeps its states and server timing', () => {
+  const settled = { outcome: 'settled', clickToPaintMs: 420, ackMs: 18, source: 'server', revisionOk: true, states: ['loading@18', 'settled@420'],
+    serverTiming: [{ route: '/api/chunk-planning', status: 200, totalMs: 380, desc: 'computed', extra: 'dropped' }], worker: { coldStart: false, restartsDelta: 0, lastStatus: 'ready' } };
+  const sample = clickSample(settled, { lifecycle: events, from: 20, to: 40 });
+  assert.deepEqual([sample.ok, sample.ms, sample.ackMs, sample.cacheState, sample.workerState], [true, 420, 18, 'computed', 'ready']);
+  assert.deepEqual(sample.serverTiming, [{ route: '/api/chunk-planning', status: 200, totalMs: 380, desc: 'computed' }]);
+  const timedOut = clickSample({ outcome: 'timeout', timeout: 'settled', clickToPaintMs: null, ackMs: 20, serverTiming: [] }, { lifecycle: events, from: 20, to: 40 });
+  assert.deepEqual([timedOut.ok, timedOut.ms, timedOut.failure, timedOut.cacheState], [false, null, 'settled', 'unknown']);
+  const stale = clickSample({ outcome: 'stale-revision', failed: 'stale-revision', clickToPaintMs: null, serverTiming: [{ desc: 'cache' }] }, { lifecycle: [], from: 0, to: 1 });
+  assert.equal(stale.failure, 'stale-revision');
+  // With no IPC evidence the SSE summary is the fallback.
+  assert.equal(stale.workerState, 'unknown');
+  assert.deepEqual([clickSample(null).ok, clickSample(null).failure], [false, 'step-error']);
+});
+
+test('summaries count failures as misses rather than dropping them', () => {
+  assert.deepEqual(summarizeSamples([ok(100), ok(200), ok(300)]), { n: 3, failures: 0, p50: 200, p90: 300, ackP50: 10 });
+  const withFailure = summarizeSamples([ok(100), ok(200), fail('timeout')]);
+  assert.equal(withFailure.p90, 'failed');
+  assert.equal(withFailure.failures, 1);
+});
+
+test('receipt evidence covers every scenario per fixture, and a skipped fixture blocks the goal', () => {
+  const fast = [ok(100), ok(120), ok(140)];
+  const full = Object.fromEntries(FIXTURES.map(fixture => [fixture, {
+    cold: { chunkTasks: fast, preview: fast }, warm: { chunkTasks: fast, preview: fast }, 'idle-wake': { chunkTasks: fast, preview: fast },
+    supersession: { chunkTasks: fast }, 'break-reload': { load: fast },
+  }]));
+  const evidence = realShapeEvidence(full);
+  assert.equal(evidence.scope, 'synthetic-local');
+  assert.equal(evidence.scenarios.length, 16);
+  assert.ok(evidence.scenarios.some(scenario => scenario.id === 'load:break-reload:progressed'));
+  const met = evaluateGoal(evidence);
+  assert.equal(met.verdict, 'meets-goal');
+  assert.equal(met.provesLiveGoal, false);
+  const controlOnly = { ...full, progressed: Object.fromEntries(SCENARIOS.map(scenario => [scenario, { skipped: 'fixture not selected' }])) };
+  const verdict = evaluateGoal(realShapeEvidence(controlOnly));
+  assert.equal(verdict.verdict, 'incomplete');
+  assert.ok(verdict.reasons.includes('only the zero-level control was measured; a progressed fixture is required'));
+  const slowIdle = { ...full, progressed: { ...full.progressed, 'idle-wake': { chunkTasks: [ok(100), ok(120), fail('no-idle-retirement')], preview: fast } } };
+  assert.equal(evaluateGoal(realShapeEvidence(slowIdle)).verdict, 'misses-goal');
+});
+
+test('the markdown receipt carries the disclaimer, the verdict and the break-reload network shape', () => {
+  const results = { progressed: { cold: { chunkTasks: [ok(4200)], preview: [ok(900)] }, 'break-reload': { load: [ok(9000)], loads: [{ tasksShownMs: 9000, http304: 240, jsWaterfallDepth: 6, fromDiskCache: 4 }] }, warm: { skipped: 'scenario not selected' } } };
+  const receipt = { label: 'before', capturedAt: '2026-12-09T00:00:00.000Z', emulation: { latencyMs: 75, cpuThrottle: 4 }, idleMs: 5000, results,
+    verdict: evaluateGoal(realShapeEvidence(results)) };
+  const markdown = formatMarkdown(receipt);
+  assert.match(markdown, new RegExp(DISCLAIMER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(markdown, /misses-goal/);
+  assert.match(markdown, /\| progressed \| cold \| Chunk Tasks click → rows settled \| 1 \| 0 \| 4200 \| 4200 \| 10 \|/);
+  assert.match(markdown, /\| progressed \| warm \| .* skipped: scenario not selected/);
+  assert.match(markdown, /\| progressed \| #1 \| 9000 \| 240 \| 6 \| 4 \|/);
+});
