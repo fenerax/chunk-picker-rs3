@@ -37,7 +37,7 @@ const queueFull = () => Object.assign(new Error('Task calculation budget is full
 const positive = (value, name, minimum = 1) => {
   if (!Number.isSafeInteger(value) || value < minimum) throw new TypeError(`${name} must be an integer of at least ${minimum}.`);
 };
-const superseded = () => Object.assign(new Error('Calculation superseded by a newer save. Request the current tasks.'), { status: 409 });
+const superseded = () => Object.assign(new Error('Calculation superseded by a newer save. Request the current tasks.'), { status: 409, superseded: true });
 const residentPlanningUnavailable = () => Object.assign(new Error('Resident planning yielded or missed.'), { code: 'RESIDENT_PLANNING_UNAVAILABLE' });
 // Isolate native allocations and relay heaps on every server platform. Explicit
 // thread mode is retained for diagnostics; production uses owned processes.
@@ -251,7 +251,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
       workerData: (includeCatalogue, group) => native
         ? scheduledWorkerInput(group === 'foreground' || options.workerPreparation.persistent ? options.workerPreparation.input() : options.workerData, includeCatalogue) : options.workerData,
       sessions, clock: options.idleClock, memoryUsage: options.calculatorMemoryUsage,
-      onWorker: options.onWorker, onCalculatorLifecycle: options.onCalculatorLifecycle,
+      onWorker: options.onWorker, onCalculatorLifecycle: options.onCalculatorLifecycle, onCalculatorTransition: options.onCalculatorTransition,
       onReady: native ? message => options.workerPreparation.accept(message) : undefined, onTaskCatalogue: options.onTaskCatalogue,
       idleMs: options.idleMs ?? Number(process.env.RS3_WORKER_IDLE_MS ?? 600000), startupDeadlineMs: options.startupDeadlineMs });
   }
@@ -584,7 +584,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
         });
       }
       if (type !== 'death-estimates') return raceSavedPrediction(foreground.evaluate(state, memberId, type, chunkId, key, input, requestSignal, chunkIds, resultView, stateInput, duoSidebarProjection, pickerId, false, undefined, playV2Deadline));
-      if (state.revision < picker.latestRevision) return Promise.reject(Object.assign(new Error('Calculation superseded by a newer save. Request the current tasks.'), { status: 409 }));
+      if (state.revision < picker.latestRevision) return Promise.reject(superseded());
       if (!death) {
         // Expose the lane before it is ready: startup admissions use its bounded
         // queue and request watchdog, rather than accumulating promise waiters.
@@ -752,7 +752,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
   cacheByteLimit = 128 * 1024 * 1024, maxPrewarmQueue = 256, strictRevision = false, shareSnapshots = false, duoResults = false,
   idleMs = Number(process.env.RS3_WORKER_IDLE_MS ?? 600000), idleClock = { now: () => performance.now(), setTimeout, clearTimeout }, retainActivePrediction = false,
   cancelledGraceMs = CANCELLED_GRACE_MS, residentCancelledGraceMs = RESIDENT_CANCELLED_GRACE_MS, predictCancelledGraceMs = PREDICT_CANCELLED_GRACE_MS,
-  evaluateCancelledGraceMs = EVALUATE_CANCELLED_GRACE_MS, stuckMs = 120000, signal, fairness, calculatorPool, sessions, timings: liveTimings, onWorker, onCalculatorLifecycle, deadlineClock = { setTimeout, clearTimeout },
+  evaluateCancelledGraceMs = EVALUATE_CANCELLED_GRACE_MS, stuckMs = 120000, signal, fairness, calculatorPool, sessions, timings: liveTimings, onWorker, onCalculatorLifecycle, onCalculatorTransition, deadlineClock = { setTimeout, clearTimeout },
   serializeFlush = work => Promise.resolve().then(work),
 } = {}) {
   for (const [name, value] of Object.entries({ maxQueue, waitDeadlineMs, maxQueuedInputBytes, deadlineMs, firstCalculationDeadlineMs, startupDeadlineMs, backoffMs, maxBackoffMs, cacheLimit })) positive(value, name);
@@ -843,7 +843,19 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       deadlineMs: active.diagnosticDeadlineMs ?? deadlineMs,
       deadlineAgeMs: active.deadlineStartedAt === undefined ? null : Math.max(0, time - active.deadlineStartedAt) } : null };
   }
+  // The last retirement or failure, so the next calculator wake can say why it
+  // was asleep. A pool reports its own physical retirements here as well.
+  let lastRetirement;
+  const transitioned = new WeakSet();
   function observeLifecycle(event, initiator, reason, error) {
+    lastRetirement = { event, initiator, reason };
+    // Physical transitions belong to whoever owns the process: this lane
+    // without a pool, else the pool (told the cause through the endpoint).
+    if (calculatorPool) { if (worker) worker.retirementCause = lastRetirement; }
+    else if (worker && !transitioned.has(worker)) {
+      transitioned.add(worker);
+      try { onCalculatorTransition?.({ worker, event, initiator, reason }); } catch { /* Observe only. */ }
+    }
     if (!onCalculatorLifecycle) return;
     try {
       const physical = calculatorPool ? worker?.lifecycleWorker : worker;
@@ -1307,7 +1319,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         if (outages.length > 8) outages.shift();
       }
     }
-    if (wakeStarted !== undefined) { liveTimings?.record('calculator-wake', idleClock.now() - wakeStarted, { source: 'computed', calculatorStarted: !calculatorPool || !!worker.startedCalculator }); wakeStarted = undefined; }
+    if (wakeStarted !== undefined) { liveTimings?.record('calculator-wake', idleClock.now() - wakeStarted, { source: 'computed', calculatorStarted: !calculatorPool || !!worker.startedCalculator, retirement: lastRetirement }); wakeStarted = undefined; lastRetirement = undefined; }
     entry.calculatorStarted ||= !!worker.startedCalculator;
     active = entry; entry.startedAt = idleClock.now(); entry.id = ++sequence;
     if (entry.sourceDrain) {
@@ -1420,7 +1432,8 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         ? scheduledWorkerInput(includeReadyCatalogue || workerPreparation?.persistent ? workerPreparation?.input() ?? workerData : workerData, includeReadyCatalogue && !receivedCatalogue) : workerData); }
     catch (error) { failure('worker-start', error); return; }
     if (calculatorPool && onCalculatorLifecycle) worker.lifecycleState = lifecycleState;
-    if (!calculatorPool) onWorker?.(worker);
+    if (calculatorPool) worker.noteRetirement = cause => { lastRetirement = cause; };
+    if (!calculatorPool) onWorker?.(worker, { previous: lastRetirement });
     const launchedWorker = worker;
     if (PROFILE_ENABLED) profile.workerSpawned(profileLane, worker);
     startupTimer = setTimeout(() => failure('startup-deadline', new Error('Task worker startup deadline exceeded.')), startupDeadlineMs);
@@ -1878,7 +1891,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       for (const entry of [...pending.values()]) {
         if (entry.pickerId !== pickerId || entry.revision >= revision || (memberId && entry.memberId !== memberId) || (entry.type === 'evaluate' && entry.input === input)) continue;
         counts.superseded++;
-        cancel(entry, Object.assign(new Error('Calculation superseded by a newer save. Request the current tasks.'), { status: 409 }));
+        cancel(entry, superseded());
       }
     },
     supersedeDisplay(revision, pickerId) {
