@@ -121,38 +121,36 @@ test('one-reservation budgets bound all pickers and interactive work interrupts 
   a.cancelPrewarm();
 });
 
-for (const type of ['predict', 'death-estimates', 'duo']) test(`requested ${type} reclaims idle foreground RSS while retaining foreground headroom`, async t => {
+for (const type of ['predict', 'death-estimates', 'duo']) test(`requested ${type} borrows the idle foreground calculator instead of evicting it`, async t => {
   const { scheduler, scopes: [a, b], evaluate, workers } = await fixture(t);
   const close = a.openSession(); t.after(close);
   const initial = evaluate(a); workers[0].finish(); await initial;
+  // Foreground RSS leaves no room for a second reservation.
   workers[0].bytes = 250;
-  let releaseExit;
-  workers[0].terminate = () => new Promise(resolve => { releaseExit = () => { workers[0].terminated = true; resolve(); }; });
-  t.after(() => releaseExit?.());
-  // Unsolicited work cannot displace foreground, even with writable interest.
+  // Unsolicited work can neither displace nor borrow foreground, even with writable interest.
   assert.equal(a.prewarm(state, 'input', [{ memberId: 'one', chunkIds: ['101'] }]).queued, 1);
   await tick();
-  assert.equal(workers.length, 1); assert.equal(releaseExit, undefined);
+  assert.equal(workers.length, 1); assert.equal(workers[0].messages.filter(message => message.type === 'predict').length, 0);
   a.cancelPrewarm();
   const requested = type === 'duo'
     ? a.evaluate(state, 'one', 'evaluate', undefined, 'group', 'input', undefined, [], 'play-v1', undefined, 'duo')
     : evaluate(a, 'requested', type);
   await tick();
-  assert.equal(typeof releaseExit, 'function', 'the idle foreground calculator must be reclaimed');
-  assert.equal(workers.length, 1, 'retiring memory is still charged');
-  assert.equal(scheduler.getDiagnostics().calculators.reservedBytes, 250);
-  releaseExit(); await tick(); await tick();
-  assert.equal(workers.length, 2);
-  assert.equal(workers[1].messages.findLast(message => message.id).type, type === 'duo' ? 'evaluate' : type);
-  // The advisory job stays active while the next foreground request wakes.
+  // Evicting it used to cost the next list, roll or Chunk Tasks a cold start.
+  assert.equal(workers[0].terminated, undefined, 'the idle foreground calculator is kept');
+  assert.equal(workers.length, 1, 'no second calculator fits the memory budget');
+  assert.equal(workers[0].messages.findLast(message => message.id).type, type === 'duo' ? 'evaluate' : type);
+  // The next foreground request waits for the warm calculator instead of cold-starting one.
   const next = evaluate(b, 'next-foreground');
   await tick(); await tick();
-  assert.equal(workers.length, 3);
-  assert.equal(workers[2].messages.findLast(message => message.id).type, 'evaluate');
-  assert.equal(scheduler.getDiagnostics().calculators.reservedBytes, 200);
-  assert.ok(scheduler.getDiagnostics().calculators.peak <= 3);
-  workers[2].finish(); await next;
-  workers[1].finish(); await requested;
+  assert.equal(workers.length, 1);
+  workers[0].finish(); await requested;
+  await tick(); await tick();
+  assert.equal(workers[0].messages.findLast(message => message.id).pickerId, ids[1]);
+  workers[0].finish(); await next;
+  assert.equal(workers.length, 1);
+  assert.equal(scheduler.getDiagnostics().calculators.evictions, 0);
+  assert.equal(workers[0].terminated, undefined);
 });
 
 test('an opened session retains the startup calculator before the first task request, without allocating more workers', async t => {
@@ -543,15 +541,20 @@ for (const requested of [false, true]) test(`expired queued warming releases the
   const close = b.openSession(); t.after(close);
   await idleClock.advance(150);
   assert.equal(b.prewarm(state, 'input', [{ memberId: 'one', chunkIds: ['101'] }]).queued, 1);
-  const request = requested ? evaluate(c, 'requested', 'predict') : undefined;
+  if (requested) {
+    // Requested work borrows the idle foreground calculator instead of
+    // waiting for memory, and returns it before the warming runs.
+    const request = evaluate(c, 'requested', 'predict');
+    await tick();
+    assert.equal(workers.length, 1);
+    assert.equal(workers[0].messages.findLast(message => message.id).pickerId, ids[2]);
+    assert.equal(workers[0].messages.findLast(message => message.id).chunkId, '100');
+    workers[0].finish(); await request; await tick();
+  }
   workers[0].bytes = 100;
   await idleClock.advance(100);
   assert.equal(workers.length, 2, 'eligible work must acquire the free reservation');
-  assert.equal(workers[1].messages.findLast(message => message.id).pickerId, ids[requested ? 2 : 1]);
-  if (requested) {
-    assert.equal(workers[1].messages.findLast(message => message.id).chunkId, '100');
-    workers[1].finish(); await request; await tick();
-  }
+  assert.equal(workers[1].messages.findLast(message => message.id).pickerId, ids[1]);
   assert.equal(workers[1].messages.findLast(message => message.id).chunkId, '101');
   workers[1].finish(); await tick();
   assert.equal(scheduler.getDiagnostics().predictionLane.retainedWork.pending, 0);

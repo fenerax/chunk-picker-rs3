@@ -715,24 +715,24 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
 }
 
 // A cancelled job that never replies keeps its calculator until a watchdog
-// retires it. Cooperative calculators reply well inside these limits; only a
-// stuck native segment reaches them. Interactive work queued behind either
-// kind waits for this grace, so both stay short.
-// - CANCELLED_GRACE_MS: an abandoned pooled job another lane needs.
-// - RESIDENT_CANCELLED_GRACE_MS: an optional resident read (chunk planning,
-//   proof export) preempted by foreground work.
+// retires it. Cooperative calculators reply at their next checkpoint; only a
+// stuck native segment reaches these limits. Interactive work queued behind
+// either kind waits for this grace, so it stays bounded.
+// - COOPERATIVE_CANCELLED_GRACE_MS: every cancelled job except a Preview. The
+//   engine checks its cancel flag between solver segments (resident planning
+//   between lookup steps) and replies cancelled; one uninterruptible segment
+//   can exceed 25 ms by far. Killing it instead made the next list, roll,
+//   Chunk Tasks or Preview wait for process exit plus a cold calculator start
+//   (5-10 s on the full game, the same cost as an idle wake).
 // - PREDICT_CANCELLED_GRACE_MS: a measured advisory Preview. Rapid chunk
 //   clicks cancel it repeatedly; a cooperative reply arrives well inside this
 //   window, so killing the worker early only forces a cold restart.
-// - EVALUATE_CANCELLED_GRACE_MS: a task list superseded by a save. The engine
-//   checks its cancel flag between solver segments and replies cancelled; one
-//   uninterruptible segment can exceed 25 ms by far. Killing it instead made
-//   the next inline list, roll and Chunk Tasks wait for process exit plus a
-//   cold calculator start (5-8 s on the full game) during task-tick bursts.
-export const CANCELLED_GRACE_MS = 25;
-export const RESIDENT_CANCELLED_GRACE_MS = 25;
+// The older per-kind names remain as aliases of the cooperative grace.
+export const COOPERATIVE_CANCELLED_GRACE_MS = 3000;
+export const CANCELLED_GRACE_MS = COOPERATIVE_CANCELLED_GRACE_MS;
+export const RESIDENT_CANCELLED_GRACE_MS = COOPERATIVE_CANCELLED_GRACE_MS;
 export const PREDICT_CANCELLED_GRACE_MS = 4000;
-export const EVALUATE_CANCELLED_GRACE_MS = 3000;
+export const EVALUATE_CANCELLED_GRACE_MS = COOPERATIVE_CANCELLED_GRACE_MS;
 
 /** One worker, bounded snapshots, and a bounded lifetime restart budget. */
 async function createWorkerLane({ workerData, workerPreparation, workerFactory = nativeWorker, includeReadyCatalogue = true, onCreated, onEvaluation, onSleep, onEligibilitySeedRequest, onTaskCatalogue,
@@ -1313,7 +1313,10 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         legacy: { maps: Object.fromEntries((members ?? []).filter(member => member.sourceMapId !== undefined)
           .map(member => [member.sourceMapId, { rules: legacy?.maps?.[member.sourceMapId]?.rules }])) } };
     }
-    if (firstCalculation && entry.type !== 'prepare-rules' && !entry.residentOnly) {
+    // A pooled lane can stay ready while the pool retires its idle calculator
+    // (idle timer, memory ceiling, eviction or crash). A freshly started one
+    // compiles and loads like a wake, so its first job gets the same allowance.
+    if ((firstCalculation || calculatorPool && worker.startedCalculator) && entry.type !== 'prepare-rules' && !entry.residentOnly) {
       firstCalculation = false;
       deadline(entry, Math.max(deadlineMs, firstCalculationDeadlineMs));
     } else deadline(entry);

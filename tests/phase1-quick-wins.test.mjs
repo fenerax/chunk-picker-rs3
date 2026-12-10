@@ -537,9 +537,11 @@ async function graceFixture(t, supports, options = {}) {
   return { clock, workers, retirements, scheduler, sent };
 }
 
-test('cancelled-grace timing: resident reads and sandbox keep 25 ms, an advisory Preview waits PREDICT_CANCELLED_GRACE_MS', async t => {
-  assert.equal(RESIDENT_CANCELLED_GRACE_MS, 25);
-  assert.equal(CANCELLED_GRACE_MS, 25);
+test('cancelled-grace timing: resident reads and sandbox wait the cooperative grace, an advisory Preview waits PREDICT_CANCELLED_GRACE_MS', async t => {
+  // A cooperative engine checkpoint can outlast 25 ms by far; a healthy
+  // calculator must be able to answer before it is killed.
+  assert.ok(RESIDENT_CANCELLED_GRACE_MS >= 1000);
+  assert.ok(CANCELLED_GRACE_MS >= 1000);
   assert.equal(PREDICT_CANCELLED_GRACE_MS, 4000);
   const before = createGroupState([{ id: 'actor1', name: 'Synth 1', unlocked: ['12341'] }]);
 

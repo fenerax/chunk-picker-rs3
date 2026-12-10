@@ -41,9 +41,8 @@ function revisions() {
   return { before, after };
 }
 
-test('the cooperative evaluate grace is longer than the generic one', () => {
-  assert.equal(CANCELLED_GRACE_MS, 25);
-  assert.ok(EVALUATE_CANCELLED_GRACE_MS >= 1000, 'a cooperative engine checkpoint must be able to answer before the calculator is killed');
+test('every cooperative cancellation grace leaves room for an engine checkpoint', () => {
+  for (const graceMs of [CANCELLED_GRACE_MS, EVALUATE_CANCELLED_GRACE_MS]) assert.ok(graceMs >= 1000, 'a cooperative engine checkpoint must be able to answer before the calculator is killed');
 });
 
 test('a burst save does not kill the foreground calculator that is finishing a superseded task list', async t => {

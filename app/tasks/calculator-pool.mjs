@@ -213,7 +213,15 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
           ?? ordered.find(value => canAllocate(value.endpoint)) ?? ordered[0];
         // Retiring processes still own their RSS and reservation until exit.
         if (sessions && (sessions.memoryBytes === 0 || reserved() > sessions.memoryBytes)) break;
-        const slot = idleSlots.find(value => usable(value, selected.endpoint));
+        // Requested advisory work that cannot fit a second calculator borrows
+        // the idle foreground one for this job. Evicting it cost the advisory
+        // job a cold start and then the next list, roll or Chunk Tasks another.
+        const borrow = () => interactive && sessions && limit > 1 && selected.endpoint.group === 'advisory'
+          && !canAllocate(selected.endpoint)
+          && ![...slots].some(value => !value.ready && !value.stopping && usable(value, selected.endpoint))
+          && [...slots].filter(value => value.group === 'advisory').length < limit - 1
+          ? idleSlots.find(value => value.group === 'foreground') : undefined;
+        const slot = idleSlots.find(value => usable(value, selected.endpoint)) ?? borrow();
         if (!slot) {
           const starting = [...slots].some(value => !value.ready && !value.stopping && usable(value, selected.endpoint));
           if (canAllocate(selected.endpoint)) {
@@ -222,21 +230,19 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
               waiting.delete(endpoint); queueMicrotask(() => { if (!endpoint.stopped) endpoint.emit('error', error); });
             }
           } else if (interactive && sessions && !starting && idleSlots.length && ![...slots].some(value => value.stopping)
-            && (selected.endpoint.group === 'foreground' || limit === 1 || [...slots].filter(value => value.group === 'advisory').length < limit - 1)) {
-            // Requested advisory work may reclaim an idle foreground graph.
-            // Retirement stays charged until exit, and canAllocate still reserves
-            // headroom to respawn foreground lazily for the next request.
+            && (selected.endpoint.group === 'foreground' || limit === 1)) {
+            // A foreground request may reclaim an idle advisory graph. Retirement
+            // stays charged until exit; requested advisory work borrows instead.
             const oldest = evictionOrder(idleSlots)[0];
             evictions++; void retire(oldest, false, 'capacity-eviction', 'interactive-capacity');
           } else if (interactive && !starting && ![...slots].some(value => value.stopping && usable(value, selected.endpoint))) {
             // Memory and physical slots are shared across groups. A foreground
             // request must be able to displace unsolicited advisory production.
-            // An advisory request already holding its limit - 1 share cannot
-            // use a freed foreground calculator, so it never asks one to yield:
-            // that retired the foreground graph for nothing and left the next
-            // list, roll or Chunk Tasks request waiting on a cold start.
-            const helps = value => usable(value, selected.endpoint) || selected.endpoint.group === 'foreground'
-              || [...slots].filter(slot => slot.group === 'advisory').length < limit - 1;
+            // An advisory request never asks a foreground calculator to yield:
+            // that retired the foreground graph and left the next list, roll
+            // or Chunk Tasks request waiting on a cold start. It borrows the
+            // foreground calculator once that falls idle instead.
+            const helps = value => usable(value, selected.endpoint) || selected.endpoint.group === 'foreground';
             for (const value of evictionOrder([...slots])) if (!value.stopping && helps(value)) {
               if (!value.ready && value.group === 'advisory' && selected.endpoint.group === 'foreground'
                 && value.pendingOwner?.yieldWhileStarting?.()) break;
