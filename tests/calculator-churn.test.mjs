@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { createTaskScheduler, CANCELLED_HANDOFF_MS, RESIDENT_CANCELLED_GRACE_MS } from '../app/tasks/scheduler.mjs';
+import { createTaskScheduler, RESIDENT_CANCELLED_GRACE_MS } from '../app/tasks/scheduler.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { manualClock } from './helpers/process-lifecycle.mjs';
 
@@ -9,17 +9,21 @@ import { manualClock } from './helpers/process-lifecycle.mjs';
 // Fake pooled calculators answer only what each test tells them to; both the
 // deadline and idle clocks are manual, so nothing waits on wall-clock time.
 const SUPPORTS = ['evaluate', 'prepare-rules', 'predict', 'roll-pool', 'death-estimates', 'sandbox', 'chunk-planning', 'resident-chunk-planning'];
-async function poolFixture(t, { holdReady = false, ...options } = {}) {
-  const clock = manualClock(), workers = [], retirements = [];
-  const fixture = { holdReady };
+async function poolFixture(t, { holdReady = false, exitMs = 0, ...options } = {}) {
+  const clock = manualClock(), workers = [], retirements = [], sentTimes = new Map();
+  const fixture = { holdReady, sentAt: message => sentTimes.get(message) };
   const scheduler = await createTaskScheduler({ eligibilityProofSeeding: false, deadlineClock: clock, idleClock: clock, maxRestarts: 3, maxCalculators: 2,
     calculatorMemoryUsage: worker => worker.bytes, ...options,
     onCalculatorLifecycle: ({ event, reason }) => { if (event === 'retirement') retirements.push(reason); },
     workerFactory() {
       const worker = new EventEmitter();
       worker.messages = []; worker.bytes = 100;
-      worker.postMessage = message => worker.messages.push(message);
-      worker.terminate = async () => { worker.terminated = true; worker.emit('exit', 0); };
+      worker.postMessage = message => { worker.messages.push(message); sentTimes.set(message, clock.now()); };
+      // A wedged process takes exitMs to exit after it is terminated.
+      worker.terminate = () => new Promise(resolve => {
+        const exit = () => { worker.terminated = true; worker.emit('exit', 0); resolve(); };
+        if (exitMs) clock.setTimeout(exit, exitMs); else exit();
+      });
       worker.reply = (message, fields = {}) => worker.emit('message', { id: message.id, pickerId: message.pickerId, result: { tasks: [] }, evaluationMs: 1, ...fields });
       workers.push(worker);
       worker.ready = () => worker.emit('message', { type: 'ready', catalogue: [], supports: SUPPORTS });
@@ -49,140 +53,70 @@ async function warmForeground(f, state, key = 'first-list') {
   return worker;
 }
 
-// A native engine checks its cancel flag between solver segments. One
-// segment routinely outlasts 25 ms; a healthy calculator must not be killed
-// (and cold-started for 5-10 s) merely for being mid-segment, as long as no
-// other work waits for it.
-test('a resident read whose requester left keeps its calculator through a slow cooperative segment', async t => {
-  const f = await poolFixture(t);
+// Main's timing for Tasks behind a disconnected, wedged resident read: the
+// read is retired RESIDENT_CANCELLED_GRACE_MS after its cancel, so a Tasks
+// request never waits longer than that plus the old process's exit. Arriving
+// after the exit, it dispatches at once on a replacement calculator.
+const EXIT_MS = 1000;
+for (const arrival of [100, 1200]) test(`Tasks arriving ${arrival} ms after a disconnected wedged resident read dispatches no later than on main`, async t => {
+  assert.equal(RESIDENT_CANCELLED_GRACE_MS, 25);
+  const f = await poolFixture(t, { maxCalculators: 1, exitMs: EXIT_MS });
   const state = synthetic();
   const foreground = await warmForeground(f, state);
   const controller = new AbortController();
   const plan = f.scheduler.evaluate(state, 'actor1', 'chunk-planning', '12342', 'plan', 'tick-1', controller.signal).catch(error => error);
   await until(() => f.sent('chunk-planning').length === 1, () => 'resident planning was not dispatched');
-  const read = f.sent('chunk-planning')[0];
-  assert.equal(read.worker, foreground); assert.equal(read.message.residentOnly, true);
+  assert.equal(f.sent('chunk-planning')[0].worker, foreground);
+  const cancelledAt = f.clock.now();
   controller.abort(); assert.equal((await plan).name, 'AbortError');
-  await until(() => f.sent('cancel').length === 1, () => 'the resident read was not cancelled');
-  await f.clock.advance(250);
-  assert.equal(foreground.terminated, undefined, 'a calculator still inside its cooperative segment is kept');
-  read.worker.emit('message', { id: read.message.id, pickerId: read.message.pickerId, residentPlanningMiss: true, evaluationMs: 250 });
+  const step = async ms => { for (let i = 0; i < ms / 25; i++) { await f.clock.advance(25); await settle(); } };
+  await step(arrival);
+  const list = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'next-list', 'tick-1', undefined, [], 'full');
   await settle();
-  const list = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'next-list', 'tick-1', undefined, [], 'full');
-  await until(() => f.sent('evaluate').length === 2, () => 'the list never reached the released calculator');
-  const next = f.sent('evaluate')[1];
-  assert.equal(next.worker, foreground, 'the list reuses the warm calculator');
-  next.worker.reply(next.message); await list;
-  assert.deepEqual(f.retirements, []);
-});
-
-test('an uncontended resident read that never answers is retired after its watchdog', async t => {
-  const f = await poolFixture(t);
-  const state = synthetic();
-  const foreground = await warmForeground(f, state);
-  const controller = new AbortController();
-  const plan = f.scheduler.evaluate(state, 'actor1', 'chunk-planning', '12342', 'plan', 'tick-1', controller.signal).catch(error => error);
-  await until(() => f.sent('chunk-planning').length === 1, () => 'resident planning was not dispatched');
-  controller.abort(); await plan;
-  await f.clock.advance(RESIDENT_CANCELLED_GRACE_MS - 1);
-  assert.equal(foreground.terminated, undefined);
-  await f.clock.advance(1);
-  await until(() => foreground.terminated, () => 'a calculator that never answered was not retired');
+  for (let i = 0; i < 100 && f.sent('evaluate').length < 2; i++) await step(25);
+  const job = f.sent('evaluate')[1];
+  assert.ok(job, 'the Tasks request was never dispatched');
+  assert.notEqual(job.worker, foreground, 'the wedged calculator was replaced');
+  const mainDispatch = Math.max(arrival, RESIDENT_CANCELLED_GRACE_MS + EXIT_MS);
+  assert.ok(f.sentAt(job.message) - cancelledAt <= mainDispatch,
+    `dispatched ${f.sentAt(job.message) - cancelledAt} ms after the cancel; main dispatches by ${mainDispatch} ms`);
   assert.deepEqual(f.retirements, ['resident-cancelled-grace']);
-});
-
-// The watchdog must never become foreground queue time: a list waiting for
-// the calculator bounds the cancelled read to the handoff budget, as on main.
-for (const answers of [true, false]) test(`a list queued behind a preempted resident read waits at most the handoff budget, ${answers ? 'healthy' : 'wedged'} read`, async t => {
-  const f = await poolFixture(t);
-  const state = synthetic();
-  const foreground = await warmForeground(f, state);
-  const plan = f.scheduler.evaluate(state, 'actor1', 'chunk-planning', '12342', 'plan', 'tick-1').catch(error => error);
-  await until(() => f.sent('chunk-planning').length === 1, () => 'resident planning was not dispatched');
-  const read = f.sent('chunk-planning')[0];
-  const list = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'next-list', 'tick-1', undefined, [], 'full');
-  await until(() => f.sent('cancel').length === 1, () => 'the resident read was not cancelled');
-  await f.clock.advance(CANCELLED_HANDOFF_MS - 1);
-  assert.equal(foreground.terminated, undefined, 'inside the handoff budget');
-  if (answers) {
-    // A healthy reply inside the budget keeps the warm calculator.
-    read.worker.emit('message', { id: read.message.id, pickerId: read.message.pickerId, residentPlanningMiss: true, evaluationMs: 20 });
-    await until(() => f.sent('evaluate').length === 2, () => 'the list never reached the released calculator');
-    assert.equal(f.sent('evaluate')[1].worker, foreground);
-    assert.deepEqual(f.retirements, []);
-  } else {
-    await f.clock.advance(1);
-    await until(() => foreground.terminated, () => 'the wedged read kept the calculator past the handoff budget');
-    assert.deepEqual(f.retirements, ['resident-cancelled-grace']);
-    await until(() => f.sent('evaluate').some(value => value.worker !== foreground), () => 'the list never reached a replacement');
-  }
-  const next = f.sent('evaluate').at(-1);
-  next.worker.reply(next.message); await list;
-  // The preempted read falls back to the advisory lane; finish it there.
-  await until(() => f.sent('chunk-planning').length === 2, () => 'the preempted read did not fall back');
-  const fallback = f.sent('chunk-planning')[1];
-  fallback.worker.reply(fallback.message, { result: { format: 'chunk-planning-v1', rows: [] } });
-  assert.equal((await plan).result.format, 'chunk-planning-v1');
+  job.worker.reply(job.message); await list;
 });
 
 // The pool can retire an idle calculator underneath a lane that still reports
-// ready (memory ceiling, capacity eviction, an idle timer or a crash). The next
-// job then runs on a freshly compiled calculator, just like a lane wake.
-test('the first job on a freshly started pooled calculator gets the first-calculation allowance', async t => {
-  const f = await poolFixture(t, { deadlineMs: 30000, firstCalculationDeadlineMs: 120000 });
+// ready. The next list then runs on a freshly compiled calculator with the
+// ordinary deadline, exactly as on main: another picker's Tasks queued at 29 s
+// waits only until that deadline, never for a longer cold allowance.
+test('Tasks queued behind a slow first calculation on a replacement calculator keeps main\'s 30 s timing', async t => {
+  // The restart backoff runs on real timers; keep it short.
+  const f = await poolFixture(t, { deadlineMs: 30000, firstCalculationDeadlineMs: 120000, backoffMs: 1 });
   const state = synthetic();
   const first = await warmForeground(f, state);
   first.emit('exit', 1);
   await settle();
   assert.equal(f.scheduler.getHealth().status, 'ready', 'the lane did not notice its idle calculator leave');
-  const list = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'after-idle', 'tick-1', undefined, [], 'play-v1');
+  const slow = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'after-idle', 'tick-1', undefined, [], 'play-v1');
   let outcome;
-  list.then(value => { outcome = value; }, error => { outcome = error; });
+  slow.then(value => { outcome = value; }, error => { outcome = error; });
   await until(() => f.sent('evaluate').length === 2, () => 'the list did not reach a replacement calculator');
-  const fresh = f.sent('evaluate')[1];
-  assert.notEqual(fresh.worker, first);
-  // A cold calculator's first full-game list can take longer than 30 s.
-  await f.clock.advance(45000);
-  assert.equal(outcome, undefined, 'the first request after the replacement must not fail its deadline');
-  fresh.worker.reply(fresh.message);
-  await list;
-  assert.equal(f.scheduler.getDiagnostics().worker.failures, 0);
-});
-
-// Rules preparation can be the first job to acquire a fresh calculator. It
-// must not use up the cold-start allowance of the calculation that follows.
-for (const wedged of [true, false]) test(`after rules preparation on a fresh calculator, the first calculation gets 120 s and the next warm one 30 s (${wedged ? 'wedged first' : 'warm second'})`, async t => {
-  const f = await poolFixture(t, { deadlineMs: 30000, firstCalculationDeadlineMs: 120000 });
-  const state = synthetic();
-  const first = await warmForeground(f, state);
-  first.emit('exit', 1);
+  const startedAt = f.sentAt(f.sent('evaluate')[1].message);
+  await f.clock.advance(29000); await settle();
+  // Another picker's Tasks list queues for the same foreground calculator.
+  const queued = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'second-list', 'tick-1', undefined, [], 'full', undefined, 'foreground', false, `p_${'b'.repeat(32)}`);
   await settle();
-  const prepared = f.scheduler.prepareRules({}, state.revision);
-  await until(() => f.sent('prepare-rules').length === 1, () => 'rules preparation was not dispatched');
-  const preparation = f.sent('prepare-rules')[0];
-  assert.notEqual(preparation.worker, first);
-  preparation.worker.reply(preparation.message, { result: { prepared: true } }); await prepared;
-  const timed = async (key, count, deadlineMs) => {
-    const list = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, key, 'tick-1', undefined, [], 'play-v1');
-    let outcome;
-    list.then(value => { outcome = value; }, error => { outcome = error; });
-    await until(() => f.sent('evaluate').length === count, () => `${key} was not dispatched`);
-    const job = f.sent('evaluate')[count - 1];
-    assert.equal(job.worker, preparation.worker, 'the same physical calculator');
-    await f.clock.advance(deadlineMs - 1); await settle();
-    assert.equal(outcome, undefined, `${key} is still inside its ${deadlineMs} ms deadline`);
-    return { job, list, outcome: () => outcome };
-  };
-  const cold = await timed('first-after-prepare', 2, 120000);
-  if (wedged) {
-    await f.clock.advance(1); await settle();
-    assert.ok(cold.outcome() instanceof Error, 'a wedged first calculation still expires at 120 s');
-    return;
-  }
-  cold.job.worker.reply(cold.job.message); await cold.list;
-  const warm = await timed('warm-second', 3, 30000);
+  assert.equal(f.sent('evaluate').length, 2, 'the second list queues behind the slow first one');
+  await f.clock.advance(999); await settle();
+  assert.equal(outcome, undefined, 'still inside the ordinary deadline');
   await f.clock.advance(1); await settle();
-  assert.ok(warm.outcome() instanceof Error, 'a warm calculation keeps the ordinary 30 s deadline');
+  assert.ok(outcome instanceof Error && outcome.status === 504, 'the slow first calculation expires at 30 s, as on main');
+  assert.equal(f.clock.now() - startedAt, 30000);
+  // Main restarts the timed-out calculator and serves the queued list next.
+  for (let i = 0; i < 200 && f.sent('evaluate').length < 3; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  const next = f.sent('evaluate')[2];
+  assert.ok(next, 'the queued list was never served');
+  assert.equal(f.sentAt(next.message) - startedAt, 30000, 'served as soon as the restarted calculator is ready');
+  next.worker.reply(next.message); await queued;
 });
 
 // A chunk click asks for a Preview and the chunk's own planning together. When

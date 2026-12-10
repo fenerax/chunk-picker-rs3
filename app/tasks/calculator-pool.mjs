@@ -111,7 +111,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     slot.timer?.unref?.();
   }
   function allocate(pendingOwner, cold = true) {
-    const slot = { worker: workerFactory(workerData(!ready, pendingOwner?.group)), ready: false, idleAt: clock.now(), allocatedAt: clock.now(), readyAt: undefined, cold: cold && !!pendingOwner, firstCalculation: true, pendingOwner, group: pendingOwner?.group, createdForMaintenance: !!pendingOwner?.maintenance, bookkeepingPending: false, snapshots: new Map(), ownedBases: new Set() };
+    const slot = { worker: workerFactory(workerData(!ready, pendingOwner?.group)), ready: false, idleAt: clock.now(), allocatedAt: clock.now(), readyAt: undefined, cold: cold && !!pendingOwner, pendingOwner, group: pendingOwner?.group, createdForMaintenance: !!pendingOwner?.maintenance, bookkeepingPending: false, snapshots: new Map(), ownedBases: new Set() };
     if (onCalculatorLifecycle && pendingOwner) slot.lastLane = new WeakRef(pendingOwner);
     if (pendingOwner) queueMicrotask(() => { if (!pendingOwner.stopped) pendingOwner.emit('calculator-state'); });
     slot.exit = new Promise(resolve => { slot.resolveExit = resolve; });
@@ -287,14 +287,6 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     get waitingForStart() {
       return !this.stopped && !this.slot && [...slots].some(slot => !slot.ready && !slot.stopping
         && (slot.pendingOwner === this || waiting.has(this) && (limit === 1 || slot.group === this.group)));
-    }
-    // The first calculation on this physical calculator compiles and loads
-    // its graph, whichever lane, job type or acquire started it. Rules
-    // preparation and resident reads do not claim it.
-    claimFirstCalculation() {
-      const slot = this.slot;
-      if (!slot?.firstCalculation) return false;
-      slot.firstCalculation = false; return true;
     }
     // A snapshot probe never joins the allocator or the wake queue. Other
     // admitted pickers keep their turn; a busy/retired pool is an immediate miss.

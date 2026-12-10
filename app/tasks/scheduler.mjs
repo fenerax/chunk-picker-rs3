@@ -726,17 +726,12 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
 }
 
 // A cancelled job that never replies keeps its calculator until a watchdog
-// retires it. Cooperative calculators reply at their next checkpoint; only a
-// stuck native segment reaches these limits.
+// retires it. Cooperative calculators reply well inside these limits; only a
+// stuck native segment reaches them. Interactive work queued behind either
+// kind waits for this grace, so both stay short.
 // - CANCELLED_GRACE_MS: an abandoned pooled job another lane needs.
 // - RESIDENT_CANCELLED_GRACE_MS: an optional resident read (chunk planning,
-//   proof export) cancelled while nothing else waits for its calculator, for
-//   example because its requester disconnected. One uninterruptible lookup
-//   step can exceed 25 ms by far, and killing a healthy calculator made the
-//   next list, roll or Chunk Tasks pay a cold start.
-// - CANCELLED_HANDOFF_MS: the same resident read once other work waits for
-//   its calculator, measured from the cancel. Queued work never waits longer
-//   than this for a cooperative reply, however long the watchdog is.
+//   proof export) preempted by foreground work.
 // - PREDICT_CANCELLED_GRACE_MS: a measured advisory Preview. Rapid chunk
 //   clicks cancel it repeatedly; a cooperative reply arrives well inside this
 //   window, so killing the worker early only forces a cold restart.
@@ -746,8 +741,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
 //   the next inline list, roll and Chunk Tasks wait for process exit plus a
 //   cold calculator start (5-8 s on the full game) during task-tick bursts.
 export const CANCELLED_GRACE_MS = 25;
-export const CANCELLED_HANDOFF_MS = 25;
-export const RESIDENT_CANCELLED_GRACE_MS = 3000;
+export const RESIDENT_CANCELLED_GRACE_MS = 25;
 export const PREDICT_CANCELLED_GRACE_MS = 4000;
 export const EVALUATE_CANCELLED_GRACE_MS = 3000;
 
@@ -757,7 +751,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
   deadlineMs = 30000, firstCalculationDeadlineMs = Math.max(120000, deadlineMs), startupDeadlineMs = 30000, maxRestarts = 3, backoffMs = 250, maxBackoffMs = 5000, cacheLimit = 8,
   cacheByteLimit = 128 * 1024 * 1024, maxPrewarmQueue = 256, strictRevision = false, shareSnapshots = false, duoResults = false,
   idleMs = Number(process.env.RS3_WORKER_IDLE_MS ?? 600000), idleClock = { now: () => performance.now(), setTimeout, clearTimeout }, retainActivePrediction = false,
-  cancelledGraceMs = CANCELLED_GRACE_MS, cancelledHandoffMs = CANCELLED_HANDOFF_MS, residentCancelledGraceMs = RESIDENT_CANCELLED_GRACE_MS, predictCancelledGraceMs = PREDICT_CANCELLED_GRACE_MS,
+  cancelledGraceMs = CANCELLED_GRACE_MS, residentCancelledGraceMs = RESIDENT_CANCELLED_GRACE_MS, predictCancelledGraceMs = PREDICT_CANCELLED_GRACE_MS,
   evaluateCancelledGraceMs = EVALUATE_CANCELLED_GRACE_MS, stuckMs = 120000, signal, fairness, calculatorPool, sessions, timings: liveTimings, onWorker, onCalculatorLifecycle, deadlineClock = { setTimeout, clearTimeout },
   serializeFlush = work => Promise.resolve().then(work),
 } = {}) {
@@ -862,52 +856,18 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       deadlineClock.clearTimeout(cancelledGrace.timer); cancelledGrace = undefined;
     }
   }
-  function armCancelledGrace(entry, contended = false) {
-    if (closed || active !== entry) return;
-    if (cancelledGrace) { if (contended) expediteCancelledGrace(); return; }
+  function armCancelledGrace(entry) {
+    if (closed || active !== entry || cancelledGrace) return;
     const resident = !!entry.residentOnly;
     const graceMs = entry.residentOnly ? residentCancelledGraceMs : entry.type === 'predict' ? predictCancelledGraceMs
       : entry.type === 'evaluate' ? evaluateCancelledGraceMs : cancelledGraceMs;
-    // Work already waiting gets the short handoff budget from the start.
-    const handoff = resident && (contended || queue.length > 0);
-    const armedAt = deadlineClock.now?.() ?? Date.now();
-    // The y06 trace (scripts/perf/y06/trace.mjs) hooks the next line verbatim
-    // to record each armed grace; keep its text unchanged.
-    const timer = cancelledGraceTimer(entry, handoff ? Math.min(cancelledHandoffMs, graceMs) : graceMs);
-    timer?.unref?.(); cancelledGrace = { entry, timer };
-    Object.assign(cancelledGrace, { resident, armedAt, handoff });
-  }
-  function cancelledGraceTimer(entry, ms) {
     const timer = deadlineClock.setTimeout(() => {
-      if (cancelledGrace?.entry !== entry || cancelledGrace.timer !== timer) return;
-      const { resident } = cancelledGrace;
+      if (cancelledGrace?.entry !== entry) return;
       cancelledGrace = undefined;
       if (!closed && active === entry && entry.discarded && !entry.waiters.size && !entry.reuseWaiters?.size)
         retireWithDiagnostics(undefined, 'generation-retirement', resident ? 'resident-cancelled-grace' : 'cancelled-grace');
-    }, ms);
-    return timer;
-  }
-  function scheduleCancelledGrace(ms) {
-    const grace = cancelledGrace;
-    deadlineClock.clearTimeout(grace.timer);
-    grace.timer = cancelledGraceTimer(grace.entry, ms);
-    grace.timer?.unref?.();
-  }
-  // Work now waits for a resident read's calculator. A cooperative reply may
-  // still arrive inside the handoff budget from the cancel; a stuck one is
-  // retired then, as if the long watchdog had never been armed.
-  function expediteCancelledGrace() {
-    const grace = cancelledGrace;
-    if (closed || !grace?.resident || grace.handoff) return;
-    grace.handoff = true;
-    const elapsed = (deadlineClock.now?.() ?? Date.now()) - grace.armedAt;
-    if (elapsed < Math.min(cancelledHandoffMs, residentCancelledGraceMs)) scheduleCancelledGrace(Math.min(cancelledHandoffMs, residentCancelledGraceMs) - elapsed);
-    else {
-      deadlineClock.clearTimeout(grace.timer); cancelledGrace = undefined;
-      const { entry } = grace;
-      if (active === entry && entry.discarded && !entry.waiters.size && !entry.reuseWaiters?.size)
-        retireWithDiagnostics(undefined, 'generation-retirement', 'resident-cancelled-grace');
-    }
+    }, graceMs);
+    timer?.unref?.(); cancelledGrace = { entry, timer };
   }
   function abortInitial() {
     initialAborted = true;
@@ -1182,7 +1142,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       entry.reuseWaiters.delete(waiter);
     }
   }
-  function cancel(entry, error, retiring = false, contended = false) {
+  function cancel(entry, error, retiring = false) {
     if (active === entry && worker && !entry.reuseRevision) {
       if (entry.cancellation) Atomics.store(new Int32Array(entry.cancellation), 0, 1);
       try { worker.postMessage({ id: entry.id, type: 'cancel', pickerId: entry.pickerId }); } catch { failure('worker-send'); }
@@ -1190,7 +1150,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     settle(entry, error);
     // Every resident cancellation is bounded, including disconnects, saves and
     // another picker's request, with or without a physical calculator pool.
-    if (entry.residentOnly && !retiring) armCancelledGrace(entry, contended);
+    if (entry.residentOnly && !retiring) armCancelledGrace(entry);
   }
   function retireWithDiagnostics(error = superseded(), initiator = 'generation-retirement', reason = 'obsolete-generation') {
     observeLifecycle('retirement', initiator, reason, error);
@@ -1272,7 +1232,6 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     if (!active && worker.profileRetiring) { retireWithDiagnostics(undefined, 'profile-retirement', 'profile-retired'); return; }
     if (active) {
       skipPartnerIfWaiting();
-      if (queue.length) expediteCancelledGrace();
       if (calculatorPool && queue.length) scheduler.yieldForInteractive();
       return;
     }
@@ -1365,13 +1324,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         legacy: { maps: Object.fromEntries((members ?? []).filter(member => member.sourceMapId !== undefined)
           .map(member => [member.sourceMapId, { rules: legacy?.maps?.[member.sourceMapId]?.rules }])) } };
     }
-    // A pooled lane can stay ready while the pool retires its idle calculator
-    // (idle timer, memory ceiling, eviction or crash). A freshly started one
-    // compiles and loads like a wake, so its first eligible calculation gets
-    // the same allowance, even when rules preparation acquired it first.
-    const eligible = entry.type !== 'prepare-rules' && !entry.residentOnly;
-    const freshCalculator = eligible && !!calculatorPool && !!worker.claimFirstCalculation?.();
-    if (eligible && (firstCalculation || freshCalculator)) {
+    if (firstCalculation && entry.type !== 'prepare-rules' && !entry.residentOnly) {
       firstCalculation = false;
       deadline(entry, Math.max(deadlineMs, firstCalculationDeadlineMs));
     } else deadline(entry);
@@ -1645,8 +1598,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       // Retain cooperative workers briefly; cancel() also arms retirement for
       // native operations that cannot observe the atomic cancellation flag.
       if (active?.residentOnly) {
-        if (!active.discarded) cancel(active, residentPlanningUnavailable(), false, true);
-        else expediteCancelledGrace();
+        if (!active.discarded) cancel(active, residentPlanningUnavailable());
         return false;
       }
       // The pool asks on behalf of another lane. A served Preview keeps its
@@ -1658,7 +1610,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         // An abandoned native calculation already received its atomic cancel.
         // Let a cooperative reply release the existing host before paying for
         // replacement compilation. A stuck producer still retires promptly.
-        armCancelledGrace(active, true);
+        armCancelledGrace(active);
         return false;
       }
       if (active.warm) { active.warm = false; warmCounts.cancelled++; }
@@ -1784,11 +1736,8 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       if (!canReadResident('resident-chunk-planning', pickerId)) return;
       return scheduler.evaluate(state, memberId, 'chunk-planning', chunkId, key, input, signal, chunkIds, resultView, stateInput, false, pickerId, true);
     },
-    // Ordinary work is about to queue behind the resident read.
     preemptResidentPlanning() {
-      if (!active?.residentOnly) return;
-      if (!active.discarded) cancel(active, residentPlanningUnavailable(), false, true);
-      else expediteCancelledGrace();
+      if (active?.residentOnly && !active.discarded) cancel(active, residentPlanningUnavailable());
     },
     evaluate(state, memberId, type, chunkId, key, input, signal, chunkIds = [], resultView = 'full', stateInput, duoSidebarProjection = false, pickerId = 'legacy-shared', residentOnly = false, sourceDrain, playV2Deadline) {
       // The earliest deadline among waiters known before dispatch is sent with

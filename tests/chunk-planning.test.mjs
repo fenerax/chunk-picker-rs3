@@ -336,3 +336,43 @@ test('last-known chunk tasks from an older save show no status, counts or empty 
   assert.ok(texts(body).includes('Nothing doable uses this chunk yet. Try Blocked or All.'), 'empty states wait for the current plan');
   assert.ok(!texts(body).includes('Extra · checking…'));
 });
+
+test('a focused provisional row keeps keyboard focus when the current plan replaces it', async t => {
+  const previous = globalThis.document, document = { activeElement: undefined };
+  globalThis.document = document;
+  t.after(() => { globalThis.document = previous; });
+  class Node {
+    constructor(tag, text) { Object.assign(this, { tag, tagName: tag.toUpperCase(), textContent: text ?? '', children: [], events: {}, attributes: {}, dataset: {}, value: '' }); }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = nodes; }
+    setAttribute(key, value) { this.attributes[key] = value; }
+    getAttribute(key) { return this.attributes[key]; }
+    addEventListener(name, action) { this.events[name] = action; }
+    descendants() { return this.children.flatMap(node => node instanceof Node ? [node, ...node.descendants()] : []); }
+    contains(node) { return node === this || this.descendants().includes(node); }
+    querySelectorAll(selector) { const tags = selector.split(','); return this.descendants().filter(node => tags.includes(node.tag)); }
+    focus() { document.activeElement = this; }
+  }
+  const el = (tag, text) => new Node(tag, text), state = { revision: 4, members: [{ id: 'a', name: 'Synth A' }] };
+  const known = { id: 'task:known', label: 'Known synthetic task', category: 'Extra', status: 'available' };
+  const plan = Promise.withResolvers();
+  const planning = createChunkPlanning({ el, button: (text, action) => { const node = el('button', text); node.events.click = action; return node; },
+    details: (title, ...nodes) => { const node = el('details'); node.append(el('summary', title), ...nodes); return node; }, list: () => el('ul'), plain: value => value,
+    state: () => state, memberId: () => 'a', selectedChunkId: () => '12342', definitions: fixture, preferences: () => ({ defaultChunkinfo: 'challenges' }),
+    result: () => ({ memberId: 'a', stateRevision: 4, tasks: [known] }),
+    mapTasksAt: id => id === '12342' ? [{ memberIds: ['a'], taskIdByMember: { a: 'task:known' } }] : [],
+    ensurePlanningResult: () => plan.promise, showTask() {} });
+  const section = planning.render('12342').children[1], body = section.children[1];
+  section.events.toggle();
+  const rowFor = () => body.descendants().find(node => node.tag === 'button' && node.dataset.viewKey === 'chunk-task:task:known');
+  const provisional = rowFor();
+  assert.ok(provisional, 'the provisional row is keyed by its task id');
+  assert.equal(provisional.attributes['aria-label'], 'Known synthetic task: still checking. Open task details.');
+  provisional.focus();
+  plan.resolve({ format: 'chunk-planning-v1', stateRevision: 4, rows: [{ task: known }], clueLocations: [] });
+  for (let i = 0; i < 20 && body.children[0].textContent !== 'Tasks that use something in this chunk.'; i++) await new Promise(resolve => setImmediate(resolve));
+  const final = rowFor();
+  assert.ok(final && final !== provisional, 'the current plan replaced the provisional row');
+  assert.equal(final.attributes['aria-label'], 'Known synthetic task: doable now. Open task details.');
+  assert.equal(document.activeElement, final, 'focus moves to the same task in the current plan');
+});

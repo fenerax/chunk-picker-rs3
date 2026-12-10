@@ -35,14 +35,16 @@ export function createCalculationFeedback({ show, delay = 1000, setTimer = setTi
 
 export const WAKING_LABEL = 'Waking up the calculator…';
 // Only the server knows whether a calculator is compiling for this picker.
-// Previews, chunk planning and Sandbox checks run on the advisory lane, which
-// the server reports separately.
+// Previews and Sandbox checks always run on the advisory lane, which the
+// server reports separately.
 export const calculationStage = (health, lane = 'foreground') => (lane === 'advisory' ? health?.advisoryWaking
   : ['waking', 'starting'].includes(health?.status)) ? WAKING_LABEL : undefined;
-// The calculator lane serving a request path, if any.
+// The calculator lane that always serves a request path, if one does. Chunk
+// planning runs on whichever lane is free (a resident read on the foreground
+// calculator, otherwise the advisory lane), so it never claims a wake.
 export function calculationLane(path) {
-  if (typeof path !== 'string' || path === '/api/command') return undefined;
-  return /^\/api\/(?:predict|chunk-planning|sandbox\/evaluate)(?:\?|$)/.test(path) ? 'advisory' : 'foreground';
+  if (typeof path !== 'string' || path === '/api/command' || /^\/api\/chunk-planning(?:\?|$)/.test(path)) return undefined;
+  return /^\/api\/(?:predict|sandbox\/evaluate)(?:\?|$)/.test(path) ? 'advisory' : 'foreground';
 }
 
 export function calculationLabel(path, payload, state, memberId, groupView) {

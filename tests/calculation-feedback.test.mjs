@@ -74,9 +74,8 @@ test('the seconds count appears exactly when a whole second has elapsed', () => 
   end();
 });
 
-test('Previews, chunk planning and Sandbox checks follow the advisory calculator, lists the foreground one', () => {
+test('Previews and Sandbox checks follow the advisory calculator, lists the foreground one', () => {
   assert.equal(calculationLane('/api/predict?memberId=a&chunkId=12342'), 'advisory');
-  assert.equal(calculationLane('/api/chunk-planning?memberId=a&chunkId=12342'), 'advisory');
   assert.equal(calculationLane('/api/sandbox/evaluate'), 'advisory');
   assert.equal(calculationLane('/api/tasks?memberId=a'), 'foreground');
   assert.equal(calculationLane('/api/command'), undefined);
@@ -95,6 +94,20 @@ test('Previews, chunk planning and Sandbox checks follow the advisory calculator
   health.value = { status: 'waking', ready: false }; feedback.refresh();
   assert.equal(shown.at(-1), 'Calculating the chunk preview for Synth A…', 'a foreground wake does not delay the Preview');
   preview();
+});
+
+// Chunk planning is served by a resident read on a warm foreground calculator
+// or by the advisory lane, and the browser cannot tell which. A cold Preview
+// or a foreground wake for the same picker must not relabel it.
+test('chunk planning never claims a calculator wake, whichever lane wakes', () => {
+  assert.equal(calculationLane('/api/chunk-planning?memberId=a&chunkId=12342'), undefined);
+  for (const value of [{ status: 'ready', ready: true, advisoryWaking: true }, { status: 'waking', ready: false }]) {
+    const { feedback, shown, advance } = clockedFeedback({ value });
+    const end = feedback.begin('Calculating chunk tasks for Synth A…', { path: '/api/chunk-planning?memberId=a&chunkId=12342' });
+    advance(300); assert.equal(shown.at(-1), 'Calculating chunk tasks for Synth A…');
+    advance(700); assert.equal(shown.at(-1), 'Calculating chunk tasks for Synth A… 1\u00a0s');
+    end();
+  }
 });
 
 test('a Preview request with its query string still gets a calculation label', () => {

@@ -71,6 +71,9 @@ export function createChunkPlanning(context) {
         if (!latest) throw new Error('This task is no longer in your current task list. Refresh Chunk Info.');
         showTask(latest);
       }, `linked-task ${provisional ? 'is-provisional' : task.status === 'available' ? 'is-doable' : 'is-blocked'}`);
+      // The provisional and final rows share one key, so replaceView keeps
+      // focus on this task when the current plan replaces the last-known one.
+      if (node.dataset && task.id != null) node.dataset.viewKey = `chunk-task:${task.id}`;
       const picture = taskIcon(task, context);
       if (picture) { const img = el('img', undefined, 'task-icon'); img.src = picture; img.alt = ''; img.width = img.height = 22; img.loading = 'lazy'; node.append(img); }
       const text = el('span', undefined, 'linked-task-text');

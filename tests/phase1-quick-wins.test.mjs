@@ -4,7 +4,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { freemem, tmpdir, totalmem } from 'node:os';
 import path from 'node:path';
 import { createTaskEngine } from '../app/tasks/engine.mjs';
-import { createTaskScheduler, CANCELLED_GRACE_MS, CANCELLED_HANDOFF_MS, RESIDENT_CANCELLED_GRACE_MS, PREDICT_CANCELLED_GRACE_MS } from '../app/tasks/scheduler.mjs';
+import { createTaskScheduler, CANCELLED_GRACE_MS, RESIDENT_CANCELLED_GRACE_MS, PREDICT_CANCELLED_GRACE_MS } from '../app/tasks/scheduler.mjs';
 import { residencyDefaults } from '../app/tasks/session-residency.mjs';
 import { createServer } from '../app/server.mjs';
 import { createGroupState, validateState } from '../app/core/state.mjs';
@@ -537,15 +537,13 @@ async function graceFixture(t, supports, options = {}) {
   return { clock, workers, retirements, scheduler, sent };
 }
 
-test('cancelled-grace timing: a preempted resident read and sandbox keep 25 ms, an advisory Preview waits PREDICT_CANCELLED_GRACE_MS', async t => {
-  // Only an uncontended resident cancel waits the long watchdog.
-  assert.ok(RESIDENT_CANCELLED_GRACE_MS >= 1000);
-  assert.equal(CANCELLED_HANDOFF_MS, 25);
+test('cancelled-grace timing: resident reads and sandbox keep 25 ms, an advisory Preview waits PREDICT_CANCELLED_GRACE_MS', async t => {
+  assert.equal(RESIDENT_CANCELLED_GRACE_MS, 25);
   assert.equal(CANCELLED_GRACE_MS, 25);
   assert.equal(PREDICT_CANCELLED_GRACE_MS, 4000);
   const before = createGroupState([{ id: 'actor1', name: 'Synth 1', unlocked: ['12341'] }]);
 
-  await t.test('a preempted resident read retires after CANCELLED_HANDOFF_MS', async t => {
+  await t.test('a preempted resident read retires after RESIDENT_CANCELLED_GRACE_MS', async t => {
     const { clock, retirements, scheduler, sent } = await graceFixture(t, ['evaluate', 'chunk-planning', 'resident-chunk-planning']);
     const plan = scheduler.evaluate(before, 'actor1', 'chunk-planning', '12342', 'plan', 'same').catch(error => error);
     await until(() => sent('chunk-planning').length === 1, () => 'resident planning was not dispatched');
@@ -554,8 +552,8 @@ test('cancelled-grace timing: a preempted resident read and sandbox keep 25 ms, 
     // Foreground work preempts the resident read; the calculator never replies.
     const foreground = scheduler.evaluate(before, 'actor1', 'evaluate', undefined, 'list', 'same').catch(error => error);
     await until(() => sent('cancel').length === 1, () => 'resident read was not cancelled');
-    await clock.advance(CANCELLED_HANDOFF_MS - 1);
-    assert.equal(worker.terminated, undefined, 'still inside the resident handoff budget');
+    await clock.advance(RESIDENT_CANCELLED_GRACE_MS - 1);
+    assert.equal(worker.terminated, undefined, 'still inside the resident grace');
     await clock.advance(1);
     await until(() => worker.terminated, () => 'resident grace did not retire the stuck calculator');
     assert.deepEqual(retirements, ['resident-cancelled-grace']);
