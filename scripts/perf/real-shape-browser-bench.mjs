@@ -112,11 +112,23 @@ async function startServerProcess(workspace, timeoutMs = 180000) {
   const pending = new Map(), lifecycle = [], requests = [];
   const failAll = error => { for (const { reject } of pending.values()) reject(error); pending.clear(); };
   child.on('exit', code => failAll(new Error(`Real-shape server exited (${code}). ${stderr.slice(-600)}`)));
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`Real-shape server startup timed out. ${stderr.slice(-600)}`)), timeoutMs);
-    child.once('message', message => { clearTimeout(timer); resolve(message); });
-    child.once('exit', code => { clearTimeout(timer); reject(new Error(`Real-shape server exited during startup (${code}). ${stderr.slice(-600)}`)); });
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Real-shape server startup timed out. ${stderr.slice(-600)}`)), timeoutMs);
+      child.once('message', message => { clearTimeout(timer); resolve(message); });
+      child.once('exit', code => { clearTimeout(timer); reject(new Error(`Real-shape server exited during startup (${code}). ${stderr.slice(-600)}`)); });
+    });
+  } catch (error) {
+    // The caller never gets this child, so stop it here; an open IPC channel
+    // would otherwise keep the bench process alive after the error.
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise(resolve => child.once('exit', resolve));
+      child.kill();
+      await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 5000))]);
+    }
+    if (child.connected) child.disconnect();
+    throw error;
+  }
   child.on('message', message => {
     if (message?.type === 'lifecycle') {
       lifecycle.push({ at: message.at, event: message.event, worker: message.worker ?? null, initiator: message.initiator ?? null, reason: message.reason ?? null,
