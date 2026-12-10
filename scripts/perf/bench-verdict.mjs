@@ -122,13 +122,15 @@ export function stepCacheState(step) {
 /**
  * Pure. Calculator state across one bench step from the SSE worker summary
  * (summarizeWorkerTransitions). A wake from sleep and a first start both count
- * as cold-start there. Only a last status of 'ready' is ready; sleeping,
+ * as cold-start there, but only once the step ends 'ready'. Only a last status of 'ready' is ready; sleeping,
  * starting or no status frame at all is unknown.
  */
 export function stepWorkerState(worker) {
   if (!worker || typeof worker !== 'object' || !('coldStart' in worker)) return 'unknown';
   if (worker.restartsDelta > 0) return 'restarted';
-  if (worker.coldStart) return 'cold-start';
+  // A cold start counts only once the calculator was seen ready; a lone
+  // 'starting' frame proves nothing about readiness.
+  if (worker.coldStart) return worker.lastStatus === 'ready' ? 'cold-start' : 'unknown';
   return worker.lastStatus === 'ready' ? 'ready' : 'unknown';
 }
 

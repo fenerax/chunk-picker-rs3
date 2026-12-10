@@ -268,3 +268,22 @@ test('the markdown says when a source hash left untracked files out', () => {
   assert.match(formatMarkdown({ ...base, source: { ...old, files: 5, untracked: ['scripts/perf/a.mjs', 'scripts/perf/b.mjs'] } }), /\(5 files, 2 untracked\)/);
   assert.match(formatMarkdown({ ...base, source: { ...old, untracked: [] } }), /\(3 files\)\./);
 });
+
+// ------------------------------------------------------------ final review (round 3 of 3)
+
+test('a failed Preview spanning the click does not qualify tab-switch', () => {
+  const failed = [{ at: 50, event: 'predict-in-flight', request: 1, chunkId: '7' }, { at: 400, event: 'predict-end', request: 1, chunkId: '7', finished: true, status: 504 }];
+  const result = bench.previewSpansClick(failed, { chunkId: '7', since: 40, clickAt: 120, uncertainty: 3 });
+  assert.deepEqual([result.ok, result.reason], [false, 'preview-failed']);
+  assert.equal(bench.previewSpansClick([failed[0], { ...failed[1], status: 200 }], { chunkId: '7', since: 40, clickAt: 120, uncertainty: 3 }).ok, true);
+});
+
+test('a spawn IPC saw without readiness stays unknown even when SSE reports a start', () => {
+  const step = { outcome: 'settled', clickToPaintMs: 120, ackMs: 20, serverTiming: [], worker: { coldStart: true, restartsDelta: 0, lastStatus: 'starting' } };
+  const spawnOnly = [{ at: 25, event: 'start', worker: 9 }];
+  assert.equal(clickSample(step, { lifecycle: spawnOnly, from: 20, to: 40 }).workerState, 'unknown');
+  // Even if SSE ended 'ready', IPC's unproven spawn wins.
+  assert.equal(clickSample({ ...step, worker: { ...step.worker, lastStatus: 'ready' } }, { lifecycle: spawnOnly, from: 20, to: 40 }).workerState, 'unknown');
+  // With readiness in IPC it is a cold start.
+  assert.equal(clickSample(step, { lifecycle: [...spawnOnly, { at: 30, event: 'ready', worker: 9 }], from: 20, to: 40 }).workerState, 'cold-start');
+});

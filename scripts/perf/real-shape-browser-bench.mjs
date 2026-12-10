@@ -290,6 +290,8 @@ export function previewSpansClick(requests, { chunkId, since, clickAt, uncertain
   if (!Number.isFinite(clickAt) || !Number.isFinite(uncertainty)) return { ok: false, reason: 'click-time-unknown', evidence: previewRequestOutcome(requests, { chunkId, since }) };
   const evidence = previewRequestOutcome(requests, { chunkId, since, cancelAt: clickAt });
   if (evidence.outcome !== 'completed') return { ok: false, reason: evidence.outcome, evidence };
+  // A Preview that failed (e.g. 504) did not run to a result, so it proves nothing.
+  if (!(evidence.status >= 200 && evidence.status < 300)) return { ok: false, reason: 'preview-failed', evidence };
   if (!(evidence.inFlightAt < clickAt - uncertainty)) return { ok: false, reason: 'started-after-click', evidence };
   if (!(evidence.endedAt > clickAt + uncertainty)) return { ok: false, reason: 'ended-before-click', evidence };
   return { ok: true, reason: null, evidence };
@@ -309,9 +311,12 @@ export function freshChunks(chunks) {
 export function clickSample(step, { lifecycle = [], from, to, since, attempt = 1 } = {}) {
   if (!step) return { ms: null, ackMs: null, attempt, ok: false, failure: 'step-error', cacheState: 'unknown', workerState: 'unknown' };
   const ok = step.outcome === 'settled' && Number.isFinite(step.clickToPaintMs);
+  // When IPC saw a calculator spawn in the step but no readiness, it says
+  // 'unknown'; the SSE summary must not upgrade that to a cold start.
   const sse = stepWorkerState(step.worker), ipc = ipcWorkerState(lifecycle, from, to, since);
+  const ipcSawSpawn = lifecycle.some(event => event.event === 'start' && event.at >= from && event.at <= to);
   return { ms: ok ? step.clickToPaintMs : null, ackMs: step.ackMs ?? null, attempt, ok, ...(ok ? {} : { failure: step.failed ?? step.timeout ?? step.outcome ?? 'failed' }),
-    cacheState: stepCacheState(step), workerState: ipc !== 'unknown' ? ipc : sse, sseWorkerState: sse, source: step.source ?? null, applied: step.applied ?? null,
+    cacheState: stepCacheState(step), workerState: ipc !== 'unknown' ? ipc : ipcSawSpawn ? 'unknown' : sse, sseWorkerState: sse, source: step.source ?? null, applied: step.applied ?? null,
     revisionOk: step.revisionOk ?? null, sawStale: step.sawStale ?? false, states: step.states ?? [], serverTiming: (step.serverTiming ?? []).map(entry => ({ route: entry.route, status: entry.status, totalMs: entry.totalMs, desc: entry.desc })) };
 }
 

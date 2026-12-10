@@ -80,7 +80,10 @@ test('fixture shape, cache state and worker state come from counts and step evid
   assert.equal(stepCacheState(tab(undefined, { serverTiming: [{ route: '/api/chunk-planning', chunkId: '12', status: 200, desc: 'computed' }] })), 'unknown');
   // Without a verified server source the cache state is unknown.
   assert.equal(stepCacheState({ applied: { cache: 'computed' } }), 'unknown');
-  assert.equal(stepWorkerState({ coldStart: true, restartsDelta: 0 }), 'cold-start');
+  assert.equal(stepWorkerState({ coldStart: true, restartsDelta: 0, lastStatus: 'ready' }), 'cold-start');
+  // Review round 3: a lone 'starting' frame is not a proven cold start.
+  assert.equal(stepWorkerState({ coldStart: true, restartsDelta: 0, lastStatus: 'starting' }), 'unknown');
+  assert.equal(stepWorkerState({ coldStart: true, restartsDelta: 0 }), 'unknown');
   assert.equal(stepWorkerState({ coldStart: false, restartsDelta: 1 }), 'restarted');
   assert.equal(stepWorkerState({ coldStart: false, restartsDelta: 0, lastStatus: 'ready' }), 'ready');
   assert.equal(stepWorkerState({ coldStart: false, restartsDelta: 0, lastStatus: null }), 'unknown');
