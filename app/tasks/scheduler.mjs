@@ -870,20 +870,28 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       : entry.type === 'evaluate' ? evaluateCancelledGraceMs : cancelledGraceMs;
     // Work already waiting gets the short handoff budget from the start.
     const handoff = resident && (contended || queue.length > 0);
-    cancelledGrace = { entry, resident, armedAt: deadlineClock.now?.() ?? Date.now(), handoff };
-    scheduleCancelledGrace(handoff ? Math.min(cancelledHandoffMs, graceMs) : graceMs);
+    const armedAt = deadlineClock.now?.() ?? Date.now();
+    // The y06 trace (scripts/perf/y06/trace.mjs) hooks the next line verbatim
+    // to record each armed grace; keep its text unchanged.
+    const timer = cancelledGraceTimer(entry, handoff ? Math.min(cancelledHandoffMs, graceMs) : graceMs);
+    timer?.unref?.(); cancelledGrace = { entry, timer };
+    Object.assign(cancelledGrace, { resident, armedAt, handoff });
+  }
+  function cancelledGraceTimer(entry, ms) {
+    const timer = deadlineClock.setTimeout(() => {
+      if (cancelledGrace?.entry !== entry || cancelledGrace.timer !== timer) return;
+      const { resident } = cancelledGrace;
+      cancelledGrace = undefined;
+      if (!closed && active === entry && entry.discarded && !entry.waiters.size && !entry.reuseWaiters?.size)
+        retireWithDiagnostics(undefined, 'generation-retirement', resident ? 'resident-cancelled-grace' : 'cancelled-grace');
+    }, ms);
+    return timer;
   }
   function scheduleCancelledGrace(ms) {
     const grace = cancelledGrace;
     deadlineClock.clearTimeout(grace.timer);
-    const timer = grace.timer = deadlineClock.setTimeout(() => {
-      if (cancelledGrace !== grace || grace.timer !== timer) return;
-      cancelledGrace = undefined;
-      const { entry } = grace;
-      if (!closed && active === entry && entry.discarded && !entry.waiters.size && !entry.reuseWaiters?.size)
-        retireWithDiagnostics(undefined, 'generation-retirement', grace.resident ? 'resident-cancelled-grace' : 'cancelled-grace');
-    }, ms);
-    timer?.unref?.();
+    grace.timer = cancelledGraceTimer(grace.entry, ms);
+    grace.timer?.unref?.();
   }
   // Work now waits for a resident read's calculator. A cooperative reply may
   // still arrive inside the handoff budget from the cancel; a stuck one is
