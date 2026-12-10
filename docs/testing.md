@@ -103,6 +103,17 @@ is recorded in `docs/incremental-unlocks.md`.
 fixtures cover personal and partner unlocks, dependency reuse, negative
 processing prerequisites and full fallbacks without loading the full game.
 
+## Browser benchmarks are not tests
+
+The browser benchmark lanes (`scripts/perf/README.md`, "What each lane proves")
+stay outside the default suite. Their pure helpers are tested in
+`tests/bench-settle.test.mjs`, `tests/bench-verdict.test.mjs` and
+`tests/real-shape-browser-bench.test.mjs`. Run a benchmark alone under the
+shared-PC lock, never next to a test run: its timings are the result.
+
+A synthetic receipt can show a regression but cannot prove the ≤0.5 s goal.
+Only the owner's real save on the live site can.
+
 ## Large synthetic responsiveness checks
 
 The save-transfer responsiveness checks run each large synthetic size in a fresh

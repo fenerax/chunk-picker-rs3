@@ -1,4 +1,4 @@
-import { openLiveTimings, noteTiming } from './live-timings.mjs';
+import { openLiveTimings, noteTiming, lifecycleCause } from './live-timings.mjs';
 import { admissionMode } from './storage/beta-links.mjs';
 import { betaLinkOperation } from '../scripts/linux/beta-link-operator.mjs';
 import { beginOpenDiagnostics } from './open-diagnostics.mjs';
@@ -158,12 +158,23 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
   timings = await openLiveTimings(dataDir, { ...liveTimingOptions, paused: !!liveSwap?.standby });
   deepProfiles = await createDeepProfiles(dataDir, { pruneOnOpen: !liveSwap?.standby, enabled: deepProfilesEnabled });
   const originalOnWorker = taskWorkerOptions?.onWorker;
-  taskWorkerOptions = { ...taskWorkerOptions, timings, onWorker(worker) {
-    originalOnWorker?.(worker); deepProfiles.attach(worker); noteTiming({ calculatorStarted: true });
-    const started = performance.now(); let finished = false;
+  const originalOnTransition = taskWorkerOptions?.onCalculatorTransition;
+  // Calculator lifetimes keep their closed retirement cause. The owner of the
+  // physical process (the pool, or a lane without one) reports each retirement
+  // once and names it as the cause of the start that replaces it.
+  const workerStartedAt = new WeakMap();
+  taskWorkerOptions = { ...taskWorkerOptions, timings, onCalculatorTransition(transition) {
+    try { originalOnTransition?.(transition); } finally {
+      const startedAt = transition?.worker && workerStartedAt.get(transition.worker);
+      timings.recordRetirement(transition, { lifetimeMs: startedAt === undefined ? 0 : performance.now() - startedAt });
+    }
+  }, onWorker(worker, start) {
+    originalOnWorker?.(worker, start); deepProfiles.attach(worker); noteTiming({ calculatorStarted: true });
+    const started = performance.now(); let finished = false; const cause = start?.previous ? lifecycleCause(start.previous) : 'initial';
+    if (worker && typeof worker === 'object') workerStartedAt.set(worker, started);
     const complete = failed => {
       if (finished) return; finished = true; worker.off('message', ready); worker.off('exit', exited);
-      timings.record('worker-start', performance.now() - started, { source: 'computed', calculatorStarted: true, failed });
+      timings.record('worker-start', performance.now() - started, { source: 'computed', calculatorStarted: true, failed, reason: cause });
     };
     const ready = message => { if (message.type === 'ready') complete(false); };
     const exited = () => complete(true);

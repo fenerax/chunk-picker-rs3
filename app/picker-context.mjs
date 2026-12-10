@@ -795,7 +795,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         schedulingClock.clearTimeout(timer);
         if (closed) { finish(httpError(409, 'The saved map changed. Request the current list.')); return; }
         if (revision !== store.getInfo().revision) {
-          if (taskInput === undefined || taskInput !== taskFingerprint()) { finish(httpError(409, 'The saved map changed. Request the current list.')); return; }
+          if (taskInput === undefined || taskInput !== taskFingerprint()) { finish(Object.assign(httpError(409, 'The saved map changed. Request the current list.'), { superseded: true })); return; }
           revision = store.getInfo().revision;
         }
         if (!listPending(revision, { includePreviews })) { finish(); return; }
@@ -1801,7 +1801,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             finally { request.off('aborted', disconnected); response.off('close', disconnected); }
             if (response.destroyed) return;
             if (duoInspectionProjection) {
-              if (query.get('revision') !== String(store.getInfo().revision)) throw httpError(409, 'Saved state changed during the duo calculation. Request the current tasks.');
+              if (query.get('revision') !== String(store.getInfo().revision)) throw Object.assign(httpError(409, 'Saved state changed during the duo calculation. Request the current tasks.'), { superseded: true });
               const inspected = hasPlayField(evaluation, 'playJSON') ? playKey(evaluation, 'playJSON', playV2Request(request)) : undefined;
               if (inspected) await loadPlayBytes(evaluation, [inspected]);
               const playBytes = inspected ? evaluation[inspected] : Buffer.from(JSON.stringify(projectPlayResult(evaluation.result)));
@@ -2297,6 +2297,9 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     } catch (error) {
       if (response.destroyed) return;
       if (response.headersSent) { response.end(); return; }
+      // Only work the server knows a newer save replaced counts as superseded;
+      // other 409s (a viewer's unavailable results, a refused save) do not.
+      if (error.superseded === true) noteTiming({ superseded: true });
       const status = error.code === 'REVISION_CONFLICT' ? 409 : error.status ?? (error.code === 'ENOENT' ? 404 : error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError ? 400 : 500);
       if (error.retryAfter) response.setHeader('Retry-After', error.retryAfter);
       // Refuse unread/slow uploads without keeping their socket alive.

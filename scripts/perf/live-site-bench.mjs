@@ -16,6 +16,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { openChrome, sleep, until } from './cdp.mjs';
+import { TAB_ROUTES, clickTabAndSettleExpression, settleTimeline } from './bench-settle.mjs';
+import { sourceIdentity } from './source-identity.mjs';
+import { evaluateGoal, fixtureShape, liveBenchEvidence } from './bench-verdict.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const DEFAULT_OUT = path.join(ROOT, '.local/perf/live-runs');
@@ -138,7 +141,7 @@ export function spread(values) {
 }
 
 // Run-level keys that are descriptive or per-run lists, never medianed.
-const NON_METRIC_KEYS = new Set(['schemaVersion', 'runsCount', 'runs', 'spread', 'stalls', 'stallCount', 'severeStallCount', 'errors']);
+const NON_METRIC_KEYS = new Set(['schemaVersion', 'runsCount', 'runs', 'spread', 'stalls', 'stallCount', 'severeStallCount', 'errors', 'verdict']);
 
 function numericLeaves(value, segments = [], out = []) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
@@ -220,15 +223,22 @@ export function detectStalls(runs = [], budgets = STEP_BUDGETS) {
 }
 
 /** Builds a schemaVersion 2 receipt from per-run results. */
-export function buildReceipt(runs, { label = 'live', mode = 'readonly', suite = 'quick', capturedAt = new Date().toISOString() } = {}) {
+export function buildReceipt(runs, { label = 'live', mode = 'readonly', suite = 'quick', capturedAt = new Date().toISOString(), expectedRuns = 0, benchSource = null } = {}) {
   const { metrics, spread: spreads } = aggregateRuns(runs);
   return {
     schemaVersion: SCHEMA_VERSION,
     label, mode: normalizeMode(mode), suite, capturedAt,
     runsCount: runs.length,
+    // The bench code that ran. The live server's build is not identified by this hash.
+    ...(benchSource ? { benchSource } : {}),
     ...metrics,
     spread: spreads,
     ...detectStalls(runs),
+    // ≤500 ms goal verdict; incomplete when any click failed, was skipped, used
+    // the legacy predicate, had unknown cache/calculator state, or the save is zero-level.
+    // Every requested run carries one attempt per scenario, so a skipped or
+    // failed run can never drop out of the verdict.
+    verdict: evaluateGoal(liveBenchEvidence(runs, { expectedRuns }), { required: ['chunkTasks', 'previewFirst'], minSamples: 3 }),
     runs,
   };
 }
@@ -271,8 +281,10 @@ const COMPARE_METRICS = [
   ['Map sweep: Layouts', r => r.mapSweep?.layoutDelta],
   ['Map sweep: Style recalcs', r => r.mapSweep?.recalcStyleDelta],
   ['Map sweep: Base paints', r => r.mapSweep?.work?.mapPaints?.base],
-  ['Chunk Tasks click (ms)', r => r.chunkTasks?.clickToPaintMs],
-  ['Preview #1 click (ms)', r => r.previewFirst?.clickToPaintMs],
+  ['Chunk Tasks click → rows settled (ms)', r => r.chunkTasks?.clickToPaintMs],
+  ['Chunk Tasks click acknowledged (ms)', r => r.chunkTasks?.ackMs],
+  ['Preview #1 click → settled (ms)', r => r.previewFirst?.clickToPaintMs],
+  ['Preview #1 click acknowledged (ms)', r => r.previewFirst?.ackMs],
   ['Preview #2 click (ms)', r => r.previewSecond?.clickToPaintMs],
   ['Preview #1 revisit (ms)', r => r.previewRevisit?.clickToPaintMs],
   ['Search filter (ms)', r => r.search?.inputToPaintMs],
@@ -320,13 +332,28 @@ const COMPARE_METRICS = [
   ['Stalls (count)', r => r.stallCount],
 ];
 
+/** True when a receipt's tab timings came from the pre-settled-v2 predicate. */
+export function usesLegacyTabPredicate(receipt) {
+  const runs = Array.isArray(receipt?.runs) && receipt.runs.length ? receipt.runs : [receipt];
+  const tabSteps = run => [run?.chunkTasks, run?.previewFirst, run?.previewSecond, run?.previewRevisit, run?.phone?.chunkTasks, run?.writes?.postBurst];
+  // Post-burst stores its tab time as chunkTasksMs; any tab time without the settled-v2 predicate is legacy.
+  const tabMs = step => step?.clickToPaintMs ?? step?.chunkTasksMs;
+  return runs.some(run => tabSteps(run).some(step => Number.isFinite(tabMs(step)) && step.predicate !== 'settled-v2'));
+}
+// Every metric timed by a Chunk Info tab click. With the legacy predicate on
+// either side these are different measurements, so neither value nor delta is shown.
+const TAB_METRICS = new Set(['Chunk Tasks click → rows settled (ms)', 'Chunk Tasks click acknowledged (ms)', 'Preview #1 click → settled (ms)',
+  'Preview #1 click acknowledged (ms)', 'Preview #2 click (ms)', 'Preview #1 revisit (ms)', 'Post-burst: Chunk Tasks (ms)', 'Phone: Chunk Tasks (ms)']);
+
 export function compareSummaries(baseline, current) {
   const rows = [];
   const before = normalizeReceipt(baseline), after = normalizeReceipt(current);
+  const legacyTabs = usesLegacyTabPredicate(before) || usesLegacyTabPredicate(after);
   for (const [label, getter] of COMPARE_METRICS) {
     const b = getter(before);
     const a = getter(after);
     if (b == null && a == null) continue;
+    if (legacyTabs && TAB_METRICS.has(label)) { rows.push({ label, before: null, after: null, delta: null, pct: null, incomparable: true }); continue; }
     const delta = typeof b === 'number' && typeof a === 'number' ? round1(a - b) : null;
     const pct = delta !== null && b > 0 ? round1((delta / b) * 100) : null;
     rows.push({ label, before: b ?? null, after: a ?? null, delta, pct });
@@ -353,10 +380,12 @@ export function formatComparisonMarkdown(baseline, current) {
     `| --- | ---: | ---: | ---: |`,
   ];
   for (const row of rows) {
-    const fmt = v => (v == null ? '—' : String(v));
+    const fmt = v => (row.incomparable ? 'not comparable' : v == null ? '—' : String(v));
     const deltaText = row.delta == null ? '—' : `${row.delta > 0 ? '+' : ''}${row.delta}${row.pct !== null ? ` (${row.pct > 0 ? '+' : ''}${row.pct}%)` : ''}`;
     lines.push(`| ${row.label} | ${fmt(row.before)} | ${fmt(row.after)} | ${deltaText} |`);
   }
+  const legacy = [['baseline', baseline], ['current', current]].filter(([, receipt]) => usesLegacyTabPredicate(normalizeReceipt(receipt))).map(([name]) => name);
+  if (legacy.length) lines.push('', `**Not comparable:** the ${legacy.join(' and ')} Chunk Tasks/Preview numbers used the pre-settled-v2 predicate, which stopped before any rows rendered. Treat them as missing.`);
   const stalls = formatStallMarkdown(normalizeReceipt(current));
   if (stalls) lines.push('', stalls);
   return lines.join('\n');
@@ -512,7 +541,8 @@ export function attachNetworkTracker(chrome, { blockWrites = false } = {}) {
       const headers = Object.fromEntries(Object.entries(resp.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
       const st = parseServerTimingHeader(headers['server-timing']);
       if (st && /\/api\//.test(item.url)) {
-        apiTimings.push({ route: canonicalApiRoute(item.url), status: item.wireStatus ?? resp.status, ...st });
+        let chunkId = null; try { chunkId = new URL(item.url).searchParams.get('chunkId'); } catch {}
+        apiTimings.push({ route: canonicalApiRoute(item.url), chunkId, status: item.wireStatus ?? resp.status, ...st });
       }
     } else if (method === 'Network.loadingFinished') {
       const item = requests.get(params.requestId);
@@ -678,7 +708,8 @@ export function pageBenchRuntime(readOnly) {
   // most once per frame after DOM mutations. Segments shorter than 300 ms are
   // flickers: loading text that appeared too briefly to read.
   const loadingRoots = ['#active-tasks', '#task-engine-status', '#duo-tasks', '#chunk-info', '#tool-dialog', '#pool-ranking-panel', '#helper-page', '#pending-panel'];
-  const loadingText = /\b(?:Loading|Calculating|Working out|Checking|Opening)\b[^…\n]{0,60}…|Still checking/i;
+  // Keep in sync with LOADING_TEXT_SOURCE in bench-settle.mjs (a test checks it).
+  const loadingText = /\b(?:Loading|Calculating|Working out|Checking|Opening|Updating|Waking up)\b[^…\n]{0,60}…|Still checking/i;
   const shown = node => Boolean(node) && !node.hidden && !node.closest('[hidden]') && (node.tagName !== 'DIALOG' || node.open);
   const loadingVisible = () => loadingRoots.some(selector => { const node = document.querySelector(selector); return shown(node) && loadingText.test(node.textContent || ''); });
   let loading = null;
@@ -728,6 +759,33 @@ export function pageBenchRuntime(readOnly) {
     } catch {}
     document.addEventListener('DOMContentLoaded', startOnRoot, { once: true });
   }
+  // Parsed API replies: route, chunk, member and the state revision they were
+  // computed for, so a settled tab can be checked against what is on screen.
+  // The picker id itself is never kept, only whether it is this page's picker.
+  const responses = [];
+  let latestRevision = null, responseSeq = 0;
+  const pickerOf = pathname => /^\/(?:api\/)?pickers\/([^/]+)\//.exec(pathname)?.[1] ?? '';
+  try {
+    const parse = Response.prototype.json;
+    Response.prototype.json = async function json(...args) {
+      const value = await parse.apply(this, args);
+      try {
+        const url = new URL(this.url, location.href);
+        const route = url.pathname.replace(/^\/pickers\/[^/]+(?=\/api\/)/, '').replace(/^\/api\/pickers\/[^/]+(?=\/)/, '/api');
+        if (route.startsWith('/api/')) {
+          const revision = [value?.stateRevision, value?.state?.revision, value?.revision].find(Number.isFinite) ?? null;
+          if (revision !== null && this.ok && (latestRevision === null || revision > latestRevision)) latestRevision = revision;
+          if (['/api/chunk-planning', '/api/predict', '/api/tasks'].includes(route)) keep(responses, { seq: ++responseSeq, route, at: performance.now(), status: this.status,
+            chunkId: value?.chunkId ?? url.searchParams.get('chunkId'), memberId: value?.memberId ?? url.searchParams.get('memberId'),
+            pickerOk: url.origin === location.origin && pickerOf(url.pathname) === pickerOf(location.pathname),
+            stateRevision: Number.isFinite(value?.stateRevision) ? value.stateRevision : null,
+            // This reply's own cache label (Server-Timing total;desc), so a verdict binds to the reply that was applied.
+            cache: /(?:^|,)\s*total\b[^,]*?;\s*desc="?([\w-]+)/i.exec(this.headers?.get?.('server-timing') ?? '')?.[1] ?? null });
+        }
+      } catch {}
+      return value;
+    };
+  } catch {}
   const ensureObserver = () => {
     if (observer || !waiters.size || !document.documentElement) return;
     observer = new MutationObserver(notify);
@@ -736,6 +794,9 @@ export function pageBenchRuntime(readOnly) {
   const releaseObserver = () => { if (!waiters.size && observer) { observer.disconnect(); observer = null; } };
   const bench = {
     notify,
+    responses,
+    responseSeq: () => responseSeq,
+    latestRevision: () => latestRevision,
     /** Resolves with performance.now() when predicate first holds, or null on timeout. */
     waitUntil(predicate, timeoutMs = 45000) {
       return new Promise(resolve => {
@@ -943,7 +1004,7 @@ export function createStepRunner(ctx) {
     const ms = Number.isFinite(primaryMs) ? primaryMs : null;
     const ux = page?.ux ?? null;
     const result = { ...rest, ms, worker: workerSummary, main, work, ...(ux ? { ux } : {}), serverTiming: apiTimings ?? [], network: networkSummary };
-    ctx.steps[name] = { ms, ...(rest.timeout ? { timeout: rest.timeout } : {}), ...(rest.skipped ? { skipped: rest.skipped } : {}), worker: workerSummary, main, work, ...(ux ? { ux } : {}) };
+    ctx.steps[name] = { ms, ...(rest.timeout ? { timeout: rest.timeout } : {}), ...(rest.failed ? { failed: rest.failed } : {}), ...(rest.skipped ? { skipped: rest.skipped } : {}), worker: workerSummary, main, work, ...(ux ? { ux } : {}) };
     return result;
   };
 }
@@ -1121,7 +1182,12 @@ export async function openChunkBySearch(chrome, chunkId, timeout) {
   await until(() => chrome.evaluate(`Boolean(document.getElementById('chunk-info') && !document.getElementById('chunk-info').hidden)`), timeout, 50, `chunk panel for ${chunkId}`);
 }
 
-export async function measureChunkTab(chrome, tabId, timeout) {
+/**
+ * Click → settled view for one Chunk Info tab. ackMs is the first frame that
+ * shows the click landed (loading copy, last-known rows or the result);
+ * settledMs is the painted frame with the current result and no loading copy.
+ */
+export async function measureChunkTab(chrome, tabId, timeout, { chunkId = null } = {}) {
   // If the target tab is already selected (e.g. saved defaultChunkinfo = 'challenges'),
   // switch to a neutral tab first so we measure a real tab activation rather than a
   // no-op click that reinserts the same cached section element.
@@ -1136,22 +1202,29 @@ export async function measureChunkTab(chrome, tabId, timeout) {
       await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     }
   })()`);
-  const result = await pageStopwatch(chrome, {
-    setup: `const panel = document.getElementById('chunk-info');
-    const tab = document.querySelector('#chunk-info [data-tab=${JSON.stringify(tabId)}]');
-    if (!panel || panel.hidden || !tab) return null;
-    const view = document.getElementById(tab.getAttribute('aria-controls') || '') || panel;
-    const before = view.firstElementChild;
-    const alreadySelected = tab.getAttribute('aria-selected') === 'true';`,
-    action: 'tab.click();',
-    // When switching from another tab, require a newly attached view; when no neutral tab
-    // existed and this tab stayed selected, wait only for its content to finish loading.
-    phases: [['paint', `!panel.hidden && view.firstElementChild && (alreadySelected || view.firstElementChild !== before) && !/Working out|Loading|Checking|Calculating/i.test(panel.textContent || '')`]],
-    timeoutMs: timeout,
-  });
-  if (!result) return null;
-  if (result.timeout) return { timeout: result.timeout, clickToPaintMs: null, primaryMs: result.waitedMs };
-  return { clickToPaintMs: result.paint.ms, primaryMs: result.paint.ms };
+  const raw = await chrome.evaluate(clickTabAndSettleExpression(tabId, chunkId, timeout));
+  if (!raw) return null;
+  if (raw.missingRuntime) throw new Error('Bench page runtime is missing.');
+  return chunkTabResult(raw);
+}
+
+/**
+ * Pure: shapes a clickTabAndSettle timeline into the step result. Only a
+ * settled view at a current revision yields clickToPaintMs; loading copy,
+ * last-known rows, errors and "map changed" never count as done.
+ */
+export function chunkTabResult(raw) {
+  const timeline = settleTimeline({ tabId: raw.tabId, chunkId: raw.chunkId, memberId: raw.memberId ?? null, samples: raw.samples, responses: raw.responses,
+    history: raw.history ?? [], expectedRevision: raw.expectedRevision, revisionAtPaint: raw.revisionAtPaint ?? null, paintedAt: raw.paintedAt, afterPaintState: raw.afterPaintState ?? null });
+  const waitedMs = Number.isFinite(raw.waitedMs) ? Math.round(raw.waitedMs * 10) / 10 : null;
+  const base = { predicate: 'settled-v2', route: TAB_ROUTES[raw.tabId] ?? null, chunkId: raw.chunkId ?? null, ackMs: timeline.ackMs, settledMs: timeline.settledMs, outcome: timeline.outcome, source: timeline.source,
+    revisionOk: timeline.revisionOk, expectedRevision: timeline.expectedRevision, revisionAtPaint: timeline.revisionAtPaint, responseRevision: timeline.responseRevision, applied: timeline.applied,
+    clickedAtEpoch: Number.isFinite(raw.clickedAtEpoch) ? raw.clickedAtEpoch : null,
+    responseStatus: timeline.responseStatus, requests: timeline.requests, sawStale: timeline.sawStale, afterPaintState: timeline.afterPaintState,
+    reusedView: raw.alreadySelected === true, states: timeline.states.slice(0, 24) };
+  if (timeline.outcome === 'settled') return { ...base, clickToPaintMs: timeline.settledMs, primaryMs: timeline.settledMs };
+  if (timeline.outcome === 'timeout') return { ...base, timeout: 'settled', clickToPaintMs: null, primaryMs: waitedMs };
+  return { ...base, failed: timeline.outcome, clickToPaintMs: null, primaryMs: null };
 }
 
 /** Real input dispatch to the next paint after #active-tasks re-renders. */
@@ -1461,7 +1534,7 @@ export async function rollTwoUnavailable(chrome) {
   })()`);
 }
 
-export async function measureWrites(chrome, step, session, timeout, { rollTwo = false } = {}) {
+export async function measureWrites(chrome, step, session, timeout, { rollTwo = false, chunkId = null } = {}) {
   await installCommandRecorder(chrome);
   const results = {};
 
@@ -1545,9 +1618,9 @@ export async function measureWrites(chrome, step, session, timeout, { rollTwo = 
         results.postBurst = await step('writes.postBurst', async () => {
           const open = await chrome.evaluate(`Boolean(document.getElementById('chunk-info') && !document.getElementById('chunk-info').hidden)`);
           if (!open) return { chunkTasksMs: null, skipped: 'chunk panel closed', primaryMs: null };
-          const tab = await measureChunkTab(chrome, 'tasks', timeout);
+          const tab = await measureChunkTab(chrome, 'tasks', timeout, { chunkId });
           await chrome.evaluate(`document.querySelector('#chunk-info [data-tab="contents"]')?.click()`).catch(() => {});
-          return { chunkTasksMs: tab?.clickToPaintMs ?? null, primaryMs: tab?.primaryMs ?? null, ...(tab?.timeout ? { timeout: tab.timeout } : {}) };
+          return { chunkTasksMs: tab?.clickToPaintMs ?? null, primaryMs: tab?.primaryMs ?? null, predicate: tab?.predicate ?? null, ...(tab?.timeout ? { timeout: tab.timeout } : {}) };
         });
         if (results.postBurst) {
           const queue = results.postBurst.serverTiming.map(timing => timing.stages?.queue).filter(Number.isFinite);
@@ -1788,7 +1861,7 @@ export async function readLiveTimings(chrome) {
   })()`).catch(() => ({ skipped: 'evaluate failed' }));
 }
 
-const LIVE_TIMING_FLAGS = ['cached', 'coalesced', 'calculatorStarted', 'failed'];
+const LIVE_TIMING_FLAGS = ['cached', 'coalesced', 'calculatorStarted', 'superseded', 'aborted', 'failed'];
 
 /**
  * Per-action deltas between two /api/admin/live-timings summaries (24h window):
@@ -1821,6 +1894,13 @@ export function liveTimingsDelta(before, after, windowName = '24h') {
       if (stageCount > 0) stages[key] = { count: stageCount, totalMs, meanMs: round1(totalMs / stageCount) };
     }
     if (Object.keys(stages).length) entry.stages = stages;
+    // Lifecycle causes (idle-sleep, capacity-eviction, ...) for calculator wake, start and retire rows.
+    const reasons = {};
+    for (const [cause, total] of Object.entries(row.reasons ?? {})) {
+      const value = (total ?? 0) - (prior.reasons?.[cause] ?? 0);
+      if (value < 0) resetDetected = true; else if (value) reasons[cause] = value;
+    }
+    if (Object.keys(reasons).length) entry.reasons = reasons;
     actions[action] = entry;
   }
   const requests = Object.values(actions).reduce((sum, entry) => sum + entry.count, 0);
@@ -1861,7 +1941,7 @@ export async function measurePhonePass(chrome, step, { appUrl, net, candidate = 
     if (candidate) {
       phone.chunkTasks = await step('phone.chunkTasks', async () => {
         await openChunkBySearch(chrome, candidate, timeout);
-        return (await measureChunkTab(chrome, 'tasks', timeout)) ?? { skipped: 'no-chunk-panel', primaryMs: null };
+        return (await measureChunkTab(chrome, 'tasks', timeout, { chunkId: candidate })) ?? { skipped: 'no-chunk-panel', primaryMs: null };
       });
     }
   } finally {
@@ -1948,6 +2028,8 @@ async function runSingleIteration(cfg, opts) {
 
     // Pick 2 eligible candidate chunks from the displayed member's pool (using resolved session scope).
     const st = await readScopedJson(chrome, '/api/state?view=play-v1', session);
+    // Counts only (no names or ids): says whether this save is progressed or a zero-level control.
+    const fixture = fixtureShape(st?.state ?? st);
     const displayedMember = await chrome.evaluate(`document.getElementById('member')?.value || null`);
     const poolKeys = st?.pools ? Object.keys(st.pools) : [];
     const activeMember = (displayedMember && st?.pools?.[displayedMember]) ? displayedMember
@@ -1956,19 +2038,20 @@ async function runSingleIteration(cfg, opts) {
     const candidates = activeMember ? (st.pools[activeMember]?.eligible ?? []).slice(0, 2).map(item => item.id ?? item) : [];
     let chunkTasks = null, previewFirst = null, previewSecond = null, previewRevisit = null;
     const resetChunkTabToNeutral = () => chrome.evaluate(`document.querySelector('#chunk-info [data-tab="contents"]')?.click()`).catch(() => {});
-    const tab = (name, tabId) => step(name, () => measureChunkTab(chrome, tabId, opts.timeout));
+    // Settlement is verified against the chunk each tab was opened for.
+    const tab = (name, tabId, chunkId) => step(name, () => measureChunkTab(chrome, tabId, opts.timeout, { chunkId }));
     if (candidates.length >= 1) {
       await openChunkBySearch(chrome, candidates[0], opts.timeout);
-      chunkTasks = await tab('chunkTasks', 'tasks');
-      previewFirst = await tab('previewFirst', 'unlock');
+      chunkTasks = await tab('chunkTasks', 'tasks', candidates[0]);
+      previewFirst = await tab('previewFirst', 'unlock', candidates[0]);
       await resetChunkTabToNeutral();
     }
     if (candidates.length >= 2) {
       await openChunkBySearch(chrome, candidates[1], opts.timeout);
-      previewSecond = await tab('previewSecond', 'unlock');
+      previewSecond = await tab('previewSecond', 'unlock', candidates[1]);
       await resetChunkTabToNeutral();
       await openChunkBySearch(chrome, candidates[0], opts.timeout);
-      previewRevisit = await tab('previewRevisit', 'unlock');
+      previewRevisit = await tab('previewRevisit', 'unlock', candidates[0]);
       await resetChunkTabToNeutral();
     }
 
@@ -1984,7 +2067,7 @@ async function runSingleIteration(cfg, opts) {
       });
       // Write probes reopen the first candidate so post-burst Chunk Tasks has a panel.
       if (candidates.length >= 1) await openChunkBySearch(chrome, candidates[0], opts.timeout).catch(() => {});
-      writes = await measureWrites(chrome, step, session, opts.timeout, { rollTwo: full });
+      writes = await measureWrites(chrome, step, session, opts.timeout, { rollTwo: full, chunkId: candidates[0] ?? null });
     }
 
     let fullSuite = {};
@@ -2002,7 +2085,7 @@ async function runSingleIteration(cfg, opts) {
       fullSuite = { surfaces, chunkMenu, phone, liveTimings };
     }
     return {
-      environment, cold, warm, ...(warmRepeat !== undefined ? { warmRepeat } : {}), mapSweep, search,
+      environment, fixture, cold, warm, ...(warmRepeat !== undefined ? { warmRepeat } : {}), mapSweep, search,
       chunkTasks, previewFirst, previewSecond, previewRevisit, writes, ...fullSuite,
       ux: summarizeUx(ctx.steps),
       steps: ctx.steps, ...(ctx.errors.length ? { errors: ctx.errors } : {}),
@@ -2028,12 +2111,13 @@ async function main() {
   for (let i = 0; i < opts.runs; i++) {
     runs.push(await runSingleIteration(cfg, opts));
   }
-  const summary = buildReceipt(runs, { label: opts.label, mode: opts.mode, suite: opts.suite });
+  const summary = buildReceipt(runs, { label: opts.label, mode: opts.mode, suite: opts.suite, expectedRuns: opts.runs, benchSource: sourceIdentity() });
   await mkdir(opts.outDir, { recursive: true });
   const stamp = summary.capturedAt.replace(/[:.]/g, '-');
   const outFile = path.join(opts.outDir, `${opts.label}-${stamp}.json`);
   await writeFile(outFile, JSON.stringify(summary, null, 2) + '\n', { mode: 0o600 });
   console.log(`Saved live benchmark receipt (schemaVersion ${SCHEMA_VERSION}, ${runs.length} run(s), medians): ${outFile}`);
+  console.log(`\nGoal (≤${summary.verdict.goalMs} ms ${summary.verdict.statistic}): ${summary.verdict.verdict.toUpperCase()}${summary.verdict.reasons.length ? `\n  - ${summary.verdict.reasons.join('\n  - ')}` : ''}`);
   if (summary.severeStallCount) console.log(`\nWARNING: ${summary.severeStallCount} severe stall(s) recorded; see the stall list below.`);
   if (opts.compare) {
     const baseline = JSON.parse(await readFile(opts.compare, 'utf8'));

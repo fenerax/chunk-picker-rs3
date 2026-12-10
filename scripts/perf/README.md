@@ -56,6 +56,145 @@ Scenarios:
 Each scenario writes a JSON receipt and a markdown table under
 `.local/perf/synthetic-runs/`. The combined receipt sits beside them.
 
+### Real-shape browser lane
+
+`real-shape-browser-bench.mjs` measures the clicks a progressed duo player makes,
+on an isolated server forked from `real-shape-browser-server.mjs` (scrubbed
+environment, `127.0.0.1:0`, fresh OS temp workspace, synthetic saves only).
+Chrome runs with ~75 ms added latency and a 4× CPU slowdown. Every receipt and
+table is labelled "synthetic fixture, ~75 ms RTT, not live".
+
+```sh
+node scripts/perf/real-shape-browser-bench.mjs                    # 3 runs, every scenario, both fixtures
+node scripts/perf/real-shape-browser-bench.mjs --runs 1 --fixtures zero-level --scenarios cold   # smoke
+```
+
+It runs two fixtures: the progressed real-shape duo (skills, quests,
+completions, travel rules, overrides) and a zero-level control on the same map.
+
+Scenarios:
+
+- `cold`: a fresh server with an empty warm store and a fresh browser profile.
+- `warm`: the same chunk again after a reload.
+- `supersession`: an uncached Preview is clicked; once the server reports that
+  request in flight, the page reloads, which aborts it. The server must then
+  report that same request closed unfinished, or the sample fails
+  (`preview-not-cancelled`). Then Chunk Tasks on that chunk.
+- `tab-switch`: an uncached Preview the server reports in flight, then Chunk
+  Tasks while it keeps running. A tab switch does not cancel a Preview. The
+  sample counts only when that request completed and the server shows it
+  running across the real Chunk Tasks click: it started before and ended after
+  the page's click timestamp, mapped to the server's clock by round-trip
+  calibration and widened by the calibration uncertainty plus 5 ms. A Preview
+  that ended first, started later or was cancelled fails the sample
+  (`preview-not-running-at-click`).
+- `break-reload`: the tab leaves the site, every calculator retires, and the
+  page reloads. The lane reports the first task list, the 304 revalidations and
+  the module waterfall depth.
+- `idle-wake`: the first Chunk Tasks and Preview clicks after that reload.
+
+`supersession` and `tab-switch` share a server started with Preview prewarm off,
+so each held Preview is uncached, and each run uses a chunk not opened before.
+When the unopened chunks run out, the sample is recorded as missing
+(`no-unopened-chunk`) instead of reusing a chunk.
+Opening a chunk already sends its Preview request, which the Preview tab
+reuses, so the held request is tracked from the chunk open, not the tab click.
+The server process reports Preview requests (chunk id, in flight, finished or
+closed unfinished) over IPC; it observes them without delaying them.
+
+An open tab's event stream keeps its calculator resident, so a calculator
+idle-retires only after the tab closes or loses its stream. The break therefore
+navigates away and waits for an idle retirement with no calculator left
+running, confirmed by calculator lifecycle events sent from the server process.
+App code without `onCalculatorTransition` (an older `main`) reports retirements
+through `onCalculatorLifecycle` instead; the receipt names the observer used.
+A failure, restart or eviction does not confirm a break: every calculator that
+exited during the break must have idle-retired as its own last cause, so one
+idle retirement cannot cover a crash. The idle deadline comes from `--idle-ms`
+(default `RS3_WORKER_IDLE_MS` or 5000).
+
+Calculator state per sample comes from per-calculator start, ready and exit
+events: a calculator counts as ready only after it reports ready, not when it
+is spawned, and a calculator spawned in the step counts as a cold start only
+when that same calculator reported ready before the step ended (otherwise the
+state is `unknown`).
+
+`break-reload` reports the task-result cache (`cacheState`, from the
+`Server-Timing` of the 2xx task list replies) separately from asset caching
+(`assetCache`: 304 revalidations and disk-cache hits). A cached asset does not
+make the task list warm.
+
+`--fixtures` and `--scenarios` refuse a repeated name, because a repeat would
+replace the first pass's samples, failures included.
+
+Receipts go to `.local/perf/real-shape-runs/`. Each one holds:
+
+- the measured source: commit, whether `app/` or `scripts/perf/` had local
+  changes, and a SHA-256 over those files as they are on disk, tracked or
+  untracked (ignored files excluded), with the untracked ones named
+  (`scripts/perf/source-identity.mjs`; Lane A/B receipts carry it as
+  `benchSource`), and the same for `app/` alone (`appSource`), so a baseline
+  run with this bench copied onto an older commit hashes the copied harness and
+  still proves its app code unchanged. Receipts written before untracked files
+  were hashed are labelled "tracked files only";
+- the raw samples and their failures, plus the held Preview's request outcome
+  for `supersession` and `tab-switch`;
+- fixture shape counts;
+- cache and calculator state per sample;
+- calculator lifecycle events with closed reasons;
+- live-timings deltas, including superseded and aborted requests and
+  retirement and wake causes;
+- warm-store pack counts.
+
+### What each lane proves
+
+A tab measurement (`predicate: 'settled-v2'`, `scripts/perf/bench-settle.mjs`)
+runs from the click until the panel shows result rows for the current state
+revision, after a paint. Loading copy, last-known rows ("Updating…"), the empty
+frame before an async section load starts, errors and "map changed" never count
+as done. The acknowledgement time (`ackMs`, first loading or result frame) is
+reported separately.
+
+Receipts from the earlier predicate stopped at that empty frame: the rel66 Chunk
+Tasks reading of 11.8 ms was one of them. `--compare` flags those receipts as not
+comparable.
+
+`scripts/perf/bench-verdict.mjs` gives every receipt a goal verdict (≤500 ms
+p90). A receipt cannot claim the goal in any of these cases:
+
+- a required scenario is missing or skipped. Evidence is built over the full
+  fixture × scenario × run matrix: an absent, skipped, legacy or short scenario
+  is padded with missing attempts that name the reason;
+- a first attempt failed (failures count as infinitely slow, never as dropped
+  samples);
+- only the zero-level control was measured;
+- the cache or calculator state of a sample is unknown. Cache state comes from
+  the `Server-Timing` of the exact reply whose result was painted (the
+  `applied` reply), never from another reply for the same route and chunk, and
+  a sleeping calculator is never counted as ready.
+
+A tab measurement also checks what was painted. The applied reply is the
+latest reply for that route and chunk received by the paint; without one, the
+latest such reply the page already held (`browser-memory`). It must be for the
+clicked chunk, the current player and this picker, with a state revision at or
+after both the click's and the page's revision at paint time. Any reply for the
+same route and chunk arriving between the settled frame and the paint must also
+match (`replaced-before-paint` otherwise), and the panel must still be settled
+after the paint (`regressed` otherwise). The receipt records the applied
+reply's sequence, time, identity and cache label. An earlier matching reply
+never vouches for a later, different one.
+
+When the control passes and the progressed fixture misses, the receipt says so.
+
+| Lane | Proves | Cannot prove |
+| --- | --- | --- |
+| A/B `live-site-bench.mjs` | How the live build behaves for the measured save and network. | The goal for anyone else's save; any receipt on a zero-level or synthetic save. |
+| C `synthetic-scale-bench.mjs` | Scaling, stale-response and soak regressions on synthetic worlds. | Real-save latency: no real network, no progressed save. |
+| Real-shape browser | Whether a progressed save's clicks regress, cold, warm, after a cancelled or still-running Preview and after a break, with emulated latency. | The live goal. Emulated latency and CPU are not the VPS, its disk, its other pickers or a real phone. |
+
+Only the owner's real save on the live site proves the ≤0.5 s goal. Every
+synthetic receipt says `provesLiveGoal: false`.
+
 ## Server-only route and save measurements
 
 Run `server-routes.mjs` through the shared heavy-work wrapper with an explicit

@@ -6,7 +6,7 @@ const profile = PROFILE_ENABLED ? await import('../profile-spans.mjs') : undefin
 
 // One server owns the physical calculators. Lanes borrow a slot for one job;
 // even a retiring calculator holds its slot until termination has completed.
-export function createCalculatorPool({ limit, workerFactory, workerData, onReady, onTaskCatalogue, onWorker, onCalculatorLifecycle, idleMs = 600000, startupDeadlineMs = 30000,
+export function createCalculatorPool({ limit, workerFactory, workerData, onReady, onTaskCatalogue, onWorker, onCalculatorLifecycle, onCalculatorTransition, idleMs = 600000, startupDeadlineMs = 30000,
   sessions, clock = { now: () => performance.now(), setTimeout, clearTimeout }, memoryUsage = worker => worker.rssBytes }) {
   const slots = new Set(), endpoints = new Set(), waiting = new Map(), turns = [];
   let ready, boot, closed = false, sequence = 0, peak = 0, pumping = false, evictions = 0, activityObserved = false;
@@ -50,6 +50,23 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         pool: diagnostics() });
     } catch { /* Diagnostics cannot interrupt retirement or recovery. */ }
   }
+  // Observe-only physical transitions for timing telemetry. Unlike the opt-in
+  // lifecycle diagnostics this never samples RSS or scheduler state, so it
+  // cannot change admission inputs. Each physical calculator retires once. The
+  // group's retirement causes queue in order, so each later start in the same
+  // group names one of them and no cause overwrites another.
+  const previousRetirement = new Map();
+  const transitionGroup = group => limit === 1 ? 'all' : group;
+  function transition(slot, event, initiator, reason) {
+    if (slot.transitioned) return;
+    slot.transitioned = true;
+    const cause = { event, initiator, reason };
+    const group = transitionGroup(slot.group);
+    if (!previousRetirement.has(group)) previousRetirement.set(group, []);
+    previousRetirement.get(group).push(cause);
+    try { (slot.owner ?? slot.pendingOwner ?? slot.lastLane?.deref())?.noteRetirement?.(cause); } catch { /* Observe only. */ }
+    try { onCalculatorTransition?.({ worker: slot.worker, event, initiator, reason }); } catch { /* Observe only. */ }
+  }
   let flushChain = Promise.resolve();
   const serializeFlush = work => (flushChain = flushChain.then(work, work));
   const flushSlot = (slot, budgetMs) => new Promise(resolve => {
@@ -72,7 +89,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     try { slot.worker.postMessage({ id, type: 'flush-bookkeeping' }); } catch { done(); }
   });
   function retire(slot, force = false, initiator, reason) {
-    if (!slot.stopping && initiator) observeLifecycle(slot, 'retirement', initiator, reason);
+    if (!slot.stopping && initiator) { observeLifecycle(slot, 'retirement', initiator, reason); transition(slot, 'retirement', initiator, reason); }
     if (force && !slot.forceStop) {
       slot.forceStop = true;
       if (slot.stopping) {
@@ -112,9 +129,11 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
   }
   function allocate(pendingOwner, cold = true) {
     const slot = { worker: workerFactory(workerData(!ready, pendingOwner?.group)), ready: false, idleAt: clock.now(), allocatedAt: clock.now(), readyAt: undefined, cold: cold && !!pendingOwner, pendingOwner, group: pendingOwner?.group, createdForMaintenance: !!pendingOwner?.maintenance, bookkeepingPending: false, snapshots: new Map(), ownedBases: new Set() };
-    if (onCalculatorLifecycle && pendingOwner) slot.lastLane = new WeakRef(pendingOwner);
+    if ((onCalculatorLifecycle || onCalculatorTransition) && pendingOwner) slot.lastLane = new WeakRef(pendingOwner);
     slot.exit = new Promise(resolve => { slot.resolveExit = resolve; });
-    onWorker?.(slot.worker);
+    const causes = previousRetirement.get(transitionGroup(slot.group)), previous = causes?.shift();
+    if (causes && !causes.length) previousRetirement.delete(transitionGroup(slot.group));
+    onWorker?.(slot.worker, { previous });
     slots.add(slot); peak = Math.max(peak, slots.size);
     slot.initial = new Promise((resolve, reject) => { slot.resolve = resolve; slot.reject = reject; });
     // Later slots report failure through their owner, not an unobserved promise.
@@ -122,6 +141,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     function fail(error, initiator = error?.code === 'ERR_WORKER_OUT_OF_MEMORY' ? 'memory-ceiling' : 'crash', reason = 'worker-error') {
       if (slot.stopping) return;
       observeLifecycle(slot, 'failure', initiator, reason, error);
+      transition(slot, 'failure', initiator, reason);
       slot.reject(error);
       const owner = slot.owner ?? slot.pendingOwner; slot.owner = undefined;
       if (owner) { owner.slot = undefined; waiting.delete(owner); }
@@ -166,7 +186,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
       const complete = !['progress', 'prediction-prepared'].includes(message.type);
       const response = { ...message, id: slot.originalId };
       if (complete) {
-        if (onCalculatorLifecycle) slot.lastLane = new WeakRef(owner);
+        if (onCalculatorLifecycle || onCalculatorTransition) slot.lastLane = new WeakRef(owner);
         owner.lastSlot = new WeakRef(slot); slot.owner = undefined; owner.slot = undefined; idle(slot);
       }
       if (complete) enforceMemory();
@@ -330,6 +350,9 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
       if (this.stopped) return this.termination;
       this.stopped = true; waiting.delete(this); endpoints.delete(this);
       const slot = this.slot ?? [...slots].find(slot => !slot.ready && slot.pendingOwner === this); this.slot = undefined;
+      // A lane that retires its endpoint while it holds a slot retires that
+      // physical calculator; the lane names its cause before terminating.
+      if (slot && !slot.stopping) { const cause = this.retirementCause ?? { event: 'retirement', initiator: 'lane', reason: 'endpoint-terminated' }; transition(slot, cause.event, cause.initiator, cause.reason); }
       if (slot) { slot.owner = undefined; this.termination = retire(slot); }
       pump(); return this.termination;
     }

@@ -89,11 +89,11 @@ export function assertSafeOutDir(dir) {
 }
 
 /** The workspace must be a fresh directory directly under the OS temp root, away from the repository. */
-export function assertIsolatedWorkspace(dir, { tmp = os.tmpdir(), root = ROOT } = {}) {
+export function assertIsolatedWorkspace(dir, { tmp = os.tmpdir(), root = ROOT, prefix = 'rs3-synthetic-scale-' } = {}) {
   const resolved = path.resolve(dir), base = path.resolve(tmp);
   const relative = path.relative(base, resolved);
   if (!relative || relative.startsWith('..') || path.isAbsolute(relative) || relative.includes(path.sep)) throw new Error('Synthetic workspace must sit directly under the OS temp directory.');
-  if (!path.basename(resolved).startsWith('rs3-synthetic-scale-')) throw new Error('Unexpected synthetic workspace name.');
+  if (!path.basename(resolved).startsWith(prefix)) throw new Error('Unexpected synthetic workspace name.');
   const fromRoot = path.relative(path.resolve(root), resolved);
   if (!fromRoot.startsWith('..') && !path.isAbsolute(fromRoot)) throw new Error('Synthetic workspace must not live inside the repository.');
   if (resolved.split(/[\\/]+/).some(part => part.toLowerCase() === '.local')) throw new Error('Synthetic workspace must not use a .local path.');
