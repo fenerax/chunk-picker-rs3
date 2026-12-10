@@ -16,7 +16,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { openChrome, sleep, until } from './cdp.mjs';
-import { clickTabAndSettleExpression, settleTimeline } from './bench-settle.mjs';
+import { TAB_ROUTES, clickTabAndSettleExpression, settleTimeline } from './bench-settle.mjs';
+import { sourceIdentity } from './source-identity.mjs';
 import { evaluateGoal, fixtureShape, liveBenchEvidence } from './bench-verdict.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -222,18 +223,22 @@ export function detectStalls(runs = [], budgets = STEP_BUDGETS) {
 }
 
 /** Builds a schemaVersion 2 receipt from per-run results. */
-export function buildReceipt(runs, { label = 'live', mode = 'readonly', suite = 'quick', capturedAt = new Date().toISOString() } = {}) {
+export function buildReceipt(runs, { label = 'live', mode = 'readonly', suite = 'quick', capturedAt = new Date().toISOString(), expectedRuns = 0, benchSource = null } = {}) {
   const { metrics, spread: spreads } = aggregateRuns(runs);
   return {
     schemaVersion: SCHEMA_VERSION,
     label, mode: normalizeMode(mode), suite, capturedAt,
     runsCount: runs.length,
+    // The bench code that ran. The live server's build is not identified by this hash.
+    ...(benchSource ? { benchSource } : {}),
     ...metrics,
     spread: spreads,
     ...detectStalls(runs),
     // ≤500 ms goal verdict; incomplete when any click failed, was skipped, used
     // the legacy predicate, had unknown cache/calculator state, or the save is zero-level.
-    verdict: evaluateGoal(liveBenchEvidence(runs), { required: ['chunkTasks', 'previewFirst'], minSamples: 3 }),
+    // Every requested run carries one attempt per scenario, so a skipped or
+    // failed run can never drop out of the verdict.
+    verdict: evaluateGoal(liveBenchEvidence(runs, { expectedRuns }), { required: ['chunkTasks', 'previewFirst'], minSamples: 3 }),
     runs,
   };
 }
@@ -330,16 +335,23 @@ const COMPARE_METRICS = [
 /** True when a receipt's tab timings came from the pre-settled-v2 predicate. */
 export function usesLegacyTabPredicate(receipt) {
   const runs = Array.isArray(receipt?.runs) && receipt.runs.length ? receipt.runs : [receipt];
-  return runs.some(run => ['chunkTasks', 'previewFirst'].some(key => Number.isFinite(run?.[key]?.clickToPaintMs) && run[key].predicate !== 'settled-v2'));
+  const tabSteps = run => [run?.chunkTasks, run?.previewFirst, run?.previewSecond, run?.previewRevisit, run?.phone?.chunkTasks];
+  return runs.some(run => tabSteps(run).some(step => Number.isFinite(step?.clickToPaintMs) && step.predicate !== 'settled-v2'));
 }
+// Every metric timed by a Chunk Info tab click. With the legacy predicate on
+// either side these are different measurements, so neither value nor delta is shown.
+const TAB_METRICS = new Set(['Chunk Tasks click → rows settled (ms)', 'Chunk Tasks click acknowledged (ms)', 'Preview #1 click → settled (ms)',
+  'Preview #1 click acknowledged (ms)', 'Preview #2 click (ms)', 'Preview #1 revisit (ms)', 'Post-burst: Chunk Tasks (ms)', 'Phone: Chunk Tasks (ms)']);
 
 export function compareSummaries(baseline, current) {
   const rows = [];
   const before = normalizeReceipt(baseline), after = normalizeReceipt(current);
+  const legacyTabs = usesLegacyTabPredicate(before) || usesLegacyTabPredicate(after);
   for (const [label, getter] of COMPARE_METRICS) {
     const b = getter(before);
     const a = getter(after);
     if (b == null && a == null) continue;
+    if (legacyTabs && TAB_METRICS.has(label)) { rows.push({ label, before: null, after: null, delta: null, pct: null, incomparable: true }); continue; }
     const delta = typeof b === 'number' && typeof a === 'number' ? round1(a - b) : null;
     const pct = delta !== null && b > 0 ? round1((delta / b) * 100) : null;
     rows.push({ label, before: b ?? null, after: a ?? null, delta, pct });
@@ -366,7 +378,7 @@ export function formatComparisonMarkdown(baseline, current) {
     `| --- | ---: | ---: | ---: |`,
   ];
   for (const row of rows) {
-    const fmt = v => (v == null ? '—' : String(v));
+    const fmt = v => (row.incomparable ? 'not comparable' : v == null ? '—' : String(v));
     const deltaText = row.delta == null ? '—' : `${row.delta > 0 ? '+' : ''}${row.delta}${row.pct !== null ? ` (${row.pct > 0 ? '+' : ''}${row.pct}%)` : ''}`;
     lines.push(`| ${row.label} | ${fmt(row.before)} | ${fmt(row.after)} | ${deltaText} |`);
   }
@@ -527,7 +539,8 @@ export function attachNetworkTracker(chrome, { blockWrites = false } = {}) {
       const headers = Object.fromEntries(Object.entries(resp.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
       const st = parseServerTimingHeader(headers['server-timing']);
       if (st && /\/api\//.test(item.url)) {
-        apiTimings.push({ route: canonicalApiRoute(item.url), status: item.wireStatus ?? resp.status, ...st });
+        let chunkId = null; try { chunkId = new URL(item.url).searchParams.get('chunkId'); } catch {}
+        apiTimings.push({ route: canonicalApiRoute(item.url), chunkId, status: item.wireStatus ?? resp.status, ...st });
       }
     } else if (method === 'Network.loadingFinished') {
       const item = requests.get(params.requestId);
@@ -744,22 +757,26 @@ export function pageBenchRuntime(readOnly) {
     } catch {}
     document.addEventListener('DOMContentLoaded', startOnRoot, { once: true });
   }
-  // Parsed API replies: route, chunk and the state revision they were computed
-  // for, so a settled tab can be checked against the revision on screen.
+  // Parsed API replies: route, chunk, member and the state revision they were
+  // computed for, so a settled tab can be checked against what is on screen.
+  // The picker id itself is never kept, only whether it is this page's picker.
   const responses = [];
-  let latestRevision = null;
+  let latestRevision = null, responseSeq = 0;
+  const pickerOf = pathname => /^\/(?:api\/)?pickers\/([^/]+)\//.exec(pathname)?.[1] ?? '';
   try {
     const parse = Response.prototype.json;
     Response.prototype.json = async function json(...args) {
       const value = await parse.apply(this, args);
       try {
         const url = new URL(this.url, location.href);
-        const route = url.pathname.replace(/^\/api\/pickers\/[^/]+(?=\/)/, '/api');
+        const route = url.pathname.replace(/^\/pickers\/[^/]+(?=\/api\/)/, '').replace(/^\/api\/pickers\/[^/]+(?=\/)/, '/api');
         if (route.startsWith('/api/')) {
           const revision = [value?.stateRevision, value?.state?.revision, value?.revision].find(Number.isFinite) ?? null;
           if (revision !== null && this.ok && (latestRevision === null || revision > latestRevision)) latestRevision = revision;
-          if (['/api/chunk-planning', '/api/predict', '/api/tasks'].includes(route)) keep(responses, { route, at: performance.now(), status: this.status,
-            chunkId: url.searchParams.get('chunkId'), stateRevision: Number.isFinite(value?.stateRevision) ? value.stateRevision : null });
+          if (['/api/chunk-planning', '/api/predict', '/api/tasks'].includes(route)) keep(responses, { seq: ++responseSeq, route, at: performance.now(), status: this.status,
+            chunkId: value?.chunkId ?? url.searchParams.get('chunkId'), memberId: value?.memberId ?? url.searchParams.get('memberId'),
+            pickerOk: url.origin === location.origin && pickerOf(url.pathname) === pickerOf(location.pathname),
+            stateRevision: Number.isFinite(value?.stateRevision) ? value.stateRevision : null });
         }
       } catch {}
       return value;
@@ -774,6 +791,7 @@ export function pageBenchRuntime(readOnly) {
   const bench = {
     notify,
     responses,
+    responseSeq: () => responseSeq,
     latestRevision: () => latestRevision,
     /** Resolves with performance.now() when predicate first holds, or null on timeout. */
     waitUntil(predicate, timeoutMs = 45000) {
@@ -1192,11 +1210,13 @@ export async function measureChunkTab(chrome, tabId, timeout, { chunkId = null }
  * last-known rows, errors and "map changed" never count as done.
  */
 export function chunkTabResult(raw) {
-  const timeline = settleTimeline({ tabId: raw.tabId, chunkId: raw.chunkId, samples: raw.samples, responses: raw.responses, expectedRevision: raw.expectedRevision, paintedAt: raw.paintedAt });
+  const timeline = settleTimeline({ tabId: raw.tabId, chunkId: raw.chunkId, memberId: raw.memberId ?? null, samples: raw.samples, responses: raw.responses,
+    history: raw.history ?? [], expectedRevision: raw.expectedRevision, paintedAt: raw.paintedAt, afterPaintState: raw.afterPaintState ?? null });
   const waitedMs = Number.isFinite(raw.waitedMs) ? Math.round(raw.waitedMs * 10) / 10 : null;
-  const base = { predicate: 'settled-v2', ackMs: timeline.ackMs, settledMs: timeline.settledMs, outcome: timeline.outcome, source: timeline.source,
+  const base = { predicate: 'settled-v2', route: TAB_ROUTES[raw.tabId] ?? null, chunkId: raw.chunkId ?? null, ackMs: timeline.ackMs, settledMs: timeline.settledMs, outcome: timeline.outcome, source: timeline.source,
     revisionOk: timeline.revisionOk, expectedRevision: timeline.expectedRevision, responseRevision: timeline.responseRevision,
-    requests: timeline.requests, sawStale: timeline.sawStale, reusedView: raw.alreadySelected === true, states: timeline.states.slice(0, 24) };
+    responseStatus: timeline.responseStatus, requests: timeline.requests, sawStale: timeline.sawStale, afterPaintState: timeline.afterPaintState,
+    reusedView: raw.alreadySelected === true, states: timeline.states.slice(0, 24) };
   if (timeline.outcome === 'settled') return { ...base, clickToPaintMs: timeline.settledMs, primaryMs: timeline.settledMs };
   if (timeline.outcome === 'timeout') return { ...base, timeout: 'settled', clickToPaintMs: null, primaryMs: waitedMs };
   return { ...base, failed: timeline.outcome, clickToPaintMs: null, primaryMs: null };
@@ -1509,7 +1529,7 @@ export async function rollTwoUnavailable(chrome) {
   })()`);
 }
 
-export async function measureWrites(chrome, step, session, timeout, { rollTwo = false } = {}) {
+export async function measureWrites(chrome, step, session, timeout, { rollTwo = false, chunkId = null } = {}) {
   await installCommandRecorder(chrome);
   const results = {};
 
@@ -1593,7 +1613,7 @@ export async function measureWrites(chrome, step, session, timeout, { rollTwo = 
         results.postBurst = await step('writes.postBurst', async () => {
           const open = await chrome.evaluate(`Boolean(document.getElementById('chunk-info') && !document.getElementById('chunk-info').hidden)`);
           if (!open) return { chunkTasksMs: null, skipped: 'chunk panel closed', primaryMs: null };
-          const tab = await measureChunkTab(chrome, 'tasks', timeout);
+          const tab = await measureChunkTab(chrome, 'tasks', timeout, { chunkId });
           await chrome.evaluate(`document.querySelector('#chunk-info [data-tab="contents"]')?.click()`).catch(() => {});
           return { chunkTasksMs: tab?.clickToPaintMs ?? null, primaryMs: tab?.primaryMs ?? null, ...(tab?.timeout ? { timeout: tab.timeout } : {}) };
         });
@@ -1916,7 +1936,7 @@ export async function measurePhonePass(chrome, step, { appUrl, net, candidate = 
     if (candidate) {
       phone.chunkTasks = await step('phone.chunkTasks', async () => {
         await openChunkBySearch(chrome, candidate, timeout);
-        return (await measureChunkTab(chrome, 'tasks', timeout)) ?? { skipped: 'no-chunk-panel', primaryMs: null };
+        return (await measureChunkTab(chrome, 'tasks', timeout, { chunkId: candidate })) ?? { skipped: 'no-chunk-panel', primaryMs: null };
       });
     }
   } finally {
@@ -2013,19 +2033,20 @@ async function runSingleIteration(cfg, opts) {
     const candidates = activeMember ? (st.pools[activeMember]?.eligible ?? []).slice(0, 2).map(item => item.id ?? item) : [];
     let chunkTasks = null, previewFirst = null, previewSecond = null, previewRevisit = null;
     const resetChunkTabToNeutral = () => chrome.evaluate(`document.querySelector('#chunk-info [data-tab="contents"]')?.click()`).catch(() => {});
-    const tab = (name, tabId) => step(name, () => measureChunkTab(chrome, tabId, opts.timeout));
+    // Settlement is verified against the chunk each tab was opened for.
+    const tab = (name, tabId, chunkId) => step(name, () => measureChunkTab(chrome, tabId, opts.timeout, { chunkId }));
     if (candidates.length >= 1) {
       await openChunkBySearch(chrome, candidates[0], opts.timeout);
-      chunkTasks = await tab('chunkTasks', 'tasks');
-      previewFirst = await tab('previewFirst', 'unlock');
+      chunkTasks = await tab('chunkTasks', 'tasks', candidates[0]);
+      previewFirst = await tab('previewFirst', 'unlock', candidates[0]);
       await resetChunkTabToNeutral();
     }
     if (candidates.length >= 2) {
       await openChunkBySearch(chrome, candidates[1], opts.timeout);
-      previewSecond = await tab('previewSecond', 'unlock');
+      previewSecond = await tab('previewSecond', 'unlock', candidates[1]);
       await resetChunkTabToNeutral();
       await openChunkBySearch(chrome, candidates[0], opts.timeout);
-      previewRevisit = await tab('previewRevisit', 'unlock');
+      previewRevisit = await tab('previewRevisit', 'unlock', candidates[0]);
       await resetChunkTabToNeutral();
     }
 
@@ -2041,7 +2062,7 @@ async function runSingleIteration(cfg, opts) {
       });
       // Write probes reopen the first candidate so post-burst Chunk Tasks has a panel.
       if (candidates.length >= 1) await openChunkBySearch(chrome, candidates[0], opts.timeout).catch(() => {});
-      writes = await measureWrites(chrome, step, session, opts.timeout, { rollTwo: full });
+      writes = await measureWrites(chrome, step, session, opts.timeout, { rollTwo: full, chunkId: candidates[0] ?? null });
     }
 
     let fullSuite = {};
@@ -2085,7 +2106,7 @@ async function main() {
   for (let i = 0; i < opts.runs; i++) {
     runs.push(await runSingleIteration(cfg, opts));
   }
-  const summary = buildReceipt(runs, { label: opts.label, mode: opts.mode, suite: opts.suite });
+  const summary = buildReceipt(runs, { label: opts.label, mode: opts.mode, suite: opts.suite, expectedRuns: opts.runs, benchSource: sourceIdentity() });
   await mkdir(opts.outDir, { recursive: true });
   const stamp = summary.capturedAt.replace(/[:.]/g, '-');
   const outFile = path.join(opts.outDir, `${opts.label}-${stamp}.json`);

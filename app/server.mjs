@@ -1,4 +1,4 @@
-import { openLiveTimings, noteTiming } from './live-timings.mjs';
+import { openLiveTimings, noteTiming, lifecycleCause } from './live-timings.mjs';
 import { admissionMode } from './storage/beta-links.mjs';
 import { betaLinkOperation } from '../scripts/linux/beta-link-operator.mjs';
 import { beginOpenDiagnostics } from './open-diagnostics.mjs';
@@ -158,17 +158,19 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
   timings = await openLiveTimings(dataDir, { ...liveTimingOptions, paused: !!liveSwap?.standby });
   deepProfiles = await createDeepProfiles(dataDir, { pruneOnOpen: !liveSwap?.standby, enabled: deepProfilesEnabled });
   const originalOnWorker = taskWorkerOptions?.onWorker;
-  const originalOnLifecycle = taskWorkerOptions?.onCalculatorLifecycle;
-  // Calculator lifetimes keep their closed retirement cause, and the next start names it.
+  const originalOnTransition = taskWorkerOptions?.onCalculatorTransition;
+  // Calculator lifetimes keep their closed retirement cause. The owner of the
+  // physical process (the pool, or a lane without one) reports each retirement
+  // once and names it as the cause of the start that replaces it.
   const workerStartedAt = new WeakMap();
-  taskWorkerOptions = { ...taskWorkerOptions, timings, onCalculatorLifecycle(observation) {
-    try { originalOnLifecycle?.(observation); } finally {
-      const startedAt = observation?.worker && workerStartedAt.get(observation.worker);
-      timings.recordLifecycle(observation, { lifetimeMs: startedAt === undefined ? 0 : performance.now() - startedAt });
+  taskWorkerOptions = { ...taskWorkerOptions, timings, onCalculatorTransition(transition) {
+    try { originalOnTransition?.(transition); } finally {
+      const startedAt = transition?.worker && workerStartedAt.get(transition.worker);
+      timings.recordRetirement(transition, { lifetimeMs: startedAt === undefined ? 0 : performance.now() - startedAt });
     }
-  }, onWorker(worker) {
-    originalOnWorker?.(worker); deepProfiles.attach(worker); noteTiming({ calculatorStarted: true });
-    const started = performance.now(); let finished = false; const cause = timings.takeStartCause();
+  }, onWorker(worker, start) {
+    originalOnWorker?.(worker, start); deepProfiles.attach(worker); noteTiming({ calculatorStarted: true });
+    const started = performance.now(); let finished = false; const cause = start?.previous ? lifecycleCause(start.previous) : 'initial';
     if (worker && typeof worker === 'object') workerStartedAt.set(worker, started);
     const complete = failed => {
       if (finished) return; finished = true; worker.off('message', ready); worker.off('exit', exited);

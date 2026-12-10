@@ -15,7 +15,13 @@
 //   break-reload  the tab leaves, every calculator retires (confirmed over IPC), then the
 //                 reload: first task list, revalidations, module waterfall
 //   idle-wake     the first Chunk Tasks and Preview clicks after that reload, on a new chunk
-//   supersession  Preview clicked, then Chunk Tasks before Preview settles
+//   supersession  an uncached Preview the server confirms is in flight is abandoned by a
+//                 reload (the server must report that same request closed unfinished),
+//                 then Chunk Tasks on that chunk; without that evidence the sample fails
+//   tab-switch    an uncached Preview the server confirms is in flight, then Chunk Tasks
+//                 while it keeps running (a tab switch does not cancel a Preview)
+// supersession and tab-switch run on their own server with Preview prewarm off, so
+// the Preview they hold is uncached; the receipt records that.
 // An open tab's event stream keeps its calculator resident, so a calculator only
 // idle-retires after the tab closes or loses its stream; the break models that.
 //
@@ -30,13 +36,14 @@ import { sleep, until } from './cdp.mjs';
 import { findChrome, measureLoad, openChunkBySearch, measureChunkTab, liveTimingsDelta } from './live-site-bench.mjs';
 import { openBenchBrowser, joinPicker, setGroupView, scrubbedServerEnv, assertIsolatedWorkspace } from './synthetic-scale-bench.mjs';
 import { evaluateGoal, percentile, stepCacheState, stepWorkerState } from './bench-verdict.mjs';
+import { sourceIdentity } from './source-identity.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const SERVER_ENTRY = path.join(ROOT, 'scripts/perf/real-shape-browser-server.mjs');
 const DEFAULT_OUT = path.join(ROOT, '.local/perf/real-shape-runs');
 export const DISCLAIMER = 'synthetic fixture, ~75 ms RTT, not live';
 export const RECEIPT_KIND = 'real-shape-browser';
-export const SCENARIOS = Object.freeze(['cold', 'warm', 'idle-wake', 'supersession', 'break-reload']);
+export const SCENARIOS = Object.freeze(['cold', 'warm', 'idle-wake', 'supersession', 'tab-switch', 'break-reload']);
 export const FIXTURES = Object.freeze(['progressed', 'zero-level']);
 
 const USAGE = `Usage: node scripts/perf/real-shape-browser-bench.mjs [options]
@@ -99,7 +106,7 @@ async function startServerProcess(workspace, timeoutMs = 180000) {
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'], env: scrubbedServerEnv(process.env, workspace) });
   let stderr = '', nextId = 0;
   child.stderr.on('data', chunk => { stderr = (stderr + chunk.toString()).slice(-4000); });
-  const pending = new Map(), lifecycle = [];
+  const pending = new Map(), lifecycle = [], requests = [];
   const failAll = error => { for (const { reject } of pending.values()) reject(error); pending.clear(); };
   child.on('exit', code => failAll(new Error(`Real-shape server exited (${code}). ${stderr.slice(-600)}`)));
   await new Promise((resolve, reject) => {
@@ -108,7 +115,12 @@ async function startServerProcess(workspace, timeoutMs = 180000) {
     child.once('exit', code => { clearTimeout(timer); reject(new Error(`Real-shape server exited during startup (${code}). ${stderr.slice(-600)}`)); });
   });
   child.on('message', message => {
-    if (message?.type === 'lifecycle') { lifecycle.push({ at: message.at, event: message.event, initiator: message.initiator ?? null, reason: message.reason ?? null }); return; }
+    if (message?.type === 'lifecycle') {
+      lifecycle.push({ at: message.at, event: message.event, worker: message.worker ?? null, initiator: message.initiator ?? null, reason: message.reason ?? null,
+        ...(message.event === 'start' ? { previous: message.previous ?? null } : {}) });
+      return;
+    }
+    if (message?.type === 'request') { requests.push({ at: message.at, event: message.event, request: message.request, chunkId: message.chunkId ?? null, finished: message.finished ?? null, status: message.status ?? null }); return; }
     const entry = pending.get(message?.id);
     if (!entry) return;
     pending.delete(message.id);
@@ -122,7 +134,7 @@ async function startServerProcess(workspace, timeoutMs = 180000) {
     child.send({ id, type, ...payload });
   });
   return {
-    child, lifecycle,
+    child, lifecycle, requests,
     start: config => call('start', { config }),
     stop: () => call('stop'),
     warmStore: () => call('warm-store', {}, 10000).catch(() => ({ packs: null })),
@@ -151,25 +163,45 @@ function adminTimings(base, token) {
 
 // ---------------------------------------------------------------- pure helpers
 
-/** Pure: running calculators implied by IPC start/exit events up to `at`. */
+/**
+ * Pure: per-calculator state at `at` from IPC start/ready/exit events, as a
+ * Map of worker id -> { startedAt, readyAt }. readyAt is null while the
+ * calculator is still loading. Exited calculators are absent.
+ */
+export function calculatorStates(events, at = Infinity) {
+  const states = new Map();
+  for (const event of events) {
+    if (!(event.at <= at) || event.worker == null) continue;
+    if (event.event === 'start') states.set(event.worker, { startedAt: event.at, readyAt: null });
+    else if (event.event === 'ready' && states.has(event.worker)) states.get(event.worker).readyAt ??= event.at;
+    else if (event.event === 'exit') states.delete(event.worker);
+  }
+  return states;
+}
+
+/** Pure: running calculators (loading or ready) implied by IPC events up to `at`. */
 export function liveCalculators(events, at = Infinity) {
-  let live = 0;
-  for (const event of events) if (event.at <= at) { if (event.event === 'start') live++; else if (event.event === 'exit') live = Math.max(0, live - 1); }
-  return live;
+  return calculatorStates(events, at).size;
 }
 
 /**
- * Pure: calculator state for a step window from IPC lifecycle events. A start
- * inside the window is a cold start; a start after `since` (a confirmed
- * retirement) but before the window means the calculator was woken for this
- * visit; calculators already running mean ready; nothing started means unknown.
+ * Pure: calculator state for a step window [from, to] from per-calculator IPC
+ * events. A start in the window, or a calculator still loading at `from` that
+ * became ready in the window, is a cold start; a calculator that became ready
+ * after `since` (a confirmed idle retirement) and before the window was woken
+ * for this visit; a calculator ready at `from` is ready; every calculator
+ * exited and none running is retired. Anything else is unknown: a spawn alone
+ * does not prove readiness.
  */
 export function ipcWorkerState(events, from, to, since = undefined) {
+  const atFrom = calculatorStates(events, from);
   if (events.some(event => event.event === 'start' && event.at >= from && event.at <= to)) return 'cold-start';
-  if (Number.isFinite(since) && events.some(event => event.event === 'start' && event.at >= since && event.at < from) && liveCalculators(events, from) > 0) return 'woken';
-  if (liveCalculators(events, from) > 0) return 'ready';
-  // Every calculator had exited and none started: the step ran without one.
-  if (events.some(event => event.event === 'exit' && event.at <= from)) return 'retired';
+  const ready = [...atFrom.values()].filter(state => state.readyAt !== null);
+  const loading = [...atFrom.entries()].filter(([, state]) => state.readyAt === null).map(([worker]) => worker);
+  if (loading.some(worker => events.some(event => event.event === 'ready' && event.worker === worker && event.at > from && event.at <= to))) return 'cold-start';
+  if (Number.isFinite(since) && ready.some(state => state.readyAt >= since)) return 'woken';
+  if (ready.length) return 'ready';
+  if (!atFrom.size && events.some(event => event.event === 'exit' && event.at <= from)) return 'retired';
   return 'unknown';
 }
 
@@ -178,6 +210,35 @@ export function retirementsBetween(events, from, to) {
   const out = {};
   for (const event of events) if (event.event === 'retirement' && event.at >= from && event.at <= to) out[event.reason ?? 'unknown'] = (out[event.reason ?? 'unknown'] ?? 0) + 1;
   return out;
+}
+
+/** Pure: an idle retirement (not a failure, restart or eviction). */
+export const isIdleRetirement = event => event.event === 'retirement' && (event.initiator === 'idle' || event.reason === 'pool-idle' || event.reason === 'idle-sleep');
+
+/**
+ * Pure: a break is confirmed only by an idle retirement in the window and no
+ * calculator left running. Other retirements (failure, restart, eviction) do
+ * not model a player's break.
+ */
+export function breakConfirmed(events, since, at) {
+  return liveCalculators(events, at) === 0 && events.some(event => isIdleRetirement(event) && event.at >= since && event.at <= at);
+}
+
+/**
+ * Pure: cancellation evidence for one Preview request from the server's IPC
+ * request events. The request is the first in-flight Preview for `chunkId`
+ * after `since`. 'cancelled' needs that same request to have closed unfinished
+ * after `cancelAt`; 'completed' means it finished; otherwise it is still in
+ * flight (or was never seen).
+ */
+export function previewRequestOutcome(requests, { chunkId, since, cancelAt = since }) {
+  const start = requests.find(event => event.event === 'predict-in-flight' && event.at >= since && String(event.chunkId) === String(chunkId));
+  if (!start) return { outcome: 'not-sent', request: null };
+  const end = requests.find(event => event.event === 'predict-end' && event.request === start.request);
+  if (!end) return { outcome: 'in-flight', request: start.request, inFlightAt: start.at };
+  const base = { request: start.request, inFlightAt: start.at, endedAt: end.at, status: end.status };
+  if (end.finished) return { ...base, outcome: end.at <= cancelAt ? 'finished-before-cancel' : 'completed' };
+  return { ...base, outcome: end.at >= cancelAt ? 'cancelled' : 'closed-before-cancel' };
 }
 
 /** Pure: one verdict sample from a measureChunkTab step result. */
@@ -199,21 +260,33 @@ export function summarizeSamples(samples) {
     ackP50: round1(percentile(samples.map(sample => sample.ackMs).filter(Number.isFinite), 50)) };
 }
 
-const SCENARIO_ROWS = [
+export const SCENARIO_ROWS = Object.freeze([
   ['chunkTasks', 'cold', 'Chunk Tasks click → rows settled'], ['preview', 'cold', 'Preview first click → settled'],
   ['chunkTasks', 'warm', 'Chunk Tasks click → rows settled'], ['preview', 'warm', 'Preview first click → settled'],
   ['chunkTasks', 'idle-wake', 'Chunk Tasks click → rows settled'], ['preview', 'idle-wake', 'Preview first click → settled'],
-  ['chunkTasks', 'supersession', 'Chunk Tasks after Preview → rows settled'], ['load', 'break-reload', 'Load after a break → task list'],
-];
+  ['chunkTasks', 'supersession', 'Chunk Tasks after a cancelled Preview → rows settled'],
+  ['chunkTasks', 'tab-switch', 'Chunk Tasks while Preview runs → rows settled'],
+  ['load', 'break-reload', 'Load after a break → task list'],
+]);
 
-/** Pure: verdict evidence from per-fixture scenario samples. */
-export function realShapeEvidence(results) {
+const missingSample = failure => ({ ms: null, ackMs: null, attempt: 1, ok: false, missing: true, failure, cacheState: 'unknown', workerState: 'unknown' });
+
+/**
+ * Pure: verdict evidence over the full required matrix, every fixture ×
+ * scenario row × run. An absent scenario, a skipped one, or one with fewer
+ * samples than runs is padded with missing attempts that carry the reason, so
+ * missing coverage blocks the verdict instead of dropping out of it.
+ */
+export function realShapeEvidence(results, { runs = 3 } = {}) {
   const scenarios = [];
-  for (const [fixture, byScenario] of Object.entries(results)) for (const [metric, scenario] of SCENARIO_ROWS) {
-    const entry = byScenario[scenario];
-    if (!entry) continue;
-    const samples = entry[metric] ?? [];
-    scenarios.push({ id: `${metric}:${scenario}:${fixture}`, fixture, required: true, ...(entry.skipped ? { skipped: entry.skipped } : !samples.length ? { skipped: 'no samples' } : {}), samples });
+  const fixtures = [...new Set([...FIXTURES, ...Object.keys(results ?? {})])];
+  for (const fixture of fixtures) for (const [metric, scenario] of SCENARIO_ROWS) {
+    const entry = results?.[fixture]?.[scenario];
+    const id = `${metric}:${scenario}:${fixture}`;
+    if (entry?.skipped) { scenarios.push({ id, fixture, required: true, skipped: entry.skipped, samples: Array.from({ length: runs }, () => missingSample(`skipped: ${entry.skipped}`)) }); continue; }
+    const samples = [...(entry?.[metric] ?? [])];
+    while (samples.length < runs) samples.push(missingSample(entry ? 'not-run' : 'scenario not run'));
+    scenarios.push({ id, fixture, required: true, samples });
   }
   return { scope: 'synthetic-local', scenarios };
 }
@@ -221,16 +294,25 @@ export function realShapeEvidence(results) {
 export function formatMarkdown(receipt) {
   const lines = [`## Real-shape browser bench (${DISCLAIMER})`, '',
     `Label \`${receipt.label}\`, ${receipt.capturedAt}. Chrome ${receipt.emulation.latencyMs} ms added latency, ${receipt.emulation.cpuThrottle}x CPU slowdown; calculator idle deadline ${receipt.idleMs} ms.`, '',
+    receipt.source?.sourceSha256 ? `Measured source: commit \`${receipt.source.commit.slice(0, 12)}\`${receipt.source.dirty ? ' with local changes' : ''}, ${receipt.source.paths.join(' + ')} SHA-256 \`${receipt.source.sourceSha256.slice(0, 16)}\` (${receipt.source.files} files).`
+      : `Measured source: unknown${receipt.source?.error ? ` (${receipt.source.error})` : ''}.`, '',
     `**Goal verdict (≤${receipt.verdict.goalMs} ms ${receipt.verdict.statistic}): ${receipt.verdict.verdict}.** ${receipt.verdict.note}`];
   if (receipt.verdict.reasons.length) lines.push('', ...receipt.verdict.reasons.map(reason => `- ${reason}`));
   lines.push('', '| Fixture | Scenario | Measure | n | fail | p50 ms | p90 ms | ack p50 ms |', '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |');
-  for (const [fixture, byScenario] of Object.entries(receipt.results)) for (const [metric, scenario, label] of SCENARIO_ROWS) {
-    const entry = byScenario[scenario];
-    if (!entry) continue;
+  for (const fixture of new Set([...FIXTURES, ...Object.keys(receipt.results)])) for (const [metric, scenario, label] of SCENARIO_ROWS) {
+    const entry = receipt.results[fixture]?.[scenario];
+    if (!entry) { lines.push(`| ${fixture} | ${scenario} | ${label} | 0 | — | not run | — | — |`); continue; }
     if (entry.skipped) { lines.push(`| ${fixture} | ${scenario} | ${label} | 0 | — | skipped: ${entry.skipped} | — | — |`); continue; }
     const row = summarizeSamples(entry[metric] ?? []);
     lines.push(`| ${fixture} | ${scenario} | ${label} | ${row.n} | ${row.failures} | ${row.p50 ?? '—'} | ${row.p90 ?? '—'} | ${row.ackP50 ?? '—'} |`);
   }
+  const held = Object.entries(receipt.results).flatMap(([fixture, byScenario]) => ['supersession', 'tab-switch'].filter(scenario => Array.isArray(byScenario[scenario]?.chunkTasks))
+    .map(scenario => {
+      const counts = {};
+      for (const sample of byScenario[scenario].chunkTasks) { const outcome = sample.preview?.outcome ?? 'no evidence'; counts[outcome] = (counts[outcome] ?? 0) + 1; }
+      return `| ${fixture} | ${scenario} | ${Object.entries(counts).map(([outcome, count]) => `${outcome} ×${count}`).join(', ')} |`;
+    }));
+  if (held.length) lines.push('', 'Held Preview request, as the server reported it (supersession needs `cancelled`):', '', '| Fixture | Scenario | Preview request outcomes |', '| --- | --- | --- |', ...held);
   const loads = Object.entries(receipt.results).flatMap(([fixture, byScenario]) => (byScenario['break-reload']?.loads ?? []).map(load => ({ fixture, ...load })));
   if (loads.length) {
     lines.push('', '| Fixture | Load after a break | task list ms | 304s | JS waterfall depth | disk cache hits |', '| --- | ---: | ---: | ---: | ---: | ---: |');
@@ -283,14 +365,15 @@ async function measureChunk(run, browser, server, scope, chunkId, { preview = tr
  * A break: the tab leaves the site, which closes its event stream. An open
  * stream keeps the calculator resident (session-residency), so idle retirement
  * can only follow a closed tab or a lost stream. Waits until every calculator
- * process of this server has exited after an idle retirement (IPC-confirmed).
+ * process of this server has exited after an idle retirement (IPC-confirmed);
+ * a failure, restart or eviction alone does not confirm a break.
  */
 async function takeBreak(run, browser, server) {
   const since = now(), deadline = since + run.opts.idleMs * 4 + 60000;
   await browser.chrome.send('Page.navigate', { url: 'about:blank' });
   while (now() < deadline) {
-    const retired = retirementsBetween(server.lifecycle, since, now());
-    if (liveCalculators(server.lifecycle) === 0 && Object.keys(retired).length) return { confirmed: true, at: since, waitedMs: round1(now() - since), retirements: retired };
+    const at = now();
+    if (breakConfirmed(server.lifecycle, since, at)) return { confirmed: true, at: since, waitedMs: round1(at - since), retirements: retirementsBetween(server.lifecycle, since, at) };
     await sleep(250);
   }
   return { confirmed: false, at: since, waitedMs: round1(now() - since), live: liveCalculators(server.lifecycle), retirements: retirementsBetween(server.lifecycle, since, now()) };
@@ -298,9 +381,15 @@ async function takeBreak(run, browser, server) {
 
 // ---------------------------------------------------------------- scenarios
 
+/** Pads one metric's samples with failed attempts up to the run count. */
+function padTo(samples, runs, failure) {
+  while (samples && samples.length < runs) samples.push({ ...clickSample(null), failure });
+}
+
 async function withServer(run, config, fn) {
   // Each server's calculator events stand alone.
   run.server.lifecycle.length = 0;
+  run.server.requests.length = 0;
   const startedAt = now();
   const started = await run.server.start({ idleMs: 3600000, predictionPrewarm: run.opts.predictionPrewarm, ...config });
   const before = await adminTimings(started.privateBase, started.accessToken);
@@ -340,39 +429,110 @@ async function scenarioCold(run, fixture) {
   return out;
 }
 
-async function scenarioWarmAndSupersession(run, fixture, { warm, supersession }) {
-  const out = { warm: warm ? { chunkTasks: [], preview: [], loads: [] } : null, supersession: supersession ? { chunkTasks: [] } : null };
+async function scenarioWarm(run, fixture) {
+  const out = { warm: { chunkTasks: [], preview: [], loads: [] } };
   const name = `warm-${fixture}`;
   try {
     await withServer(run, { name, fixture }, async (started, browser) => {
       run.fixtures[fixture] ??= started.shape;
       await join(browser, started.inviteUrl, run.opts.timeout);
-      const [chunk, ...others] = started.candidates;
+      const [chunk] = started.candidates;
       // Warm-up (not a sample): the first computation of this chunk on this server.
       await measureChunk(run, browser, run.server, `${name}:warmup`, chunk);
-      if (warm) for (let i = 0; i < run.opts.runs; i++) {
+      for (let i = 0; i < run.opts.runs; i++) {
         const load = await browser.step(`${name}:reload-${i + 1}`, () => measureLoad(browser.chrome, browser.net, browser.appUrl, { clearCache: false, timeout: run.opts.timeout }), { navigation: true });
         out.warm.loads.push({ tasksShownMs: load?.tasksShownMs ?? load?.duoTasksShownMs ?? null });
         await setGroupView(browser.chrome, false, run.opts.timeout);
         const sample = await measureChunk(run, browser, run.server, `${name}:${i + 1}`, chunk);
         out.warm.chunkTasks.push(sample.chunkTasks); out.warm.preview.push(sample.preview);
       }
+    });
+  } catch (error) {
+    run.errors.push({ step: name, message: String(error?.message ?? error).slice(0, 300) });
+    padTo(out.warm?.chunkTasks, run.opts.runs, 'scenario-error'); padTo(out.warm?.preview, run.opts.runs, 'scenario-error');
+  }
+  return out;
+}
+
+/**
+ * Clicks Preview on `chunkId` and waits until the server reports that Preview
+ * request in flight. Returns the request outcome so far (not-sent, in-flight,
+ * or already ended).
+ */
+async function startHeldPreview(run, browser, server, chunkId) {
+  const since = now();
+  await browser.chrome.evaluate(`document.querySelector('#chunk-info [data-tab="unlock"]')?.click()`);
+  await until(() => previewRequestOutcome(server.requests, { chunkId, since }).outcome !== 'not-sent', 15000, 10, 'Preview request in flight').catch(() => {});
+  return { since, ...previewRequestOutcome(server.requests, { chunkId, since }) };
+}
+
+/** A Chunk Tasks sample that failed because its precondition was not met. */
+function unprovenSample(sample, failure, evidence) {
+  return { ...sample, ok: false, ms: null, failure, preview: evidence };
+}
+
+/**
+ * supersession and tab-switch, on one server with Preview prewarm off so each
+ * held Preview is uncached, each run on a chunk not opened before.
+ * supersession: the page reloads while the Preview is in flight (the browser
+ * aborts it); the server must report that same request closed unfinished after
+ * the reload began, or the sample fails. Then Chunk Tasks on that chunk.
+ * tab-switch: Chunk Tasks is clicked while the Preview is in flight; the
+ * Preview keeps running (the client does not cancel it on a tab switch). The
+ * sample fails if the Preview ended before the click.
+ */
+async function scenarioContention(run, fixture, { supersession, tabSwitch }) {
+  const out = { supersession: supersession ? { chunkTasks: [], predictionPrewarm: false } : null, tabSwitch: tabSwitch ? { chunkTasks: [], predictionPrewarm: false } : null };
+  const name = `contention-${fixture}`;
+  const timeout = run.opts.timeout;
+  try {
+    await withServer(run, { name, fixture, predictionPrewarm: false }, async (started, browser) => {
+      run.fixtures[fixture] ??= started.shape;
+      await join(browser, started.inviteUrl, timeout);
+      const [warmup, ...others] = started.candidates;
+      // Warm-up (not a sample): start the calculator so runs measure contention, not startup.
+      await measureChunk(run, browser, run.server, `${name}:warmup`, warmup);
+      let next = 0;
+      const fresh = () => others[next++ % others.length];
       if (supersession) for (let i = 0; i < run.opts.runs; i++) {
-        const target = others[i % others.length];
-        await openChunkBySearch(browser.chrome, target, run.opts.timeout);
-        // Preview starts, then the player switches to Chunk Tasks before it settles.
-        await browser.chrome.evaluate(`document.querySelector('#chunk-info [data-tab="unlock"]')?.click()`);
-        await sleep(40);
+        const target = fresh();
+        await openChunkBySearch(browser.chrome, target, timeout);
+        const held = await startHeldPreview(run, browser, run.server, target);
+        if (held.outcome !== 'in-flight') { out.supersession.chunkTasks.push({ ...clickSample(null), failure: `preview-${held.outcome}`, preview: held }); continue; }
+        // Cancel: reloading the page aborts the in-flight Preview request.
+        const cancelAt = now();
+        const load = await browser.step(`${name}:supersession-${i + 1}:reload`, () => measureLoad(browser.chrome, browser.net, browser.appUrl, { clearCache: false, timeout }), { navigation: true });
+        await until(() => previewRequestOutcome(run.server.requests, { chunkId: target, since: held.since, cancelAt }).outcome !== 'in-flight', 15000, 20, 'Preview request end').catch(() => {});
+        const evidence = previewRequestOutcome(run.server.requests, { chunkId: target, since: held.since, cancelAt });
+        if (!load) { out.supersession.chunkTasks.push({ ...clickSample(null), failure: 'reload-failed', preview: evidence }); continue; }
+        await setGroupView(browser.chrome, false, timeout);
+        await openChunkBySearch(browser.chrome, target, timeout);
         const from = now();
-        const tasks = await browser.step(`supersession-${fixture}:${i + 1}:chunkTasks`, () => measureChunkTab(browser.chrome, 'tasks', run.opts.timeout, { chunkId: target }));
-        out.supersession.chunkTasks.push(clickSample(tasks, { lifecycle: run.server.lifecycle, from, to: now() }));
+        const tasks = await browser.step(`${name}:supersession-${i + 1}:chunkTasks`, () => measureChunkTab(browser.chrome, 'tasks', timeout, { chunkId: target }));
+        const sample = { ...clickSample(tasks, { lifecycle: run.server.lifecycle, from, to: now() }), preview: evidence };
+        out.supersession.chunkTasks.push(evidence.outcome === 'cancelled' ? sample : unprovenSample(sample, `preview-not-cancelled (${evidence.outcome})`, evidence));
+        await browser.chrome.evaluate(`document.getElementById('chunk-close')?.click()`).catch(() => {});
+      }
+      if (tabSwitch) for (let i = 0; i < run.opts.runs; i++) {
+        const target = fresh();
+        await openChunkBySearch(browser.chrome, target, timeout);
+        const held = await startHeldPreview(run, browser, run.server, target);
+        if (held.outcome !== 'in-flight') { out.tabSwitch.chunkTasks.push({ ...clickSample(null), failure: `preview-${held.outcome}`, preview: held }); continue; }
+        const from = now();
+        const tasks = await browser.step(`${name}:tab-switch-${i + 1}:chunkTasks`, () => measureChunkTab(browser.chrome, 'tasks', timeout, { chunkId: target }));
+        const to = now();
+        // The Preview keeps running; record how it ended without cancelling it.
+        await until(() => previewRequestOutcome(run.server.requests, { chunkId: target, since: held.since, cancelAt: from }).outcome !== 'in-flight', timeout, 50, 'Preview request end').catch(() => {});
+        const evidence = previewRequestOutcome(run.server.requests, { chunkId: target, since: held.since, cancelAt: from });
+        const sample = { ...clickSample(tasks, { lifecycle: run.server.lifecycle, from, to }), preview: evidence };
+        // finished-before-cancel / closed-before-cancel: it was no longer running at the click.
+        out.tabSwitch.chunkTasks.push(['completed', 'in-flight', 'cancelled'].includes(evidence.outcome) ? sample : unprovenSample(sample, `preview-not-in-flight (${evidence.outcome})`, evidence));
         await browser.chrome.evaluate(`document.getElementById('chunk-close')?.click()`).catch(() => {});
       }
     });
   } catch (error) {
     run.errors.push({ step: name, message: String(error?.message ?? error).slice(0, 300) });
-    if (out.warm) while (out.warm.chunkTasks.length < run.opts.runs) { out.warm.chunkTasks.push(clickSample(null)); out.warm.preview.push(clickSample(null)); }
-    if (out.supersession) while (out.supersession.chunkTasks.length < run.opts.runs) out.supersession.chunkTasks.push(clickSample(null));
+    padTo(out.supersession?.chunkTasks, run.opts.runs, 'scenario-error'); padTo(out.tabSwitch?.chunkTasks, run.opts.runs, 'scenario-error');
   }
   return out;
 }
@@ -418,7 +578,11 @@ async function scenarioIdle(run, fixture, { wake, breakReload }) {
     });
   } catch (error) {
     run.errors.push({ step: name, message: String(error?.message ?? error).slice(0, 300) });
-    while (out.breaks.length < run.opts.runs) { out.breaks.push({ confirmed: false, error: true }); fail('scenario-error'); }
+    // Each metric pads on its own: a run can fail after the reload sample but
+    // before the wake clicks, so the break count says nothing about them.
+    while (out.breaks.length < run.opts.runs) out.breaks.push({ confirmed: false, error: true });
+    padTo(out.wake?.chunkTasks, run.opts.runs, 'scenario-error'); padTo(out.wake?.preview, run.opts.runs, 'scenario-error');
+    padTo(out.breakReload?.load, run.opts.runs, 'scenario-error');
   }
   if (out.wake) out.wake.breaks = out.breaks;
   if (out.breakReload) out.breakReload.breaks = out.breaks;
@@ -432,6 +596,8 @@ export async function runBench(opts) {
   const workspace = assertIsolatedWorkspace(await mkdtemp(path.join(os.tmpdir(), 'rs3-real-shape-browser-')), { prefix: 'rs3-real-shape-browser-' });
   const run = { opts, chromeExe, workspace, browsers: new Set(), server: null, current: null, fixtures: {}, liveTimings: {}, warmStore: {}, lifecycle: {}, errors: [] };
   const capturedAt = new Date().toISOString();
+  // What actually ran: commit, local changes and a hash of app/ and scripts/perf/.
+  const source = sourceIdentity();
   const results = {};
   let cleaned = false;
   const cleanup = async () => {
@@ -457,10 +623,11 @@ export async function runBench(opts) {
         console.log(`[real-shape] ${fixture} ${label} done in ${((performance.now() - started) / 1000).toFixed(1)} s.`);
       };
       if (has('cold')) await phase('cold', async () => { out.cold = await scenarioCold(run, fixture); });
-      if (has('warm') || has('supersession')) await phase('warm/supersession', async () => {
-        const result = await scenarioWarmAndSupersession(run, fixture, { warm: has('warm'), supersession: has('supersession') });
-        if (result.warm) out.warm = result.warm;
+      if (has('warm')) await phase('warm', async () => { out.warm = (await scenarioWarm(run, fixture)).warm; });
+      if (has('supersession') || has('tab-switch')) await phase('supersession/tab-switch', async () => {
+        const result = await scenarioContention(run, fixture, { supersession: has('supersession'), tabSwitch: has('tab-switch') });
         if (result.supersession) out.supersession = result.supersession;
+        if (result.tabSwitch) out['tab-switch'] = result.tabSwitch;
       });
       if (has('idle-wake') || has('break-reload')) await phase('idle-wake/break-reload', async () => {
         const result = await scenarioIdle(run, fixture, { wake: has('idle-wake'), breakReload: has('break-reload') });
@@ -475,9 +642,9 @@ export async function runBench(opts) {
   }
   for (const fixture of FIXTURES) if (!opts.fixtures.includes(fixture)) results[fixture] = Object.fromEntries(opts.scenarios.map(scenario => [scenario, { skipped: 'fixture not selected' }]));
   for (const byScenario of Object.values(results)) for (const scenario of SCENARIOS) if (!opts.scenarios.includes(scenario)) byScenario[scenario] = { skipped: 'scenario not selected' };
-  const verdict = evaluateGoal(realShapeEvidence(results), { minSamples: 3 });
+  const verdict = evaluateGoal(realShapeEvidence(results, { runs: Math.max(3, opts.runs) }), { minSamples: 3 });
   return {
-    kind: RECEIPT_KIND, schemaVersion: 1, label: opts.label, capturedAt, disclaimer: DISCLAIMER,
+    kind: RECEIPT_KIND, schemaVersion: 2, label: opts.label, capturedAt, disclaimer: DISCLAIMER, source,
     emulation: { latencyMs: opts.latencyMs, cpuThrottle: opts.cpuThrottle }, idleMs: opts.idleMs, predictionPrewarm: opts.predictionPrewarm, runs: opts.runs,
     environment: { node: process.version, platform: process.platform, cpuCount: os.cpus().length, chrome: path.basename(chromeExe) },
     fixtures: run.fixtures, verdict, results, liveTimings: run.liveTimings, warmStore: run.warmStore, lifecycle: run.lifecycle, errors: run.errors,

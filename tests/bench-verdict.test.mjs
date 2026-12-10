@@ -66,14 +66,26 @@ test('fixture shape, cache state and worker state come from counts and step evid
   assert.equal(fixtureShape({ members: [{ unlocked: ['1'], completedTasks: ['t'], skillProgress: { Attack: { level: 40 } } }] }).fixture, 'progressed');
   assert.equal(fixtureShape({ members: [{ unlocked: ['1'] }] }).fixture, 'unknown');
   assert.equal(fixtureShape(null).fixture, 'unknown');
-  assert.equal(stepCacheState({ serverTiming: [{ desc: 'cache' }] }), 'server-cache');
-  assert.equal(stepCacheState({ serverTiming: [{ desc: 'cache' }, { desc: 'computed' }] }), 'computed');
+  const tab = (serverTiming, extra = {}) => ({ source: 'server', route: '/api/chunk-planning', chunkId: '12', serverTiming, ...extra });
+  const timing = (desc, extra = {}) => ({ route: '/api/chunk-planning', chunkId: '12', status: 200, desc, ...extra });
+  assert.equal(stepCacheState(tab([timing('cache')])), 'server-cache');
+  assert.equal(stepCacheState(tab([timing('cache'), timing('computed')])), 'computed', 'the last supplying reply decides');
   assert.equal(stepCacheState({ source: 'browser-memory', serverTiming: [] }), 'browser-memory');
-  assert.equal(stepCacheState({ serverTiming: [] }), 'unknown');
+  assert.equal(stepCacheState(tab([])), 'unknown');
+  // An unrelated /api/tasks computation in the same step says nothing about Chunk Tasks.
+  assert.equal(stepCacheState(tab([timing('cache'), { route: '/api/tasks', status: 200, desc: 'computed' }])), 'server-cache');
+  assert.equal(stepCacheState(tab([{ route: '/api/tasks', status: 200, desc: 'computed' }])), 'unknown');
+  // Another chunk's reply, or a refused one, is not the supplying request either.
+  assert.equal(stepCacheState(tab([timing('computed', { chunkId: '13' })])), 'unknown');
+  assert.equal(stepCacheState(tab([timing('computed', { status: 409 })])), 'unknown');
+  // Without a verified server source the cache state is unknown.
+  assert.equal(stepCacheState({ serverTiming: [timing('computed')] }), 'unknown');
   assert.equal(stepWorkerState({ coldStart: true, restartsDelta: 0 }), 'cold-start');
   assert.equal(stepWorkerState({ coldStart: false, restartsDelta: 1 }), 'restarted');
   assert.equal(stepWorkerState({ coldStart: false, restartsDelta: 0, lastStatus: 'ready' }), 'ready');
   assert.equal(stepWorkerState({ coldStart: false, restartsDelta: 0, lastStatus: null }), 'unknown');
+  // A calculator that is asleep or still starting is not ready.
+  for (const lastStatus of ['sleeping', 'starting', 'waking']) assert.equal(stepWorkerState({ coldStart: false, restartsDelta: 0, lastStatus }), 'unknown', lastStatus);
   assert.equal(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 90), 9);
 });
 
@@ -83,10 +95,58 @@ test('the rel66-style live receipt (legacy predicate, zero-level save) cannot cl
     previewFirst: { clickToPaintMs: 40, serverTiming: [{ desc: 'cache' }], worker: { coldStart: false, restartsDelta: 0, lastStatus: 'ready' } } };
   const receipt = buildReceipt([run, run, run], { label: 'rel66-shape' });
   assert.equal(receipt.verdict.verdict, 'incomplete');
-  assert.ok(receipt.verdict.reasons.some(reason => /chunkTasks was skipped \(legacy predicate/.test(reason)));
-  const settled = step => ({ ...step, predicate: 'settled-v2', outcome: 'settled' });
-  const progressed = { ...run, fixture: { fixture: 'progressed' }, chunkTasks: settled({ ...run.chunkTasks, clickToPaintMs: 4200, serverTiming: [{ desc: 'computed' }] }), previewFirst: settled(run.previewFirst) };
+  assert.ok(receipt.verdict.reasons.some(reason => /chunkTasks: 3 attempt\(s\) missing \(legacy predicate/.test(reason)));
+  const settled = step => ({ ...step, predicate: 'settled-v2', outcome: 'settled', source: 'server' });
+  const progressed = { ...run, fixture: { fixture: 'progressed' }, chunkTasks: settled({ ...run.chunkTasks, clickToPaintMs: 4200, route: '/api/chunk-planning', serverTiming: [{ route: '/api/chunk-planning', status: 200, desc: 'computed' }] }), previewFirst: settled(run.previewFirst) };
   const honest = evaluateGoal(liveBenchEvidence([progressed, progressed, progressed]), { required });
   assert.equal(honest.verdict, 'misses-goal');
   assert.equal(honest.scope, 'live');
+});
+
+// A fast, settled, fully attributed live run.
+const ready = { coldStart: false, restartsDelta: 0, lastStatus: 'ready' };
+const liveStep = (route, ms) => ({ predicate: 'settled-v2', outcome: 'settled', source: 'server', route, chunkId: '12', clickToPaintMs: ms,
+  serverTiming: [{ route, chunkId: '12', status: 200, desc: 'cache' }], worker: ready });
+const fastRun = () => ({ fixture: { fixture: 'progressed' }, chunkTasks: liveStep('/api/chunk-planning', 200), previewFirst: liveStep('/api/predict', 150) });
+
+test('a skipped, failed or missing live attempt stays in the verdict', () => {
+  assert.equal(buildReceipt([fastRun(), fastRun(), fastRun()]).verdict.verdict, 'meets-goal');
+  // Reproduction: three fast runs plus a fourth with Chunk Tasks skipped.
+  const skipped = { ...fastRun(), chunkTasks: { skipped: 'no-chunk-panel', primaryMs: null } };
+  const withSkip = buildReceipt([fastRun(), fastRun(), fastRun(), skipped]).verdict;
+  assert.notEqual(withSkip.verdict, 'meets-goal');
+  assert.ok(withSkip.reasons.includes('chunkTasks: 1 attempt(s) missing (skipped: no-chunk-panel)'), withSkip.reasons.join('; '));
+  assert.equal(withSkip.rows.find(row => row.id === 'chunkTasks').n, 4);
+  // A step that threw returns null; it is a failed attempt, not a dropped one.
+  const threw = { ...fastRun(), chunkTasks: null, errors: [{ step: 'chunkTasks', message: 'synthetic' }] };
+  const withError = buildReceipt([fastRun(), fastRun(), fastRun(), threw]).verdict;
+  assert.equal(withError.verdict, 'misses-goal');
+  assert.ok(withError.reasons.some(reason => /chunkTasks: 1 first attempt\(s\) failed \(step-error\)/.test(reason)));
+  // A requested run that never produced a result is padded as missing.
+  const short = buildReceipt([fastRun(), fastRun(), fastRun()], { expectedRuns: 4 }).verdict;
+  assert.equal(short.verdict, 'incomplete');
+  assert.ok(short.reasons.includes('chunkTasks: 1 attempt(s) missing (run-missing)'));
+  // A legacy-predicate measurement among settled-v2 ones is kept as missing too.
+  const legacy = { ...fastRun(), previewFirst: { clickToPaintMs: 12, serverTiming: [], worker: ready } };
+  assert.ok(buildReceipt([fastRun(), fastRun(), fastRun(), legacy]).verdict.reasons.some(reason => /previewFirst: 1 attempt\(s\) missing \(legacy predicate/.test(reason)));
+  const notRun = { ...fastRun(), previewFirst: null };
+  assert.ok(buildReceipt([fastRun(), fastRun(), fastRun(), notRun]).verdict.reasons.includes('previewFirst: 1 attempt(s) missing (not-run)'));
+});
+
+test('the measured-source hash changes with any byte or path and ignores entry order', async () => {
+  const { hashFiles, sourceIdentity } = await import('../scripts/perf/source-identity.mjs');
+  const a = { file: 'app/a.mjs', bytes: Buffer.from('one') }, b = { file: 'app/b.mjs', bytes: Buffer.from('two') };
+  const base = hashFiles([a, b]);
+  assert.match(base, /^[0-9a-f]{64}$/);
+  assert.equal(hashFiles([b, a]), base);
+  assert.notEqual(hashFiles([a, { ...b, bytes: Buffer.from('twO') }]), base);
+  assert.notEqual(hashFiles([a, { ...b, file: 'app/c.mjs' }]), base);
+  // Length prefixes keep a path/bytes boundary shift from colliding.
+  assert.notEqual(hashFiles([{ file: 'ab', bytes: Buffer.from('c') }]), hashFiles([{ file: 'a', bytes: Buffer.from('bc') }]));
+  const identity = sourceIdentity();
+  if (identity.error) return;
+  assert.match(identity.commit, /^[0-9a-f]{40}$/);
+  assert.equal(typeof identity.dirty, 'boolean');
+  assert.deepEqual(identity.paths, ['app', 'scripts/perf']);
+  assert.ok(identity.files > 0);
 });

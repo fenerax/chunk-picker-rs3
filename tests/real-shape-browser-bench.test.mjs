@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DISCLAIMER, FIXTURES, SCENARIOS, clickSample, formatMarkdown, ipcWorkerState, liveCalculators, parseCli, realShapeEvidence, retirementsBetween, summarizeSamples } from '../scripts/perf/real-shape-browser-bench.mjs';
+import { DISCLAIMER, FIXTURES, SCENARIOS, SCENARIO_ROWS, breakConfirmed, clickSample, formatMarkdown, ipcWorkerState, liveCalculators, parseCli,
+  previewRequestOutcome, realShapeEvidence, retirementsBetween, summarizeSamples } from '../scripts/perf/real-shape-browser-bench.mjs';
 import { evaluateGoal } from '../scripts/perf/bench-verdict.mjs';
 
+// Calculator 1 starts, is ready at 15, idle-retires and exits; after the
+// break, calculator 2 starts at 100 and is ready at 104; calculator 3 starts
+// at 120 and is still loading until 130.
 const events = [
-  { at: 10, event: 'start' }, { at: 50, event: 'retirement', initiator: 'idle', reason: 'pool-idle' }, { at: 55, event: 'exit' },
-  { at: 100, event: 'start' }, { at: 120, event: 'start' },
+  { at: 10, event: 'start', worker: 1 }, { at: 15, event: 'ready', worker: 1 },
+  { at: 50, event: 'retirement', worker: 1, initiator: 'idle', reason: 'pool-idle' }, { at: 55, event: 'exit', worker: 1 },
+  { at: 100, event: 'start', worker: 2 }, { at: 104, event: 'ready', worker: 2 }, { at: 120, event: 'start', worker: 3 }, { at: 130, event: 'ready', worker: 3 },
 ];
 const ok = (ms, extra = {}) => ({ ms, ackMs: 10, attempt: 1, ok: true, cacheState: 'computed', workerState: 'ready', ...extra });
 const fail = failure => ({ ms: null, ackMs: null, attempt: 1, ok: false, failure, cacheState: 'unknown', workerState: 'unknown' });
@@ -23,23 +28,61 @@ test('CLI defaults to every scenario on both fixtures, with the idle deadline fr
   assert.equal(parseCli(['--label', '../x y'], {}).label, '..xy');
 });
 
-test('calculator state comes from IPC lifecycle events', () => {
+test('calculator state comes from per-calculator IPC start, ready and exit events', () => {
   assert.equal(liveCalculators(events, 20), 1);
   assert.equal(liveCalculators(events, 60), 0);
   assert.equal(liveCalculators(events), 2);
   assert.equal(ipcWorkerState(events, 5, 15), 'cold-start');
   assert.equal(ipcWorkerState(events, 20, 40), 'ready');
   assert.equal(ipcWorkerState(events, 60, 90), 'retired', 'all exited and none started');
-  assert.equal(ipcWorkerState(events, 110, 115, 60), 'woken', 'started after the confirmed break, before the click');
+  assert.equal(ipcWorkerState(events, 110, 115, 60), 'woken', 'ready after the confirmed break, before the click');
   assert.equal(ipcWorkerState(events, 110, 115), 'ready');
+  assert.equal(ipcWorkerState(events, 121, 125), 'ready', 'calculator 2 is ready even though 3 is loading');
   assert.equal(ipcWorkerState([], 0, 10), 'unknown');
   assert.deepEqual(retirementsBetween(events, 0, 200), { 'pool-idle': 1 });
   assert.deepEqual(retirementsBetween(events, 60, 200), {});
 });
 
+test('a spawned calculator is not ready until it reports ready', () => {
+  const loading = [{ at: 10, event: 'start', worker: 1 }, { at: 40, event: 'ready', worker: 1 }];
+  assert.equal(ipcWorkerState(loading, 20, 30), 'unknown', 'spawned before the step, still loading after it');
+  assert.equal(ipcWorkerState(loading, 20, 50), 'cold-start', 'the step waited for it to become ready');
+  assert.equal(ipcWorkerState(loading, 45, 50), 'ready');
+  // Only a ready event of the same calculator counts.
+  const other = [{ at: 10, event: 'start', worker: 1 }, { at: 12, event: 'start', worker: 2 }, { at: 14, event: 'ready', worker: 2 }, { at: 16, event: 'exit', worker: 2 }];
+  assert.equal(ipcWorkerState(other, 20, 30), 'unknown');
+});
+
+test('a break is confirmed only by an idle retirement with nothing left running', () => {
+  assert.equal(breakConfirmed(events, 0, 60), true);
+  assert.equal(breakConfirmed(events, 0, 52), false, 'retired but not exited yet');
+  const failure = [{ at: 10, event: 'start', worker: 1 }, { at: 50, event: 'failure', worker: 1, initiator: 'lane', reason: 'calculator-exit' }, { at: 55, event: 'exit', worker: 1 }];
+  assert.equal(breakConfirmed(failure, 0, 60), false, 'a crash is not a break');
+  const restart = [{ at: 10, event: 'start', worker: 1 }, { at: 50, event: 'retirement', worker: 1, initiator: 'explicit-restart', reason: 'restart' }, { at: 55, event: 'exit', worker: 1 }];
+  assert.equal(breakConfirmed(restart, 0, 60), false, 'a restart is not a break');
+  const sleep = [{ at: 10, event: 'start', worker: 1 }, { at: 50, event: 'retirement', worker: 1, initiator: 'lane', reason: 'idle-sleep' }, { at: 55, event: 'exit', worker: 1 }];
+  assert.equal(breakConfirmed(sleep, 0, 60), true);
+});
+
+test('Preview cancellation needs the same request to close unfinished after the cancel', () => {
+  const requests = [
+    { at: 5, event: 'predict-in-flight', request: 1, chunkId: '99' },
+    { at: 10, event: 'predict-in-flight', request: 2, chunkId: '42' },
+    { at: 30, event: 'predict-end', request: 1, chunkId: '99', finished: false, status: 200 },
+    { at: 40, event: 'predict-end', request: 2, chunkId: '42', finished: false, status: 200 },
+  ];
+  assert.deepEqual(previewRequestOutcome(requests, { chunkId: '42', since: 8, cancelAt: 20 }), { request: 2, inFlightAt: 10, endedAt: 40, status: 200, outcome: 'cancelled' });
+  assert.equal(previewRequestOutcome(requests, { chunkId: '42', since: 8, cancelAt: 50 }).outcome, 'closed-before-cancel');
+  assert.equal(previewRequestOutcome(requests, { chunkId: '7', since: 0 }).outcome, 'not-sent');
+  assert.equal(previewRequestOutcome(requests.slice(0, 2), { chunkId: '42', since: 8, cancelAt: 20 }).outcome, 'in-flight');
+  const finished = [{ at: 10, event: 'predict-in-flight', request: 3, chunkId: '42' }, { at: 15, event: 'predict-end', request: 3, chunkId: '42', finished: true, status: 200 }];
+  assert.equal(previewRequestOutcome(finished, { chunkId: '42', since: 8, cancelAt: 20 }).outcome, 'finished-before-cancel', 'a cached Preview that already finished proves nothing');
+  assert.equal(previewRequestOutcome(finished, { chunkId: '42', since: 8, cancelAt: 12 }).outcome, 'completed');
+});
+
 test('a click sample is ok only when settled, and keeps its states and server timing', () => {
-  const settled = { outcome: 'settled', clickToPaintMs: 420, ackMs: 18, source: 'server', revisionOk: true, states: ['loading@18', 'settled@420'],
-    serverTiming: [{ route: '/api/chunk-planning', status: 200, totalMs: 380, desc: 'computed', extra: 'dropped' }], worker: { coldStart: false, restartsDelta: 0, lastStatus: 'ready' } };
+  const settled = { outcome: 'settled', clickToPaintMs: 420, ackMs: 18, source: 'server', route: '/api/chunk-planning', chunkId: '42', revisionOk: true, states: ['loading@18', 'settled@420'],
+    serverTiming: [{ route: '/api/chunk-planning', chunkId: '42', status: 200, totalMs: 380, desc: 'computed', extra: 'dropped' }], worker: { coldStart: false, restartsDelta: 0, lastStatus: 'ready' } };
   const sample = clickSample(settled, { lifecycle: events, from: 20, to: 40 });
   assert.deepEqual([sample.ok, sample.ms, sample.ackMs, sample.cacheState, sample.workerState], [true, 420, 18, 'computed', 'ready']);
   assert.deepEqual(sample.serverTiming, [{ route: '/api/chunk-planning', status: 200, totalMs: 380, desc: 'computed' }]);
@@ -63,11 +106,12 @@ test('receipt evidence covers every scenario per fixture, and a skipped fixture 
   const fast = [ok(100), ok(120), ok(140)];
   const full = Object.fromEntries(FIXTURES.map(fixture => [fixture, {
     cold: { chunkTasks: fast, preview: fast }, warm: { chunkTasks: fast, preview: fast }, 'idle-wake': { chunkTasks: fast, preview: fast },
-    supersession: { chunkTasks: fast }, 'break-reload': { load: fast },
+    supersession: { chunkTasks: fast }, 'tab-switch': { chunkTasks: fast }, 'break-reload': { load: fast },
   }]));
   const evidence = realShapeEvidence(full);
   assert.equal(evidence.scope, 'synthetic-local');
-  assert.equal(evidence.scenarios.length, 16);
+  assert.equal(evidence.scenarios.length, FIXTURES.length * SCENARIO_ROWS.length);
+  assert.equal(evidence.scenarios.length, 18);
   assert.ok(evidence.scenarios.some(scenario => scenario.id === 'load:break-reload:progressed'));
   const met = evaluateGoal(evidence);
   assert.equal(met.verdict, 'meets-goal');
@@ -80,9 +124,31 @@ test('receipt evidence covers every scenario per fixture, and a skipped fixture 
   assert.equal(evaluateGoal(realShapeEvidence(slowIdle)).verdict, 'misses-goal');
 });
 
+test('the synthetic reproduction: only fast supersession samples cannot meet the goal', () => {
+  const fast = [ok(100), ok(120), ok(140)];
+  const evidence = realShapeEvidence({ progressed: { supersession: { chunkTasks: fast } } }, { runs: 3 });
+  assert.equal(evidence.scenarios.length, 18, 'the full matrix, not only what ran');
+  const coldTasks = evidence.scenarios.find(scenario => scenario.id === 'chunkTasks:cold:progressed');
+  assert.equal(coldTasks.samples.length, 3);
+  assert.ok(coldTasks.samples.every(sample => sample.missing === true && sample.failure === 'scenario not run'));
+  const verdict = evaluateGoal(evidence, { minSamples: 3 });
+  assert.equal(verdict.verdict, 'incomplete');
+  assert.ok(verdict.reasons.includes('chunkTasks:cold:progressed: 3 attempt(s) missing (scenario not run)'));
+  assert.ok(verdict.reasons.includes('load:break-reload:zero-level: 3 attempt(s) missing (scenario not run)'));
+  // A scenario short of its run count is padded too.
+  const short = realShapeEvidence({ progressed: { supersession: { chunkTasks: fast.slice(0, 1) } } }, { runs: 3 });
+  const row = evaluateGoal(short).rows.find(entry => entry.id === 'chunkTasks:supersession:progressed');
+  assert.deepEqual([row.n, row.measured, row.missing], [3, 1, 2]);
+  // A skipped scenario keeps its reason on every padded attempt.
+  const skipped = realShapeEvidence({ progressed: { warm: { skipped: 'scenario not selected' } } }, { runs: 2 }).scenarios.find(scenario => scenario.id === 'preview:warm:progressed');
+  assert.deepEqual([skipped.skipped, skipped.samples.length, skipped.samples[0].failure], ['scenario not selected', 2, 'skipped: scenario not selected']);
+});
+
 test('the markdown receipt carries the disclaimer, the verdict and the break-reload network shape', () => {
   const results = { progressed: { cold: { chunkTasks: [ok(4200)], preview: [ok(900)] }, 'break-reload': { load: [ok(9000)], loads: [{ tasksShownMs: 9000, http304: 240, jsWaterfallDepth: 6, fromDiskCache: 4 }] }, warm: { skipped: 'scenario not selected' } } };
+  results.progressed.supersession = { chunkTasks: [{ ...ok(300), preview: { outcome: 'cancelled' } }, { ...fail('preview-not-cancelled (completed)'), preview: { outcome: 'completed' } }] };
   const receipt = { label: 'before', capturedAt: '2026-12-09T00:00:00.000Z', emulation: { latencyMs: 75, cpuThrottle: 4 }, idleMs: 5000, results,
+    source: { commit: 'c11b3e58'.padEnd(40, '0'), dirty: false, sourceSha256: 'ab'.repeat(32), paths: ['app', 'scripts/perf'], files: 3 },
     verdict: evaluateGoal(realShapeEvidence(results)) };
   const markdown = formatMarkdown(receipt);
   assert.match(markdown, new RegExp(DISCLAIMER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -90,4 +156,8 @@ test('the markdown receipt carries the disclaimer, the verdict and the break-rel
   assert.match(markdown, /\| progressed \| cold \| Chunk Tasks click → rows settled \| 1 \| 0 \| 4200 \| 4200 \| 10 \|/);
   assert.match(markdown, /\| progressed \| warm \| .* skipped: scenario not selected/);
   assert.match(markdown, /\| progressed \| #1 \| 9000 \| 240 \| 6 \| 4 \|/);
+  assert.match(markdown, /Measured source: commit `c11b3e580000`, app \+ scripts\/perf SHA-256 `abababababababab` \(3 files\)/);
+  assert.match(markdown, /\| progressed \| supersession \| cancelled ×1, completed ×1 \|/);
+  assert.match(markdown, /\| zero-level \| cold \| .* not run \|/);
+  assert.match(formatMarkdown({ ...receipt, source: { error: 'git unavailable' } }), /Measured source: unknown \(git unavailable\)/);
 });

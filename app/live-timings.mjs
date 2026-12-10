@@ -86,6 +86,7 @@ export function noteTiming(metadata) {
   if (!current || current.done) return;
   if (metadata.source === 'computed' || !current.source) current.source = metadata.source;
   current.coalesced ||= !!metadata.coalesced;
+  current.superseded ||= metadata.superseded === true;
   current.calculatorStarted ||= !!metadata.calculatorStarted;
   current.eligibilitySeeded ||= metadata.eligibilitySeeded === true;
   // A cache reply ran no solver, whatever its stored value observed.
@@ -247,18 +248,16 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
     }
     return { accepted, rejected };
   }
-  // The cause of the most recent retirement or failure, consumed by the next
-  // calculator start. A start with no retirement before it is the initial one.
-  let pendingStartCause;
-  function recordLifecycle(observation, { lifetimeMs = 0 } = {}) {
-    if (!observation || !['retirement', 'failure', 'restart'].includes(observation.event)) return;
-    const cause = lifecycleCause(observation);
-    pendingStartCause = cause;
-    if (observation.event !== 'restart') record('calculator-retire', Number.isFinite(lifetimeMs) ? lifetimeMs : 0, { source: 'computed', reason: cause, failed: observation.event === 'failure' });
+  // One physical calculator retirement, reported once by the pool or lane that
+  // owns the process. Its lifetime is recorded with one closed cause.
+  const retired = new WeakSet();
+  function recordRetirement(transition, { lifetimeMs = 0 } = {}) {
+    if (!transition || !['retirement', 'failure', 'restart'].includes(transition.event)) return;
+    if (transition.worker && typeof transition.worker === 'object') { if (retired.has(transition.worker)) return; retired.add(transition.worker); }
+    record('calculator-retire', Number.isFinite(lifetimeMs) ? lifetimeMs : 0, { source: 'computed', reason: lifecycleCause(transition), failed: transition.event === 'failure' });
   }
-  function takeStartCause() { const cause = pendingStartCause ?? 'initial'; pendingStartCause = undefined; return cause; }
   const timer = enabled ? setInterval(() => { void flush(); }, flushMs) : undefined; timer?.unref();
-  return { record, recordClientBatch, recordLifecycle, takeStartCause, summary, flush,
+  return { record, recordClientBatch, recordRetirement, summary, flush,
     async pause() { paused = true; await flush({ allowPaused: true }); },
     async resume() { if (paused) { await restore(); paused = false; } },
     request(request, response, operation) {
@@ -285,10 +284,11 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
         if (originalWriteHead && response.writeHead !== originalWriteHead) response.writeHead = originalWriteHead;
         response.off('finish', finish); response.off('close', finish);
         // A reply the client abandoned (a newer click, a closed tab) is aborted;
-        // a 409 from a calculation route is superseded work. Neither is a failure.
-        // A refused save (command 409) stays a failure: the change did not apply.
+        // work the server reported replaced by a newer save is superseded.
+        // Neither is a failure. Any other 409 (unavailable results, a refused
+        // save) stays a failure.
         const aborted = !response.writableFinished;
-        const superseded = !aborted && response.statusCode === 409 && action !== 'command';
+        const superseded = !aborted && current.superseded === true;
         record(action, performance.now() - start, { ...current, aborted, superseded, failed: !aborted && !superseded && response.statusCode >= 400 });
       };
       response.once('finish', finish); response.once('close', finish);

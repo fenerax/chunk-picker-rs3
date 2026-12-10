@@ -2,7 +2,8 @@
 // environment (scrubbedServerEnv), it keeps every file inside the workspace it
 // is given, serves synthetic duo-legacy saves only (a progressed real-shape duo
 // or a zero-level control with the same map) and listens on 127.0.0.1 only.
-// Calculator lifecycle events and calculator starts are reported over IPC.
+// Calculator start, ready, retirement and exit events, and Preview request
+// in-flight/end events, are reported over IPC (ids, chunk ids and causes only).
 import path from 'node:path';
 import { readdir } from 'node:fs/promises';
 
@@ -54,9 +55,37 @@ function shape(state) {
     quests: sum(member => Object.keys(member.questProgress ?? {}).length), rules: Object.keys(state.rules ?? {}).filter(key => state.rules[key] === true).length };
 }
 
-let app = null, dataDirectory = null;
+let app = null, dataDirectory = null, nextWorker = 0, nextRequest = 0;
 const origin = performance.timeOrigin;
 const report = event => { try { process.send({ type: 'lifecycle', at: origin + performance.now(), ...event }); } catch {} };
+const reportRequest = event => { try { process.send({ type: 'request', at: origin + performance.now(), ...event }); } catch {} };
+// Calculator ids: per-worker start, ready and exit events, so the bench can
+// tell a running calculator from one that is still loading.
+const workerIds = new WeakMap();
+const workerId = worker => { if (!workerIds.has(worker)) workerIds.set(worker, ++nextWorker); return workerIds.get(worker); };
+function watchWorker(worker, start) {
+  const id = workerId(worker), previous = start?.previous;
+  report({ event: 'start', worker: id, previous: previous ? { event: previous.event ?? null, initiator: previous.initiator ?? null, reason: previous.reason ?? null } : null });
+  let ready = false;
+  const onMessage = message => { if (!ready && message?.type === 'ready') { ready = true; report({ event: 'ready', worker: id }); } };
+  worker.on?.('message', onMessage);
+  worker.once?.('exit', () => { worker.off?.('message', onMessage); report({ event: 'exit', worker: id }); });
+}
+/**
+ * Observes Preview requests (path and chunk id only) without changing them:
+ * the server confirms a request is in flight, then reports how its response
+ * ended (finished, or closed unfinished because the client went away).
+ */
+function observePreviews(server) {
+  server.prependListener('request', (request, response) => {
+    let url;
+    try { url = new URL(request.url ?? '', 'http://127.0.0.1'); } catch { return; }
+    if (!url.pathname.endsWith('/api/predict')) return;
+    const id = ++nextRequest, chunkId = url.searchParams.get('chunkId');
+    reportRequest({ event: 'predict-in-flight', request: id, chunkId });
+    response.once('close', () => reportRequest({ event: 'predict-end', request: id, chunkId, finished: response.writableFinished, status: response.statusCode }));
+  });
+}
 
 async function start(config) {
   if (app) throw new Error('ALREADY_STARTED');
@@ -74,12 +103,15 @@ async function start(config) {
     dataDir, definitions, taskMap: {}, initialState, host: '127.0.0.1', port: 0, loopbackPort: undefined, publicOrigin: undefined,
     predictionPrewarm: config.predictionPrewarm !== false, retention: false,
     taskWorkerOptions: { idleMs, startupDeadlineMs: 180000,
-      onCalculatorLifecycle: ({ event, initiator, reason }) => report({ event, initiator, reason }),
-      onWorker: worker => { report({ event: 'start' }); worker.once?.('exit', () => report({ event: 'exit' })); } },
+      // The lightweight observer production uses: one event per retirement,
+      // attributed to the calculator that retired.
+      onCalculatorTransition: ({ worker, event, initiator, reason }) => report({ event, worker: worker ? workerId(worker) : null, initiator, reason }),
+      onWorker: watchWorker },
     runeMetrics: { fetchImpl: async () => { throw new Error('Offline'); } },
     originalSync: { fetchImpl: async () => { throw new Error('Offline'); } },
     rateLimits: { unauthenticated: 100000, expensivePerIdentity: 100000 }, shutdownDeadlineMs: 5000,
   });
+  observePreviews(app.server);
   await app.listen();
   if (new URL(app.inviteUrl).hostname !== '127.0.0.1') throw new Error('SERVER_ORIGIN');
   return { inviteUrl: app.inviteUrl, privateBase: `http://127.0.0.1:${app.address().port}`, accessToken: app.store.getAccessToken(),

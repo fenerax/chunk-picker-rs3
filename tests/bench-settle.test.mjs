@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   LOADING_TEXT, LOADING_TEXT_SOURCE, SETTLED_PLANNING_NOTE, snapshotTabView, classifyTabView, legacyTabPredicate, settleTimeline, clickTabAndSettleExpression,
 } from '../scripts/perf/bench-settle.mjs';
-import { pageBenchRuntime, chunkTabResult, usesLegacyTabPredicate, formatComparisonMarkdown } from '../scripts/perf/live-site-bench.mjs';
+import { pageBenchRuntime, chunkTabResult, compareSummaries, usesLegacyTabPredicate, formatComparisonMarkdown } from '../scripts/perf/live-site-bench.mjs';
 
 // A minimal element tree: enough selector support for the Chunk Info markup.
 class Node {
@@ -97,34 +97,88 @@ test('the loading pattern covers cached and wake hints and matches the page runt
   assert.doesNotThrow(() => new Function(`return ${expression}`));
 });
 
+const reply = (extra = {}) => ({ at: 3150, route: '/api/chunk-planning', chunkId: '12850', memberId: 'm1', pickerOk: true, stateRevision: 41, status: 200, ...extra });
+const settledSamples = [{ at: 0.4, state: 'blank' }, { at: 38, state: 'loading' }, { at: 3200, state: 'settled' }];
+const timeline = (extra = {}) => settleTimeline({ tabId: 'tasks', chunkId: '12850', memberId: 'm1', samples: settledSamples, responses: [reply()], expectedRevision: 41, paintedAt: 3216, afterPaintState: 'settled', ...extra });
+
 test('settle timeline separates acknowledgement from settlement and rejects stale or failed endings', () => {
-  const samples = [{ at: 0.4, state: 'blank' }, { at: 38, state: 'loading' }, { at: 3200, state: 'settled' }];
-  const responses = [{ at: 3150, route: '/api/chunk-planning', chunkId: '12850', stateRevision: 41, status: 200 }];
-  const fresh = settleTimeline({ tabId: 'tasks', chunkId: '12850', samples, responses, expectedRevision: 41, paintedAt: 3216 });
+  const fresh = timeline();
   assert.equal(fresh.outcome, 'settled'); assert.equal(fresh.ackMs, 38); assert.equal(fresh.settledMs, 3216); assert.equal(fresh.source, 'server'); assert.equal(fresh.revisionOk, true);
   // The legacy clock stopped at the blank frame (0.4 ms); settled-v2 never reports it.
-  assert.notEqual(fresh.settledMs, samples[0].at);
-  const old = settleTimeline({ tabId: 'tasks', chunkId: '12850', samples, responses: [{ ...responses[0], stateRevision: 40 }], expectedRevision: 41, paintedAt: 3216 });
-  assert.equal(old.outcome, 'stale-revision'); assert.equal(old.settledMs, null);
-  const other = settleTimeline({ tabId: 'tasks', chunkId: '12850', samples, responses: [{ ...responses[0], chunkId: '99' }], expectedRevision: 41 });
-  assert.equal(other.source, 'browser-memory'); assert.equal(other.requests, 0);
-  const timeout = settleTimeline({ tabId: 'tasks', samples: samples.slice(0, 2), responses: [] });
+  assert.notEqual(fresh.settledMs, settledSamples[0].at);
+  const old = timeline({ responses: [reply({ stateRevision: 40 })] });
+  assert.equal(old.outcome, 'stale-revision'); assert.equal(old.settledMs, null); assert.equal(old.revisionOk, false);
+  assert.equal(timeline({ responses: [reply({ memberId: 'm2' })] }).outcome, 'wrong-member');
+  assert.equal(timeline({ responses: [reply({ pickerOk: false })] }).outcome, 'wrong-picker');
+  // A reply after the view settled is not what the view applied.
+  assert.equal(timeline({ responses: [reply({ at: 3300 })] }).outcome, 'unverified-result');
+  const timeout = settleTimeline({ tabId: 'tasks', samples: settledSamples.slice(0, 2), responses: [] });
   assert.equal(timeout.outcome, 'timeout'); assert.equal(timeout.settledMs, null); assert.equal(timeout.ackMs, 38);
   const failed = settleTimeline({ tabId: 'unlock', samples: [{ at: 20, state: 'loading' }, { at: 900, state: 'error' }], responses: [] });
   assert.equal(failed.outcome, 'error'); assert.equal(failed.settledMs, null);
-  const stale = settleTimeline({ tabId: 'unlock', samples: [{ at: 5, state: 'stale' }, { at: 700, state: 'settled' }], responses: [{ at: 690, route: '/api/predict', chunkId: null, stateRevision: 9 }], expectedRevision: 9, paintedAt: 712 });
-  assert.equal(stale.ackMs, 5); assert.equal(stale.settledMs, 712); assert.equal(stale.sawStale, true);
+  const stale = settleTimeline({ tabId: 'unlock', chunkId: '7', memberId: 'm1', samples: [{ at: 5, state: 'stale' }, { at: 700, state: 'settled' }],
+    responses: [reply({ at: 690, route: '/api/predict', chunkId: '7', stateRevision: 9 })], expectedRevision: 9, paintedAt: 712, afterPaintState: 'settled' });
+  assert.equal(stale.ackMs, 5); assert.equal(stale.settledMs, 712); assert.equal(stale.sawStale, true); assert.equal(stale.outcome, 'settled');
+  // Without a target chunk or member the result cannot be verified.
+  assert.equal(timeline({ chunkId: null }).outcome, 'unverified-chunk');
+  assert.equal(timeline({ memberId: null }).outcome, 'unverified-member');
+});
+
+test('a reply for another chunk at an older revision is not a browser-memory settlement', () => {
+  // Request for chunk 12; the only reply was for chunk 13 at an older revision.
+  const result = settleTimeline({ tabId: 'tasks', chunkId: '12', memberId: 'm1', samples: [{ at: 4, state: 'loading' }, { at: 20, state: 'settled' }],
+    responses: [reply({ at: 15, chunkId: '13', stateRevision: 40 })], expectedRevision: 41, paintedAt: 22, afterPaintState: 'settled' });
+  assert.equal(result.outcome, 'unverified-result'); assert.equal(result.settledMs, null); assert.equal(result.source, null);
+  assert.equal(result.requests, 0);
+  // Positive evidence of a matching result this page already holds does count, as browser memory.
+  const remembered = settleTimeline({ tabId: 'tasks', chunkId: '12', memberId: 'm1', samples: [{ at: 4, state: 'settled' }],
+    responses: [], history: [reply({ at: -9000, chunkId: '12', stateRevision: 41 })], expectedRevision: 41, paintedAt: 20, afterPaintState: 'settled' });
+  assert.deepEqual([remembered.outcome, remembered.source, remembered.settledMs], ['settled', 'browser-memory', 20]);
+  // A remembered result from an older revision, or for another member, is not evidence.
+  for (const old of [reply({ chunkId: '12', stateRevision: 40 }), reply({ chunkId: '12', memberId: 'm2' })]) {
+    assert.equal(settleTimeline({ tabId: 'tasks', chunkId: '12', memberId: 'm1', samples: [{ at: 4, state: 'settled' }], history: [old], expectedRevision: 41, afterPaintState: 'settled' }).outcome, 'unverified-result');
+  }
+});
+
+test('a matching 409 with no revision does not settle', () => {
+  const result = timeline({ responses: [reply({ status: 409, stateRevision: null })] });
+  assert.equal(result.outcome, 'error-response'); assert.equal(result.settledMs, null); assert.equal(result.responseStatus, 409);
+  assert.equal(timeline({ responses: [reply({ stateRevision: null })] }).outcome, 'unverified-revision');
+  // A superseded 409 followed by the matching reply still settles on the reply.
+  assert.equal(timeline({ responses: [reply({ at: 900, status: 409, stateRevision: null }), reply()] }).outcome, 'settled');
+});
+
+test('a view that went back to loading before the paint is not settled', async () => {
+  const doc = chunkInfo('tasks', planning(p(SETTLED_PLANNING_NOTE), taskRow('Cook a shrimp')));
+  const panelView = doc.getElementById('chunk-tabpanel'), tabButton = doc.getElementById('chunk-info').children.find(node => node.dataset.tab === 'tasks');
+  tabButton.click = () => {};
+  const member = { value: 'm1' };
+  const document = { getElementById: id => id === 'member' ? member : doc.getElementById(id) };
+  const reloaded = () => { panelView.children = []; panelView.append(planning(p('Loading tasks for this chunk…', 'info-meta', { attrs: { role: 'status' } }))); };
+  const bench = { responses: [], responseSeq: () => 0, latestRevision: () => 41,
+    waitUntil: async predicate => predicate() ? performance.now() : null,
+    afterPaint: async () => { reloaded(); bench.responses.push({ seq: 1, ...reply({ at: performance.now() }) }); return performance.now(); } };
+  const previous = [globalThis.document, globalThis.__bench];
+  globalThis.document = document; globalThis.__bench = bench;
+  let raw;
+  try {
+    const { clickTabAndSettle } = await import('../scripts/perf/bench-settle.mjs');
+    raw = await clickTabAndSettle('tasks', '12850', 1000, LOADING_TEXT_SOURCE, SETTLED_PLANNING_NOTE, snapshotTabView, classifyTabView);
+  } finally { [globalThis.document, globalThis.__bench] = previous; }
+  assert.equal(raw.afterPaintState, 'loading'); assert.equal(raw.memberId, 'm1');
+  const step = chunkTabResult(raw);
+  assert.equal(step.failed, 'regressed'); assert.equal(step.clickToPaintMs, null);
 });
 
 test('measureChunkTab step results never turn an unsettled click into a fast number', () => {
-  const raw = { tabId: 'tasks', chunkId: '12850', alreadySelected: false, expectedRevision: 3, paintedAt: null, timedOut: true, waitedMs: 45000.04,
+  const raw = { tabId: 'tasks', chunkId: '12850', memberId: 'm1', alreadySelected: false, expectedRevision: 3, paintedAt: null, timedOut: true, waitedMs: 45000.04,
     samples: [{ at: 0.3, state: 'blank' }, { at: 30, state: 'loading' }], responses: [] };
   const timeout = chunkTabResult(raw);
   assert.equal(timeout.clickToPaintMs, null); assert.equal(timeout.timeout, 'settled'); assert.equal(timeout.primaryMs, 45000); assert.equal(timeout.ackMs, 30);
   const error = chunkTabResult({ ...raw, samples: [...raw.samples, { at: 800, state: 'error' }] });
   assert.equal(error.failed, 'error'); assert.equal(error.clickToPaintMs, null); assert.equal(error.primaryMs, null);
-  const ok = chunkTabResult({ ...raw, paintedAt: 2210, samples: [...raw.samples, { at: 2200, state: 'settled' }], responses: [{ at: 2190, route: '/api/chunk-planning', chunkId: '12850', stateRevision: 3 }] });
-  assert.equal(ok.clickToPaintMs, 2210); assert.equal(ok.ackMs, 30); assert.equal(ok.predicate, 'settled-v2');
+  const ok = chunkTabResult({ ...raw, paintedAt: 2210, afterPaintState: 'settled', samples: [...raw.samples, { at: 2200, state: 'settled' }], responses: [reply({ at: 2190, stateRevision: 3 })] });
+  assert.equal(ok.clickToPaintMs, 2210); assert.equal(ok.ackMs, 30); assert.equal(ok.predicate, 'settled-v2'); assert.equal(ok.source, 'server');
 });
 
 test('comparisons flag receipts measured with the legacy predicate', () => {
@@ -132,6 +186,19 @@ test('comparisons flag receipts measured with the legacy predicate', () => {
   const current = { label: 'now', chunkTasks: { clickToPaintMs: 3400, ackMs: 40, predicate: 'settled-v2' } };
   assert.equal(usesLegacyTabPredicate(legacy), true);
   assert.equal(usesLegacyTabPredicate(current), false);
-  assert.match(formatComparisonMarkdown(legacy, current), /Not comparable:\*\* the baseline Chunk Tasks/);
-  assert.doesNotMatch(formatComparisonMarkdown(current, current), /Not comparable/);
+  const markdown = formatComparisonMarkdown(legacy, current);
+  assert.match(markdown, /Not comparable:\*\* the baseline Chunk Tasks/);
+  // Neither the legacy value nor a delta is printed for any tab click metric.
+  assert.match(markdown, /\| Chunk Tasks click → rows settled \(ms\) \| not comparable \| not comparable \| — \|/);
+  assert.doesNotMatch(markdown, /11\.8|3400|\+3388/);
+  assert.doesNotMatch(formatComparisonMarkdown(current, current), /Not comparable|not comparable/);
+  // Second Preview and revisit are tab clicks too; a legacy value there blocks every tab delta.
+  const legacyRevisit = { label: 'rel66', runs: [{ previewRevisit: { clickToPaintMs: 33 }, previewSecond: { clickToPaintMs: 5.8 } }] };
+  const settledRevisit = { label: 'now', runs: [{ previewRevisit: { clickToPaintMs: 900, predicate: 'settled-v2' }, previewSecond: { clickToPaintMs: 800, predicate: 'settled-v2' } }] };
+  assert.equal(usesLegacyTabPredicate(legacyRevisit), true);
+  const rows = compareSummaries({ ...legacyRevisit, previewRevisit: { clickToPaintMs: 33 }, previewSecond: { clickToPaintMs: 5.8 } }, { ...settledRevisit, previewRevisit: { clickToPaintMs: 900 }, previewSecond: { clickToPaintMs: 800 } });
+  for (const label of ['Preview #2 click (ms)', 'Preview #1 revisit (ms)']) {
+    const row = rows.find(entry => entry.label === label);
+    assert.deepEqual([row.before, row.after, row.delta, row.incomparable], [null, null, null, true], label);
+  }
 });

@@ -42,7 +42,10 @@ export function fixtureShape(state) {
 }
 
 /**
- * evidence: { scope, scenarios: [{ id, fixture, required, skipped?, samples: [{ ms, attempt, ok, failure?, cacheState, workerState }] }] }
+ * evidence: { scope, scenarios: [{ id, fixture, required, skipped?, samples: [{ ms, attempt, ok, missing?, failure?, cacheState, workerState }] }] }
+ * A sample with missing: true is a required attempt that produced no
+ * measurement (skipped, not run, legacy predicate). It is kept, so it blocks
+ * 'meets-goal', but it is not counted as a slow click.
  * options: { goalMs, statistic ('p50'|'p90'), minSamples, required: [scenario ids], requireProgressed }
  * Returns { verdict: 'meets-goal'|'misses-goal'|'incomplete', reasons, rows, provesLiveGoal, ... }.
  */
@@ -55,22 +58,26 @@ export function evaluateGoal(evidence, { goalMs = GOAL_MS, statistic = 'p90', mi
   const rows = scenarios.map(scenario => {
     const samples = Array.isArray(scenario.samples) ? scenario.samples : [];
     const isRequired = scenario.required !== false;
-    const failures = samples.filter(sample => sample.ok === false || !Number.isFinite(sample.ms));
+    const missing = samples.filter(sample => sample.missing === true);
+    const measured = samples.filter(sample => sample.missing !== true);
+    const failures = measured.filter(sample => sample.ok === false || !Number.isFinite(sample.ms));
     const firstAttemptFailures = failures.filter(sample => (sample.attempt ?? 1) === 1);
-    const values = samples.map(sample => sample.ok === false || !Number.isFinite(sample.ms) ? Infinity : sample.ms);
-    const unknownCache = samples.filter(sample => !CACHE_STATES.includes(sample.cacheState)).length;
-    const unknownWorker = samples.filter(sample => !WORKER_STATES.includes(sample.workerState)).length;
+    const values = measured.map(sample => sample.ok === false || !Number.isFinite(sample.ms) ? Infinity : sample.ms);
+    const unknownCache = measured.filter(sample => !CACHE_STATES.includes(sample.cacheState)).length;
+    const unknownWorker = measured.filter(sample => !WORKER_STATES.includes(sample.workerState)).length;
     const stat = percentile(values, p);
     const row = { id: scenario.id, fixture: FIXTURES.has(scenario.fixture) ? scenario.fixture : 'unknown', required: isRequired, n: samples.length,
       p50: finite(percentile(values, 50)), p90: finite(percentile(values, 90)), max: finite(Math.max(...values.filter(Number.isFinite), -Infinity)),
+      measured: measured.length, missing: missing.length,
       failures: failures.length, firstAttemptFailures: firstAttemptFailures.length, unknownCache, unknownWorker,
-      cacheStates: [...new Set(samples.map(sample => sample.cacheState ?? 'unknown'))], workerStates: [...new Set(samples.map(sample => sample.workerState ?? 'unknown'))],
+      cacheStates: [...new Set(measured.map(sample => sample.cacheState ?? 'unknown'))], workerStates: [...new Set(measured.map(sample => sample.workerState ?? 'unknown'))],
       skipped: scenario.skipped ?? null, statistic, statisticMs: stat === Infinity ? null : finite(stat),
-      meetsGoal: !scenario.skipped && samples.length > 0 && stat !== null && stat <= goalMs };
+      meetsGoal: !scenario.skipped && measured.length > 0 && stat !== null && stat <= goalMs };
     if (!isRequired) return row;
     if (scenario.skipped) reasons.push(`${scenario.id} was skipped (${scenario.skipped})`);
-    else if (!samples.length) reasons.push(`${scenario.id} has no samples`);
-    else if (samples.length < minSamples) reasons.push(`${scenario.id} has ${samples.length} sample(s); ${minSamples} required`);
+    else if (!measured.length) reasons.push(`${scenario.id} has no samples`);
+    else if (measured.length < minSamples) reasons.push(`${scenario.id} has ${measured.length} sample(s); ${minSamples} required`);
+    if (missing.length) reasons.push(`${scenario.id}: ${missing.length} attempt(s) missing (${[...new Set(missing.map(sample => sample.failure ?? 'missing'))].join(', ')})`);
     if (firstAttemptFailures.length) reasons.push(`${scenario.id}: ${firstAttemptFailures.length} first attempt(s) failed (${[...new Set(firstAttemptFailures.map(sample => sample.failure ?? 'failed'))].join(', ')})`);
     if (failures.length > firstAttemptFailures.length) reasons.push(`${scenario.id}: ${failures.length - firstAttemptFailures.length} retry attempt(s) failed`);
     if (unknownCache) reasons.push(`${scenario.id}: cache state unknown for ${unknownCache} sample(s)`);
@@ -78,7 +85,7 @@ export function evaluateGoal(evidence, { goalMs = GOAL_MS, statistic = 'p90', mi
     if (row.fixture === 'unknown') reasons.push(`${scenario.id}: fixture identity unknown`);
     return row;
   });
-  const requiredRows = rows.filter(row => row.required && !row.skipped && row.n > 0);
+  const requiredRows = rows.filter(row => row.required && !row.skipped && row.measured > 0);
   const progressed = requiredRows.filter(row => row.fixture === 'progressed');
   const control = requiredRows.filter(row => row.fixture === 'zero-level');
   if (requireProgressed && !progressed.length) reasons.push(control.length ? 'only the zero-level control was measured; a progressed fixture is required' : 'no progressed fixture was measured');
@@ -96,51 +103,68 @@ export function evaluateGoal(evidence, { goalMs = GOAL_MS, statistic = 'p90', mi
   };
 }
 
-/** Pure. Cache state of one bench step from its Server-Timing desc values and tab source. */
+/**
+ * Pure. Cache state of one tab click, from the Server-Timing of the request
+ * that supplied the applied result: same route and chunk, 2xx, the last one
+ * before settlement. Unrelated API calls in the same step never decide it.
+ */
 export function stepCacheState(step) {
   if (!step || typeof step !== 'object') return 'unknown';
   if (step.source === 'browser-memory') return 'browser-memory';
-  const descs = (Array.isArray(step.serverTiming) ? step.serverTiming : []).map(entry => entry?.desc).filter(Boolean);
-  if (!descs.length) return 'unknown';
-  if (descs.some(desc => desc === 'computed' || desc === 'wasm')) return 'computed';
-  if (descs.some(desc => desc === 'coalesced')) return 'coalesced';
-  return descs.every(desc => desc === 'cache') ? 'server-cache' : 'unknown';
+  if (step.source !== 'server' || !step.route) return 'unknown';
+  const supplying = (Array.isArray(step.serverTiming) ? step.serverTiming : []).filter(entry => entry?.route === step.route
+    && (step.chunkId == null || entry.chunkId != null && String(entry.chunkId) === String(step.chunkId))
+    && (entry.status == null || entry.status >= 200 && entry.status < 300)).at(-1);
+  const desc = supplying?.desc;
+  if (desc === 'computed' || desc === 'wasm') return 'computed';
+  if (desc === 'coalesced') return 'coalesced';
+  return desc === 'cache' ? 'server-cache' : 'unknown';
 }
 
 /**
  * Pure. Calculator state across one bench step from the SSE worker summary
  * (summarizeWorkerTransitions). A wake from sleep and a first start both count
- * as cold-start there; with no status frame at all the state is unknown.
+ * as cold-start there. Only a last status of 'ready' is ready; sleeping,
+ * starting or no status frame at all is unknown.
  */
 export function stepWorkerState(worker) {
   if (!worker || typeof worker !== 'object' || !('coldStart' in worker)) return 'unknown';
   if (worker.restartsDelta > 0) return 'restarted';
   if (worker.coldStart) return 'cold-start';
-  return worker.lastStatus ? 'ready' : 'unknown';
+  return worker.lastStatus === 'ready' ? 'ready' : 'unknown';
 }
 
 /**
- * Pure. Builds verdict evidence from live-site-bench runs. Tab steps measured
- * with the legacy predicate are treated as missing, because they stopped before
- * any rows rendered.
+ * Pure. Builds verdict evidence from live-site-bench runs: one attempt per run
+ * for every required scenario. Skipped, not-run and legacy-predicate attempts
+ * are kept as missing; a step that threw (null result) is a failed attempt.
+ * expectedRuns pads runs that never produced a result.
  */
-export function liveBenchEvidence(runs, { scenarios = ['chunkTasks', 'previewFirst'] } = {}) {
+export function liveBenchEvidence(runs, { scenarios = ['chunkTasks', 'previewFirst'], expectedRuns = 0 } = {}) {
   const list = Array.isArray(runs) ? runs : [];
+  const count = Math.max(list.length, Number.isSafeInteger(expectedRuns) ? expectedRuns : 0);
+  const missing = failure => ({ ms: null, attempt: 1, ok: false, missing: true, failure, cacheState: 'unknown', workerState: 'unknown' });
   return {
     scope: 'live',
     scenarios: scenarios.map(id => {
       const samples = [];
-      let skipped = null;
-      for (const run of list) {
+      for (let index = 0; index < count; index++) {
+        const run = list[index];
         const step = run?.[id];
-        if (!step || step.skipped) { skipped ??= step?.skipped ?? 'not run'; continue; }
-        if (Number.isFinite(step.clickToPaintMs) && step.predicate !== 'settled-v2') { skipped = 'legacy predicate (stopped before rows rendered)'; continue; }
-        const ok = step.outcome ? step.outcome === 'settled' : Number.isFinite(step.clickToPaintMs);
+        if (!run) { samples.push(missing('run-missing')); continue; }
+        if (step == null) {
+          const threw = Array.isArray(run.errors) && run.errors.some(error => error?.step === id);
+          samples.push(threw ? { ms: null, attempt: 1, ok: false, failure: 'step-error', cacheState: 'unknown', workerState: 'unknown' } : missing('not-run'));
+          continue;
+        }
+        if (step.skipped) { samples.push(missing(`skipped: ${step.skipped}`)); continue; }
+        if (step.predicate !== 'settled-v2') { samples.push(missing('legacy predicate (stopped before rows rendered)')); continue; }
+        const ok = step.outcome === 'settled' && Number.isFinite(step.clickToPaintMs);
         samples.push({ ms: ok ? step.clickToPaintMs : null, attempt: 1, ok, failure: ok ? undefined : step.failed ?? step.timeout ?? step.outcome ?? 'failed',
           cacheState: stepCacheState(step), workerState: stepWorkerState(step.worker) });
       }
       const fixtures = [...new Set(list.map(run => run?.fixture?.fixture ?? 'unknown'))];
-      return { id, fixture: fixtures.length === 1 ? fixtures[0] : 'unknown', required: true, ...(samples.length ? {} : { skipped: skipped ?? 'not run' }), samples };
+      return { id, fixture: fixtures.length === 1 ? fixtures[0] : 'unknown', required: true, ...(samples.length ? {} : { skipped: 'not run' }), samples };
     }),
   };
 }
