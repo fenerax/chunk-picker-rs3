@@ -7,13 +7,18 @@
 export function createCalculationFeedback({ show, delay = 1000, setTimer = setTimeout, clearTimer = clearTimeout, now = () => Date.now(), health = () => undefined }) {
   const pending = new Set();
   let ticker;
-  function text(item) {
+  function parts(item) {
     const label = (item.lane && calculationStage(health(), item.lane)) || item.label, seconds = Math.floor((now() - item.started) / 1000);
-    return seconds >= 1 ? `${label} ${seconds}\u00a0s` : label;
+    return { label, seconds, text: seconds >= 1 ? `${label} ${seconds}\u00a0s` : label };
   }
   function paint() {
     const item = [...pending].findLast(value => value.visible);
-    show(item ? text(item) : '');
+    if (item) {
+      const current = parts(item);
+      show(current.text, { label: current.label, seconds: current.seconds });
+    } else {
+      show('', { label: '', seconds: 0 });
+    }
     if (ticker !== undefined) { clearTimer(ticker); ticker = undefined; }
     // The count changes exactly when the next whole second has elapsed.
     if (item) ticker = setTimer(() => { ticker = undefined; paint(); }, 1000 - Math.max(0, now() - item.started) % 1000);

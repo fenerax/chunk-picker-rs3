@@ -156,12 +156,16 @@ export function createChunkPlanning(context) {
       }, 'clue locations'), el('h3', 'Clue steps'), paged(rows, row => taskView(row, result, index), 'clue steps')); return node;
     }, undefined, (result, index) => {
       const node = el('div', undefined, 'form-stack'), declarations = index.clueLocations.get(snapshot.chunkId) ?? [], rows = [...(index.byLocation.get(snapshot.chunkId)?.values() ?? [])].filter(row => row.task.record?.ClueTier);
-      if (declarations.length) {
+      const shownPlaces = declarations.slice(0, PROVISIONAL_LIMIT);
+      const shownRows = rows.slice(0, Math.max(0, PROVISIONAL_LIMIT - shownPlaces.length));
+      const truncated = declarations.length > shownPlaces.length || rows.length > shownRows.length;
+      if (shownPlaces.length) {
         const places = el('div', undefined, 'info-list');
-        places.append(...declarations.slice(0, PROVISIONAL_LIMIT).map(declaration => el('div', `${plain(declaration.tier)} · ${plain(locationName(declaration.location))}`, 'info-row')));
+        places.append(...shownPlaces.map(declaration => el('div', `${plain(declaration.tier)} · ${plain(locationName(declaration.location))}`, 'info-row')));
         node.append(el('h3', 'Clue locations'), places);
       }
-      if (rows.length) node.append(el('h3', 'Clue steps'), provisionalRows(rows, result, index));
+      if (shownRows.length) node.append(el('h3', 'Clue steps'), provisionalRows(shownRows, result, index));
+      if (truncated) node.append(note('More rows appear with the current plan.'));
       return node;
     }), derivedSection('Possible Tasks', 'challenges', (result, index) => {
       const rows = [...(index.byLocation.get(snapshot.chunkId)?.values() ?? [])].sort((a, b) => Number(b.task.status === 'available') - Number(a.task.status === 'available'));
@@ -189,7 +193,10 @@ export function createChunkPlanning(context) {
       bar.setAttribute('role', 'group'); bar.setAttribute('aria-label', 'Which tasks to show');
       const show = (key, remember = true) => {
         if (remember) taskFilter = key;
-        for (const [chip, id] of chips) chip.setAttribute('aria-pressed', String(id === key));
+        for (const [chip, id] of chips) {
+          chip.setAttribute('aria-pressed', String(id === key));
+          if (chip.dataset) chip.dataset.viewFallback = id === key ? 'true' : '';
+        }
         if (key === 'unlock') { list.replaceChildren(unlockList()); return; }
         const shown = rows.filter(filters.find(([id]) => id === key)[2]);
         list.replaceChildren(shown.length ? paged(shown, row => taskView(row, result, index), 'tasks')

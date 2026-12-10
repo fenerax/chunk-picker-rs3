@@ -519,8 +519,14 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   const aggregateAccess = (identity, security) => Boolean(identity?.admin && (!security.publicRequest || identity.publicAdmin));
   function clientWorkerHealth(identity, security) {
     if (!taskWorker) return { status: 'not-configured', ready: true, restartRequired: false };
-    return aggregateAccess(identity, security) ? taskWorker.getHealth()
-      : taskWorker.getClientHealth?.() ?? { status: 'ready', ready: true, restartRequired: false };
+    const client = taskWorker.getClientHealth?.() ?? { status: 'ready', ready: true, restartRequired: false };
+    if (!aggregateAccess(identity, security)) return client;
+    const aggregate = taskWorker.getHealth();
+    return {
+      ...aggregate,
+      ...(client.advisoryWaking ? { advisoryWaking: true } : {}),
+      ...(aggregate.ready && ['waking', 'starting'].includes(client.status) ? { status: client.status, ready: false } : {}),
+    };
   }
   function broadcastWorker() {
     if (pickerRouting?.authenticate) endInactiveClients();

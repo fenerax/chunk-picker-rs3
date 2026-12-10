@@ -176,3 +176,22 @@ test('a picker waiting on a cold pooled calculator is told it is waking, then re
   const job = f.sent('evaluate')[1];
   job.worker.reply(job.message); await list;
 });
+
+test('cancelling a Preview while its advisory calculator is compiling immediately publishes cleared wake state', async t => {
+  const f = await poolFixture(t);
+  const state = synthetic();
+  await warmForeground(f, state);
+  const seen = [];
+  t.after(f.scheduler.subscribeClientHealth(() => seen.push(!!f.scheduler.getClientHealth().advisoryWaking)));
+  f.holdReady = true;
+  const controller = new AbortController();
+  const preview = f.scheduler.evaluate(state, 'actor1', 'predict', '12342', 'preview', 'tick-1', controller.signal).catch(error => error);
+  await until(() => f.workers.length === 2, () => 'no advisory calculator was started');
+  await until(() => seen.includes(true), () => 'subscribers did not hear advisoryWaking=true');
+  assert.equal(f.scheduler.getClientHealth().advisoryWaking, true);
+  controller.abort();
+  assert.equal((await preview).name, 'AbortError');
+  await settle();
+  assert.equal(f.scheduler.getClientHealth().advisoryWaking, undefined);
+  assert.equal(seen.at(-1), false, 'subscribers hear advisoryWaking cleared immediately on cancel');
+});

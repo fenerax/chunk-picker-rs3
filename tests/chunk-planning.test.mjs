@@ -406,3 +406,73 @@ test('the plan request starts before any provisional row is built, and at most o
   assert.ok(!walk(body).some(node => /\b1000\b/.test(node.textContent)), 'no count from the older plan');
   plan.resolve({ format: 'chunk-planning-v1', stateRevision: 5, rows: [], clueLocations: [] });
 });
+
+test('when a focused provisional task is hidden by the final filter, focus moves to the active filter chip', async t => {
+  const previousDocument = globalThis.document;
+  const document = { activeElement: null };
+  globalThis.document = document;
+  t.after(() => { globalThis.document = previousDocument; });
+  class Node {
+    constructor(tag, text, className) { Object.assign(this, { tag, tagName: tag.toUpperCase(), textContent: text ?? '', className: className ?? '', children: [], events: {}, attributes: {}, dataset: {}, value: '' }); }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = nodes; }
+    setAttribute(key, value) { this.attributes[key] = value; }
+    getAttribute(key) { return this.attributes[key]; }
+    addEventListener(name, action) { this.events[name] = action; }
+    descendants() { return this.children.flatMap(node => node instanceof Node ? [node, ...node.descendants()] : []); }
+    contains(node) { return node === this || this.descendants().includes(node); }
+    querySelectorAll(selector) { const tags = selector.split(','); return this.descendants().filter(node => tags.includes(node.tag)); }
+    focus() { document.activeElement = this; }
+  }
+  const el = (tag, text, cls) => new Node(tag, text, cls), state = { revision: 5, members: [{ id: 'a', name: 'Synth A' }] };
+  const blocked = { id: 'task:blocked', label: 'Now-blocked synthetic task', category: 'Extra', status: 'blocked', blockers: [{ detail: 'Needs level 50' }] };
+  const plan = Promise.withResolvers();
+  const viewCache = { token: () => 1, current: () => true, remember() {},
+    peek: (kind, key, revision) => kind === 'planning' && revision === 5 ? { value: { format: 'chunk-planning-v1', stateRevision: 4, rows: [{ task: { ...blocked, status: 'available' } }], clueLocations: [] }, revision: 4 } : undefined };
+  const planning = createChunkPlanning({ el, button: (text, action, cls) => { const node = el('button', text, cls); node.events.click = action; return node; },
+    details: (title, ...nodes) => { const node = el('details'); node.append(el('summary', title), ...nodes); return node; }, list: () => el('ul'), plain: value => value,
+    state: () => state, memberId: () => 'a', selectedChunkId: () => '12342', definitions: fixture, preferences: () => ({ defaultChunkinfo: 'challenges' }),
+    viewCache, result: () => ({ memberId: 'a', stateRevision: 5, tasks: [blocked] }), mapTasksAt: () => [],
+    ensurePlanningResult: () => plan.promise, showTask() {} });
+  const section = planning.render('12342').children[1], body = section.children[1];
+  section.events.toggle();
+  const provisional = body.descendants().find(node => node.tag === 'button' && node.dataset.viewKey === 'chunk-task:task:blocked');
+  assert.ok(provisional);
+  provisional.focus();
+  plan.resolve({ format: 'chunk-planning-v1', stateRevision: 5, rows: [{ task: blocked }], clueLocations: [] });
+  for (let i = 0; i < 20 && body.children[0].textContent !== 'Tasks that use something in this chunk.'; i++) await new Promise(resolve => setImmediate(resolve));
+  const activeChip = body.descendants().find(node => node.tag === 'button' && node.attributes['aria-pressed'] === 'true');
+  assert.ok(activeChip, 'an active filter chip exists');
+  assert.equal(document.activeElement, activeChip, 'focus falls back to the active filter chip rather than the unlabelled container');
+});
+
+test('the Clues provisional preview caps combined locations and steps to 60 and notes truncation', () => {
+  class Node {
+    constructor(tag, text, className) { Object.assign(this, { tag, textContent: text ?? '', className: className ?? '', children: [], events: {}, attributes: {}, dataset: {}, value: '' }); }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = nodes; }
+    setAttribute(key, value) { this.attributes[key] = value; }
+    addEventListener(name, action) { this.events[name] = action; }
+  }
+  const walk = node => [node, ...node.children.flatMap(walk)];
+  const el = (tag, text, cls) => new Node(tag, text, cls), state = { revision: 5, members: [{ id: 'a', name: 'Synth A' }] };
+  const clueLocations = Array.from({ length: 45 }, (_, i) => ({ tier: 'Easy', location: `12342`, index: i }));
+  const rows = Array.from({ length: 40 }, (_, i) => ({ task: { id: `clue:${i}`, label: `Clue ${i}`, category: 'Clues', status: 'available', record: { ClueTier: 'Easy' } } }));
+  const remembered = { format: 'chunk-planning-v1', stateRevision: 4, rows, clueLocations };
+  const plan = Promise.withResolvers();
+  const viewCache = { token: () => 1, current: () => true, remember() {},
+    peek: (kind, key, revision) => kind === 'planning' && revision === 5 ? { value: remembered, revision: 4 } : undefined };
+  const planning = createChunkPlanning({ el, button: (text, action, cls) => { const node = el('button', text, cls); node.events.click = action; return node; },
+    details: (title, ...nodes) => { const node = el('details'); node.append(el('summary', title), ...nodes); return node; }, list: () => el('ul'), plain: value => value,
+    state: () => state, memberId: () => 'a', selectedChunkId: () => '12342', definitions: fixture, preferences: () => ({ defaultChunkinfo: 'clues' }),
+    viewCache, result: () => undefined, mapTasksAt: () => [],
+    ensurePlanningResult: () => plan.promise, showTask() {} });
+  const section = planning.render('12342').children[0], body = section.children[1];
+  section.events.toggle();
+  const places = walk(body).filter(node => node.className === 'info-row').length;
+  const steps = walk(body).filter(node => node.tag === 'button').length;
+  assert.equal(places, 45);
+  assert.equal(steps, 15, 'locations + steps combined stay capped at 60');
+  assert.ok(walk(body).some(node => node.textContent === 'More rows appear with the current plan.'), 'truncation note appears');
+  plan.resolve({ format: 'chunk-planning-v1', stateRevision: 5, rows: [], clueLocations: [] });
+});

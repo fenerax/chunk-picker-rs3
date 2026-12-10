@@ -116,3 +116,33 @@ test('a Preview request with its query string still gets a calculation label', (
   assert.equal(calculationLabel('/api/predict', undefined, state, 'a'), 'Calculating the chunk preview for Synth A…');
   assert.equal(calculationLabel('/api/prediction-intent', {}, state, 'a'), '');
 });
+
+test('show receives stage label and elapsed seconds separately so screen readers only announce stage changes', () => {
+  let time = 0;
+  const timers = new Set(), calls = [];
+  const health = { value: { status: 'waking', ready: false } };
+  const feedback = createCalculationFeedback({
+    show(text, detail) { calls.push({ text, detail }); },
+    delay: 300, now: () => time, health: () => health.value,
+    setTimer: (fn, ms) => { const timer = { fn, at: time + ms }; timers.add(timer); return timer; },
+    clearTimer: timer => timers.delete(timer),
+  });
+  const advance = ms => {
+    const target = time + ms;
+    for (let timer; (timer = [...timers].filter(value => value.at <= target).sort((a, b) => a.at - b.at)[0]);) { time = timer.at; timers.delete(timer); timer.fn(); }
+    time = target;
+  };
+  const end = feedback.begin('Updating tasks for Synth A…', { path: '/api/tasks?memberId=a' });
+  advance(300);
+  assert.deepEqual(calls.at(-1), { text: WAKING_LABEL, detail: { label: WAKING_LABEL, seconds: 0 } });
+  advance(700);
+  assert.deepEqual(calls.at(-1), { text: `${WAKING_LABEL} 1\u00a0s`, detail: { label: WAKING_LABEL, seconds: 1 } });
+  advance(1000);
+  assert.deepEqual(calls.at(-1), { text: `${WAKING_LABEL} 2\u00a0s`, detail: { label: WAKING_LABEL, seconds: 2 } });
+  // Only the elapsed seconds changed across those two ticks; the live label did not.
+  assert.equal(calls.at(-1).detail.label, calls.at(-2).detail.label);
+  health.value = { status: 'ready', ready: true }; feedback.refresh();
+  assert.deepEqual(calls.at(-1), { text: 'Updating tasks for Synth A… 2\u00a0s', detail: { label: 'Updating tasks for Synth A…', seconds: 2 } });
+  end();
+  assert.deepEqual(calls.at(-1), { text: '', detail: { label: '', seconds: 0 } });
+});

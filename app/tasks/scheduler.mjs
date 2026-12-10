@@ -1143,6 +1143,10 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     entry.waiters.clear();
     entry.discarded = !!error;
     if (error) settleReuse(entry, error);
+    // If this picker's last waiting request settled while a calculator is still
+    // compiling, publish the cleared picker-scoped wake state at once.
+    const stillWaiting = active?.pickerId === entry.pickerId || [...pending.values()].some(item => item.pickerId === entry.pickerId);
+    if (!stillWaiting && (['waking', 'starting'].includes(status) || (!!calculatorPool && !!worker?.waitingForStart))) announce();
   }
   function settleReuse(entry, error, value, partial = false) {
     const values = Array.isArray(value) ? value : value ? [value] : [];

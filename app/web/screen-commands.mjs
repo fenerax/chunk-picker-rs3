@@ -47,14 +47,32 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     else { showSaveRetry(false); if (event?.status !== 'confirmed') c.saved('Reconnecting… Confirming save', true); }
   } }));
   c.panelContext?.pickerSession?.registerCommands({ pending: () => hasPendingCommand(), stop: () => { durableCommands?.stop(); recoveredForm = undefined; showSaveRetry(false); checks = []; } });
-  const feedback = createCalculationFeedback({ show(text) {
+  const feedback = createCalculationFeedback({ show(text, detail) {
     let node = c.$('calculation-status');
     if (!node && text) {
       node = c.el('span', undefined, 'status-detail'); node.id = 'calculation-status';
-      node.setAttribute('role', 'status'); node.setAttribute('aria-live', 'polite');
+      // Keep the polite live region on stage text only so the elapsed seconds
+      // counter does not cause screen readers to re-announce every second.
+      const labelNode = c.el('span', undefined, 'calculation-status-label');
+      labelNode.setAttribute('role', 'status'); labelNode.setAttribute('aria-live', 'polite');
+      const elapsedNode = c.el('span', undefined, 'calculation-status-elapsed');
+      elapsedNode.setAttribute('aria-hidden', 'true');
+      node.append(labelNode, elapsedNode);
       document.querySelector('.connection-status').append(node);
     }
-    if (node) { node.textContent = text; node.hidden = !text; }
+    if (node) {
+      const labelNode = node.querySelector?.('.calculation-status-label');
+      const elapsedNode = node.querySelector?.('.calculation-status-elapsed');
+      if (labelNode && elapsedNode) {
+        const label = detail?.label ?? text;
+        const elapsed = detail?.seconds >= 1 ? ` ${detail.seconds}\u00a0s` : '';
+        if (labelNode.textContent !== label) labelNode.textContent = label;
+        if (elapsedNode.textContent !== elapsed) elapsedNode.textContent = elapsed;
+      } else {
+        node.textContent = text;
+      }
+      node.hidden = !text;
+    }
   }, delay: 300, health: () => c.taskHealth });
   c.calculationFeedback = feedback;
   let checks = [], displayState, displaySource, displayChecks;
