@@ -557,6 +557,14 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
           if (closed || picker.closed) return Promise.reject(unavailable('The task server is closing.'));
           if (signal?.aborted) return Promise.reject(Object.assign(new Error('Requester disconnected.'), { name: 'AbortError' }));
           if (state.revision < picker.latestRevision) return Promise.reject(superseded());
+          // A chunk click asks for its Preview and its planning together. When
+          // the advisory lane is already working, the selected chunk's planning
+          // runs as an ordinary job on an awake, otherwise idle foreground
+          // calculator, which usually holds the current snapshot, rather than
+          // queueing behind the whole Preview and its partner pair.
+          if (type === 'chunk-planning' && prediction?.isBusy() && foreground.canRunNow(type, pickerId)) {
+            return foreground.evaluate(state, memberId, type, chunkId, key, input, signal, chunkIds, resultView, stateInput, false, pickerId);
+          }
           return predictionLane().evaluate(state, memberId, type, chunkId, key, input, signal, chunkIds, resultView, stateInput, false, pickerId);
         };
         const resident = type === 'chunk-planning' && foreground.tryResidentPlanning(state, memberId, chunkId, key, input, signal, chunkIds, resultView, stateInput, pickerId);
@@ -1420,6 +1428,8 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       : error?.code === 'ERR_WORKER_OUT_OF_MEMORY' ? 'worker-memory' : 'worker-error', error); });
     worker.on('exit', () => { drainSource(launchedWorker); if (ownGeneration === generation && !closed) failure(launchedWorker.profileRetiring ? 'profile-retired' : 'worker-exit'); });
     worker.on('profile-retiring', () => { if (ownGeneration === generation && !closed) pump(); });
+    // A pooled lane stays ready while its own job waits on a cold calculator.
+    worker.on('calculator-state', () => { if (ownGeneration === generation && !closed) announce(); });
     worker.on('profile-retired', () => { if (ownGeneration === generation && !closed) failure('profile-retired'); });
     worker.on('message', message => {
       if (message.type === 'bookkeeping-state') { if (ownGeneration === generation && !closed) workerBookkeepingPending = !!message.pending; return; }
@@ -1579,6 +1589,9 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     isBackground() {
       return !!active && !active.waiters.size && !served(active) && !active.reuseWaiters?.size;
     },
+    isBusy() { return !!active || queue.length > 0; },
+    // Awake and idle: an ordinary job would dispatch without a wake or a wait.
+    canRunNow(type, pickerId) { return canReadResident(type, pickerId) && (!calculatorPool || worker.hasWarmSlot()); },
     stopForMemory() {
       if (closed || !active) return false;
       scheduler.cancelPrewarm();
@@ -2005,7 +2018,11 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     getClientHealth(pickerId) {
       const ownWork = [...pending.values()].some(entry => entry.pickerId === pickerId)
         || active?.pickerId === pickerId;
-      const clientStatus = closed ? 'closed' : recovering ? status === 'restart-required' ? status : 'restarting' : ownWork ? status : 'ready';
+      // A pooled lane stays ready while the pool compiles a calculator for it;
+      // the picker that is waiting on that start is told it is waking.
+      const coldStart = ownWork && status === 'ready' && !!calculatorPool && !!worker?.waitingForStart;
+      const clientStatus = closed ? 'closed' : recovering ? status === 'restart-required' ? status : 'restarting'
+        : coldStart ? 'waking' : ownWork ? status : 'ready';
       return { status: clientStatus, ready: clientStatus === 'ready', restartRequired: clientStatus === 'restart-required' };
     },
     getHealth() {

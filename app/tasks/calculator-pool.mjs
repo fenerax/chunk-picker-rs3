@@ -113,6 +113,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
   function allocate(pendingOwner, cold = true) {
     const slot = { worker: workerFactory(workerData(!ready, pendingOwner?.group)), ready: false, idleAt: clock.now(), allocatedAt: clock.now(), readyAt: undefined, cold: cold && !!pendingOwner, pendingOwner, group: pendingOwner?.group, createdForMaintenance: !!pendingOwner?.maintenance, bookkeepingPending: false, snapshots: new Map(), ownedBases: new Set() };
     if (onCalculatorLifecycle && pendingOwner) slot.lastLane = new WeakRef(pendingOwner);
+    if (pendingOwner) queueMicrotask(() => { if (!pendingOwner.stopped) pendingOwner.emit('calculator-state'); });
     slot.exit = new Promise(resolve => { slot.resolveExit = resolve; });
     onWorker?.(slot.worker);
     slots.add(slot); peak = Math.max(peak, slots.size);
@@ -150,7 +151,9 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         // The control protocol belongs to the physical calculator, not the
         // logical lane endpoint that borrows it for individual jobs.
         if (PROFILE_ENABLED) profile.attach(slot.worker);
+        const starter = slot.pendingOwner;
         clearTimeout(slot.startupTimer); slot.pendingOwner = undefined; slot.ready = true; slot.readyAt = clock.now();
+        if (starter && !starter.stopped) queueMicrotask(() => { if (!starter.stopped) starter.emit('calculator-state'); });
         slot.supportsFlush = Array.isArray(message.supports) && message.supports.includes('flush-bookkeeping');
         ready ??= message;
         slot.resolve(ready);
@@ -288,6 +291,17 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     get lifecycleWorker() { return (this.slot ?? [...slots].find(slot => !slot.ready && slot.pendingOwner === this))?.worker; }
     // A snapshot probe never joins the allocator or the wake queue. Other
     // admitted pickers keep their turn; a busy/retired pool is an immediate miss.
+    // This lane's work waits on a calculator that is still compiling.
+    get waitingForStart() {
+      return !this.stopped && !this.slot && [...slots].some(slot => !slot.ready && !slot.stopping
+        && (slot.pendingOwner === this || waiting.has(this) && (limit === 1 || slot.group === this.group)));
+    }
+    // This lane's last calculator is still resident and free right now.
+    hasWarmSlot() {
+      const slot = this.lastSlot?.deref();
+      return !closed && !this.stopped && !this.slot && !!slot && slots.has(slot) && slot.ready && !slot.stopping
+        && !slot.owner && !slot.worker.profileRetiring;
+    }
     tryReadSnapshot(pickerId, run) {
       const slot = [...slots].find(value => value.ready && !value.stopping && !value.worker.profileRetiring
         && !value.owner && (limit === 1 || value.group === this.group));

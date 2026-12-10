@@ -9,8 +9,9 @@ import { manualClock } from './helpers/process-lifecycle.mjs';
 // Fake pooled calculators answer only what each test tells them to; both the
 // deadline and idle clocks are manual, so nothing waits on wall-clock time.
 const SUPPORTS = ['evaluate', 'predict', 'roll-pool', 'death-estimates', 'sandbox', 'chunk-planning', 'resident-chunk-planning'];
-async function poolFixture(t, options = {}) {
+async function poolFixture(t, { holdReady = false, ...options } = {}) {
   const clock = manualClock(), workers = [], retirements = [];
+  const fixture = { holdReady };
   const scheduler = await createTaskScheduler({ eligibilityProofSeeding: false, deadlineClock: clock, idleClock: clock, maxRestarts: 3, maxCalculators: 2,
     calculatorMemoryUsage: worker => worker.bytes, ...options,
     onCalculatorLifecycle: ({ event, reason }) => { if (event === 'retirement') retirements.push(reason); },
@@ -21,12 +22,13 @@ async function poolFixture(t, options = {}) {
       worker.terminate = async () => { worker.terminated = true; worker.emit('exit', 0); };
       worker.reply = (message, fields = {}) => worker.emit('message', { id: message.id, pickerId: message.pickerId, result: { tasks: [] }, evaluationMs: 1, ...fields });
       workers.push(worker);
-      queueMicrotask(() => worker.emit('message', { type: 'ready', catalogue: [], supports: SUPPORTS }));
+      worker.ready = () => worker.emit('message', { type: 'ready', catalogue: [], supports: SUPPORTS });
+      if (!fixture.holdReady) queueMicrotask(worker.ready);
       return worker;
     } });
   t.after(() => scheduler.close(50));
   const sent = type => workers.flatMap(worker => worker.messages.filter(message => message.type === type).map(message => ({ worker, message })));
-  return { clock, workers, retirements, scheduler, sent };
+  return Object.assign(fixture, { clock, workers, retirements, scheduler, sent });
 }
 
 async function until(predicate, describe) {
@@ -136,4 +138,68 @@ test('the first job on a freshly started pooled calculator gets the first-calcul
   fresh.worker.reply(fresh.message);
   await list;
   assert.equal(f.scheduler.getDiagnostics().worker.failures, 0);
+});
+
+// A chunk click asks for a Preview and the chunk's own planning together. When
+// the resident read is refused (here: the foreground calculator is still
+// filing its last reply), planning used to queue on the advisory lane behind
+// the whole Preview and its partner pair.
+test('chunk planning for the selected chunk does not queue behind an in-flight Preview', async t => {
+  const f = await poolFixture(t);
+  const state = synthetic();
+  const foreground = await warmForeground(f, state);
+  foreground.emit('message', { type: 'bookkeeping-state', pending: true });
+  const preview = f.scheduler.evaluate(state, 'actor1', 'predict', '12342', 'preview', 'tick-1').catch(error => error);
+  await until(() => f.sent('predict').length === 1, () => 'the Preview was not dispatched');
+  const running = f.sent('predict')[0];
+  assert.notEqual(running.worker, foreground);
+  const plan = f.scheduler.evaluate(state, 'actor1', 'chunk-planning', '12342', 'plan', 'tick-1');
+  await until(() => f.sent('chunk-planning').length === 1, () => 'chunk planning waited for the Preview');
+  const planning = f.sent('chunk-planning')[0];
+  assert.equal(planning.worker, foreground, 'planning runs on the idle foreground calculator');
+  assert.notEqual(planning.message.residentOnly, true);
+  planning.worker.reply(planning.message, { result: { format: 'chunk-planning-v1', rows: [] } });
+  assert.equal((await plan).result.format, 'chunk-planning-v1');
+  running.worker.reply(running.message, { result: { tasks: [] } });
+  await preview;
+  assert.deepEqual(f.retirements, []);
+});
+
+test('chunk planning still uses the advisory lane when the Preview lane is free', async t => {
+  const f = await poolFixture(t);
+  const state = synthetic();
+  const foreground = await warmForeground(f, state);
+  foreground.emit('message', { type: 'bookkeeping-state', pending: true });
+  const plan = f.scheduler.evaluate(state, 'actor1', 'chunk-planning', '12342', 'plan', 'tick-1');
+  await until(() => f.sent('chunk-planning').length === 1, () => 'chunk planning was not dispatched');
+  const planning = f.sent('chunk-planning')[0];
+  assert.notEqual(planning.worker, foreground, 'the foreground calculator stays free for lists');
+  planning.worker.reply(planning.message, { result: { format: 'chunk-planning-v1', rows: [] } });
+  assert.equal((await plan).result.format, 'chunk-planning-v1');
+});
+
+// The browser shows "Waking up" only from server state. A pooled lane stays
+// ready while the pool compiles a replacement calculator for its next job.
+test('a picker waiting on a cold pooled calculator is told it is waking, then ready', async t => {
+  const f = await poolFixture(t);
+  const state = synthetic();
+  const first = await warmForeground(f, state);
+  first.emit('exit', 1);
+  await settle();
+  const seen = [];
+  t.after(f.scheduler.subscribe(() => seen.push(f.scheduler.getClientHealth().status)));
+  assert.equal(f.scheduler.getClientHealth().status, 'ready');
+  f.holdReady = true;
+  const list = f.scheduler.evaluate(state, 'actor1', 'evaluate', undefined, 'after-idle', 'tick-1', undefined, [], 'play-v1');
+  await until(() => f.workers.length === 2, () => 'no replacement calculator was started');
+  await settle();
+  assert.equal(f.scheduler.getClientHealth().status, 'waking');
+  assert.ok(seen.includes('waking'), 'subscribers hear about the cold start');
+  f.workers[1].ready();
+  await until(() => f.sent('evaluate').length === 2, () => 'the list did not reach the replacement');
+  await settle();
+  assert.equal(f.scheduler.getClientHealth().status, 'ready');
+  assert.equal(seen.at(-1), 'ready');
+  const job = f.sent('evaluate')[1];
+  job.worker.reply(job.message); await list;
 });

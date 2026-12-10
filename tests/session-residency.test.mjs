@@ -153,6 +153,31 @@ for (const type of ['predict', 'death-estimates', 'duo']) test(`requested ${type
   assert.equal(workers[0].terminated, undefined);
 });
 
+test('an abandoned Preview on the borrowed foreground calculator yields it to the next list without a restart', async t => {
+  const { scheduler, scopes: [a], evaluate, workers } = await fixture(t);
+  const close = a.openSession(); t.after(close);
+  const initial = evaluate(a); workers[0].finish(); await initial;
+  workers[0].bytes = 250;
+  const controller = new AbortController();
+  a.noteActivity();
+  const preview = a.evaluate(state, 'one', 'predict', '100', 'preview', 'input', controller.signal).catch(error => error);
+  await tick();
+  const job = workers[0].messages.findLast(message => message.id);
+  assert.equal(job.type, 'predict');
+  controller.abort(); assert.equal((await preview).name, 'AbortError');
+  const list = evaluate(a, 'after-preview');
+  await tick(); await tick();
+  assert.ok(workers[0].messages.some(message => message.type === 'cancel' && message.id === job.id), 'the abandoned Preview is cancelled');
+  assert.equal(workers[0].terminated, undefined);
+  // The engine answers its cancel at the next checkpoint and keeps the calculator.
+  workers[0].emit('message', { id: job.id, pickerId: job.pickerId, result: { cancelled: true } });
+  await tick(); await tick();
+  assert.equal(workers[0].messages.findLast(message => message.id).type, 'evaluate');
+  workers[0].finish(); await list;
+  assert.equal(workers.length, 1); assert.equal(workers[0].terminated, undefined);
+  assert.equal(scheduler.getDiagnostics().calculators.evictions, 0);
+});
+
 test('an opened session retains the startup calculator before the first task request, without allocating more workers', async t => {
   const { scheduler, scopes: [a], workers, idleClock } = await fixture(t);
   const close = a.openSession();
