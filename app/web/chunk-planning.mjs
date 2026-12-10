@@ -104,9 +104,12 @@ export function createChunkPlanning(context) {
     };
     // Last-known rows only: no counts, filters or empty states until the
     // current plan arrives, because those would describe an older save.
+    // At most one page (as the paged view) is built before the plan request.
+    const PROVISIONAL_LIMIT = 60;
     const provisionalRows = (rows, result, index) => {
       const list = el('div', undefined, 'info-list');
-      list.append(...rows.map(row => taskView(row, result, index, true)));
+      list.append(...rows.slice(0, PROVISIONAL_LIMIT).map(row => taskView(row, result, index, true)));
+      if (rows.length > PROVISIONAL_LIMIT) list.append(note('More rows appear with the current plan.'));
       return list;
     };
     function derivedSection(title, category, build, provisional, preview) {
@@ -149,7 +152,7 @@ export function createChunkPlanning(context) {
       const node = el('div', undefined, 'form-stack'), declarations = index.clueLocations.get(snapshot.chunkId) ?? [], rows = [...(index.byLocation.get(snapshot.chunkId)?.values() ?? [])].filter(row => row.task.record?.ClueTier);
       if (declarations.length) {
         const places = el('div', undefined, 'info-list');
-        places.append(...declarations.map(declaration => el('div', `${plain(declaration.tier)} · ${plain(locationName(declaration.location))}`, 'info-row')));
+        places.append(...declarations.slice(0, PROVISIONAL_LIMIT).map(declaration => el('div', `${plain(declaration.tier)} · ${plain(locationName(declaration.location))}`, 'info-row')));
         node.append(el('h3', 'Clue locations'), places);
       }
       if (rows.length) node.append(el('h3', 'Clue steps'), provisionalRows(rows, result, index));

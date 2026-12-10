@@ -376,3 +376,32 @@ test('a focused provisional row keeps keyboard focus when the current plan repla
   assert.equal(final.attributes['aria-label'], 'Known synthetic task: doable now. Open task details.');
   assert.equal(document.activeElement, final, 'focus moves to the same task in the current plan');
 });
+
+test('a large last-known plan builds at most one page of provisional rows before the plan request', async () => {
+  class Node {
+    constructor(tag, text) { Object.assign(this, { tag, textContent: text ?? '', children: [], events: {}, attributes: {}, dataset: {}, value: '' }); }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = nodes; }
+    setAttribute(key, value) { this.attributes[key] = value; }
+    addEventListener(name, action) { this.events[name] = action; }
+  }
+  const walk = node => [node, ...node.children.flatMap(walk)];
+  const el = (tag, text) => new Node(tag, text), state = { revision: 5, members: [{ id: 'a', name: 'Synth A' }] };
+  const rows = Array.from({ length: 1000 }, (_, i) => ({ task: { id: `task:${i}`, label: `Synthetic task ${i}`, category: 'Extra', status: 'available' } }));
+  const remembered = { format: 'chunk-planning-v1', stateRevision: 4, rows, clueLocations: [] };
+  const plan = Promise.withResolvers();
+  let requestedWith;
+  const viewCache = { token: () => 1, current: () => true, remember() {},
+    peek: (kind, key, revision) => kind === 'planning' && revision === 5 ? { value: remembered, revision: 4 } : undefined };
+  const planning = createChunkPlanning({ el, button: (text, action) => { const node = el('button', text); node.events.click = action; return node; },
+    details: (title, ...nodes) => { const node = el('details'); node.append(el('summary', title), ...nodes); return node; }, list: () => el('ul'), plain: value => value,
+    state: () => state, memberId: () => 'a', selectedChunkId: () => '12342', definitions: fixture, preferences: () => ({ defaultChunkinfo: 'challenges' }),
+    viewCache, result: () => undefined, mapTasksAt: () => [], showTask() {},
+    ensurePlanningResult: () => { requestedWith = walk(body).filter(node => node.tag === 'button').length; return plan.promise; } });
+  const section = planning.render('12342').children[1], body = section.children[1];
+  section.events.toggle();
+  assert.equal(requestedWith, 60, 'one page of provisional rows before the plan request');
+  assert.ok(walk(body).some(node => node.textContent === 'More rows appear with the current plan.'));
+  assert.ok(!walk(body).some(node => /\b1000\b/.test(node.textContent)), 'no count from the older plan');
+  plan.resolve({ format: 'chunk-planning-v1', stateRevision: 5, rows: [], clueLocations: [] });
+});
