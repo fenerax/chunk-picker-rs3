@@ -209,7 +209,7 @@
     }
    },
    "equivalence": {
-    "compared": 32,
+    "compared": 16,
     "mismatches": [],
     "fixtureSha256": [
      "fff7cbca4671157b553a9cf0d93d7d8e675f8f76c7bf9a7d70d4d564e01c8c6d"
@@ -1300,7 +1300,7 @@
     }
    },
    "equivalence": {
-    "compared": 4,
+    "compared": 2,
     "mismatches": [],
     "fixtureSha256": [
      "fff7cbca4671157b553a9cf0d93d7d8e675f8f76c7bf9a7d70d4d564e01c8c6d"

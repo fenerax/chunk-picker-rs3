@@ -8,12 +8,12 @@ hashes and per-evaluation path diagnostics are in
 
 ## Result
 
-**Keep the flag off.** In the production solver configuration, compact play
-replies take the cold-solver play fast path and never reach the incremental
-code, so the flag changes nothing there. Without the solver, the incremental
-path does reuse checks: about 99.7% of them. Even so, it is **2.4–3.0× slower**
-than the default, because enabling it switches off the monotone closure seed
-the default relies on.
+**Keep the flag off.** The one roll with the production solver configuration
+bypassed incremental reuse for both players. With the solver disabled,
+incremental reused about 99.7% of checks but needed ten passes per evaluation.
+The default needed one or two. The incremental calculator replies took longer
+in this run. Other tests overlapped it, so the timing differences below are
+preliminary. Recheck on an idle machine before estimating the size of the effect.
 
 | Lane (solver off, 8 rolls, s: median / max) | Default | Incremental |
 | --- | ---: | ---: |
@@ -28,8 +28,8 @@ the default relies on.
 | Checks reused / calculated (owner, all rolls) | — | 3,772,687 / 15,723 |
 
 With n = 8, nearest-rank p95 equals the maximum, so the table shows only
-median and maximum. All 32 normalized `play-v1` results matched between
-variants, for both members at every step. Task counts were 20,699–20,768.
+median and maximum. All 16 pairs of normalized `play-v1` results matched
+across the eight rolls and two players. Task counts were 20,699–20,768.
 
 With the production solver configuration (warm store present, pack published
 before timing), every evaluation in both variants reported
@@ -38,7 +38,7 @@ checks. That covered both warm-ups and the first roll's owner and partner
 calculations. Engine time was 0.48–0.67 s per roll calculation. This lane is a
 one-roll smoke check, not a latency population.
 
-## Why incremental is slower
+## Why incremental needed more passes
 
 `computeEligibility` in `app/tasks/engine.mjs` sets
 `canSeedClosure = … && !dependencyMemo && …`. Turning on incremental reuse
@@ -68,11 +68,9 @@ parsing; this run does not separate them.
    (`tests/opt-in/incremental-unlock-full.test.mjs`), the Q2 supervisor gate and
    this A/B again. The best possible result is one validated pass instead of
    one fresh pass. This A/B cannot show whether that beats the default.
-3. Any production benefit also requires the incremental memo to run when the
-   play fast path declines or is out of scope. In the measured configuration it
-   was always in scope. The fast path already gives roughly 0.5 s engine time
-   on these rolls, so the remaining production gap is likely outside the
-   engine.
+3. Measure browser roll-to-tasks-shown time alongside engine time over more
+   solver-enabled rolls. Separate fast-path hits from declines before deciding
+   how much of the wait an engine change could remove.
 
 ## Method
 
@@ -83,8 +81,8 @@ node scripts/perf/incremental-unlock-ab.mjs --out .local/perf/incremental-ab-smo
 
 - Baseline `2081ae322eb01bd901171ae1cc95f9978748c965`, Node v26.13.1, Windows 11,
   i7-8700K (12 logical CPUs), about 32 GiB RAM (7.7 GiB free at start).
-  Both scripts and their children ran at BelowNormal priority, in sequence,
-  under a heavy-work lock with a lease shorter than ten minutes.
+  The variants ran in sequence at BelowNormal priority. This run used a
+  different lock from the shared test runner, allowing concurrent test work.
 - Full game dataset `duo-legacy`, digest
   `0aa92d6582646b7553686525995b150e61b959e0807be26730fc24ba91a76c2a`, prepared
   as the server prepares it (`prepareServerDefinitions`, reviewed overlays).
@@ -121,9 +119,8 @@ node scripts/perf/incremental-unlock-ab.mjs --out .local/perf/incremental-ab-smo
 
 ## Limitations
 
-- One AB pass per variant, not ABBA. The 2.4× gap is far larger than the run
-  variation seen in earlier reports, but treat the absolute values as one-machine
-  observations.
+- One AB pass. For a clean timing comparison, repeat in ABBA order with the
+  shared test lock and the supported Node 24 release.
 - The solver-on lane covers one roll. The bypass follows from the code, since
   compact `play-v1` requests always ask for `playFastPath`, and every observed
   evaluation confirmed it. Rolls where the fast path declines were not covered.

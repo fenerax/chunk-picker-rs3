@@ -117,6 +117,30 @@ async function child() {
     solver: args.solver, pack, node: process.version, datasetId: selectedDataset.datasetId, datasetDigest: selectedDataset.digest, fixtureSha256, readyMs, thinkMs, warmup, steps }, null, 2));
 }
 
+export function compareRuns(reports) {
+  const reference = reports.find(report => report.variant === 'default');
+  if (!reference?.steps.length || !reports.some(report => report.variant === 'incremental'))
+    throw new Error('A/B requires default and incremental runs with at least one roll.');
+  const mismatches = [];
+  let compared = 0;
+  for (const [run, report] of reports.entries()) {
+    if (report === reference) continue;
+    for (const key of ['fixtureSha256', 'datasetDigest', 'solver', 'node', 'thinkMs'])
+      if (reference[key] == null || report[key] !== reference[key]) throw new Error(`A/B input mismatch: ${key} in run ${run}`);
+    if (report.steps.length !== reference.steps.length) throw new Error('A/B roll count differs.');
+    for (const [index, step] of report.steps.entries()) {
+      const expected = reference.steps[index];
+      if (!step.chunk || step.chunk !== expected.chunk) throw new Error(`A/B roll order differs at ${index}.`);
+      for (const lane of ['owner', 'partner']) {
+        if (!expected[lane]?.playSha256 || !step[lane]?.playSha256) throw new Error(`Missing ${lane} result at ${index}.`);
+        compared++;
+        if (step[lane].playSha256 !== expected[lane].playSha256) mismatches.push({ run, variant: report.variant, index, chunk: step.chunk, lane });
+      }
+    }
+  }
+  return { compared, mismatches, fixtureSha256: [reference.fixtureSha256], datasetDigest: [reference.datasetDigest] };
+}
+
 function summarize(reports) {
   const metric = (rows, pick) => quantiles(rows.map(pick));
   const byVariant = {};
@@ -134,16 +158,14 @@ function summarize(reports) {
       calculatedChecks: rows.flatMap(r => r.diagnostics).reduce((sum, d) => sum + (d.calculatedChecks ?? 0), 0) });
     summary[variant] = { runs: runs.length, readyMs: runs.map(run => run.readyMs), warmupTaskReadyMs: runs.map(run => run.warmup.map(w => w.taskReadyMs)), owner: lane(owner), partner: lane(partner) };
   }
-  const reference = reports.find(report => report.variant === 'default');
-  const mismatches = [];
-  for (const report of reports) for (const [index, step] of report.steps.entries()) for (const lane of ['owner', 'partner'])
-    if (step[lane].playSha256 !== reference.steps[index][lane].playSha256) mismatches.push({ variant: report.variant, index, chunk: step.chunk, lane });
-  return { summary, equivalence: { compared: reports.length * reference.steps.length * 2, mismatches,
-    fixtureSha256: [...new Set(reports.map(r => r.fixtureSha256))], datasetDigest: [...new Set(reports.map(r => r.datasetDigest))] } };
+  return { summary, equivalence: compareRuns(reports) };
 }
 
 async function parent() {
   if (!args.out) throw new Error('--out DIR is required.');
+  if (!Number.isInteger(Number(args.rolls)) || Number(args.rolls) < 1 || Number(args.rolls) > MEMBERS_ROLLS.length)
+    throw new Error(`--rolls must be between 1 and ${MEMBERS_ROLLS.length}.`);
+  if (!Number.isSafeInteger(Number(args['think-ms'])) || Number(args['think-ms']) < 0) throw new Error('--think-ms must be a nonnegative integer.');
   if (!['AB', 'ABBA'].includes(args.order)) throw new Error('--order must be AB or ABBA.');
   if (!['pack', 'off'].includes(args.solver)) throw new Error('--solver must be pack or off.');
   setPriority(constants.priority.PRIORITY_BELOW_NORMAL);
@@ -166,6 +188,7 @@ async function parent() {
   const result = { generatedAt: new Date().toISOString(), order, rolls: Number(args.rolls), solver: args.solver, ...summarize(reports) };
   await writeFile(path.join(out, 'summary.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result, null, 2));
+  if (result.equivalence.mismatches.length) throw new Error('A/B play replies differ. See summary.json.');
 }
 
 if (isMain) await (args.child ? child() : parent());

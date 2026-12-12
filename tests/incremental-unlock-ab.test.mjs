@@ -2,7 +2,28 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { diagnosticRow, instrumentWorker } from '../scripts/perf/incremental-unlock-ab-probe.mjs';
-import { MEMBERS_ROLLS, normalizedHash, quantiles } from '../scripts/perf/incremental-unlock-ab.mjs';
+import { compareRuns, MEMBERS_ROLLS, normalizedHash, quantiles } from '../scripts/perf/incremental-unlock-ab.mjs';
+
+test('A/B compares both players to the baseline once per other run and rejects input drift', () => {
+  const a = { variant: 'default', fixtureSha256: 'fixture', datasetDigest: 'data', solver: 'off', node: '24', thinkMs: 0,
+    steps: [{ chunk: '13877', owner: { playSha256: 'one' }, partner: { playSha256: 'two' } }] };
+  const b = { ...structuredClone(a), variant: 'incremental' };
+  assert.equal(compareRuns([a, b]).compared, 2);
+  assert.equal(compareRuns([a, b, structuredClone(b), structuredClone(a)]).compared, 6);
+  assert.throws(() => compareRuns([a, { ...b, datasetDigest: 'changed' }]), /datasetDigest/);
+  assert.throws(() => compareRuns([a, { ...b, steps: [] }]), /roll count/);
+  b.steps[0].partner.playSha256 = 'different';
+  assert.deepEqual(compareRuns([a, b]).mismatches, [{ run: 1, variant: 'incremental', index: 0, chunk: '13877', lane: 'partner' }]);
+  b.steps[0].chunk = '12345';
+  assert.throws(() => compareRuns([a, b]), /roll order/);
+});
+
+test('the recorded A/B summaries agree with the individual replies', async () => {
+  const results = JSON.parse(await readFile(new URL('../docs/perf/incremental-unlock-ab-2026-12.json', import.meta.url)));
+  for (const sample of [results.solverOff, results.solverPackSmoke]) {
+    assert.deepEqual(compareRuns(sample.runs), sample.summary.equivalence);
+  }
+});
 
 test('A/B probe anchors exactly once in the current calculator worker', async () => {
   const source = await readFile(new URL('../app/tasks/worker.mjs', import.meta.url), 'utf8');

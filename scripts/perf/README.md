@@ -490,8 +490,10 @@ No server, store or save is involved. `--solver pack` (the default) publishes
 the cold-solver pack into a temporary warm store first; `--solver off` sets
 `RS3_WASM_SOLVER=0`. A preload records each evaluation's
 `unlockCalculation` path and reason, reused and calculated checks, solver use
-and processing passes. The summary compares normalized `play-v1` hashes across
-variants. Calculator task-ready is not browser end-to-end latency. Run it under
+and processing passes. The runner rejects different fixtures, datasets or roll
+orders. It compares each later run's normalized `play-v1` hashes to the first
+default run and exits unsuccessfully on a mismatch. Timings end at the parsed
+calculator reply, before the browser displays tasks. Run it under
 the heavy-work lock. Results are in
 [incremental-unlock-ab-2026-12.md](../../docs/perf/incremental-unlock-ab-2026-12.md).
 
