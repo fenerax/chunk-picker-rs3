@@ -118,3 +118,10 @@ This proves the tested results, not the latency target or complete dependency
 propagation through access and processing. Predicate validation still visits
 the existing task-check frontier. Further work must reduce the collectors and
 publication/projection work before this can replace the default calculation.
+
+The [December 12 A/B](perf/incremental-unlock-ab-2026-12.md) measured the
+flag on synthetic Members unlocks. With the cold solver available, compact play
+replies take the play fast path and bypass incremental reuse. Without the
+solver, reuse reaches about 99.7% of checks, but the path is 2.4–3.0× slower end
+to end, because it disables the monotone closure seed and needs ten processing
+passes where the default needs one.

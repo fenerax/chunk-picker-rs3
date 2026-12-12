@@ -1,0 +1,1558 @@
+{
+ "baseline": "2081ae322eb01bd901171ae1cc95f9978748c965",
+ "machine": "Windows 11, i7-8700K (12 logical CPUs), ~32 GiB RAM, BelowNormal priority",
+ "solverOff": {
+  "summary": {
+   "generatedAt": "2026-12-12T18:23:42.819Z",
+   "order": [
+    "default",
+    "incremental"
+   ],
+   "rolls": 8,
+   "solver": "off",
+   "summary": {
+    "default": {
+     "runs": 1,
+     "readyMs": [
+      8902.8436
+     ],
+     "warmupTaskReadyMs": [
+      [
+       7033.9262,
+       5615.856500000002
+      ]
+     ],
+     "owner": {
+      "taskReadyMs": {
+       "n": 8,
+       "median": 3771.009200000004,
+       "p95": 5089.105100000001,
+       "max": 5089.105100000001
+      },
+      "roundTripMs": {
+       "n": 8,
+       "median": 3734.1031500000063,
+       "p95": 5016.2959999999985,
+       "max": 5016.2959999999985
+      },
+      "workerTotalMs": {
+       "n": 8,
+       "median": 3338.559349999996,
+       "p95": 4478.077799999999,
+       "max": 4478.077799999999
+      },
+      "engineMs": {
+       "n": 8,
+       "median": 3081.9937000000064,
+       "p95": 3554.1695,
+       "max": 3554.1695
+      },
+      "nonEngineWorkerMs": {
+       "n": 8,
+       "median": 299.0409999999938,
+       "p95": 1109.114499999996,
+       "max": 1109.114499999996
+      },
+      "dispatchResidualMs": {
+       "n": 8,
+       "median": 432.44985000000815,
+       "p95": 706.8857000000135,
+       "max": 706.8857000000135
+      },
+      "paths": {
+       "full:disabled-or-proof": 8
+      },
+      "reusedChecks": 0,
+      "calculatedChecks": 0
+     },
+     "partner": {
+      "taskReadyMs": {
+       "n": 8,
+       "median": 3155.059949999999,
+       "p95": 5790.070000000007,
+       "max": 5790.070000000007
+      },
+      "roundTripMs": {
+       "n": 8,
+       "median": 3130.6629499999963,
+       "p95": 5552.058099999995,
+       "max": 5552.058099999995
+      },
+      "workerTotalMs": {
+       "n": 8,
+       "median": 2782.6595500000003,
+       "p95": 4737.450499999992,
+       "max": 4737.450499999992
+      },
+      "engineMs": {
+       "n": 8,
+       "median": 2464.7342500000013,
+       "p95": 4333.114799999996,
+       "max": 4333.114799999996
+      },
+      "nonEngineWorkerMs": {
+       "n": 8,
+       "median": 312.33100000000195,
+       "p95": 498.90750000000116,
+       "max": 498.90750000000116
+      },
+      "dispatchResidualMs": {
+       "n": 8,
+       "median": 525.9799000000021,
+       "p95": 1052.6195000000153,
+       "max": 1052.6195000000153
+      },
+      "paths": {
+       "full:disabled-or-proof": 8
+      },
+      "reusedChecks": 0,
+      "calculatedChecks": 0
+     }
+    },
+    "incremental": {
+     "runs": 1,
+     "readyMs": [
+      6839.4048
+     ],
+     "warmupTaskReadyMs": [
+      [
+       7927.428799999998,
+       8435.583200000001
+      ]
+     ],
+     "owner": {
+      "taskReadyMs": {
+       "n": 8,
+       "median": 9177.7353,
+       "p95": 12740.742400000017,
+       "max": 12740.742400000017
+      },
+      "roundTripMs": {
+       "n": 8,
+       "median": 9146.918499999992,
+       "p95": 12694.386200000008,
+       "max": 12694.386200000008
+      },
+      "workerTotalMs": {
+       "n": 8,
+       "median": 8111.102049999998,
+       "p95": 11869.859199999977,
+       "max": 11869.859199999977
+      },
+      "engineMs": {
+       "n": 8,
+       "median": 7741.726099999993,
+       "p95": 11455.072199999995,
+       "max": 11455.072199999995
+      },
+      "nonEngineWorkerMs": {
+       "n": 8,
+       "median": 382.7711999999956,
+       "p95": 452.2129999999888,
+       "max": 452.2129999999888
+      },
+      "dispatchResidualMs": {
+       "n": 8,
+       "median": 802.2435500000211,
+       "p95": 1399.6626000000033,
+       "max": 1399.6626000000033
+      },
+      "paths": {
+       "incremental:ownership-addition": 8
+      },
+      "reusedChecks": 3772687,
+      "calculatedChecks": 15723
+     },
+     "partner": {
+      "taskReadyMs": {
+       "n": 8,
+       "median": 9569.803949999998,
+       "p95": 14598.79309999998,
+       "max": 14598.79309999998
+      },
+      "roundTripMs": {
+       "n": 8,
+       "median": 9537.0441,
+       "p95": 14544.089099999983,
+       "max": 14544.089099999983
+      },
+      "workerTotalMs": {
+       "n": 8,
+       "median": 8437.7438,
+       "p95": 13426.4847,
+       "max": 13426.4847
+      },
+      "engineMs": {
+       "n": 8,
+       "median": 8105.545249999999,
+       "p95": 12761.61539999998,
+       "max": 12761.61539999998
+      },
+      "nonEngineWorkerMs": {
+       "n": 8,
+       "median": 381.601399999985,
+       "p95": 837.2235999999975,
+       "max": 837.2235999999975
+      },
+      "dispatchResidualMs": {
+       "n": 8,
+       "median": 1115.9860500000068,
+       "p95": 1187.8422000000137,
+       "max": 1187.8422000000137
+      },
+      "paths": {
+       "incremental:ownership-addition": 8
+      },
+      "reusedChecks": 3827519,
+      "calculatedChecks": 15917
+     }
+    }
+   },
+   "equivalence": {
+    "compared": 32,
+    "mismatches": [],
+    "fixtureSha256": [
+     "fff7cbca4671157b553a9cf0d93d7d8e675f8f76c7bf9a7d70d4d564e01c8c6d"
+    ],
+    "datasetDigest": [
+     "0aa92d6582646b7553686525995b150e61b959e0807be26730fc24ba91a76c2a"
+    ]
+   }
+  },
+  "runs": [
+   {
+    "variant": "default",
+    "env": {
+     "RS3_INCREMENTAL_UNLOCKS": null,
+     "RS3_WASM_SOLVER": "0"
+    },
+    "solver": "off",
+    "pack": null,
+    "node": "v26.13.1",
+    "datasetId": "duo-legacy",
+    "datasetDigest": "0aa92d6582646b7553686525995b150e61b959e0807be26730fc24ba91a76c2a",
+    "fixtureSha256": "fff7cbca4671157b553a9cf0d93d7d8e675f8f76c7bf9a7d70d4d564e01c8c6d",
+    "readyMs": 8903,
+    "thinkMs": 250,
+    "warmup": [
+     {
+      "memberId": "player1",
+      "taskReadyMs": 7034,
+      "engineMs": 6516,
+      "workerTotalMs": 6986,
+      "diagnostics": [
+       {
+        "memberId": "player1",
+        "playFastPath": true,
+        "cacheHit": false,
+        "path": "full",
+        "reason": "disabled-or-proof",
+        "reusedChecks": 0,
+        "calculatedChecks": 0,
+        "coldSolver": null,
+        "processingPasses": 10,
+        "engineElapsedMs": 6325.670100000001
+       }
+      ]
+     },
+     {
+      "memberId": "player2",
+      "taskReadyMs": 5616,
+      "engineMs": 4234,
+      "workerTotalMs": 4570,
+      "diagnostics": [
+       {
+        "memberId": "player2",
+        "playFastPath": true,
+        "cacheHit": false,
+        "path": "full",
+        "reason": "disabled-or-proof",
+        "reusedChecks": 0,
+        "calculatedChecks": 0,
+        "coldSolver": null,
+        "processingPasses": 10,
+        "engineElapsedMs": 4062.1371
+       }
+      ]
+     }
+    ],
+    "steps": [
+     {
+      "chunk": "13877",
+      "owner": {
+       "taskReadyMs": 5089,
+       "roundTripMs": 5016,
+       "workerTotalMs": 4478,
+       "engineMs": 3554,
+       "tasks": 20699,
+       "playSha256": "2bab5ae0835d460e25ae5eda3063e928d3d08af5f34fb464ce81ab0f895b56de",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 2910
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 3231,
+       "roundTripMs": 3204,
+       "workerTotalMs": 2508,
+       "engineMs": 2198,
+       "tasks": 20768,
+       "playSha256": "d7d985884509318de6f7065b38988e337fb50fb080ebc9176dda98beb1f271d7",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 2026
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "11059",
+      "owner": {
+       "taskReadyMs": 3604,
+       "roundTripMs": 3549,
+       "workerTotalMs": 2915,
+       "engineMs": 2612,
+       "tasks": 20699,
+       "playSha256": "f15da5569205d535bd51553ecb8d8718695c255da24c4a87f083a192920dc80d",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 2439
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 2959,
+       "roundTripMs": 2933,
+       "workerTotalMs": 2597,
+       "engineMs": 2349,
+       "tasks": 20768,
+       "playSha256": "cf8bcb015c341f9833194bed469187141331abd3d9949d348168532f8f9910e1",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 2195
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "13613",
+      "owner": {
+       "taskReadyMs": 2699,
+       "roundTripMs": 2680,
+       "workerTotalMs": 2300,
+       "engineMs": 2081,
+       "tasks": 20699,
+       "playSha256": "a294825ed540d918d62b914e5b1ea705e8cae904fcb094cf8315736c8a0269bd",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 1919
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 2249,
+       "roundTripMs": 2228,
+       "workerTotalMs": 2005,
+       "engineMs": 1771,
+       "tasks": 20768,
+       "playSha256": "0ee167228d8e658f0703413661ad259a74e66071bbc1cbed2cf705f71bf9894b",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 1614
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "13614",
+      "owner": {
+       "taskReadyMs": 3630,
+       "roundTripMs": 3606,
+       "workerTotalMs": 3213,
+       "engineMs": 2994,
+       "tasks": 20699,
+       "playSha256": "e00c50c859fedbd4ddf41bf3e07de6e2590213626627da2b8a650cea2be4f641",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 2804
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 3080,
+       "roundTripMs": 3057,
+       "workerTotalMs": 2816,
+       "engineMs": 2581,
+       "tasks": 20768,
+       "playSha256": "84a9024c967089d317dd805fb9972f97615f8cbbeae9146a81887fc199210236",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 2381
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "13622",
+      "owner": {
+       "taskReadyMs": 4698,
+       "roundTripMs": 4627,
+       "workerTotalMs": 4318,
+       "engineMs": 3209,
+       "tasks": 20699,
+       "playSha256": "fcf683ea37ff8b971968a28b7642ec9d94d275de6cd4199bdd791781006ac0b3",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 2692
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 3867,
+       "roundTripMs": 3837,
+       "workerTotalMs": 2909,
+       "engineMs": 2595,
+       "tasks": 20768,
+       "playSha256": "8b6bce3e4e97a3e6125cd707b0e97a4f336c3d0ffddc313db7a3d6740945c0d0",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 2436
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "12344",
+      "owner": {
+       "taskReadyMs": 2014,
+       "roundTripMs": 1989,
+       "workerTotalMs": 1778,
+       "engineMs": 1591,
+       "tasks": 20699,
+       "playSha256": "5e713e03600eb3742605593850c215d3b4d6483d57f77dae0642c01996b63f63",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 1439
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 2993,
+       "roundTripMs": 2953,
+       "workerTotalMs": 2750,
+       "engineMs": 2251,
+       "tasks": 20768,
+       "playSha256": "5f8c2feb47b02d2c3963813ff6437d47534add7cd575f1faa6c4f44697bb8e7a",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 1887
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "13356",
+      "owner": {
+       "taskReadyMs": 3912,
+       "roundTripMs": 3862,
+       "workerTotalMs": 3464,
+       "engineMs": 3170,
+       "tasks": 20699,
+       "playSha256": "ed1d8c8ca39f03172ed12869cb5979c6bf2c9debf0eaeca44065546ca3f4fca8",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 2,
+         "engineElapsedMs": 2934
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 4239,
+       "roundTripMs": 4200,
+       "workerTotalMs": 3549,
+       "engineMs": 3076,
+       "tasks": 20768,
+       "playSha256": "72fc39bea042ab4cb45cacd70e2d9ba475a72d136c1d334f719ef8178b6bd4c6",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 2,
+         "engineElapsedMs": 2819
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "13612",
+      "owner": {
+       "taskReadyMs": 4499,
+       "roundTripMs": 4356,
+       "workerTotalMs": 3792,
+       "engineMs": 3407,
+       "tasks": 20699,
+       "playSha256": "8311bacd7d778afd2f58cd41af131ae56db0cd539ab18d3c5e49f61798b27898",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 3098
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 5790,
+       "roundTripMs": 5552,
+       "workerTotalMs": 4737,
+       "engineMs": 4333,
+       "tasks": 20768,
+       "playSha256": "2eab2f0fc550562627f23be4873f5d10b789a677c7f54dedc1428f2d8ccaaf9e",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "disabled-or-proof",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": null,
+         "processingPasses": 1,
+         "engineElapsedMs": 3997
+        }
+       ]
+      }
+     }
+    ]
+   },
+   {
+    "variant": "incremental",
+    "env": {
+     "RS3_INCREMENTAL_UNLOCKS": "1",
+     "RS3_WASM_SOLVER": "0"
+    },
+    "solver": "off",
+    "pack": null,
+    "node": "v26.13.1",
+    "datasetId": "duo-legacy",
+    "datasetDigest": "0aa92d6582646b7553686525995b150e61b959e0807be26730fc24ba91a76c2a",
+    "fixtureSha256": "fff7cbca4671157b553a9cf0d93d7d8e675f8f76c7bf9a7d70d4d564e01c8c6d",
+    "readyMs": 6839,
+    "thinkMs": 250,
+    "warmup": [
+     {
+      "memberId": "player1",
+      "taskReadyMs": 7927,
+      "engineMs": 7553,
+      "workerTotalMs": 7897,
+      "diagnostics": [
+       {
+        "memberId": "player1",
+        "playFastPath": true,
+        "cacheHit": false,
+        "path": "full",
+        "reason": "missing-base",
+        "reusedChecks": 430098,
+        "calculatedChecks": 44139,
+        "coldSolver": null,
+        "processingPasses": 10,
+        "engineElapsedMs": 7338.980899999999
+       }
+      ]
+     },
+     {
+      "memberId": "player2",
+      "taskReadyMs": 8436,
+      "engineMs": 6761,
+      "workerTotalMs": 7056,
+      "diagnostics": [
+       {
+        "memberId": "player2",
+        "playFastPath": true,
+        "cacheHit": false,
+        "path": "full",
+        "reason": "missing-base",
+        "reusedChecks": 436929,
+        "calculatedChecks": 44210,
+        "coldSolver": null,
+        "processingPasses": 10,
+        "engineElapsedMs": 6591.898400000002
+       }
+      ]
+     }
+    ],
+    "steps": [
+     {
+      "chunk": "13877",
+      "owner": {
+       "taskReadyMs": 6209,
+       "roundTripMs": 6156,
+       "workerTotalMs": 5579,
+       "engineMs": 5281,
+       "tasks": 20699,
+       "playSha256": "2bab5ae0835d460e25ae5eda3063e928d3d08af5f34fb464ce81ab0f895b56de",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 472981,
+         "calculatedChecks": 1256,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 5100
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 9559,
+       "roundTripMs": 9521,
+       "workerTotalMs": 8481,
+       "engineMs": 8102,
+       "tasks": 20768,
+       "playSha256": "d7d985884509318de6f7065b38988e337fb50fb080ebc9176dda98beb1f271d7",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 479857,
+         "calculatedChecks": 1282,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 7849
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "11059",
+      "owner": {
+       "taskReadyMs": 10102,
+       "roundTripMs": 10067,
+       "workerTotalMs": 8702,
+       "engineMs": 8333,
+       "tasks": 20699,
+       "playSha256": "f15da5569205d535bd51553ecb8d8718695c255da24c4a87f083a192920dc80d",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 472981,
+         "calculatedChecks": 1256,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 8110
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 9580,
+       "roundTripMs": 9553,
+       "workerTotalMs": 8394,
+       "engineMs": 8109,
+       "tasks": 20768,
+       "playSha256": "cf8bcb015c341f9833194bed469187141331abd3d9949d348168532f8f9910e1",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 479857,
+         "calculatedChecks": 1282,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 7873
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "13613",
+      "owner": {
+       "taskReadyMs": 8254,
+       "roundTripMs": 8227,
+       "workerTotalMs": 7520,
+       "engineMs": 7151,
+       "tasks": 20699,
+       "playSha256": "a294825ed540d918d62b914e5b1ea705e8cae904fcb094cf8315736c8a0269bd",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 470307,
+         "calculatedChecks": 3420,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 6787
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 13529,
+       "roundTripMs": 13418,
+       "workerTotalMs": 12342,
+       "engineMs": 11504,
+       "tasks": 20768,
+       "playSha256": "0ee167228d8e658f0703413661ad259a74e66071bbc1cbed2cf705f71bf9894b",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 477167,
+         "calculatedChecks": 3457,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 11038
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "13614",
+      "owner": {
+       "taskReadyMs": 10195,
+       "roundTripMs": 10161,
+       "workerTotalMs": 9037,
+       "engineMs": 8641,
+       "tasks": 20699,
+       "playSha256": "e00c50c859fedbd4ddf41bf3e07de6e2590213626627da2b8a650cea2be4f641",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 470767,
+         "calculatedChecks": 2834,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 8285
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 8911,
+       "roundTripMs": 8882,
+       "workerTotalMs": 8235,
+       "engineMs": 7932,
+       "tasks": 20768,
+       "playSha256": "84a9024c967089d317dd805fb9972f97615f8cbbeae9146a81887fc199210236",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 477639,
+         "calculatedChecks": 2845,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 7748
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "13622",
+      "owner": {
+       "taskReadyMs": 6715,
+       "roundTripMs": 6654,
+       "workerTotalMs": 6001,
+       "engineMs": 5549,
+       "tasks": 20699,
+       "playSha256": "fcf683ea37ff8b971968a28b7642ec9d94d275de6cd4199bdd791781006ac0b3",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 472325,
+         "calculatedChecks": 1276,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 5282
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 5796,
+       "roundTripMs": 5773,
+       "workerTotalMs": 5118,
+       "engineMs": 4916,
+       "tasks": 20768,
+       "playSha256": "8b6bce3e4e97a3e6125cd707b0e97a4f336c3d0ffddc313db7a3d6740945c0d0",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 479182,
+         "calculatedChecks": 1302,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 4767
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "12344",
+      "owner": {
+       "taskReadyMs": 6311,
+       "roundTripMs": 6283,
+       "workerTotalMs": 5900,
+       "engineMs": 5615,
+       "tasks": 20699,
+       "playSha256": "5e713e03600eb3742605593850c215d3b4d6483d57f77dae0642c01996b63f63",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 472325,
+         "calculatedChecks": 1276,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 5443
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 7844,
+       "roundTripMs": 7802,
+       "workerTotalMs": 7275,
+       "engineMs": 6891,
+       "tasks": 20768,
+       "playSha256": "5f8c2feb47b02d2c3963813ff6437d47534add7cd575f1faa6c4f44697bb8e7a",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 479182,
+         "calculatedChecks": 1302,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 6534
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "13356",
+      "owner": {
+       "taskReadyMs": 12009,
+       "roundTripMs": 11970,
+       "workerTotalMs": 10680,
+       "engineMs": 10252,
+       "tasks": 20699,
+       "playSha256": "ed1d8c8ca39f03172ed12869cb5979c6bf2c9debf0eaeca44065546ca3f4fca8",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 469593,
+         "calculatedChecks": 3110,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 9822
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 12882,
+       "roundTripMs": 12829,
+       "workerTotalMs": 11728,
+       "engineMs": 11163,
+       "tasks": 20768,
+       "playSha256": "72fc39bea042ab4cb45cacd70e2d9ba475a72d136c1d334f719ef8178b6bd4c6",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 476420,
+         "calculatedChecks": 3121,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 10864
+        }
+       ]
+      }
+     },
+     {
+      "chunk": "13612",
+      "owner": {
+       "taskReadyMs": 12741,
+       "roundTripMs": 12694,
+       "workerTotalMs": 11870,
+       "engineMs": 11455,
+       "tasks": 20699,
+       "playSha256": "8311bacd7d778afd2f58cd41af131ae56db0cd539ab18d3c5e49f61798b27898",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 471408,
+         "calculatedChecks": 1295,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 11000
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 14599,
+       "roundTripMs": 14544,
+       "workerTotalMs": 13426,
+       "engineMs": 12762,
+       "tasks": 20768,
+       "playSha256": "2eab2f0fc550562627f23be4873f5d10b789a677c7f54dedc1428f2d8ccaaf9e",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "incremental",
+         "reason": "ownership-addition",
+         "reusedChecks": 478215,
+         "calculatedChecks": 1326,
+         "coldSolver": null,
+         "processingPasses": 10,
+         "engineElapsedMs": 12381
+        }
+       ]
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "solverPackSmoke": {
+  "summary": {
+   "generatedAt": "2026-12-12T18:18:49.572Z",
+   "order": [
+    "default",
+    "incremental"
+   ],
+   "rolls": 1,
+   "solver": "pack",
+   "summary": {
+    "default": {
+     "runs": 1,
+     "readyMs": [
+      11215.6976
+     ],
+     "warmupTaskReadyMs": [
+      [
+       2448.4880999999987,
+       865.7417999999961
+      ]
+     ],
+     "owner": {
+      "taskReadyMs": {
+       "n": 1,
+       "median": 689.2328999999954,
+       "p95": 689.2328999999954,
+       "max": 689.2328999999954
+      },
+      "roundTripMs": {
+       "n": 1,
+       "median": 667.9947000000029,
+       "p95": 667.9947000000029,
+       "max": 667.9947000000029
+      },
+      "workerTotalMs": {
+       "n": 1,
+       "median": 667.7670999999973,
+       "p95": 667.7670999999973,
+       "max": 667.7670999999973
+      },
+      "engineMs": {
+       "n": 1,
+       "median": 484.13880000000063,
+       "p95": 484.13880000000063,
+       "max": 484.13880000000063
+      },
+      "nonEngineWorkerMs": {
+       "n": 1,
+       "median": 183.62829999999667,
+       "p95": 183.62829999999667,
+       "max": 183.62829999999667
+      },
+      "dispatchResidualMs": {
+       "n": 1,
+       "median": 21.465799999998126,
+       "p95": 21.465799999998126,
+       "max": 21.465799999998126
+      },
+      "paths": {
+       "full:play-fast-path:solver": 1
+      },
+      "reusedChecks": 0,
+      "calculatedChecks": 0
+     },
+     "partner": {
+      "taskReadyMs": {
+       "n": 1,
+       "median": 1069.7967999999964,
+       "p95": 1069.7967999999964,
+       "max": 1069.7967999999964
+      },
+      "roundTripMs": {
+       "n": 1,
+       "median": 999.9088000000047,
+       "p95": 999.9088000000047,
+       "max": 999.9088000000047
+      },
+      "workerTotalMs": {
+       "n": 1,
+       "median": 994.2305999999953,
+       "p95": 994.2305999999953,
+       "max": 994.2305999999953
+      },
+      "engineMs": {
+       "n": 1,
+       "median": 667.3525999999983,
+       "p95": 667.3525999999983,
+       "max": 667.3525999999983
+      },
+      "nonEngineWorkerMs": {
+       "n": 1,
+       "median": 326.877999999997,
+       "p95": 326.877999999997,
+       "max": 326.877999999997
+      },
+      "dispatchResidualMs": {
+       "n": 1,
+       "median": 75.56620000000112,
+       "p95": 75.56620000000112,
+       "max": 75.56620000000112
+      },
+      "paths": {
+       "full:play-fast-path:solver": 1
+      },
+      "reusedChecks": 0,
+      "calculatedChecks": 0
+     }
+    },
+    "incremental": {
+     "runs": 1,
+     "readyMs": [
+      6885.1293000000005
+     ],
+     "warmupTaskReadyMs": [
+      [
+       1936.8427999999985,
+       966.8352000000014
+      ]
+     ],
+     "owner": {
+      "taskReadyMs": {
+       "n": 1,
+       "median": 707.5103999999992,
+       "p95": 707.5103999999992,
+       "max": 707.5103999999992
+      },
+      "roundTripMs": {
+       "n": 1,
+       "median": 685.0099000000009,
+       "p95": 685.0099000000009,
+       "max": 685.0099000000009
+      },
+      "workerTotalMs": {
+       "n": 1,
+       "median": 684.7619000000013,
+       "p95": 684.7619000000013,
+       "max": 684.7619000000013
+      },
+      "engineMs": {
+       "n": 1,
+       "median": 523.1018000000004,
+       "p95": 523.1018000000004,
+       "max": 523.1018000000004
+      },
+      "nonEngineWorkerMs": {
+       "n": 1,
+       "median": 161.66010000000097,
+       "p95": 161.66010000000097,
+       "max": 161.66010000000097
+      },
+      "dispatchResidualMs": {
+       "n": 1,
+       "median": 22.748499999997875,
+       "p95": 22.748499999997875,
+       "max": 22.748499999997875
+      },
+      "paths": {
+       "full:play-fast-path:solver": 1
+      },
+      "reusedChecks": 0,
+      "calculatedChecks": 0
+     },
+     "partner": {
+      "taskReadyMs": {
+       "n": 1,
+       "median": 701.8826000000008,
+       "p95": 701.8826000000008,
+       "max": 701.8826000000008
+      },
+      "roundTripMs": {
+       "n": 1,
+       "median": 681.0769,
+       "p95": 681.0769,
+       "max": 681.0769
+      },
+      "workerTotalMs": {
+       "n": 1,
+       "median": 680.8165999999983,
+       "p95": 680.8165999999983,
+       "max": 680.8165999999983
+      },
+      "engineMs": {
+       "n": 1,
+       "median": 494.29299999999785,
+       "p95": 494.29299999999785,
+       "max": 494.29299999999785
+      },
+      "nonEngineWorkerMs": {
+       "n": 1,
+       "median": 186.52360000000044,
+       "p95": 186.52360000000044,
+       "max": 186.52360000000044
+      },
+      "dispatchResidualMs": {
+       "n": 1,
+       "median": 21.066000000002532,
+       "p95": 21.066000000002532,
+       "max": 21.066000000002532
+      },
+      "paths": {
+       "full:play-fast-path:solver": 1
+      },
+      "reusedChecks": 0,
+      "calculatedChecks": 0
+     }
+    }
+   },
+   "equivalence": {
+    "compared": 4,
+    "mismatches": [],
+    "fixtureSha256": [
+     "fff7cbca4671157b553a9cf0d93d7d8e675f8f76c7bf9a7d70d4d564e01c8c6d"
+    ],
+    "datasetDigest": [
+     "0aa92d6582646b7553686525995b150e61b959e0807be26730fc24ba91a76c2a"
+    ]
+   }
+  },
+  "runs": [
+   {
+    "variant": "default",
+    "env": {
+     "RS3_INCREMENTAL_UNLOCKS": null,
+     "RS3_WASM_SOLVER": null
+    },
+    "solver": "pack",
+    "pack": {
+     "published": true,
+     "reason": "compiled"
+    },
+    "node": "v26.13.1",
+    "datasetId": "duo-legacy",
+    "datasetDigest": "0aa92d6582646b7553686525995b150e61b959e0807be26730fc24ba91a76c2a",
+    "fixtureSha256": "fff7cbca4671157b553a9cf0d93d7d8e675f8f76c7bf9a7d70d4d564e01c8c6d",
+    "readyMs": 11216,
+    "thinkMs": 100,
+    "warmup": [
+     {
+      "memberId": "player1",
+      "taskReadyMs": 2448,
+      "engineMs": 1959,
+      "workerTotalMs": 2413,
+      "diagnostics": [
+       {
+        "memberId": "player1",
+        "playFastPath": true,
+        "cacheHit": false,
+        "path": "full",
+        "reason": "play-fast-path",
+        "reusedChecks": 0,
+        "calculatedChecks": 0,
+        "coldSolver": {
+         "playFastPath": true,
+         "transportBaseline": false
+        },
+        "processingPasses": 1,
+        "engineElapsedMs": 1937.3199999999997
+       }
+      ]
+     },
+     {
+      "memberId": "player2",
+      "taskReadyMs": 866,
+      "engineMs": 598,
+      "workerTotalMs": 839,
+      "diagnostics": [
+       {
+        "memberId": "player2",
+        "playFastPath": true,
+        "cacheHit": false,
+        "path": "full",
+        "reason": "play-fast-path",
+        "reusedChecks": 0,
+        "calculatedChecks": 0,
+        "coldSolver": {
+         "playFastPath": true,
+         "transportBaseline": false
+        },
+        "processingPasses": 1,
+        "engineElapsedMs": 594.6322999999975
+       }
+      ]
+     }
+    ],
+    "steps": [
+     {
+      "chunk": "13877",
+      "owner": {
+       "taskReadyMs": 689,
+       "roundTripMs": 668,
+       "workerTotalMs": 668,
+       "engineMs": 484,
+       "tasks": 20699,
+       "playSha256": "9899aa3bd7bdd20514c6a687849d580635df8f16a8853cf3378b5399dae4101a",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "play-fast-path",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": {
+          "playFastPath": true,
+          "transportBaseline": false
+         },
+         "processingPasses": 1,
+         "engineElapsedMs": 483
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 1070,
+       "roundTripMs": 1000,
+       "workerTotalMs": 994,
+       "engineMs": 667,
+       "tasks": 20768,
+       "playSha256": "ffccfa1f476b3d548261e70bc50b81d59dff1932121738ceb577685a1399f69f",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "play-fast-path",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": {
+          "playFastPath": true,
+          "transportBaseline": false
+         },
+         "processingPasses": 1,
+         "engineElapsedMs": 666
+        }
+       ]
+      }
+     }
+    ]
+   },
+   {
+    "variant": "incremental",
+    "env": {
+     "RS3_INCREMENTAL_UNLOCKS": "1",
+     "RS3_WASM_SOLVER": null
+    },
+    "solver": "pack",
+    "pack": {
+     "published": true,
+     "reason": "compiled"
+    },
+    "node": "v26.13.1",
+    "datasetId": "duo-legacy",
+    "datasetDigest": "0aa92d6582646b7553686525995b150e61b959e0807be26730fc24ba91a76c2a",
+    "fixtureSha256": "fff7cbca4671157b553a9cf0d93d7d8e675f8f76c7bf9a7d70d4d564e01c8c6d",
+    "readyMs": 6885,
+    "thinkMs": 100,
+    "warmup": [
+     {
+      "memberId": "player1",
+      "taskReadyMs": 1937,
+      "engineMs": 1591,
+      "workerTotalMs": 1909,
+      "diagnostics": [
+       {
+        "memberId": "player1",
+        "playFastPath": true,
+        "cacheHit": false,
+        "path": "full",
+        "reason": "play-fast-path",
+        "reusedChecks": 0,
+        "calculatedChecks": 0,
+        "coldSolver": {
+         "playFastPath": true,
+         "transportBaseline": false
+        },
+        "processingPasses": 1,
+        "engineElapsedMs": 1576.8227000000006
+       }
+      ]
+     },
+     {
+      "memberId": "player2",
+      "taskReadyMs": 967,
+      "engineMs": 702,
+      "workerTotalMs": 945,
+      "diagnostics": [
+       {
+        "memberId": "player2",
+        "playFastPath": true,
+        "cacheHit": false,
+        "path": "full",
+        "reason": "play-fast-path",
+        "reusedChecks": 0,
+        "calculatedChecks": 0,
+        "coldSolver": {
+         "playFastPath": true,
+         "transportBaseline": false
+        },
+        "processingPasses": 1,
+        "engineElapsedMs": 700.6419999999998
+       }
+      ]
+     }
+    ],
+    "steps": [
+     {
+      "chunk": "13877",
+      "owner": {
+       "taskReadyMs": 708,
+       "roundTripMs": 685,
+       "workerTotalMs": 685,
+       "engineMs": 523,
+       "tasks": 20699,
+       "playSha256": "9899aa3bd7bdd20514c6a687849d580635df8f16a8853cf3378b5399dae4101a",
+       "diagnostics": [
+        {
+         "memberId": "player1",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "play-fast-path",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": {
+          "playFastPath": true,
+          "transportBaseline": false
+         },
+         "processingPasses": 1,
+         "engineElapsedMs": 522
+        }
+       ]
+      },
+      "partner": {
+       "taskReadyMs": 702,
+       "roundTripMs": 681,
+       "workerTotalMs": 681,
+       "engineMs": 494,
+       "tasks": 20768,
+       "playSha256": "ffccfa1f476b3d548261e70bc50b81d59dff1932121738ceb577685a1399f69f",
+       "diagnostics": [
+        {
+         "memberId": "player2",
+         "playFastPath": true,
+         "cacheHit": false,
+         "path": "full",
+         "reason": "play-fast-path",
+         "reusedChecks": 0,
+         "calculatedChecks": 0,
+         "coldSolver": {
+          "playFastPath": true,
+          "transportBaseline": false
+         },
+         "processingPasses": 1,
+         "engineElapsedMs": 493
+        }
+       ]
+      }
+     }
+    ]
+   }
+  ]
+ }
+}
