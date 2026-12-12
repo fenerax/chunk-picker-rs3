@@ -390,7 +390,6 @@ function evaluateCore(state, memberId, timingMs, cacheSizing = false, pickerId, 
   result.collectionPlanning = { completionGroups: collection.completionGroups, obligationIds: collection.obligationIds, diagnostics: collection.diagnostics, coverage: collection.coverage };
   result.diagnostics.push(...collection.diagnostics);
   if (workerData.ownedCatalogueSemantics && hasResidentIdentities(state)) result.tasks = applyOwnedCatalogueRows(result.tasks, state);
-  result.metrics.availableCount = result.tasks.filter(task => task.status === 'available' && task.obligation !== false).length;
   return result;
 }
 const viewContexts = new WeakMap();
@@ -448,7 +447,8 @@ function appendViews(result, timingMs) {
 }
 function evaluateFull(state, memberId, { includeViews = true, timingMs, cacheSizing = false, pickerId, playFastPath = false } = {}) {
   const result = evaluateCore(state, memberId, timingMs, cacheSizing, pickerId, playFastPath);
-  const equipment = timed(timingMs, 'equipmentMs', () => evaluateEquipment(result, state, memberId, definitions));
+  const compactEquipment = Boolean(result.metrics?.playOnly && !includeViews);
+  const equipment = timed(timingMs, 'equipmentMs', () => evaluateEquipment(result, state, memberId, definitions, compactEquipment ? { compact: true } : undefined));
   const member = state.members.find(owner => owner.id === memberId);
   const legacyRules = hasGameplayMigration(state, member) ? {} : Object.fromEntries(Object.entries(state.legacy?.maps?.[member.sourceMapId]?.rules ?? {}).map(([key, value]) => [decodeLegacyText(key), value]));
   const equipmentRules = { ...legacyRules, ...state.taskRules, ...member.taskRules };
@@ -458,7 +458,7 @@ function evaluateFull(state, memberId, { includeViews = true, timingMs, cacheSiz
     // Only reveal it for duty selection, retaining BIS and all actual gates.
     const dutyState = { ...state, members: state.members.map(owner => owner.id === memberId
       ? { ...owner, taskRules: { ...owner.taskRules, 'Show Best in Slot Tasks': true } } : owner) };
-    dutyEquipment = timed(timingMs, 'equipmentMs', () => evaluateEquipment(result, dutyState, memberId, definitions));
+    dutyEquipment = timed(timingMs, 'equipmentMs', () => evaluateEquipment(result, dutyState, memberId, definitions, compactEquipment ? { compact: true } : undefined));
   }
   const displayTasks = workerData.ownedCatalogueSemantics && hasResidentIdentities(state) ? applyOwnedCatalogueRows([...result.tasks, ...equipment.tasks], state) : [...result.tasks, ...equipment.tasks];
   result.presentation = timed(timingMs, 'presentationMs', () => selectCollectionGoals(selectPresentedTasks({ ...result, tasks: displayTasks }, state, memberId, definitions), state, memberId, { adopt: true }));

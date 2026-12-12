@@ -79,9 +79,10 @@ export function equipmentTaskIdentity(name, data = {}) {
 /** Register potential equipment IDs without asserting access or availability. */
 const equipmentCatalogues = new WeakMap();
 const emptyCatalogue = Object.freeze([]);
-export function buildEquipmentCatalogue(definitions) {
+const emptyIdentityMap = new Map();
+function buildEquipmentCatalogueEntry(definitions) {
   const equipment = definitions.equipment;
-  if (!equipment) return emptyCatalogue;
+  if (!equipment) return { catalogue: emptyCatalogue, byName: emptyIdentityMap };
   const entries = Object.entries(equipment), cached = equipmentCatalogues.get(equipment);
   // Stats and requirements affect eligibility, not identity. Refresh when the
   // fields that display or explicitly register an item identity change.
@@ -89,10 +90,22 @@ export function buildEquipmentCatalogue(definitions) {
     const previous = cached.entries[index];
     return previous.name === name && previous.formatted === data.formatted_name
       && previous.entityId === data.PickerEntityId && previous.pickerId === data.PickerId;
-  })) return cached.catalogue;
-  const catalogue = Object.freeze(entries.map(([name, data]) => Object.freeze(equipmentTaskIdentity(name, data))));
-  equipmentCatalogues.set(equipment, { catalogue, entries: entries.map(([name, data]) => ({ name, formatted: data.formatted_name, entityId: data.PickerEntityId, pickerId: data.PickerId })) });
-  return catalogue;
+  })) return cached;
+  const byName = new Map();
+  const catalogue = Object.freeze(entries.map(([name, data]) => {
+    const identity = Object.freeze(equipmentTaskIdentity(name, data));
+    byName.set(name, identity);
+    return identity;
+  }));
+  const record = { catalogue, byName, entries: entries.map(([name, data]) => ({ name, formatted: data.formatted_name, entityId: data.PickerEntityId, pickerId: data.PickerId })) };
+  equipmentCatalogues.set(equipment, record);
+  return record;
+}
+export function buildEquipmentCatalogue(definitions) {
+  return buildEquipmentCatalogueEntry(definitions).catalogue;
+}
+export function equipmentIdentityMap(definitions) {
+  return buildEquipmentCatalogueEntry(definitions).byName;
 }
 
 function decodedRecord(value = {}) {
@@ -137,7 +150,14 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
       if (!skipped) suppressedCount++;
     } else reasons.push(reason);
   };
-  const items = new Map((result.items ?? []).map(item => [item.name, item]));
+  let items;
+  const getItems = () => {
+    if (!items) {
+      items = new Map();
+      for (const item of result.items ?? []) items.set(item.name, item);
+    }
+    return items;
+  };
   // Rule switches are fixed for this selection; resolve each once.
   const rule = {
     boosting: enabled(rules, 'Boosting', false),
@@ -158,6 +178,9 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   // Legacy status fields and completed IDs are fixed for this selection. Keep
   // reuse local so a later save or caller mutation always gets a fresh view.
   const completedIds = reuse ? new Set(member.completedTasks ?? []) : undefined;
+  const hasCompletedIds = reuse && completedIds.size > 0;
+  const hasLegacyCompleted = !migrated && Boolean(legacy.completedChallenges);
+  const hasLegacyBacklog = !migrated && Boolean(legacy.backlog);
   const legacyFields = new Map(), legacyCategories = new Map();
   const flagsFor = (field, category) => {
     if (!reuse) return decodedRecord(decodedRecord(legacy[field])[category]);
@@ -183,12 +206,16 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   const taskStatus = member.taskStatus;
   // Inherited properties never own a status field, so own entries decide.
   const statusById = reuse ? new Map(Object.entries(taskStatus ?? {})) : undefined;
-  const statusFlag = (row, field, legacyField) => {
-    const status = reuse ? statusById.get(row.id) : taskStatus?.[row.id];
-    return status != null && Object.hasOwn(status, field) ? !!status[field] : legacyFlags(row, legacyField);
+  const hasStatus = reuse ? statusById.size > 0 : Boolean(taskStatus);
+  const statusFlag = (row, field, legacyField, hasLegacy) => {
+    if (hasStatus) {
+      const status = reuse ? statusById.get(row.id) : taskStatus?.[row.id];
+      if (status != null && Object.hasOwn(status, field)) return !!status[field];
+    }
+    return hasLegacy ? legacyFlags(row, legacyField) : false;
   };
-  const done = row => row.challengeSatisfied || row.personalCompleted || (reuse ? completedIds.has(row.id) : member.completedTasks?.includes(row.id)) || statusFlag(row, 'challengeCompleted', 'completedChallenges');
-  const backlog = row => statusFlag(row, 'backlogged', 'backlog');
+  const done = row => Boolean(row.challengeSatisfied || row.personalCompleted || (reuse ? (hasCompletedIds && completedIds.has(row.id)) : member.completedTasks?.includes(row.id)) || ((hasStatus || hasLegacyCompleted) && statusFlag(row, 'challengeCompleted', 'completedChallenges', hasLegacyCompleted)));
+  const backlog = row => (hasStatus || hasLegacyBacklog) && statusFlag(row, 'backlogged', 'backlog', hasLegacyBacklog);
 
   function level(row) {
     const known = levelById.get(row.id);
@@ -198,11 +225,12 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
     let boost = 0, saw = 0;
     const data = record(row), requirement = Number(row.level ?? data.Level ?? 1);
     if (rule.boosting && !data.NoBoost) {
+      const itemsMap = getItems();
       for (const [source, amount] of Object.entries(definitions.codeItems?.boostItems?.[row.category] ?? {})) {
         if (definitions.codeItems?.boostTaskBans?.[row.category]?.[row.rawLabel]?.includes(source)) continue;
         const [name, field = 'items'] = source.split('~');
-        const sources = list(items.get(name)?.sources);
-        if (!(field === 'items' ? items.has(name) && (!sources.length || sources.some(source => source.processingMode !== 'multi')) : result.access?.[field]?.includes(name))) continue;
+        const sources = list(itemsMap.get(name)?.sources);
+        if (!(field === 'items' ? itemsMap.has(name) && (!sources.length || sources.some(source => source.processingMode !== 'multi')) : result.access?.[field]?.includes(name))) continue;
         if (name === 'Crystal saw') {
           if (row.category === 'Construction' && list(data.Items).includes('Saw[+]')) saw = 3;
         } else if (typeof amount === 'number') boost = Math.max(boost, amount);
@@ -361,8 +389,8 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
   const order = new Map();
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index], id = row.id;
-    order.set(id, index);
     if (suppressedById.has(id) || playOnlySkipped.has(id)) continue;
+    order.set(id, index);
     if (!goalRows[index]) { selected.push(row); continue; }
     if (level(row) <= (completedLevels.get(row.category) ?? 0)) { hide(row, 'A goal at this skill level or higher is already satisfied.'); continue; }
     if (level(row) <= 1 && !primary(row)) { hide(row, 'A level-one prerequisite is not a primary training goal.'); continue; }
@@ -401,6 +429,7 @@ export function selectPresentedTasks(result, state, memberId, definitions = {}, 
  */
 export function selectEquipmentRecommendations(result, rules = {}, definitions = {}) {
   const groups = new Map(), diagnostics = [], tasksByItem = new Map();
+  const identitiesByName = equipmentIdentityMap(definitions);
   const compare = (a, b) => {
     for (let index = 0; index < a.length; index++) if (a[index] !== b[index]) return b[index] - a[index];
     return 0;
@@ -444,7 +473,7 @@ export function selectEquipmentRecommendations(result, rules = {}, definitions =
       const name = value.equipment.name, data = definitions.equipment[name];
       let task = tasksByItem.get(name);
       if (!task) {
-        task = { ...equipmentTaskIdentity(name, data), level: 1, primary: false, generated: true,
+        task = { ...(identitiesByName.get(name) ?? equipmentTaskIdentity(name, data)), level: 1, primary: false, generated: true,
           status: 'available', blockers: [], hidden: false, hiddenReasons: [], personalCompleted: false, challengeSatisfied: false,
           sources: value.equipment.sources ?? [], equipmentName: name, equipmentGoals: [],
           explanation: 'This item is reachable and meets the equipment requirements. Its ordinary armour/accessory score is highest in the listed categories.',

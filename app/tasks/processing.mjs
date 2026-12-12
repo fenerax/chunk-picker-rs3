@@ -46,8 +46,12 @@ export function selectProcessingSources(rows, itemRows, training, rules, definit
   for (let i = 0; i < itemRows.length; i++) items.set(itemRows[i].name, itemRows[i]);
   const eligible = new Set(), candidates = new Set(), conditional = new Set(), multi = new Set(), groups = new Map(), effectiveLevels = {}, diagnostics = [], sourceExclusions = {};
   const activeById = new Map();
+  let hasDuplicateRowIds = false;
+  const seenRowIds = new Set();
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
+    if (seenRowIds.has(row.id)) hasDuplicateRowIds = true;
+    else seenRowIds.add(row.id);
     if (row.status === 'available' || row.personalCompleted || activeById.has(row.id)) activeById.set(row.id, row);
   }
   let allById;
@@ -61,42 +65,97 @@ export function selectProcessingSources(rows, itemRows, training, rules, definit
     return allById.get(id);
   };
   const sourceRow = source => rowById(source.taskId);
-  const level = row => effectiveLevels[row.id] ??= processingLevel(row, rules, definitions, items, access);
+  const boostingOn = enabled(rules, 'Boosting');
+  const farmingPrimaryOn = enabled(rules, 'Farming Primary');
+  const multiStepOn = enabled(rules, 'Multi Step Processing');
+  const level = row => effectiveLevels[row.id] ??= boostingOn && !row.record?.NoBoost ? processingLevel(row, rules, definitions, items, access) : Math.max(1, Number(row.level ?? row.record?.Level ?? 1));
   // A star on a nonskill SOURCE name marks an independent gathering route.
   // Only unstarred nonskill sources expand through their declared inputs
   // (worker:4848,4902); this is distinct from a star on the consuming item.
   const expandedNonskill = source => source.category === 'Nonskill' && !String(source.name ?? sourceRow(source)?.rawLabel ?? '').includes('*');
-  const acceptedRoot = source => source.processingMode !== 'multi' && !expandedNonskill(source) && (source.category !== 'Farming' || enabled(rules, 'Farming Primary') || list(sourceRow(source)?.record.Category).includes('Token'))
-    && (!processingSkills.has(source.category) || enabled(rules, 'Multi Step Processing'));
+  const acceptedRoot = source => source.processingMode !== 'multi' && !expandedNonskill(source) && (source.category !== 'Farming' || farmingPrimaryOn || list(sourceRow(source)?.record.Category).includes('Token'))
+    && (!processingSkills.has(source.category) || multiStepOn);
+  const aliases = definitions.codeItems?.itemsPlus ?? {};
+  const expandCache = new Map();
+  let aliasLowerMap;
   const expand = token => {
-    const key = clean(token), match = /^(.*\[\+\])(?:x\d+)?$/.exec(key);
-    const aliases = definitions.codeItems?.itemsPlus ?? {}, alias = match?.[1] ?? key;
-    let alternatives = aliases[alias];
-    if (match && alternatives === undefined) {
-      const names = Object.keys(aliases).filter(name => name.toLowerCase() === alias.toLowerCase());
-      if (names.length === 1) alternatives = aliases[names[0]];
+    let cached = expandCache.get(token);
+    if (cached !== undefined) return cached;
+    const key = typeof token === 'string' && !token.includes('*') ? token : clean(token);
+    if (!key.includes('[+]')) {
+      cached = list(aliases[key] ?? key);
+    } else {
+      const match = /^(.*\[\+\])(?:x\d+)?$/.exec(key);
+      const alias = match?.[1] ?? key;
+      let alternatives = aliases[alias];
+      if (match && alternatives === undefined) {
+        if (!aliasLowerMap) {
+          aliasLowerMap = new Map();
+          for (const name of Object.keys(aliases)) {
+            const lower = name.toLowerCase();
+            aliasLowerMap.set(lower, aliasLowerMap.has(lower) ? null : aliases[name]);
+          }
+        }
+        const hit = aliasLowerMap.get(alias.toLowerCase());
+        if (hit != null) alternatives = hit;
+      }
+      cached = list(alternatives ?? key);
     }
-    return list(alternatives ?? key);
+    expandCache.set(token, cached);
+    return cached;
   };
   const ordinary = ordinaryInput ?? ((row, name) => (items.get(name)?.sources ?? []).some(source => source.processingMode !== 'multi'));
-  const ordinaryIngredients = row => list(row.record?.Items).every(token => {
-    const count = Number(/\[\+\]x(\d+)$/.exec(clean(token))?.[1] ?? 1);
-    return new Set(expand(token).filter(name => ordinary(row, name))).size >= count;
-  });
+  const ordinaryIngredients = row => {
+    const reqItems = list(row.record?.Items);
+    for (let i = 0; i < reqItems.length; i++) {
+      const token = reqItems[i];
+      const cleaned = typeof token === 'string' && !token.includes('*') ? token : clean(token);
+      const count = cleaned.includes('[+]x') ? Number(/\[\+\]x(\d+)$/.exec(cleaned)?.[1] ?? 1) : 1;
+      const expanded = expand(token);
+      if (count <= 1) {
+        let found = false;
+        for (let j = 0; j < expanded.length; j++) if (ordinary(row, expanded[j])) { found = true; break; }
+        if (!found) return false;
+      } else {
+        const hits = new Set();
+        for (let j = 0; j < expanded.length; j++) if (ordinary(row, expanded[j])) { hits.add(expanded[j]); if (hits.size >= count) break; }
+        if (hits.size < count) return false;
+      }
+    }
+    return true;
+  };
+  const hasAcceptedRootCache = new Map();
+  const itemHasAcceptedRoot = name => {
+    let hit = hasAcceptedRootCache.get(name);
+    if (hit === undefined) {
+      const sources = items.get(name)?.sources ?? [];
+      hit = sources.some(acceptedRoot);
+      hasAcceptedRootCache.set(name, hit);
+    }
+    return hit;
+  };
   function rootInputs(name, row, visiting = new Set()) {
     if (visiting.has(name)) return [];
+    if (itemHasAcceptedRoot(name)) return [name];
     const sources = items.get(name)?.sources ?? [];
-    if (sources.some(acceptedRoot)) return [name];
     const expanded = [];
-    for (const source of sources.filter(expandedNonskill)) {
+    for (let i = 0; i < sources.length; i++) {
+      const source = sources[i];
+      if (!expandedNonskill(source)) continue;
       const producer = sourceRow(source);
       if (!producer) {
         eligible.add(row.id);
         diagnostics.push({ kind: 'unsupported-processing-presentation', taskId: row.id, detail: 'The source for this non-skill ingredient is kept as recorded; its original ingredients are unknown.' });
-      } else for (const token of list(producer.record?.Items)) for (const input of expand(token)) expanded.push(...rootInputs(input, row, new Set([...visiting, name])));
+      } else {
+        const nextVisiting = new Set(visiting);
+        nextVisiting.add(name);
+        for (const token of list(producer.record?.Items)) for (const input of expand(token)) expanded.push(...rootInputs(input, row, nextVisiting));
+      }
     }
     return expanded;
   }
+  const tools = definitions.codeItems?.tools;
+  const magicTools = definitions.codeItems?.magicTools;
   for (const row of rows) {
     if (row.personalCompleted && row.status !== 'unsupported') { eligible.add(row.id); continue; }
     if (row.status !== 'available') continue;
@@ -115,29 +174,35 @@ export function selectProcessingSources(rows, itemRows, training, rules, definit
     // ordinary supplies. Otherwise a winning bowstring/thread group admits
     // the finished product, raises its skill frontier and admits its own
     // previously excluded intermediate producer on the next replay.
-    if (isProcessingSourceTask(row, definitions) && !ordinaryIngredients(row)) {
+    const recipe = isProcessingRecipe(row, definitions);
+    const sourceTask = recipe || (!!row.record?.NoXp && list(row.record.Output).length > 0);
+    if (sourceTask && !ordinaryIngredients(row)) {
       candidates.add(row.id);
       conditional.add(row.id);
       continue;
     }
-    if (!isProcessingRecipe(row, definitions)) { eligible.add(row.id); continue; }
+    if (!recipe) { eligible.add(row.id); continue; }
     const data = row.record ?? {};
-    if (Object.keys(data.Tasks ?? {}).some(name => name.includes('--'))) {
+    if (data.Tasks && Object.keys(data.Tasks).some(name => name.includes('--'))) {
       eligible.add(row.id);
       diagnostics.push({ kind: 'unsupported-processing-source', taskId: row.id, detail: 'Required highest-task linking retains its declared recipe without input ranking.' });
       continue;
     }
     for (const token of list(data.Items)) {
-      for (const name of expand(token)) {
-        if (definitions.codeItems?.tools?.[name] || row.category === 'Magic' && definitions.codeItems?.magicTools?.[name]) continue;
-        const sources = items.get(name)?.sources ?? [];
-        if (!sources.length) continue;
+      const expanded = expand(token);
+      for (let ei = 0; ei < expanded.length; ei++) {
+        const name = expanded[ei];
+        if (tools?.[name] || row.category === 'Magic' && magicTools?.[name]) continue;
+        const sources = items.get(name)?.sources;
+        if (!sources?.length) continue;
         const roots = rootInputs(name, row);
-        for (const root of roots) {
-          if (definitions.codeItems?.tools?.[root] || row.category === 'Magic' && definitions.codeItems?.magicTools?.[root]) continue;
-          const groupKey = `${row.category}\u0000${root}`, group = groups.get(groupKey) ?? [];
-          if (!group.includes(row)) group.push(row);
-          groups.set(groupKey, group);
+        for (let ri = 0; ri < roots.length; ri++) {
+          const root = roots[ri];
+          if (tools?.[root] || row.category === 'Magic' && magicTools?.[root]) continue;
+          const groupKey = `${row.category}\u0000${root}`;
+          let group = groups.get(groupKey);
+          if (!group) { group = [row]; groups.set(groupKey, group); }
+          else if (!group.includes(row)) group.push(row);
           candidates.add(row.id);
         }
         if (!roots.length && !data['Not Processing'] && sources.some(source => source.processingMode !== 'multi' && source.category !== 'Nonskill')) multi.add(row.id);
@@ -188,7 +253,14 @@ export function selectProcessingSources(rows, itemRows, training, rules, definit
     if (winner) { eligible.add(winner.id); groupWinners.push([groupKey, winner.id, level(winner)]); }
   }
   const frontier = new Map();
-  for (const row of rows) if (eligible.has(row.id) && processingSkills.has(row.category) && !milestone(row)) frontier.set(row.category, Math.max(frontier.get(row.category) ?? 0, level(row)));
+  if (!hasDuplicateRowIds) {
+    for (const id of eligible) {
+      const row = activeById.get(id);
+      if (row && processingSkills.has(row.category) && !milestone(row)) frontier.set(row.category, Math.max(frontier.get(row.category) ?? 0, level(row)));
+    }
+  } else {
+    for (const row of rows) if (eligible.has(row.id) && processingSkills.has(row.category) && !milestone(row)) frontier.set(row.category, Math.max(frontier.get(row.category) ?? 0, level(row)));
+  }
   for (const [skill, data] of Object.entries(training ?? {})) {
     const personal = Math.max(Number(data.passiveLevel ?? 1), Number(data.observedCapabilityLevel ?? 1));
     if (frontier.has(skill)) frontier.set(skill, Math.max(frontier.get(skill), personal));
@@ -198,8 +270,16 @@ export function selectProcessingSources(rows, itemRows, training, rules, definit
     if (!conditional.has(id) && level(row) <= (frontier.get(row.category) ?? 0) && promotionDependencies(row)) eligible.add(id);
   }
   const multiFrontier = new Map();
-  for (const row of rows) if (eligible.has(row.id) && processingSkills.has(row.category) && !milestone(row)) multiFrontier.set(row.category,
-    Math.max(multiFrontier.get(row.category) ?? 0, Number(row.level ?? 1), Number(training?.[row.category]?.passiveLevel ?? 1)));
+  if (!hasDuplicateRowIds) {
+    for (const id of eligible) {
+      const row = activeById.get(id);
+      if (row && processingSkills.has(row.category) && !milestone(row)) multiFrontier.set(row.category,
+        Math.max(multiFrontier.get(row.category) ?? 0, Number(row.level ?? 1), Number(training?.[row.category]?.passiveLevel ?? 1)));
+    }
+  } else {
+    for (const row of rows) if (eligible.has(row.id) && processingSkills.has(row.category) && !milestone(row)) multiFrontier.set(row.category,
+      Math.max(multiFrontier.get(row.category) ?? 0, Number(row.level ?? 1), Number(training?.[row.category]?.passiveLevel ?? 1)));
+  }
   for (const id of multi) {
     const row = rowById(id);
     if (Number(row.level ?? 1) <= (multiFrontier.get(row.category) ?? 0) && promotionDependencies(row)) eligible.add(id);

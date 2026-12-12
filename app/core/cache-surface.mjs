@@ -38,7 +38,9 @@ export function componentLocations(world, id, { landing = false } = {}) {
   const cache = world.cacheWalking;
   if (!cache) return [id];
   if (cache.components.has(id)) return [id];
-  const [base, suffix] = id.split('-');
+  const dash = id.indexOf('-');
+  const base = dash < 0 ? id : id.slice(0, dash);
+  const suffix = dash < 0 ? undefined : id.slice(dash + 1);
   if (cache.fallback.has(base)) {
     if (suffix !== undefined) return [id];
     const topology = cache.topology.get(base);
@@ -63,11 +65,17 @@ export function startingSectionLocations(world, base) {
   return seeds;
 }
 
+function hasFalseOverride(overrides) {
+  if (!overrides) return false;
+  for (const key in overrides) if (overrides[key] === false) return true;
+  return false;
+}
+
 function blockedComponent(world, id, overrides, base) {
   if (overrides[id] === false) return true;
   if (world.sectionTopology.get(base)?.has('0') && overrides[`${base}-0`] === false) return true;
   const aliases = (world.cacheWalking.blockAliases ?? world.cacheWalking.componentToLegacy).get(id) ?? [];
-  if (aliases.some(alias => overrides[alias] === false)) return true;
+  for (let i = 0; i < aliases.length; i++) if (overrides[aliases[i]] === false) return true;
   if (world.cacheWalking.blockAliases) return false;
   // An unresolved explicit block suppresses every possible correspondence.
   const label = world.cacheWalking.components.get(id)?.label;
@@ -76,6 +84,7 @@ function blockedComponent(world, id, overrides, base) {
 }
 
 export function componentBlocked(world, id, overrides = {}) {
+  if (!hasFalseOverride(overrides)) return false;
   return overrides[id] === false || blockedComponent(world, id, overrides, baseOf(id));
 }
 
@@ -85,11 +94,13 @@ export function createSurfaceEligibility(world, claimed, overrides = {}, { f2p =
   const cache = world.cacheWalking;
   if (!cache) return () => false;
   const claimedBases = new Set(claimed), sectionOverrides = { ...overrides }, eligibility = new Map();
+  const anyBlocked = hasFalseOverride(sectionOverrides);
   return id => {
-    if (eligibility.has(id)) return eligibility.get(id);
+    const known = eligibility.get(id);
+    if (known !== undefined) return known;
     const base = baseOf(id);
-    const allowed = claimedBases.has(base) && !cache.blockedRegions?.has(base) && !blockedComponent(world, id, sectionOverrides, base)
-      && (!f2p || (cache.components.has(id) ? cache.components.get(id).free === true : world.sectionMembership.get(base)?.get(id.split('-')[1]) ?? world.f2p.has(base)));
+    const allowed = claimedBases.has(base) && !cache.blockedRegions?.has(base) && (!anyBlocked || !blockedComponent(world, id, sectionOverrides, base))
+      && (!f2p || (cache.components.has(id) ? cache.components.get(id).free === true : world.sectionMembership.get(base)?.get(id.length === base.length ? undefined : id.slice(base.length + 1)) ?? world.f2p.has(base)));
     eligibility.set(id, allowed);
     return allowed;
   };

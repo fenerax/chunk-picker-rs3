@@ -151,6 +151,7 @@ export function projectPlayResult(result, { reuse = true } = {}) {
   let tasks, completedTasks;
   if (reuse) {
     const rows = result.tasks ?? [];
+    const suppressed = result.presentation?.suppressed;
     tasks = new Array(rows.length); completedTasks = [];
     // Both arrays follow catalogue order, just as the independent reference
     // map and filter passes do, without allocating callback pairs per row.
@@ -158,8 +159,8 @@ export function projectPlayResult(result, { reuse = true } = {}) {
       if (!(index in rows)) continue;
       const task = rows[index];
       tasks[index] = projectPlayTask(task);
-      if (result.presentation) {
-        const reasons = result.presentation.suppressed?.[task.id];
+      if (suppressed) {
+        const reasons = suppressed[task.id];
         if (reasons?.length && reasons.every(reason => reason === 'Challenge already satisfied.')) completedTasks.push({ id: task.id });
       }
     }

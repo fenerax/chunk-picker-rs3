@@ -24,6 +24,9 @@ export function resolvePersistedIdentity(id, registry, category) {
 
 /** Ambiguous and unknown aliases remain available for review. */
 export function resolveSavedTaskId(registry, id, category) {
+  if (!registry || !registry.aliases) return id;
+  const saved = isIdentityDictionary(registry.aliases) ? identityValue(registry.aliases, id) : registry.aliases[id];
+  if (saved === undefined) return id;
   const result = resolvePersistedIdentity(id, registry, category);
   return result.status === 'resolved' ? result.id : id;
 }

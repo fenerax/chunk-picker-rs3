@@ -46,9 +46,17 @@ export function createTaskFactsIndex(snapshot, activeMemberId, registry, { tasks
   for (const task of tasks) if (typeof task.completionGroup === 'string') derivedGroups.set(resolveId(identities, task.id), task.completionGroup);
   const mode = registry.resolve(snapshot.rules)['tasks.completion'];
   const roster = snapshot.members.map(owner => owner.id).sort();
-  const assignments = new Map([...tasks, ...snapshot.tasks].filter(task =>
-    task.id.startsWith('custom:') || task.id.startsWith('rs3:task:custom:'))
-    .map(task => [resolveId(snapshot.identityRegistry, task.id), (task.memberIds ?? roster).filter(id => roster.includes(id)).slice().sort()]));
+  const assignments = new Map();
+  const registerAssignment = list => {
+    for (let i = 0; i < list.length; i++) {
+      const task = list[i];
+      if (task.id.startsWith('custom:') || task.id.startsWith('rs3:task:custom:')) {
+        assignments.set(resolveId(identities, task.id), (task.memberIds ?? roster).filter(id => roster.includes(id)).slice().sort());
+      }
+    }
+  };
+  registerAssignment(tasks);
+  registerAssignment(snapshot.tasks);
   // Facts for a plain get(id), by the caller's unresolved ID, only when the
   // caller supplies an immutable-registry resolver: repeated reads of one row
   // (completed, then active filtering) return at once without risking stale

@@ -235,22 +235,42 @@ export function unknownDropContext(result, definitions = {}, allowedSource, rule
     };
     const recordItems = row.record?.Items;
     if (recordItems != null) {
-      for (const token of list(recordItems)) {
+      const tokenList = Array.isArray(recordItems) ? recordItems : [recordItems];
+      for (let ti = 0; ti < tokenList.length; ti++) {
         if (impossible) break;
-        const { names, count } = choices(token);
-        const deps = [];
-        for (let i = 0; i < names.length; i++) deps.push(itemChoice(names[i], row));
+        const { names, count } = choices(tokenList[ti]);
+        if (names.length === 1 && count === 1) {
+          const dep = itemChoice(names[0], row);
+          if (dep === INF) { impossible = true; break; }
+          if (dep !== ZERO) groups.push({ deps: [dep], count: 1 });
+          continue;
+        }
+        const deps = new Array(names.length);
+        for (let i = 0; i < names.length; i++) deps[i] = itemChoice(names[i], row);
         pushGroup(deps, count);
       }
     }
     const recordTasks = row.record?.Tasks;
     if (!impossible && recordTasks) {
       const rowLabel = row.rawLabel ?? row.label;
-      for (const label of Object.keys(recordTasks)) {
+      for (const label in recordTasks) {
+        if (!Object.hasOwn(recordTasks, label)) continue;
         if (impossible) break;
         const category = recordTasks[label];
         const { names, count, alias } = choices(label, taskAliases);
         const dependency = { category, token: String(label), alias };
+        if (names.length === 1 && count === 1) {
+          const rawStr = String(names[0]);
+          const sep = rawStr.indexOf('--');
+          const name = sep === -1 ? rawStr : rawStr.slice(0, sep);
+          if (category === row.category && name === rowLabel) continue;
+          const task = tasks.get(keys.get(`${category}\0${name}`));
+          if (task && relaxesAchievementDependency(row.category, row.record ?? {}, dependency, task.row.record, anyAchievements)) continue;
+          if (task?.row.personalCompleted) continue;
+          if (task?.row.status !== 'available') { impossible = true; break; }
+          if (task.node !== ZERO) groups.push({ deps: [task.node], count: 1 });
+          continue;
+        }
         const rawNames = names.length === 1 ? [String(names[0]).split('--')[0]] : [...new Set(names.map(name => String(name).split('--')[0]))];
         const self = name => category === row.category && name === rowLabel;
         // All-self links are annotations; mixed aliases must still satisfy their

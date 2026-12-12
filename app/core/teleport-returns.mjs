@@ -5,7 +5,10 @@ import { teleportReturnCache } from './teleport-return-cache.mjs';
 import { TRANSPORT_ROUTES } from '../data/transport-routes.mjs';
 import { surfaceLodestones } from '../data/lodestones.mjs';
 
-const baseOf = id => id.split('-')[0];
+const baseOf = id => {
+  const dash = id.indexOf('-');
+  return dash === -1 ? id : id.slice(0, dash);
+};
 export const ONE_WAY_REASON = 'No verified return to your chunks. Check your lodestones, teleport supplies and custom routes.';
 
 // This module calls the shared journey evaluator with already evaluated rows.

@@ -2,7 +2,7 @@ import { surfaceLodestones } from '../data/lodestones.mjs';
 import { surfaceReachability, componentLocations, projectLegacySections, componentBlocked } from './cache-surface.mjs';
 import { isWalkingSectionEdge } from './map-boundaries.mjs';
 import { transportAccessEnabled, evaluateTransportRoutes, transportEdges, expandTransportReachability, transportBudget,
-  affordableTransportPaths, affordableTransportCost, addTransportCosts, physicalTransportRoutes, reviewedLodestoneUsable, transportReachabilityPaths } from './transport-access.mjs';
+  affordableTransportPaths, affordableTransportCost, addTransportCosts, physicalTransportRoutes, reviewedLodestoneUsable, transportReachabilityPaths, indexTransportRows } from './transport-access.mjs';
 import { automaticTransportEnabled } from './automatic-transport.mjs';
 
 const baseOf = id => {
@@ -165,9 +165,17 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
     ? transportBudget(state, memberId, transportFactsByMember ?? world.transportFactsByMember, world, undefined, transportMemo) : {});
   // Global confirmed teleports are usable from every admitted node; retain
   // their cost on each journey, rather than assuming a free return.
-  if (personal.size) for (const teleport of teleports) for (const id of nodes) {
-    if (!costOut.has(id)) costOut.set(id, []); costOut.get(id).push({ to: teleport.to, cost: teleport.cost ?? {}, detail: teleport.detail });
-    if (!costBack.has(teleport.to)) costBack.set(teleport.to, []); costBack.get(teleport.to).push({ to: id, cost: teleport.cost ?? {}, detail: teleport.detail });
+  const globalFrom = [];
+  const globalToBySource = new Map();
+  const addGlobalTo = (src, cost, detail) => {
+    let list = globalToBySource.get(src);
+    if (!list) { list = []; globalToBySource.set(src, list); }
+    list.push({ cost, detail });
+  };
+  if (personal.size) for (const teleport of teleports) {
+    const cost = teleport.cost ?? {};
+    globalFrom.push({ to: teleport.to, cost, detail: teleport.detail });
+    addGlobalTo(teleport.to, cost, teleport.detail);
   }
   const journeyRoots = personalTravelSeeds ? new Set([...focusedSeeds].filter(id => personal.has(id))) : personal;
   const journeys = typed.length || automatic;
@@ -177,7 +185,7 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
     transportRoutes: catalogue, transportFactsByMember: transportFactsByMember ?? world.transportFactsByMember,
     typedRoutes: typed, transportMemo, transportBudgetOverride: budget, lodestones, _skipNoop: true }).returnPaths : null;
   const via = !_bound && typed.some(route => route.available && route.jewellery) ? new WeakMap() : null;
-  const outward = journeys ? affordableTransportPaths([...journeyRoots].map(id => ({ id })), costOut, budget, via) : null;
+  const outward = journeys ? affordableTransportPaths([...journeyRoots].map(id => ({ id })), costOut, budget, via, globalFrom.length ? { globalFrom } : undefined) : null;
   if (outward) for (const id of out.keys()) if (!outward.has(id)) out.delete(id);
   const back = new Map(), reverseQueue = [];
   const returnTo = (id, detail) => { if (!back.has(id)) { back.set(id, detail); reverseQueue.push(id); } };
@@ -186,14 +194,13 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
   for (const id of out.keys()) if (homeReturns?.has(id) && !back.has(id)) returnTo(id, 'available teleport home');
   // Reaching the actual lodestone section satisfies activation. No locked or
   // unreachable destination can activate itself through a circular teleport.
+  const typedById = automatic ? indexTransportRows(typed) : null;
   const activated = lodestones.filter(stone => (state.rules?.['content.f2p'] === false || stone.f2p) && world.chunks.has(stone.chunkId))
     .map(stone => ({ ...stone, to: landing(stone.location ?? stone.chunkId) })).filter(stone => stone.to && out.has(stone.to)
-      && (!automatic || reviewedLodestoneUsable(catalogue, typed, stone, stone.to, _bound === 'lower')));
+      && (!automatic || reviewedLodestoneUsable(catalogue, typed, stone, stone.to, _bound === 'lower', typedById)));
   const returnLeg = [...activated.map(stone => ({ to: stone.to, detail: `${stone.name} lodestone` })), ...teleports].find(leg => back.has(leg.to));
   if (returnLeg) for (const id of out.keys()) if (!back.has(id)) returnTo(id, `${returnLeg.detail}${personal.has(returnLeg.to) ? '' : `; ${back.get(returnLeg.to)}`}`);
-  for (const stone of activated) for (const id of nodes) {
-    if (!costBack.has(stone.to)) costBack.set(stone.to, []); costBack.get(stone.to).push({ to: id, cost: {}, detail: `${stone.name} lodestone` });
-  }
+  for (const stone of activated) addGlobalTo(stone.to, {}, `${stone.name} lodestone`);
   const returnSeeds = [...journeyRoots].map(id => ({ id }));
   for (const [id, costs] of homeReturns ?? []) if (nodes.has(id) && !journeyRoots.has(id)) for (const cost of costs) {
     returnSeeds.push({ id, cost });
@@ -202,7 +209,8 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
       via.set(cost, { detail: direct?.detail ?? 'available teleport home' });
     }
   }
-  const returnPaths = journeys ? affordableTransportPaths(returnSeeds, costBack, budget, via) : null;
+  const allNodes = globalToBySource.size ? [...nodes] : null;
+  const returnPaths = journeys ? affordableTransportPaths(returnSeeds, costBack, budget, via, globalToBySource.size ? { globalToBySource, allNodes } : undefined) : null;
   // One charge may pay for either direction, never both. Explain the same
   // affordable pair used for admission, even when the first BFS labels differ.
   function describe(cost, reverse) {
