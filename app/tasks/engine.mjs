@@ -2557,6 +2557,35 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       }
       return singleItemProjected !== null ? singleItemProjected : taskSources;
     };
+    // Final-closure fingerprint retained with a closure seed. A later warm start
+    // is accepted only when its speculative pass reproduces this fingerprint.
+    const closureInvariantOf = rows => {
+      if (Object.keys(processing.sourceExclusions).length > 0) return null;
+      if (boostingEnabled) {
+        for (const skill of processingSkills) {
+          for (const source of Object.keys(code.boostItems?.[skill] ?? {})) {
+            const [name, field = 'items'] = source.split('~');
+            if (field === 'items') {
+              if (items.has(name) && !sourceList(name).some(s => s.processingMode !== 'multi' && s.kind !== 'task' && s.kind !== 'reward')) return null;
+            } else if (access[field]?.has(name)) {
+              return null;
+            }
+          }
+        }
+      }
+      const winners = [...setWinners.entries()].map(([setName, task]) => `${setName}=${task.key}`).sort();
+      const skillSig = [];
+      for (const skill of processingSkills) if (skillCaps[skill]) skillSig.push(`${skill}:${passive[skill]}:${trained.has(skill) ? 1 : 0}`);
+      const avail = [];
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (row.status === 'available' && !row.personalCompleted && recipeIds.has(row.id)) {
+          avail.push(`${row.id}:${processing.effectiveLevels[row.id] ?? row.level}:${row.processingPrimary ? 1 : 0}`);
+        }
+      }
+      return [winners.join('|'), skillSig.join('|'), (processing.conditionalTaskIds ?? []).join(','),
+        (processing.groupMembers ?? []).join('|'), avail.join(',')].join('\n');
+    };
     if (transportBaseline && !proof) {
       if (projectionFast) { obligationCache.release(); ownRootProofs.clear(); }
       const serializedAccess = serializeAccess(access);
@@ -2596,6 +2625,9 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         metrics: { ...counters, elapsedMs: performance.now() - started },
       };
       Object.defineProperty(baselineResult, 'processing', { value: processing });
+      // Transport baselines warm-start from their own closure seeds (a key
+      // namespace separate from ordinary evaluations), with the same proof.
+      resultClosureMeta.set(baselineResult, { setWinners, invariant: closureInvariantOf(processingRows), groupWinners: processing.groupWinners });
       return baselineResult;
     }
     const proofSubject = howRequest?.closure && compiled.find(task => task.id === howRequest.taskId);
@@ -2910,33 +2942,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       processingBaseCollections: { value: replay.baseCollections }, processingFinalizations: { value: replay.finalizations },
       processingIncrementalPasses: { value: replay.incrementalPasses }, processingFallbacks: { value: replay.fullDiscovery ? 1 : 0 },
       processingRawAccessEvaluations: { value: replay.rawAccessEvaluations } });
-    const closureInvariant = (() => {
-      if (Object.keys(processing.sourceExclusions).length > 0) return null;
-      if (boostingEnabled) {
-        for (const skill of processingSkills) {
-          for (const source of Object.keys(code.boostItems?.[skill] ?? {})) {
-            const [name, field = 'items'] = source.split('~');
-            if (field === 'items') {
-              if (items.has(name) && !sourceList(name).some(s => s.processingMode !== 'multi' && s.kind !== 'task' && s.kind !== 'reward')) return null;
-            } else if (access[field]?.has(name)) {
-              return null;
-            }
-          }
-        }
-      }
-      const winners = [...setWinners.entries()].map(([setName, task]) => `${setName}=${task.key}`).sort();
-      const skillSig = [];
-      for (const skill of processingSkills) if (skillCaps[skill]) skillSig.push(`${skill}:${passive[skill]}:${trained.has(skill) ? 1 : 0}`);
-      const avail = [];
-      for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        if (row.status === 'available' && !row.personalCompleted && recipeIds.has(row.id)) {
-          avail.push(`${row.id}:${processing.effectiveLevels[row.id] ?? row.level}:${row.processingPrimary ? 1 : 0}`);
-        }
-      }
-      return [winners.join('|'), skillSig.join('|'), (processing.conditionalTaskIds ?? []).join(','),
-        (processing.groupMembers ?? []).join('|'), avail.join(',')].join('\n');
-    })();
+    const closureInvariant = closureInvariantOf(rows);
     resultClosureMeta.set(result, { setWinners, invariant: closureInvariant, groupWinners: processing.groupWinners });
     return result;
   }
@@ -3311,8 +3317,13 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         new Set(closure.multiTaskIds.filter(id => recipeIds.has(id))), replay, true).next().value;
     }
     let admitted = new Set(), multiAdmitted = new Set(), result;
-    const canSeedClosure = !options?.howRequest && !options?.[TRANSPORT_BASELINE] && options?.reuseEligibility !== false && !dependencyMemo && ownershipShape && recipeIds.size > 0 && eligibilityBudget?.byteLimit > 0;
-    const seedKey = canSeedClosure ? eligibilityInputKey({ ...state, members: state.members.map(owner => ({ ...owner, unlocked: [] })) }, memberId, undefined, ownedCatalogueSemantics) : undefined;
+    // deriveAutomaticTransport evaluates its transport-off baseline again after
+    // every roll (its content key includes ownership). That fixpoint is the
+    // same monotone closure, so it reuses the verified warm start below; its
+    // seeds live under their own key prefix and never seed an ordinary result.
+    const transportBaseline = options?.[TRANSPORT_BASELINE] === true;
+    const canSeedClosure = !options?.howRequest && (transportBaseline || options?.reuseEligibility !== false) && !dependencyMemo && ownershipShape && recipeIds.size > 0 && eligibilityBudget?.byteLimit > 0;
+    const seedKey = canSeedClosure ? (transportBaseline ? 'transport-baseline\u0000' : '') + eligibilityInputKey({ ...state, members: state.members.map(owner => ({ ...owner, unlocked: [] })) }, memberId, undefined, ownedCatalogueSemantics) : undefined;
     const seen = new Map();
     let evaluation, processing, retainedClosure = false;
     const proposal = proposeClosure(state, memberId, options);
