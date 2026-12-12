@@ -172,6 +172,13 @@ test('hoisted Members base item source collection preserves order, shared drop t
   assert.equal(r2.items.has('Dragon spear'), true);
   assert.equal(r2.sources.get('Dragon spear').length, 6);
 
+  // The engine replaces natural locations with Sets as tasks build objects.
+  // A cached drop template must follow those locations, including their order.
+  access.locations.set('Object:Crate', new Set(['12851', '12850']));
+  const built = collectBaseItemSources(definitions, access, { rules: { F2P: false }, validTasks: legends, expansionCache, entityCache });
+  assert.deepEqual(built.sources.get('Bronze dagger').map(row => row.location), ['12851', '12850']);
+  assert.deepEqual(r2.sources.get('Bronze dagger').map(row => row.location), ['12850', '12851']);
+
   // Backlogging Imp must remove Imp drops while preserving Goblin & Crate drops
   state.members[0].sourceBacklogs = { monsters: { Imp: true } };
   const accessBacklogged = calculateAccess(index, state, 'p1');

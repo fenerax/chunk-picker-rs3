@@ -1343,8 +1343,8 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
     const admitted = recorded.sources;
     if (!admitted.length) return;
     const byLocation = recorded.byLocation;
-    for (let l = 0; l < locs.length; l++) {
-      const location = locs[l];
+    // Map locations are arrays. Objects built by a task carry an ordered Set.
+    for (const location of locs) {
       if (byLocation) {
         let materialized = byLocation.get(location);
         if (!materialized) {
@@ -1366,7 +1366,7 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
     const monsterDrops = definitions.drops?.[monster];
     if (!monsterDrops) continue; // No-drop monsters are legitimate.
     const locs = access.locations.get(`Monster:${monster}`);
-    if (!locs?.length) continue;
+    if (!(locs?.length ?? locs?.size)) continue;
     if (!f2p && !proof) {
       runLocationIndependentEntity(`M\0${monster}`, locs, () => {
         suppressRecordSource = true;
@@ -1393,7 +1393,7 @@ export function collectBaseItemSources(definitions, access, { rules = {}, validT
     const objItems = definitions.objectItems?.[object];
     if (!objItems) continue;
     const locs = access.locations.get(`Object:${object}`);
-    if (!locs?.length) continue;
+    if (!(locs?.length ?? locs?.size)) continue;
     if (!f2p && !proof) {
       runLocationIndependentEntity(`O\0${object}`, locs, () => {
         suppressRecordSource = true;
