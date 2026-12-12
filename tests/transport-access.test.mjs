@@ -8,7 +8,7 @@ import { buildWorld } from '../app/data/world.mjs';
 import { createTaskEngine, taskId } from '../app/tasks/engine.mjs';
 import { createRuleRegistry, evaluateRollPool, reachableSections } from '../app/core/rules.mjs';
 import { evaluatePartnerConnections } from '../app/core/territory.mjs';
-import { resolveTransportStation, evaluateTransportRoutes, expandTransportReachability, transportReachabilityPaths, validateTransportFacts } from '../app/core/transport-access.mjs';
+import { resolveTransportStation, evaluateTransportRoutes, expandTransportReachability, transportReachabilityPaths, validateTransportFacts, reviewedLodestoneUsable } from '../app/core/transport-access.mjs';
 import { buildTransportPreview, renderTransportPreview } from '../scripts/preview-transport-access.mjs';
 import { TRANSPORT_ROUTES } from '../app/data/transport-routes.mjs';
 
@@ -32,6 +32,53 @@ function fixture() {
   state.tasks = engine.catalogue.map(({ id, label, category }) => ({ id, label, category }));
   return { definitions, routes, state, world, engine, options };
 }
+
+test('edited catalogues refresh stations and reviewed landings even at the same length', () => {
+  const { routes, state, world } = fixture();
+  state.rules['access.transport'] = true;
+  const destination = () => evaluateTransportRoutes(world, state, 'player1', { transportRoutes: routes })
+    .find(row => row.id === 'own-ferry').to;
+  assert.equal(destination(), '12595-1');
+  routes.stations[1] = station('owned', '13108', '13108-0');
+  assert.equal(destination(), '13108');
+  routes.routes[0].kind = 'lodestone';
+  const usable = () => reviewedLodestoneUsable(routes, [], { chunkId: '13108' }, '13108');
+  assert.equal(usable(), false);
+  routes.routes[0].kind = 'ferry';
+  assert.equal(usable(), true);
+});
+
+test('unlock order cannot displace the only affordable return at the path limit', () => {
+  const sectionTopology = new Map(['A', 'C', 'B', 'T', 'U'].map(id =>
+    [id, new Map([['0', id === 'B' || id === 'C' ? ['A-0'] : []]])]));
+  const budget = { 'currencies:coins': 1, 'items:special': 1 };
+  const typedRoutes = [];
+  const add = (from, to, cost) => typedRoutes.push({ from, to, cost, available: true });
+  for (let i = 0; i < 64; i++) {
+    const pass = 'items:pass-' + i;
+    budget[pass] = 1;
+    add('B', 'T', { [pass]: 1, 'currencies:coins': 1 });
+  }
+  add('C', 'T', { 'items:special': 1 });
+  add('T', 'A', { 'currencies:coins': 1 });
+  for (const unlocked of [['A', 'B', 'C', 'T'], ['C', 'A', 'T', 'B']]) {
+    const state = { members: [{ id: 'p', unlocked }], rules: { 'content.f2p': false } };
+    const paths = transportReachabilityPaths({ sectionTopology }, state, 'p', new Set(['A']),
+      { typedRoutes, lodestones: [], transportBudgetOverride: budget, _requireReturn: true });
+    assert.deepEqual(paths.get('T'), [{ 'items:special': 1 }]);
+  }
+});
+
+test('return paths interleave global teleports and local legs in original graph order', () => {
+  const unlocked = ['A', 'B', 'C'];
+  const sectionTopology = new Map(unlocked.map(id => [id, new Map([['0', []]])]));
+  const state = { members: [{ id: 'p', unlocked }], rules: { 'content.f2p': false } };
+  const typedRoutes = [{ from: 'B', to: 'C' }, { from: 'C', to: 'A' }, { global: true, to: 'A' }]
+    .map(row => ({ ...row, available: true, cost: {} }));
+  const paths = transportReachabilityPaths({ sectionTopology }, state, 'p', new Set(['A']),
+    { typedRoutes, lodestones: [], transportBudgetOverride: {}, _requireReturn: true });
+  assert.deepEqual([...paths.returnPaths.keys()], ['A', 'B', 'C']);
+});
 
 test('default OFF is inert for access, rolls and task availability; opt-in does not unlock anything', () => {
   const { state, world, engine } = fixture(), original = structuredClone(state);

@@ -16,24 +16,18 @@ const partOf = id => {
   const dash = id.indexOf('-');
   return dash === -1 ? '0' : id.slice(dash + 1);
 };
-const catalogueIndexCache = new WeakMap();
+// Only the shipped catalogue is deeply frozen. Custom rows can change in place.
+let shippedIndex;
 function getCatalogueIndex(catalogue) {
-  const stationsList = catalogue?.stations ?? [];
-  const routesList = catalogue?.routes ?? [];
-  let cached = catalogue && typeof catalogue === 'object' ? catalogueIndexCache.get(catalogue) : null;
-  if (!cached || cached.stations !== stationsList || cached.stationsLen !== stationsList.length
-    || cached.routes !== routesList || cached.routesLen !== routesList.length) {
-    const stations = new Map();
-    for (let i = 0; i < stationsList.length; i++) stations.set(stationsList[i].id, stationsList[i]);
-    const lodestoneRoutes = [];
-    for (let i = 0; i < routesList.length; i++) {
-      const route = routesList[i];
-      if (route.kind === 'lodestone') lodestoneRoutes.push({ route, chunkId: stations.get(route.to)?.chunkId });
-    }
-    cached = { stations: stationsList, stationsLen: stationsList.length, routes: routesList, routesLen: routesList.length, stationMap: stations, lodestoneRoutes };
-    if (catalogue && typeof catalogue === 'object') catalogueIndexCache.set(catalogue, cached);
+  if (catalogue === TRANSPORT_ROUTES && shippedIndex) return shippedIndex;
+  const stationMap = new Map(), lodestoneRoutes = [];
+  for (const station of catalogue?.stations ?? []) stationMap.set(station.id, station);
+  for (const route of catalogue?.routes ?? []) {
+    if (route.kind === 'lodestone') lodestoneRoutes.push({ route, chunkId: stationMap.get(route.to)?.chunkId });
   }
-  return cached;
+  const index = { stationMap, lodestoneRoutes };
+  if (catalogue === TRANSPORT_ROUTES) shippedIndex = index;
+  return index;
 }
 export function indexTransportRows(rows) {
   const byId = new Map();
@@ -594,26 +588,14 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
     list.push({ to, cost });
   };
   if (!cached) {
-    // Every node and edge target must be eligible, which requires an owned
-    // base: look up only owned bases instead of scanning the entire world,
-    // unless a custom topology iterator is installed or most bases are owned.
-    if (topology) {
-      const addBase = (base, parts) => {
-        for (const [part, incoming] of parts) {
-          const to = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
-          if (eligible(to)) nodes.add(to);
-          for (let i = 0; i < incoming.length; i++) {
-            const source = incoming[i];
-            if (cache || isWalkingSectionEdge(world, base, part, source)) edge(!cache && source.endsWith('-0') ? baseOf(source) : source, to);
-          }
-        }
-      };
-      if (Object.hasOwn(topology, Symbol.iterator) || owned.size >= topology.size) {
-        for (const [base, parts] of topology) if (owned.has(base)) addBase(base, parts);
-      } else {
-        for (const base of owned) {
-          const parts = topology.get(base);
-          if (parts) addBase(base, parts);
+    // At the 64-label limit discovery order affects which journeys survive.
+    // Walk the topology in its authored order, independent of unlock order.
+    for (const [base, parts] of topology ?? []) if (owned.has(base)) {
+      for (const [part, incoming] of parts) {
+        const to = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
+        if (eligible(to)) nodes.add(to);
+        for (const source of incoming) {
+          if (cache || isWalkingSectionEdge(world, base, part, source)) edge(!cache && source.endsWith('-0') ? baseOf(source) : source, to);
         }
       }
     }
@@ -671,24 +653,24 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
       if (to && outward.has(to) && reviewedLodestoneUsable(catalogue, routes, stone, to, _proofLower, rowsById)) returns.push(to);
     }
   }
+  // Reversing an expanded graph visits each origin's local legs and then
+  // its global legs, followed by origins that have only global legs.
   const reverse = new Map();
-  for (const [from, edges] of graph) for (let i = 0; i < edges.length; i++) {
-    const leg = edges[i];
-    let list = reverse.get(leg.to);
-    if (!list) { list = []; reverse.set(leg.to, list); }
-    list.push({ to: from, cost: leg.cost });
+  function reverseLeg(to, from, cost) {
+    let list = reverse.get(to);
+    if (!list) reverse.set(to, list = []);
+    list.push({ to: from, cost });
   }
-  const globalToBySource = new Map();
-  const addGlobalTo = (src, cost) => {
-    let list = globalToBySource.get(src);
-    if (!list) { list = []; globalToBySource.set(src, list); }
-    list.push({ cost });
-  };
-  for (let i = 0; i < globalFrom.length; i++) addGlobalTo(globalFrom[i].to, globalFrom[i].cost);
-  for (let i = 0; i < returns.length; i++) addGlobalTo(returns[i], {});
-  const allNodes = [];
-  if (globalToBySource.size) {
-    for (const id of nodes) if (eligible(id)) allNodes.push(id);
+  function reverseGlobals(from) {
+    for (const leg of globalFrom) reverseLeg(leg.to, from, leg.cost);
+    for (const to of returns) reverseLeg(to, from, {});
+  }
+  for (const [from, edges] of graph) {
+    for (const leg of edges) reverseLeg(leg.to, from, leg.cost);
+    reverseGlobals(from);
+  }
+  if (globalFrom.length || returns.length) {
+    for (const id of nodes) if (!graph.has(id) && eligible(id)) reverseGlobals(id);
   }
   const returnSeeds = [...seeds];
   // A usable home teleport can land just outside claimed territory and walk
@@ -703,15 +685,12 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
         transportBudgetOverride: budget, _requireReturn: true, _skipNoop: true });
       const anchorCosts = anchor.returnPaths?.get(route.to);
       if (anchorCosts?.length) {
-        const eligibleTargets = allNodes.length ? allNodes : [...nodes].filter(eligible);
-        for (let c = 0; c < anchorCosts.length; c++) {
-          const combined = addTransportCosts(route.cost ?? {}, anchorCosts[c]);
-          for (let j = 0; j < eligibleTargets.length; j++) returnSeeds.push({ id: eligibleTargets[j], cost: combined });
-        }
+        for (const cost of anchorCosts) for (const id of nodes)
+          returnSeeds.push({ id, cost: addTransportCosts(route.cost ?? {}, cost) });
       }
     }
   }
-  const back = affordableTransportPaths(returnSeeds, reverse, budget, undefined, globalToBySource.size ? { globalToBySource, allNodes } : undefined);
+  const back = affordableTransportPaths(returnSeeds, reverse, budget);
   const roundTrips = new Map();
   for (const [id, costs] of outward) {
     const backCosts = back.get(id);
