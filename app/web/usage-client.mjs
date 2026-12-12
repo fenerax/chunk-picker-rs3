@@ -4,9 +4,9 @@ export const USAGE_STORAGE_KEY = 'picker.usage-enabled';
 export const usageDevice = width => width < 768 ? 'phone' : 'desktop';
 
 // The buffer contains only daily totals. Neither DOM values nor event objects enter it.
-export function createUsageCounter({ storage, actor, width, now = () => new Date(),
+export function createUsageCounter({ storage, actor, width, onDisable, now = () => new Date(),
   fetch = globalThis.fetch, beacon, schedule = globalThis.setInterval, cancel = globalThis.clearInterval }) {
-  let enabled = true, timer, sending = false, epoch = 0;
+  let enabled = true, timer, sending = false, epoch = 0, localOnly = false;
   const pending = new Map();
   try { enabled = storage?.getItem(USAGE_STORAGE_KEY) !== 'false'; } catch {}
   const add = row => {
@@ -22,11 +22,18 @@ export function createUsageCounter({ storage, actor, width, now = () => new Date
   }
   function setEnabled(value) {
     enabled = value === true; epoch++;
-    if (!enabled) pending.clear();
-    try { storage?.setItem(USAGE_STORAGE_KEY, String(enabled)); } catch {}
+    if (!enabled) { pending.clear(); onDisable?.(); }
+    try { storage?.setItem(USAGE_STORAGE_KEY, String(enabled)); localOnly = false; } catch { localOnly = true; }
   }
   function refreshPreference() {
-    try { const next = storage?.getItem(USAGE_STORAGE_KEY) !== 'false'; if (next !== enabled) { enabled = next; epoch++; if (!enabled) pending.clear(); } } catch {}
+    if (!storage || localOnly) return;
+    try {
+      const next = storage?.getItem(USAGE_STORAGE_KEY) !== 'false';
+      if (next !== enabled) {
+        enabled = next; epoch++;
+        if (!enabled) { pending.clear(); onDisable?.(); }
+      }
+    } catch {}
   }
   async function flush(onHide = false) {
     refreshPreference();
@@ -145,7 +152,7 @@ export function controlUsageId(control) {
   return 'tasks:other-control';
 }
 
-export function handleUsageControl(event, count) {
+export function handleUsageControl(event, count, onControl) {
   if (!['click', 'change'].includes(event.type)) return;
   const control = event.target?.closest?.('button, summary, input, select, textarea, a');
   if (!control || control.disabled) return;
@@ -153,6 +160,6 @@ export function handleUsageControl(event, count) {
     || ['checkbox', 'radio', 'range', 'color', 'text', 'search', 'number'].includes(control.type);
   if ((event.type === 'change') !== changes) return;
   const id = controlUsageId(control);
-  if (usageById.get(id)?.kind === 'use') count(id);
+  if (usageById.get(id)?.kind === 'use') { count(id); onControl?.(id, control); }
   if (id === 'dom:task-filters-toggle' && control.getAttribute?.('aria-expanded') !== 'true') count('dom:task-filters-panel');
 }

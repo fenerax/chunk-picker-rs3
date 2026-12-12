@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFile, writeFile, rename, mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { interactionLabels } from './web/usage-catalogue.mjs';
 
 const requests = new AsyncLocalStorage();
 export const serverActions = Object.freeze(['tasks-full', 'tasks-play', 'tasks-duo', 'tasks-sidebar', 'tasks-inspection', 'preview-first', 'preview-partner', 'how', 'why', 'roll-pool', 'pool-ranking', 'chunk-planning', 'sandbox', 'command', 'state-full', 'state-play', 'calculator-wake', 'worker-start',
@@ -8,6 +9,7 @@ export const serverActions = Object.freeze(['tasks-full', 'tasks-play', 'tasks-d
 export const clientActions = Object.freeze([
   'client-load-shell', 'client-load-tasks', 'client-load-duo',
   'client-lcp', 'client-interaction-max', 'client-long-task',
+  ...Object.keys(interactionLabels),
 ]);
 export const actions = Object.freeze([...serverActions, ...clientActions]);
 const actionSet = new Set(actions);
@@ -44,6 +46,8 @@ const serverStages = new Set(['engineMs', 'collectionMs', 'equipmentMs', 'presen
 const clientStages = new Set(['transferKb', 'moduleCount']);
 const stages = new Set([...serverStages, ...clientStages]);
 const CLIENT_SAMPLE_KEYS = new Set(['action', 'durationMs', 'cached', 'stages']);
+const INTERACTION_KEYS = new Set(['action', 'durationMs', 'outcome', 'repeated']);
+const interactionOutcomes = new Set(['shown', 'failed', 'interrupted']);
 const SERVER_TIMING_TOKENS = new Map([
   ['engineMs', 'engine'], ['collectionMs', 'collection'], ['equipmentMs', 'equipment'], ['presentationMs', 'present'],
   ['predictionMs', 'predict'], ['rollPoolMs', 'pool'], ['howMs', 'how'], ['saveMs', 'save'], ['inlineTasksMs', 'inline'], ['preparationMs', 'prep'],
@@ -140,10 +144,22 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
     let row = hours.get(hour); if (!row) hours.set(hour, row = {});
     const cell = row[action] ??= { count: 0, ...Object.fromEntries(flags.map(flag => [flag, 0])), max: 0, histogram: {}, stages: {} };
     cell.count++; for (const flag of flags) cell[flag] += Number(event[flag]);
+    const interaction = Object.hasOwn(interactionLabels, action);
+    if (interaction) {
+      if (metadata.repeated === true) cell.repeated = (cell.repeated ?? 0) + 1;
+      if (metadata.empty === true) cell.empty = (cell.empty ?? 0) + 1;
+      // Only completed renders contribute to latency. An interrupted request
+      // must never make the successful path look faster.
+      dirty = true;
+      if (event.failed || event.aborted) return;
+      if (ms > 500) cell.overTarget = (cell.overTarget ?? 0) + 1;
+    }
     if (reason) { cell.reasons ??= {}; cell.reasons[reason] = (cell.reasons[reason] ?? 0) + 1; }
     cell.max = Math.max(cell.max, event.durationMs);
     const bin = bucket(event.durationMs); cell.histogram[bin] = (cell.histogram[bin] ?? 0) + 1;
     for (const [key, value] of Object.entries(event.stages)) { const stage = cell.stages[key] ??= { count: 0, totalMs: 0, maxMs: 0 }; stage.count++; stage.totalMs += value; stage.maxMs = Math.max(stage.maxMs, value); }
+    // Interaction data stays in hourly aggregates, outside the timestamped ring.
+    if (interaction) return;
     recent[cursor] = event; cursor = (cursor + 1) % RECENT; size = Math.min(size + 1, RECENT); dirty = true;
   }
   function events() { return Array.from({ length: size }, (_, i) => recent[(cursor - size + i + RECENT) % RECENT]).filter(event => event.time >= now() - HOURS * HOUR && event.time <= now()); }
@@ -161,6 +177,12 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
           const value = row?.[action]; if (!value || !Number.isSafeInteger(value.count) || value.count < 0) continue;
           const cell = { count: value.count, max: duration(value.max), histogram: {}, stages: {} };
           for (const flag of flags) cell[flag] = Math.min(cell.count, Math.max(0, Number.isSafeInteger(value[flag]) ? value[flag] : 0));
+          if (Object.hasOwn(interactionLabels, action)) {
+            cell.aborted = Math.min(cell.aborted, cell.count - cell.failed);
+            cell.repeated = Number.isSafeInteger(value.repeated) ? Math.min(cell.count, Math.max(0, value.repeated)) : 0;
+            cell.overTarget = Number.isSafeInteger(value.overTarget) ? Math.min(cell.count - cell.failed - cell.aborted, Math.max(0, value.overTarget)) : 0;
+            if (action === 'client-ui-results' && Number.isSafeInteger(value.empty)) cell.empty = Math.min(cell.count - cell.failed - cell.aborted, Math.max(0, value.empty));
+          }
           for (let i = 0; i <= 422; i++) if (Number.isSafeInteger(value.histogram?.[i]) && value.histogram[i] > 0) cell.histogram[i] = value.histogram[i];
           for (const key of stages) if (value.stages?.[key]) cell.stages[key] = { count: Math.min(cell.count, Math.max(0, Number(value.stages[key].count) || 0)), totalMs: Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Number(value.stages[key].totalMs) || 0)), maxMs: duration(value.stages[key].maxMs) };
           if (reasonActions.has(action) && value.reasons && typeof value.reasons === 'object') for (const cause of lifecycleCauses) {
@@ -172,7 +194,7 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
       }
       // Restore the bounded event ring without incrementing the summaries.
       if (Array.isArray(saved.recent)) for (const event of saved.recent.slice(-RECENT)) {
-        if (!actionSet.has(event?.action) || !Number.isFinite(event.time) || event.time > now() || event.time < now() - HOURS * HOUR) continue;
+        if (!actionSet.has(event?.action) || Object.hasOwn(interactionLabels, event.action) || !Number.isFinite(event.time) || event.time > now() || event.time < now() - HOURS * HOUR) continue;
         const clean = { action: event.action, time: event.time, durationMs: duration(event.durationMs), stages: {} };
         for (const flag of flags) clean[flag] = event[flag] === true;
         if (reasonActions.has(event.action) && lifecycleCauseSet.has(event.reason)) clean.reason = event.reason;
@@ -197,7 +219,14 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
         for (const [cause, count] of Object.entries(cell.reasons ?? {})) { row.reasons ??= {}; row.reasons[cause] = (row.reasons[cause] ?? 0) + count; }
       }
       if (reasonActions.has(action)) row.reasons ??= {};
-      for (const percentile of [50, 90, 99]) { let count = 0; row[`p${percentile}`] = 0; for (const key of Object.keys(hist).map(Number).sort((a, b) => a - b)) { count += hist[key]; if (count >= Math.ceil(row.count * percentile / 100)) { row[`p${percentile}`] = Math.min(row.max, upper(key)); break; } } }
+      if (Object.hasOwn(interactionLabels, action)) {
+        row.interaction = interactionLabels[action];
+        row.completed = row.count - row.failed - row.aborted;
+        row.overTarget = cells.reduce((sum, cell) => sum + (cell.overTarget ?? 0), 0);
+        row.repeated = cells.reduce((sum, cell) => sum + (cell.repeated ?? 0), 0);
+        if (action === 'client-ui-results') row.empty = cells.reduce((sum, cell) => sum + (cell.empty ?? 0), 0);
+      }
+      for (const percentile of [50, 90, 99]) { let count = 0; row[`p${percentile}`] = 0; for (const key of Object.keys(hist).map(Number).sort((a, b) => a - b)) { count += hist[key]; if (count >= Math.ceil((row.completed ?? row.count) * percentile / 100)) { row[`p${percentile}`] = Math.min(row.max, upper(key)); break; } } }
       row.cacheHitShare = row.count ? row.cached / row.count : 0; return row;
     });
     return { enabled: enabled && !paused, windows, slowest: events().filter(e => e.time >= now() - 24 * HOUR && e.time <= now()).sort((a, b) => b.durationMs - a.durationMs).slice(0, 20), recentCapacity: RECENT, hourCapacity: HOURS, writeFailures };
@@ -227,9 +256,17 @@ export async function openLiveTimings(dataDir, { enabled = true, paused = false,
     const at = now();
     for (const sample of payload.samples) {
       if (!sample || typeof sample !== 'object' || Array.isArray(sample)) { rejected++; continue; }
-      if (Object.keys(sample).some(key => !CLIENT_SAMPLE_KEYS.has(key))) { rejected++; continue; }
       if (!clientActionSet.has(sample.action)) { rejected++; continue; }
       if (typeof sample.durationMs !== 'number' || !Number.isFinite(sample.durationMs) || sample.durationMs < 0 || sample.durationMs > CLIENT_TIMING_MAX_MS) { rejected++; continue; }
+      if (Object.hasOwn(interactionLabels, sample.action)) {
+        const empty = sample.action === 'client-ui-results' && sample.outcome === 'empty';
+        if (Object.keys(sample).some(key => !INTERACTION_KEYS.has(key)) || !(empty || interactionOutcomes.has(sample.outcome))
+          || typeof sample.repeated !== 'boolean') { rejected++; continue; }
+        record(sample.action, sample.durationMs, { failed: sample.outcome === 'failed',
+          aborted: sample.outcome === 'interrupted', empty, repeated: sample.repeated }, at);
+        accepted++; continue;
+      }
+      if (Object.keys(sample).some(key => !CLIENT_SAMPLE_KEYS.has(key))) { rejected++; continue; }
       if (sample.cached !== undefined && typeof sample.cached !== 'boolean') { rejected++; continue; }
       const cleanStages = {};
       if (sample.stages !== undefined) {

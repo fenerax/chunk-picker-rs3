@@ -171,6 +171,7 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
   function command(payload, reviewedRevision, reviewedNote, reviewCurrent, chunkPreview, onRecovered) {
     if (!c.canWrite()) return Promise.reject(new Error('This link is view only.'));
     if (c.sandbox.active) return c.sandbox.command(payload);
+    const interaction = c.perfHud?.interactions?.command(payload.type);
     const finishQueued = typeof c.panelContext !== 'undefined' ? c.panelContext?.pickerSession?.queueCommand() : undefined;
     c.lastSaveControl = document.activeElement;
     const queued = { type: payload.type }; queuedCommands.push(queued);
@@ -249,9 +250,11 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
       }
       if (check) removeCheck(check);
       if (typeof c.offerInlineTasks === 'function') c.offerInlineTasks(inlineTasks, response);
+      interaction?.waitForTasks(response.state.revision);
       c.adopt(response.state, response.pools, reuse);
       c.saved(checks.length ? 'Saving…' : 'Saved', false, c.state.revision, { confirmed: true }); return response;
     }).finally(() => { const at = queuedCommands.indexOf(queued); if (at !== -1) queuedCommands.splice(at, 1); finishQueued?.(); }).catch(error => {
+      interaction?.finish(error.name === 'AbortError' || error.reviewAbandoned ? 'interrupted' : 'failed');
       if (typeof c.panelContext !== 'undefined' && c.panelContext?.pickerSession?.stopped) throw error;
       if (check) { removeCheck(check); c.renderTasks(); }
       if (chunkPreview) {

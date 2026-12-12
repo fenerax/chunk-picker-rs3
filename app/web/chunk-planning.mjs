@@ -88,8 +88,10 @@ export function createChunkPlanning(context) {
     };
     function derivedSection(title, category, build) {
       const body = el('div', undefined, 'form-stack'), section = details(title, body); section.className = 'chunk-section'; let loaded = false, loading = false;
-      const load = async () => {
+      const load = async (retry = false) => {
         if (loaded || loading) return; loading = true;
+        const interaction = context.beginPlanning?.(retry);
+        const visible = () => section.open && section.isConnected !== false && current();
         const key = JSON.stringify([snapshot.memberId, snapshot.chunkId]), token = context.viewCache?.token();
         const cached = context.viewCache?.peek('planning', key, snapshot.revision);
         const hint = note(cached ? 'Updating… · Last known chunk tasks' : 'Loading tasks for this chunk…');
@@ -109,8 +111,11 @@ export function createChunkPlanning(context) {
           if (!cached || JSON.stringify(cached.value) !== JSON.stringify(result)) replaceView(body, () => body.replaceChildren(note('Tasks that use something in this chunk.'), build(result, index)));
           else hint.textContent = 'Tasks that use something in this chunk.';
           loaded = true;
-        } catch (error) { if (current()) body.replaceChildren(note(error.message, 'error'), button('Retry chunk tasks', load)); }
-        finally { loading = false; }
+          interaction?.paint(visible);
+        } catch (error) {
+          interaction?.finish(visible() && error.name !== 'AbortError' ? 'failed' : 'interrupted');
+          if (current()) body.replaceChildren(note(error.message, 'error'), button('Retry chunk tasks', () => load(true)));
+        } finally { if (!loaded) interaction?.finish('interrupted'); loading = false; }
       };
       section.addEventListener('toggle', () => { if (section.open) void load(); });
       section.open = context.preferences?.().defaultChunkinfo === category; return section;

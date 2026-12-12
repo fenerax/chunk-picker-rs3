@@ -4,7 +4,58 @@ The picker counts which windows and controls people use to help Player 1 decide
 where to put them. Counts stay on this picker and are only seen by the
 administrator. There is no analytics service or third-party destination.
 
-## What is recorded
+## Finding slow or confusing actions during a test
+
+Open **Admin → Live timings → Player actions** on the private administrator
+connection. Start with the last 24 hours. Use the 7-day view for infrequent
+actions. Both windows include the current hour.
+
+- Start with the largest counts of failed, interrupted or slow attempts.
+  Check the sample size. One slow attempt out of one tells very little about
+  a typical session.
+- **Over 500 ms** counts completed actions that missed the target. Failed and
+  interrupted attempts stay out of that denominator, median, 90th percentile
+  and maximum. Percentiles use approximate histogram buckets. The count over
+  the target uses the measured duration directly.
+- **Retries / repeats** includes another press of the same opening button
+  within 1.5 seconds or a retry of a search, preview or chunk task list. Zoom and filter changes
+  never count as repeats. Repeats can overlap any outcome. A hidden tab,
+  replaced view or five-minute timeout can interrupt an action.
+- Search reports count completed nonempty queries that returned no matches.
+  Someone may still be typing. Repeats, interruptions and empty searches are
+  clues. Ask what the tester expected to see before drawing conclusions.
+
+For a slow roll, compare **command**, **tasks-play** and **roll-pool** in
+Server timings. For a slow unlock preview, check **preview-first** and
+**calculator-wake**. The summaries cannot reconstruct a session or link
+an individual request to a click.
+
+The browser times a save from command submission through the current task list
+for that revision and player, including group results in group view. It excludes
+time spent reading a confirmation. Preview, chunk planning and search wait for
+current results. Search includes its input delay but excludes later map
+highlighting. Map buttons, filters and opening other windows measure the first
+paint opportunity, so later content may still load. The browser approximates
+paint with animation frames. These samples cover selected actions only.
+
+The same **Count which windows I use** switch controls these action reports.
+They run in writable picker sessions, outside Sandbox, guest, gallery and silent
+benchmarks. Every sample has a fixed action family, elapsed milliseconds,
+outcome and repeat flag. No control text, query, task, chunk, player, device,
+session or event time is included. This is separate from the daily counts by
+person below. Disabling the switch discards unsent actions. Existing technical
+metrics for browser loads and server requests continue to work.
+
+The browser sends batches to the same picker via `POST /api/client-timings`
+about every 30 seconds, when the buffer nears capacity or when the tab hides.
+Busy or offline browsers can lose samples. The server retains only hourly
+aggregates in `live-timings.json` for up to 168 hours. Player actions never
+enter the timestamped recent-event list or the Usage JSON export. The report
+is server-wide, so it can combine multiple pickers. To clear these reports,
+stop the server and remove `live-timings.json` from its data directory.
+This also clears the other timing statistics.
+
+## What is recorded in Usage
 
 Each stored row has only a fixed UI event id, person, device class, UTC day and
 count. Dialogs, dock panels, the picker page and Helper sections count opens;

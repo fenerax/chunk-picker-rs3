@@ -390,7 +390,13 @@ export function createScreenTasks(c) {
     if (!allowBeforeSelected && (c.result?.memberId !== c.memberId || c.result.stateRevision !== c.state.revision)) return;
     const request = { scope, promise: cache.ensure({ allowBeforeSelected }) }; c.duoLoading = request;
     const currentScope = () => c.duoEnabled() && !c.hasProvisionalTasks() && scope === `${c.state.revision}:${c.memberId}:${c.sandbox.signature()}`;
-    request.promise.catch(error => { if (currentScope()) { c.duoLoadError = error.code === 'TASK_RESULTS_UNAVAILABLE' ? 'waiting' : error.message; c.renderTasks(); } }).finally(() => {
+    request.promise.catch(error => {
+      if (currentScope()) {
+        c.duoLoadError = error.code === 'TASK_RESULTS_UNAVAILABLE' ? 'waiting' : error.message;
+        if (c.duoLoadError !== 'waiting' && error.name !== 'AbortError') c.perfHud?.interactions?.tasks(true);
+        c.renderTasks();
+      }
+    }).finally(() => {
       if (c.duoLoading !== request) return;
       c.duoLoading = undefined;
     });
@@ -754,6 +760,10 @@ export function createScreenTasks(c) {
       if (!painted || generation !== c.taskRenderGeneration) { c.cancelPendingTaskWindows?.(generation); return false; }
       if (typeof c.inlineTaskResult === 'undefined' || !c.inlineTaskResult) c.settlePendingTaskWindows?.(generation);
       if (duoReady && c.duoEnabled()) c.perfMark('duo-tasks-shown', { revision: c.state.revision, memberId: c.memberId, filter, generation });
+      if (view && view === c.result && view.memberId === c.memberId && view.stateRevision === c.state.revision
+        && (!groupOn || duoReady) && !(c.inlineTaskResult && c.latestEventRevision > view.stateRevision)) {
+        c.perfHud?.interactions?.tasks();
+      }
       if (c.foregroundSettled?.()) { c.deathChunks?.refresh(); c.syncPredictionIntents?.(); }
       return painted;
     });

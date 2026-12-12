@@ -336,6 +336,7 @@ export function createScreenLoading(c) {
   }
 
   function showTaskLoadError(error) {
+    c.perfHud?.interactions?.tasks(true);
     c.taskLoadError = error;
     c.$('task-engine-status').replaceChildren(c.el('span', error.message), c.button('Retry', c.loadTasks));
   }

@@ -331,7 +331,7 @@ export function createScreenChunks(c) {
     return c.predictions.get(key);
   }
 
-  function unlockPreview(id) {
+  function unlockPreview(id, retry = false) {
     if (!c.canWrite()) return c.el('p', 'Unlock previews are available to players.');
     const box = c.el('div', undefined, 'form-stack'), outcome = c.el('div', undefined, 'unlock-preview'), requested = c.memberId, sandboxScope = c.sandbox.signature(), actorScope = predictionActorScope();
     outcome.append(c.el('p', 'Working out what this chunk would add…', 'status-detail'));
@@ -347,13 +347,28 @@ export function createScreenChunks(c) {
     };
     const cached = !c.sandbox.active && c.viewCache?.peek('preview', key, revision);
     if (cached) { display(cached.value); hint.hidden = false; hint.textContent = 'Updating… · Last known preview'; }
+    const interaction = c.perfHud?.interactions?.begin('preview', retry);
     c.predictUnlock(id).then(value => {
-      if (!current()) return;
-      if (value.memberId !== c.memberId || !c.compatibleTaskRevision(value.stateRevision)) { hint.textContent = ''; outcome.replaceChildren(c.el('p', 'The map changed while this was calculating.', 'status-detail'), c.button('Recalculate', () => outcome.parentElement?.replaceWith(c.unlockPreview(id)))); return; }
+      if (!current()) { interaction?.finish('interrupted'); return; }
+      if (value.memberId !== c.memberId || !c.compatibleTaskRevision(value.stateRevision)) {
+        interaction?.finish('interrupted');
+        hint.textContent = '';
+        outcome.replaceChildren(c.el('p', 'The map changed while this was calculating.', 'status-detail'),
+          c.button('Recalculate', () => outcome.parentElement?.replaceWith(c.unlockPreview(id, true))));
+        return;
+      }
       if (!c.sandbox.active) c.viewCache?.remember('preview', key, c.state.revision, value);
       if (!cached || JSON.stringify(cached.value) !== JSON.stringify(value)) replaceView(outcome, () => display(value));
       hint.textContent = ''; hint.hidden = true;
-    }).catch(error => { if (current()) { hint.textContent = cached ? 'Could not update · Last known preview' : ''; outcome.replaceChildren(c.el('p', error.message || String(error), 'error'), c.button('Retry preview', () => box.replaceWith(c.unlockPreview(id)))); } });
+      interaction?.paint(() => current() && c.compatibleTaskRevision(value.stateRevision) && !c.$('chunk-info').hidden);
+    }).catch(error => {
+      interaction?.finish(current() && error.name !== 'AbortError' ? 'failed' : 'interrupted');
+      if (current()) {
+        hint.textContent = cached ? 'Could not update · Last known preview' : '';
+        outcome.replaceChildren(c.el('p', error.message || String(error), 'error'),
+          c.button('Retry preview', () => box.replaceWith(c.unlockPreview(id, true))));
+      }
+    });
     return box;
   }
 
