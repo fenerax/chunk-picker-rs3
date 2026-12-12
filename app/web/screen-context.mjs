@@ -115,6 +115,7 @@ export function createScreenContext() {
     taskPins: undefined,
     taskRenderDone: undefined,
     taskRenderGeneration: undefined,
+    deferredTaskRender: false,
     taskRequest: undefined,
     updates: undefined,
     world: undefined,

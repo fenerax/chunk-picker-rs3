@@ -654,6 +654,7 @@ export function createScreenTasks(c) {
   }
 
   function renderTasks() {
+    c.deferredTaskRender = false;
     // Hydrating authoritative state must not erase the inert first paint while
     // its calculator is still pending. Keep filtering usable in this interval.
     if (typeof c.startupSnapshot !== 'undefined' && c.startupSnapshot) {

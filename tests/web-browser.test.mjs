@@ -1801,6 +1801,27 @@ test('a newer SSE invalidates a fulfilled handoff before its continuation can re
   remote.resolve({ state: { ...f.next, revision: 9 }, pools: {} }); await newer; assert.equal(h.run('state.revision'), 9);
 });
 
+test('a matching inline save paints only the new list and a discarded one restores the interim view before a fetch', async () => {
+  for (const discard of [false, true]) {
+    const f = await sseWriteFixture(false, { inline: true }), { h } = f;
+    h.run('globalThis.paintedRevisions = []; { const render = renderTasks; renderTasks = () => { paintedRevisions.push(result?.stateRevision); render(); }; }');
+    f.acknowledgement.resolve({ state: f.next, pools: {}, tasks: f.selectedResult });
+    await f.saving;
+    assert.deepEqual([...h.context.paintedRevisions], []);
+    assert.equal(h.run('deferredTaskRender'), true);
+    if (discard) h.run('inlineTaskLoad = undefined');
+    const loading = f.load();
+    if (discard) {
+      await flush();
+      assert.deepEqual([...h.context.paintedRevisions], [undefined]);
+      f.selected.resolve(f.selectedResult);
+    }
+    await loading;
+    assert.equal(h.run('deferredTaskRender'), false);
+    assert.deepEqual([...h.context.paintedRevisions], discard ? [undefined, 8] : [8]);
+  }
+});
+
 test('a gameplay save adopts its inline Personal task list without any task request', async () => {
   const h = harness(), ack = deferred(); h.run('connectEvents()');
   const preference = h.snapshot(); preference.revision = 8;

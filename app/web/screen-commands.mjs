@@ -354,12 +354,16 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     if (c.result?.stateRevision !== c.state.revision) { if (c.result?.memberId === c.memberId) c.shownResult = c.result; c.result = undefined; }
     if (reuseResult && c.fullResult?.stateRevision === previousRevision) c.fullResult = { ...c.fullResult, stateRevision: next.revision };
     if (c.fullResult?.stateRevision !== c.state.revision || c.fullResult?.memberId !== c.memberId) c.fullResult = undefined;
-    c.renderState();
+    // When the reply already contains the next list, skip rebuilding the old
+    // rows between the optimistic update and the confirmed render.
+    const loadTasks = schedule && (!reuseResult || reuseResult.memberId !== c.memberId);
+    c.deferredTaskRender = loadTasks && c.inlineTasksReady() && !c.hasProvisionalTasks();
+    c.renderState({ deferTasks: c.deferredTaskRender });
     c.duoCoordination?.changed();
     c.completedView.refresh();
     c.journal?.refresh();
     c.perfMark('state-adopted', { revision: c.state.revision, memberId: c.memberId });
-    if (schedule && (!reuseResult || reuseResult.memberId !== c.memberId)) c.scheduleTasks();
+    if (loadTasks) c.scheduleTasks();
   }
 
   Object.assign(c, { api, readRequest, command, taskDisplayState, removeChunkPreview, toggleChunk, previewChunkCommand, applyRuneMetrics, adopt, recoverPendingCommand, hasPendingCommand, pendingCommandPaused });

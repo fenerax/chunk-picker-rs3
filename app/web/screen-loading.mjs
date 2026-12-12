@@ -138,11 +138,22 @@ export function createScreenLoading(c) {
     c.inlineTaskLoad = { memberId: requested.memberId, projection: requested.projection, revision, value };
   }
 
+  // Use the same scope check when deciding to skip a stale render and when
+  // consuming the replacement. A player switch or newer save invalidates it.
+  function inlineTasksReady() {
+    const inline = c.inlineTaskLoad;
+    return !!inline && !c.sandbox.active && c.latestEventRevision <= inline.revision && inline.revision === c.state?.revision
+      && inline.memberId === c.memberId && inline.projection === c.foregroundProjection();
+  }
+
+  // Restore the interim view if loading the replacement needs another request.
+  function paintDeferredTasks() { if (c.deferredTaskRender) c.renderTasks(); }
+
   function takeInlineTasks(memberId, revision, projection, peerFor, signal) {
     const inline = c.inlineTaskLoad;
     if (!inline) return undefined;
     // A switched player/view, Sandbox, SSE revision or any other adopted revision makes it stale.
-    if (c.sandbox.active || c.latestEventRevision > inline.revision || inline.revision !== c.state?.revision || inline.memberId !== c.memberId || inline.projection !== c.foregroundProjection()) {
+    if (!c.inlineTasksReady()) {
       c.inlineTaskLoad = undefined; return undefined;
     }
     if (peerFor || memberId !== inline.memberId || revision !== inline.revision || projection !== inline.projection || signal?.aborted) return undefined;
@@ -328,11 +339,11 @@ export function createScreenLoading(c) {
     const request = ++c.taskRequest, requestedMember = c.memberId;
     c.taskInFlight = true; c.taskLoadError = undefined;
     const cached = c.viewCache?.peek('play', projection ?? 'personal', c.state.revision);
-    if (!c.result && cached?.value.memberId === c.memberId) { c.shownResult = cached.value; c.renderTasks(); }
+    if (!c.deferredTaskRender && !c.result && cached?.value.memberId === c.memberId) { c.shownResult = cached.value; c.renderTasks(); }
     c.$('task-engine-status').textContent = !c.canWrite() ? 'Loading saved tasks…' : ['sleeping', 'waking', 'starting'].includes(c.taskHealth?.status)
       ? 'Waking up the task calculator…' : c.result || c.shownResult?.memberId === c.memberId ? 'Updating… · Last known tasks' : 'Calculating tasks…';
-    try { const inlineValue = c.takeInlineTasks(requestedMember, c.state.revision, projection, undefined, controller.signal); const foregroundResponse = inlineValue ? Promise.resolve(inlineValue) : c.fetchSavedTasks(requestedMember, c.state.revision, projection, controller.signal); c.startDuoTaskLoad(true); const value = await foregroundResponse; if (inlineValue && c.latestEventRevision > value.stateRevision) { if (request === c.taskRequest && requestedMember === c.memberId) c.scheduleTasks(); return; } if (!await c.alignTaskResult(value, requestedMember, () => request === c.taskRequest && (!projection || c.duoEnabled()) && (!inlineValue || c.latestEventRevision <= value.stateRevision), controller.signal)) { if (request === c.taskRequest && requestedMember === c.memberId) c.scheduleTasks(); return; } await c.acceptTaskResult(value, { inline: !!inlineValue }); if (request !== c.taskRequest || requestedMember !== c.memberId || c.result !== value || value.stateRevision !== c.state.revision || (inlineValue && c.latestEventRevision > value.stateRevision)) return; c.$('task-engine-status').replaceChildren(c.el('span', c.taskEngineCount(value)), ...(c.advanced() ? [c.button('Details', c.engineDetails)] : [])); if (c.taskHealth && !c.taskHealth.ready) c.workerStatus(c.taskHealth); } catch (error) { if (request === c.taskRequest && error.code === 'TASK_RESULTS_UNAVAILABLE') { c.$('task-engine-status').replaceChildren(c.el('span', c.viewerTaskWait())); return; } if (request === c.taskRequest && error.name !== 'AbortError') c.showTaskLoadError(error); }
-    finally { if (c.taskController === controller) c.taskInFlight = false; }
+    try { const inlineValue = c.takeInlineTasks(requestedMember, c.state.revision, projection, undefined, controller.signal); if (!inlineValue) c.paintDeferredTasks(); const foregroundResponse = inlineValue ? Promise.resolve(inlineValue) : c.fetchSavedTasks(requestedMember, c.state.revision, projection, controller.signal); c.startDuoTaskLoad(true); const value = await foregroundResponse; if (inlineValue && c.latestEventRevision > value.stateRevision) { if (request === c.taskRequest && requestedMember === c.memberId) c.scheduleTasks(); return; } if (!await c.alignTaskResult(value, requestedMember, () => request === c.taskRequest && (!projection || c.duoEnabled()) && (!inlineValue || c.latestEventRevision <= value.stateRevision), controller.signal)) { if (request === c.taskRequest && requestedMember === c.memberId) c.scheduleTasks(); return; } await c.acceptTaskResult(value, { inline: !!inlineValue }); if (request !== c.taskRequest || requestedMember !== c.memberId || c.result !== value || value.stateRevision !== c.state.revision || (inlineValue && c.latestEventRevision > value.stateRevision)) return; c.$('task-engine-status').replaceChildren(c.el('span', c.taskEngineCount(value)), ...(c.advanced() ? [c.button('Details', c.engineDetails)] : [])); if (c.taskHealth && !c.taskHealth.ready) c.workerStatus(c.taskHealth); } catch (error) { if (request === c.taskRequest && error.code === 'TASK_RESULTS_UNAVAILABLE') { c.$('task-engine-status').replaceChildren(c.el('span', c.viewerTaskWait())); return; } if (request === c.taskRequest && error.name !== 'AbortError') c.showTaskLoadError(error); }
+    finally { if (c.taskController === controller) c.taskInFlight = false; c.paintDeferredTasks(); }
   }
 
   function showTaskLoadError(error) {
@@ -358,6 +369,7 @@ export function createScreenLoading(c) {
     c.taskInFlight = true; c.taskLoadError = undefined;
     request.promise = (async () => {
       const inlineValue = c.takeInlineTasks(requestedMember, revision, request.projection, undefined, controller.signal);
+      if (!inlineValue) c.paintDeferredTasks();
       const foregroundResponse = inlineValue ? Promise.resolve(inlineValue) : c.fetchSavedTasks(requestedMember, revision, request.projection, controller.signal);
       c.startDuoTaskLoad(true);
       const value = await foregroundResponse;
@@ -375,6 +387,7 @@ export function createScreenLoading(c) {
     return request.promise.finally(() => {
       if (c.foregroundTaskLoad === request) c.foregroundTaskLoad = undefined;
       if (c.taskController === controller) c.taskInFlight = false;
+      c.paintDeferredTasks();
     });
   }
 
@@ -508,5 +521,5 @@ export function createScreenLoading(c) {
     return value;
   }
 
-  Object.assign(c, { foregroundProjection, foregroundCompatible, foregroundTaskPath, scheduleTasks, earlyTaskScopeCurrent, discardEarlyTasks, hasProvisionalTasks, beginGameplayAttempt, inlineTaskRequest, offerInlineTasks, takeInlineTasks, finishGameplayAttempt, clearClaimedEarlyTasks, savedTaskPath, primeSavedTasks, fetchSavedTasks, foregroundSettled, ensureForegroundSettled, advisoryApi, workerStatus, alignTaskResult, reconcileForegroundMode, loadTasks, runTaskLoad, showTaskLoadError, ensureResult, ensurePlanningResult, ensureFullDefinitions, ensureFullResult, ensureChunkSearch, acceptTaskResult, completedResult });
+  Object.assign(c, { foregroundProjection, foregroundCompatible, foregroundTaskPath, scheduleTasks, earlyTaskScopeCurrent, discardEarlyTasks, hasProvisionalTasks, beginGameplayAttempt, inlineTaskRequest, offerInlineTasks, inlineTasksReady, paintDeferredTasks, takeInlineTasks, finishGameplayAttempt, clearClaimedEarlyTasks, savedTaskPath, primeSavedTasks, fetchSavedTasks, foregroundSettled, ensureForegroundSettled, advisoryApi, workerStatus, alignTaskResult, reconcileForegroundMode, loadTasks, runTaskLoad, showTaskLoadError, ensureResult, ensurePlanningResult, ensureFullDefinitions, ensureFullResult, ensureChunkSearch, acceptTaskResult, completedResult });
 }
