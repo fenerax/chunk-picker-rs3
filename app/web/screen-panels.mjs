@@ -31,6 +31,8 @@ export function createScreenPanels(c) {
     predictUnlock: c.predictUnlock, unlockable: id => c.canWrite() && !!c.world?.surface.has(String(id)) && !c.member().unlocked.includes(String(id)) };
 
   c.panelContext.canWriteMember = id => c.canWrite() && !c.sandbox.active && (!c.sessionMember || c.sessionMember === id);
+  c.panelContext.canWriteTravelFacts = id => c.canWrite() && !c.sandbox.active
+    && (c.sessionAdmin || c.sessionMember === id || c.panelContext.guest === true);
   c.panelContext.canRenameMember = id => c.canWrite() && !c.sandbox.active && c.sessionMember === id;
   c.panelContext.isSandbox = () => c.sandbox.active;
   c.panelContext.supportsFeature = c.supportsFeature;

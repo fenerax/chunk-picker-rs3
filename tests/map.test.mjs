@@ -575,7 +575,7 @@ test('group view dims a disconnected partner tab and explains travel in its tool
   const { map, world, state, tooltip, flush } = harness(t);
   map.setModel({ world, state, memberId: 'one', groupView: true });
   map.pointerMove({ clientX: 250, clientY: 170 }); flush();
-  assert.match(tooltip.textContent, /Two's chunk, not connected for One: no route out/);
+  assert.match(tooltip.textContent, /Two's chunk, not connected for One: No verified route there/);
   const opacity = [], context = { beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, fill() { opacity.push(this.globalAlpha); }, stroke() {} };
   map.drawOwnerTabs(context, [map.members[1]], 0, 0, 50, '7751'); assert.deepEqual(opacity, [.3]);
   state.members[0].teleports = [{ id: 'out', label: 'Out', destination: '7751', available: true }, { id: 'home', label: 'Home', destination: '7495', available: true }];

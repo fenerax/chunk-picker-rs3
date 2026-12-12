@@ -6,14 +6,17 @@ import { TRANSPORT_ROUTES } from '../data/transport-routes.mjs';
 import { surfaceLodestones } from '../data/lodestones.mjs';
 
 const baseOf = id => id.split('-')[0];
-export const ONE_WAY_REASON = "One-way for now: there’s no way back to your chunks from here. Activate a lodestone in your own area first.";
+export const ONE_WAY_REASON = 'No verified return to your chunks. Check your lodestones, teleport supplies and custom routes.';
 
 // This module calls the shared journey evaluator with already evaluated rows.
 // It never evaluates routes recursively or turns a teleport arrival into a root.
 export function requireTeleportReturns(world, state, memberId, rows, options = {}) {
   // Carpet roll options are journeys too: budget the paid outward and return
   // legs, including the monkey colony's directed service, before offering one.
-  const needsReturn = row => row.kind === 'carpet' || row.global || ['teleport', 'lodestone', 'portal'].includes(row.kind) && !row.bidirectional;
+  // A disabled jewellery destination cannot supply either leg. Avoid building
+  // a candidate graph for it or hiding the actual blocker behind a return warning.
+  const needsReturn = row => !(row.jewellery && !row.available)
+    && (row.kind === 'carpet' || row.global || ['teleport', 'lodestone', 'portal'].includes(row.kind) && !row.bidirectional);
   if (!rows.some(needsReturn)) return rows;
   const member = state.members.find(row => row.id === memberId);
   const owned = new Set(member.unlocked ?? []), overrides = options.sectionOverrides ?? member.sectionOverrides ?? {};
@@ -44,7 +47,13 @@ export function requireTeleportReturns(world, state, memberId, rows, options = {
     // Derive the budget once, rather than rescanning task/fact inputs for each
     // landing. The graph and Pareto journey evaluator remain unchanged.
     const common = { ...options, typedRoutes: rows, transportBudgetOverride: budget, _skipNoop: true, _requireReturn: true };
+    // All costs are nonnegative. Once we have a free global return, no
+    // candidate landing can improve it or rescue an unaffordable outward leg.
+    const withFreeReturn = () => rows.map(row => !needsReturn(row) || affordableTransportCost(row.cost ?? {}, budget));
+    if (roots.size && estimatedHome) return withFreeReturn();
     const home = transportReachabilityPaths(world, state, memberId, initial, { ...common, claimed });
+    if (roots.size && escapes.some(row => !Object.keys(row.cost).length
+      && home.returnPaths?.get(row.to)?.some(cost => !Object.keys(cost).length))) return withFreeReturn();
     const byBase = new Map();
     const journeysTo = to => {
       const base = baseOf(to);
@@ -56,8 +65,7 @@ export function requireTeleportReturns(world, state, memberId, rows, options = {
     const escapeCosts = escapes.flatMap(row => (journeysTo(row.to).returnPaths?.get(row.to) ?? []).map(cost => addTransportCosts(row.cost, cost)));
     return rows.map(row => {
       if (!needsReturn(row)) return true;
-      let back = roots.size > 0 && (estimatedHome && affordableTransportCost(row.cost ?? {}, budget)
-        || escapeCosts.some(cost => affordableTransportCost(addTransportCosts(row.cost ?? {}, cost), budget)));
+      let back = roots.size > 0 && escapeCosts.some(cost => affordableTransportCost(addTransportCosts(row.cost ?? {}, cost), budget));
       if (!back && row.to) {
         back = (journeysTo(row.to).returnPaths?.get(row.to) ?? []).some(cost => affordableTransportCost(addTransportCosts(row.cost ?? {}, cost), budget));
       }
@@ -72,7 +80,7 @@ export function requireTeleportReturns(world, state, memberId, rows, options = {
   const catalogue = options.transportRoutes ?? TRANSPORT_ROUTES;
   const key = options.returnProofCache === false ? null : JSON.stringify([
     memberId, f2p, [...initial], [...claimed], overrides, budget, estimatedHome, !!options._physicalUpper, !!options._proofLower,
-    rows.map(row => [row.id, row.from, row.to, row.available, row.global, row.kind, row.bidirectional, row.cost]),
+    rows.map(row => [row.id, row.from, row.to, row.available, row.global, row.kind, row.bidirectional, row.cost, !!row.jewellery]),
     (member.teleports ?? []).filter(row => row.available && (!row.consumable || state.rules?.['roll.consumableTeleports'])).map(row => row.destination),
     (options.lodestones ?? surfaceLodestones).map(row => [row.chunkId, row.location, row.f2p]),
     (catalogue.stations ?? []).map(row => [row.id, row.chunkId]),

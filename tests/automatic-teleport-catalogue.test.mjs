@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { inflateRawSync } from 'node:zlib';
 import { TRANSPORT_ROUTES } from '../app/data/transport-routes.mjs';
+import { withJewelleryRoutes } from '../app/data/transport-jewellery.mjs';
+import { selectedDataset } from '../app/dataset-runtime.mjs';
+import { buildWorld } from '../app/data/world.mjs';
+import { evaluateTransportRoutes, resolveTransportStation, transportBudget } from '../app/core/transport-access.mjs';
+import { partnerConnections } from '../app/core/rules.mjs';
+import { configureAutomaticTransport } from '../app/core/automatic-transport.mjs';
 import { AUTOMATIC_TELEPORT_PATHS, buildAutomaticTeleportCatalogue } from '../scripts/build-automatic-teleport-catalogue.mjs';
 import { sha256RepositoryText } from '../scripts/lib/provenance-hash.mjs';
 
@@ -17,14 +25,89 @@ const stationById = new Map(TRANSPORT_ROUTES.stations.map(row => [row.id, row]))
 
 test('automatic catalogue reproduces with canonical repository hashes and preserves manual routes', () => {
   for (const input of TRANSPORT_ROUTES.inputs) assert.equal(input.sha256, sha256RepositoryText(bytes(input.path)));
-  assert.deepEqual(buildAutomaticTeleportCatalogue(baseline, supplement, components, evidence, rollDestinations, TRANSPORT_ROUTES.inputs), TRANSPORT_ROUTES);
+  const original = buildAutomaticTeleportCatalogue(baseline, supplement, components, evidence, rollDestinations, TRANSPORT_ROUTES.inputs);
+  assert.deepEqual(original, read(AUTOMATIC_TELEPORT_PATHS.output));
+  assert.deepEqual(withJewelleryRoutes(original), TRANSPORT_ROUTES);
+  assert.equal(withJewelleryRoutes(TRANSPORT_ROUTES), TRANSPORT_ROUTES);
   for (const old of baseline.routes) {
     const current = structuredClone(byId.get(old.id)); delete current.automatic; delete current.rollDestination;
     assert.deepEqual(current, old, old.id);
   }
   for (const old of baseline.stations) assert.deepEqual(stationById.get(old.id), old, old.id);
-  assert.equal(TRANSPORT_ROUTES.summary.routes, baseline.routes.length + 10);
+  assert.equal(TRANSPORT_ROUTES.summary.routes, baseline.routes.length + 19);
   assert.equal(TRANSPORT_ROUTES.summary.f2p, baseline.summary.f2p + 9);
+});
+
+test('jewellery uses verified destination tiles and a common budget per item', () => {
+  const world = buildWorld(read('rs3-chunkpicker-chunkinfo-export.json'), { dataset: selectedDataset });
+  const masks = read('app/data/training/banking-masks.v1.json');
+  const routes = TRANSPORT_ROUTES.routes.filter(route => route.automatic?.jewellery);
+  assert.equal(routes.length, 9);
+  for (const route of routes) {
+    const station = stationById.get(route.to);
+    const { x, y, plane, mapId, chunkId, componentWitness: witness } = station;
+    const { resource } = route.automatic.jewellery;
+    assert.equal(route.members, true);
+    assert.equal(route.consumable, true);
+    assert.deepEqual(route.requirements.items, [{ name: resource, quantity: 1, consumed: true }]);
+    assert.equal(witness.maskSha256, masks.provenance.collisionSha256);
+    const mask = inflateRawSync(Buffer.from(masks.regions.find(row => String(row[0]) === chunkId)[1], 'base64'));
+    const index = (x % 64) * 64 + y % 64;
+    assert.ok(mask[8192 + index], route.id);
+    assert.equal(mask.readUInt16LE(index * 2), witness.evidence.label);
+    assert.equal(resolveTransportStation(world, station).location, witness.componentId, route.id);
+    const digest = createHash('sha256').update(JSON.stringify({ x, y, plane, mapId, chunkId })).digest('hex');
+    assert.equal(digest, route.rollDestination.evidence.coordinateSha256);
+  }
+});
+
+test('a personal desert return connects the group only with an affordable outward leg', () => {
+  const world = buildWorld(read('rs3-chunkpicker-chunkinfo-export.json'), { dataset: selectedDataset });
+  const id = 'item--enlightened-amulet-desert-bandit-camp-entrance';
+  const home = { id: 'town', label: 'Confirmed town landing', available: true, consumable: false, destination: '12086' };
+  const actor = { id: 'a', name: 'South', unlocked: ['12590', '12591'], teleports: [home],
+    transportFacts: { items: { 'Enlightened amulet': 35 } } };
+  const other = { id: 'b', name: 'North', unlocked: ['12086'], teleports: [home] };
+  const state = { members: [actor, other], rules: { 'content.f2p': false, 'travel.automatic': true,
+    'access.shared': true, 'access.transport': true, 'roll.consumableTeleports': true } };
+  configureAutomaticTransport(world, { definitions: {}, engine: { evaluate(input, who) {
+    assert.equal(input.rules['access.transport'], false);
+    return { access: { components: [who === 'a' ? '12591-1000001' : '12086-1000001'] } };
+  } } });
+  const check = () => partnerConnections(world, state, 'a').byChunk['12086'];
+  const route = () => evaluateTransportRoutes(world, state, 'a').find(row => row.id === id);
+  assert.equal(route().to, '12590-1000001');
+  assert.equal(route().available, true);
+  assert.deepEqual(route().cost, { 'items:Enlightened amulet': 1 });
+  assert.equal(transportBudget(state, 'a', undefined, world)['items:Enlightened amulet'], 35);
+  assert.equal(check().connected, true);
+  assert.match(check().back, /Enlightened amulet/);
+  assert.equal(partnerConnections(world, state, 'b').byChunk['12590'].connected, false);
+  other.transportFacts = structuredClone(actor.transportFacts);
+  assert.equal(partnerConnections(world, state, 'b').byChunk['12590'].connected, true);
+  actor.transportFacts.items['Enlightened amulet'] = 0;
+  assert.equal(check().connected, false, 'a partner declaration cannot fund my return');
+  actor.teleportOverrides = { [id]: true };
+  assert.equal(route().available, false, 'confirming a destination cannot fund the teleport');
+  assert.ok(route().unmet.some(issue => issue.requirement === 'items'));
+  assert.ok(!route().unmet.some(issue => issue.requirement === 'return-route'));
+  actor.transportFacts.items['Enlightened amulet'] = 1;
+  actor.transportFacts.conditions = { 'teleport-origin-permitted': false };
+  assert.equal(route().available, false, 'a blocked origin stays blocked even with a usable destination');
+  assert.equal(check().connected, false);
+  delete actor.transportFacts.conditions;
+  delete actor.teleportOverrides;
+  assert.equal(check().connected, true);
+  state.rules['roll.consumableTeleports'] = false;
+  assert.equal(check().connected, false);
+  assert.ok(!route().unmet.some(issue => issue.requirement === 'return-route'));
+  state.rules['roll.consumableTeleports'] = true;
+  state.rules['content.f2p'] = true;
+  assert.equal(route().available, false);
+  state.rules['content.f2p'] = false;
+  actor.teleports = [];
+  actor.teleportOverrides = { 'home-teleport--lodestone-edgeville': true };
+  assert.equal(check().connected, false, 'activation alone cannot certify the landing');
 });
 
 test('current F2P standard spells distinguish personal cast requirements and members quest alternatives', () => {

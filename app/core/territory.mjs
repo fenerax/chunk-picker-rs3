@@ -121,15 +121,15 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
     for (const id of owned) { nodes.add(id); const base = baseOf(id); if (!byBase.has(base)) byBase.set(base, new Set()); byBase.get(base).add(id); }
   }
   const outgoing = new Map(), incoming = new Map(), edgeDetails = new Map(), costOut = new Map(), costBack = new Map();
-  const addEdge = (from, to, typed = false, cost = {}) => {
+  const addEdge = (from, to, typed = false, cost = {}, detail) => {
     if (!nodes.has(from) || !nodes.has(to)) return;
     // Nonlocal retained dependencies include boats and unverified typos. They
     // do not establish an adjacent walking boundary for this travel policy.
     if (!typed && baseOf(from) !== baseOf(to) && !(world.neighbors.get(baseOf(from)) ?? []).includes(baseOf(to))) return;
     if (!outgoing.has(from)) outgoing.set(from, new Set()); outgoing.get(from).add(to);
     if (!incoming.has(to)) incoming.set(to, new Set()); incoming.get(to).add(from);
-    if (!costOut.has(from)) costOut.set(from, []); costOut.get(from).push({ to, cost });
-    if (!costBack.has(to)) costBack.set(to, []); costBack.get(to).push({ to: from, cost });
+    if (!costOut.has(from)) costOut.set(from, []); costOut.get(from).push({ to, cost, detail });
+    if (!costBack.has(to)) costBack.set(to, []); costBack.get(to).push({ to: from, cost, detail });
   };
   for (const target of nodes) {
     const [base, part = '0'] = target.split('-');
@@ -144,7 +144,11 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
     const targets = to.includes('-') ? [to] : byBase.get(to) ?? [];
     for (const source of sources) for (const target of targets) addEdge(source, target);
   }
-  for (const edge of transportEdges(typed)) { addEdge(edge.from, edge.to, true, edge.cost); edgeDetails.set(`${edge.from}\u0000${edge.to}`, `transport ${edge.id}`); }
+  for (const edge of transportEdges(typed)) {
+    const detail = `transport ${edge.id}`;
+    addEdge(edge.from, edge.to, true, edge.cost, detail);
+    edgeDetails.set(`${edge.from}\u0000${edge.to}`, detail);
+  }
   const landing = destination => nodes.has(destination) ? destination : destination.includes('-') ? nodes.has(baseOf(destination)) ? baseOf(destination) : null : sorted(byBase.get(destination) ?? []).find(id => id === `${destination}-1`);
   const teleports = (member.teleports ?? []).filter(teleport => teleport.available && (!teleport.consumable || state.rules?.['roll.consumableTeleports']))
     .map(teleport => ({ to: landing(teleport.destination), detail: `${teleport.label || teleport.id} teleport` })).filter(teleport => teleport.to);
@@ -162,8 +166,8 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
   // Global confirmed teleports are usable from every admitted node; retain
   // their cost on each journey, rather than assuming a free return.
   if (personal.size) for (const teleport of teleports) for (const id of nodes) {
-    if (!costOut.has(id)) costOut.set(id, []); costOut.get(id).push({ to: teleport.to, cost: teleport.cost ?? {} });
-    if (!costBack.has(teleport.to)) costBack.set(teleport.to, []); costBack.get(teleport.to).push({ to: id, cost: teleport.cost ?? {} });
+    if (!costOut.has(id)) costOut.set(id, []); costOut.get(id).push({ to: teleport.to, cost: teleport.cost ?? {}, detail: teleport.detail });
+    if (!costBack.has(teleport.to)) costBack.set(teleport.to, []); costBack.get(teleport.to).push({ to: id, cost: teleport.cost ?? {}, detail: teleport.detail });
   }
   const journeyRoots = personalTravelSeeds ? new Set([...focusedSeeds].filter(id => personal.has(id))) : personal;
   const journeys = typed.length || automatic;
@@ -172,7 +176,8 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
     claimed: new Set(state.members.flatMap(owner => owner.unlocked ?? [])), sectionOverrides: blocked,
     transportRoutes: catalogue, transportFactsByMember: transportFactsByMember ?? world.transportFactsByMember,
     typedRoutes: typed, transportMemo, transportBudgetOverride: budget, lodestones, _skipNoop: true }).returnPaths : null;
-  const outward = journeys ? affordableTransportPaths([...journeyRoots].map(id => ({ id })), costOut, budget) : null;
+  const via = !_bound && typed.some(route => route.available && route.jewellery) ? new WeakMap() : null;
+  const outward = journeys ? affordableTransportPaths([...journeyRoots].map(id => ({ id })), costOut, budget, via) : null;
   if (outward) for (const id of out.keys()) if (!outward.has(id)) out.delete(id);
   const back = new Map(), reverseQueue = [];
   const returnTo = (id, detail) => { if (!back.has(id)) { back.set(id, detail); reverseQueue.push(id); } };
@@ -187,13 +192,35 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
   const returnLeg = [...activated.map(stone => ({ to: stone.to, detail: `${stone.name} lodestone` })), ...teleports].find(leg => back.has(leg.to));
   if (returnLeg) for (const id of out.keys()) if (!back.has(id)) returnTo(id, `${returnLeg.detail}${personal.has(returnLeg.to) ? '' : `; ${back.get(returnLeg.to)}`}`);
   for (const stone of activated) for (const id of nodes) {
-    if (!costBack.has(stone.to)) costBack.set(stone.to, []); costBack.get(stone.to).push({ to: id, cost: {} });
+    if (!costBack.has(stone.to)) costBack.set(stone.to, []); costBack.get(stone.to).push({ to: id, cost: {}, detail: `${stone.name} lodestone` });
   }
   const returnSeeds = [...journeyRoots].map(id => ({ id }));
-  for (const [id, costs] of homeReturns ?? []) if (nodes.has(id)) for (const cost of costs) returnSeeds.push({ id, cost });
-  const returnPaths = journeys ? affordableTransportPaths(returnSeeds, costBack, budget) : null;
+  for (const [id, costs] of homeReturns ?? []) if (nodes.has(id) && !journeyRoots.has(id)) for (const cost of costs) {
+    returnSeeds.push({ id, cost });
+    if (via) {
+      const direct = teleports.find(leg => journeyRoots.has(leg.to) && affordableTransportCost(leg.cost ?? {}, cost));
+      via.set(cost, { detail: direct?.detail ?? 'available teleport home' });
+    }
+  }
+  const returnPaths = journeys ? affordableTransportPaths(returnSeeds, costBack, budget, via) : null;
+  // One charge may pay for either direction, never both. Explain the same
+  // affordable pair used for admission, even when the first BFS labels differ.
+  function describe(cost, reverse) {
+    const parts = [];
+    for (let leg = via.get(cost); leg; leg = via.get(leg.previous?.cost)) {
+      parts.push(leg.detail);
+    }
+    return (reverse ? parts : parts.reverse()).join('; ');
+  }
   const connected = new Set([...out.keys()].filter(id => back.has(id) && (!journeys || (outward.get(id) ?? []).some(outCost =>
-    (returnPaths.get(id) ?? []).some(backCost => affordableTransportCost(addTransportCosts(outCost, backCost), budget)))))), regions = [], byChunk = {};
+    (returnPaths.get(id) ?? []).some(backCost => {
+      if (!affordableTransportCost(addTransportCosts(outCost, backCost), budget)) return false;
+      if (via && !personal.has(id)) {
+        out.set(id, describe(outCost, false) || out.get(id));
+        back.set(id, describe(backCost, true) || back.get(id));
+      }
+      return true;
+    }))))), regions = [], byChunk = {};
   for (const owner of state.members.filter(owner => owner.id !== memberId)) {
     const remaining = new Set(partnerNodes.get(owner.id));
     while (remaining.size) {
@@ -204,7 +231,7 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
       }
       const reached = component.filter(id => out.has(id)), admitted = component.filter(id => connected.has(id));
       const region = { ownerId: owner.id, ownerName: owner.name || owner.id, sections: sorted(component), bases: sorted(new Set(component.map(baseOf))), connected: admitted.length === component.length,
-        out: reached.length ? out.get(reached[0]) : null, back: admitted.length ? back.get(admitted[0]) : null,
+        out: reached.length ? out.get(admitted[0] ?? reached[0]) : null, back: admitted.length ? back.get(admitted[0]) : null,
         reason: !reached.length ? 'no route out' : admitted.length !== component.length ? 'no route back' : null };
       regions.push(region);
       for (const id of component) {

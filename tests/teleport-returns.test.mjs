@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { buildWorld } from '../app/data/world.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { evaluateTransportRoutes, transportReachabilityPaths } from '../app/core/transport-access.mjs';
-import { personalTeleportRows, ONE_WAY_REASON } from '../app/core/teleport-returns.mjs';
+import { personalTeleportRows, requireTeleportReturns, ONE_WAY_REASON } from '../app/core/teleport-returns.mjs';
 import { evaluateRollPool, createRuleRegistry, teleportRollCandidates, builtInRules } from '../app/core/rules.mjs';
 import { configureAutomaticTransport } from '../app/core/automatic-transport.mjs';
 import { createTaskEngine } from '../app/tasks/engine.mjs';
@@ -78,6 +78,26 @@ test('an activated owned home enables the other activated stones; disabling it c
   assert.ok(f.pool().includes(lumbridge)); assert.ok(f.pool().includes(burthorpe));
   f.state.members[0].teleportOverrides = { [`stone-${island}`]: false };
   assert.ok(f.rows().every(row => !row.available));
+});
+
+test('a proven free escape avoids rebuilding the travel graph for each candidate landing', () => {
+  const { world, state, catalogue } = fixture();
+  const original = world.sectionTopology[Symbol.iterator];
+  let traversals = 0;
+  world.sectionTopology[Symbol.iterator] = function () { traversals++; return original.call(this); };
+  const leg = (to, cost = {}) => ({ id: to, to, kind: 'teleport', global: true, available: true, cost, unmet: [], unknown: [] });
+  const check = rows => requireTeleportReturns(world, state, 'explorer', rows, {
+    transportRoutes: catalogue, lodestones: [], returnProofCache: false, transportBudgetOverride: { 'items:charge': 1 },
+  });
+  const closed = { ...leg(foot), available: false, jewellery: { resource: 'charge' } };
+  assert.equal(check([closed])[0].available, false);
+  assert.equal(traversals, 0, 'no proof graph for disabled jewellery');
+  const routes = [leg(burthorpe), leg(foot, { 'items:charge': 1 }), leg(island)];
+  assert.deepEqual(check(routes).map(row => row.available), [true, true, true]);
+  assert.equal(traversals, 1, 'the claimed graph proves the free escape even when home is listed last');
+  routes[2].cost = { 'items:charge': 1 };
+  assert.equal(check(routes)[1].available, false, 'a paid return cannot reuse the outbound charge');
+  assert.equal(check(routes.slice(0, 2))[0].available, false, 'the escape must exist');
 });
 
 test('an activated lodestone reachable on foot supplies a way home without owning its landing', () => {

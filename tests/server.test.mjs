@@ -243,7 +243,7 @@ test('browser entry point and its module dependencies are served through exact a
   for (const route of ['/map.mjs', '/display-world.mjs', '/core/rule-registry.mjs', '/core/rules.mjs']) assert.ok(seen.has(route), `${route} must be reachable from the entry point or optional full-state tools.`);
   for (const route of ['/data/world.mjs', '/tasks/rates.mjs']) assert.equal((await api(route)).status, 200, `Optional full reference dependency ${route} remains served.`);
   assert.ok(seen.has('/tasks/migration.mjs'), 'The rules module migration dependency must be reachable.');
-  for (const route of ['/core/transport-access.mjs', '/core/automatic-transport.mjs', '/teleports.mjs', '/data/transport-routes.mjs', '/data/transport-routes.2026-10-09.v2.json']) assert.ok(seen.has(route), `${route} must be browser-loadable even when transport admission defaults off.`);
+  for (const route of ['/core/transport-access.mjs', '/core/automatic-transport.mjs', '/teleports.mjs', '/data/transport-routes.mjs', '/data/transport-jewellery.mjs', '/data/transport-routes.2026-10-09.v2.json']) assert.ok(seen.has(route), `${route} must be browser-loadable even when transport admission defaults off.`);
   assert.equal((await api('/teleports.css')).status, 200);
   assert.equal((await api('/data/transport-routes.2026-10-09.v1.json')).status, 404, 'Unselected historical component metadata is not served.');
   assert.equal((await api('/data/transport-routes.2026-10-08.v1.json')).status, 404, 'Unselected historical metadata is not served.');

@@ -517,6 +517,23 @@ test('partner round trips cannot bypass reviewed lodestone overrides, special bu
   assert.equal(connected(), true, 'Automatic OFF retains its historical raw activation behavior');
 });
 
+test('partner route labels use the same affordable outward and return legs', () => {
+  const { world, state } = fixture();
+  const charged = (name, to) => ({ id: name, name, kind: 'teleport', global: true, available: true,
+    jewellery: { resource: 'charge' }, cost: { 'items:charge': 1 }, to });
+  const out = charged('charged outward', '11569'), back = charged('charged return', '12853');
+  const free = { id: 'free', name: 'free outward', kind: 'teleport', global: true, available: true, cost: {}, to: '11569' };
+  const journey = (typedRoutes, charges) => evaluatePartnerConnections(world, state, 'actor1', {
+    typedRoutes, lodestones: [], transportBudgetOverride: { 'items:charge': charges }, personalTravelSeeds: ['12853'],
+  }).byChunk['11569'];
+  assert.equal(journey([out, back], 1).connected, false);
+  assert.equal(journey([out, back], 2).connected, true);
+  const mixed = journey([out, free, back], 1);
+  assert.equal(mixed.connected, true);
+  assert.equal(mixed.out, 'free outward teleport');
+  assert.equal(mixed.back, 'charged return teleport');
+});
+
 test('a dominating zero-cost path replaces a full frontier of paid alternatives', () => {
   const seeds = Array.from({ length: 64 }, (_, i) => ({ id: 'target', cost: { [`items:token-${i}`]: 1 } }));
   seeds.push({ id: 'zero' });

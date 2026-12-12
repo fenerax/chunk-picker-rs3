@@ -250,8 +250,12 @@ export function evaluateTransportRoutes(world, state, memberId, { transportRoute
     const override = (automatic || _physical) && typeof member.teleportOverrides?.[route.id] === 'boolean' ? member.teleportOverrides[route.id] : null;
     // An override declares personal capability, never endpoint geometry or a
     // house-rule exception. Costs remain budgeted on every leg.
+    // An override cannot supply a missing charge or remove an explicit
+    // origin block. Geometry-only bounds still relax personal requirements.
     const personalRequirement = value => ['levels', 'quests', 'items', 'currencies', 'conditions', 'confirmations'].includes(value.requirement)
       && value.needed !== undefined
+      && !(!_physical && route.automatic?.jewellery && (value.requirement === 'items'
+        || value.key === 'teleport-origin-permitted' && value.actual === false))
       && !(value.requirement === 'conditions' && value.key === 'membership');
     if (override === true || _physical) {
       for (const list of [unmet, unknown]) for (let index = list.length - 1; index >= 0; index--) if (personalRequirement(list[index])
@@ -267,6 +271,7 @@ export function evaluateTransportRoutes(world, state, memberId, { transportRoute
       && automaticContext.facts.confirmations['canoe-familiar-state-supported'] === undefined ? ['Dismiss a familiar if present before canoe travel.'] : [];
     return { id: route.id, name: route.name, kind: route.kind, from: from.location, to: to.location, global: !!from.global,
       bidirectional: route.bidirectional === true && !from.global, available: !unmet.length && !unknown.length, unmet, unknown,
+      ...(route.automatic?.jewellery && { jewellery: route.automatic.jewellery }),
       cost: _physical ? {} : cost, provenance: route.provenance ?? [], endpointEvidence: { from: from.evidence ?? null, to: to.evidence ?? null },
       group: automaticRouteGroup(route), destination: stations.get(route.to)?.chunkId ?? null,
       destinationName: stations.get(route.to)?.name ?? world.chunks.get(stations.get(route.to)?.chunkId)?.name ?? null, estimated, levelEstimated, override, preparations, rollDestination, planningActivation };
@@ -298,7 +303,7 @@ export function evaluateTransportRoutes(world, state, memberId, { transportRoute
     if (requirement.requirement === 'levels') return `Needs ${requirement.key} ${requirement.needed}${requirement.actual === undefined ? '; personal level unknown' : `; personal level ${requirement.actual}`}.`;
     if (requirement.requirement === 'quests') return `Needs quest ${requirement.key}; personal completion ${requirement.actual === false ? 'not confirmed' : 'unknown'}.`;
     if (requirement.requirement === 'items' || requirement.requirement === 'currencies') {
-      if (automaticContext?.baseline && requirement.actual === undefined) return `${requirement.key} not obtainable from currently reachable sources.`;
+      if (automaticContext?.baseline && requirement.actual === undefined) return `No verified supply of ${requirement.key} in your reachable areas.`;
       return `Needs ${requirement.needed} ${requirement.key}; ${requirement.actual === undefined ? 'reachable supply unknown' : `${requirement.actual} available`}.`;
     }
     if (requirement.requirement === 'consumable') return 'Consumable teleport — rule off.';
@@ -317,6 +322,14 @@ export function evaluateTransportRoutes(world, state, memberId, { transportRoute
       const first = priority(a), second = priority(b);
       return (first < 0 ? 10 : first) - (second < 0 ? 10 : second);
     }).map(reasonFor);
+    if (row.jewellery && row.override !== false && !f2p) {
+      const { resource } = row.jewellery;
+      const declared = (transportFactsByMember?.[memberId] ?? member.transportFacts)?.items?.[resource];
+      if (automaticContext?.renewableBudget[`items:${resource}`]) reasons.push('A repeatable supply is available in your reachable areas.');
+      else if (declared) reasons.push(`${declared} declared charge${declared === 1 ? '' : 's'} available to this player.`);
+      else if (!automaticContext?.facts.items[resource]) reasons.push('Enter the charges you can use under Jewellery charges.');
+      else reasons.push('A reachable source provides at least one use.');
+    }
     if (!reasons.length) reasons.push(row.override === true ? 'Confirmed available by this player.' : automatic
       ? `${row.preparations?.length ? 'Usable after dismissing a familiar if present. ' : ''}Personal requirements met using obtainable supplies and game progress.${row.estimated ? ' Levels are estimated from the training you can reach.' : ''}`
       : 'Personal requirements confirmed.');
@@ -377,19 +390,21 @@ export const affordableTransportCost = (cost, budget) => Object.entries(cost).ev
 /** Pareto paths retain alternative currencies/items instead of combining
  * independent minima from different journeys. A bounded path set fails closed
  * when unusually many nondominated alternatives exist. */
-export function affordableTransportPaths(seeds, graph, budget) {
+export function affordableTransportPaths(seeds, graph, budget, via) {
   const paths = new Map(), queue = [];
   const dominates = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].every(key => (a[key] ?? 0) <= (b[key] ?? 0));
-  function add(id, cost) {
+  function add(id, cost, previous, edge) {
     if (!affordableTransportCost(cost, budget)) return;
     const prior = paths.get(id) ?? [];
     if (prior.some(old => dominates(old, cost))) return;
     const remaining = prior.filter(old => !dominates(cost, old));
     if (remaining.length >= 64) return;
+    if (via && previous) via.set(cost, { previous, detail: edge.detail ?? `walking via ${previous.id}` });
     paths.set(id, [...remaining, cost]); queue.push({ id, cost });
   }
   for (const seed of seeds) add(seed.id, seed.cost ?? {});
-  for (let cursor = 0; cursor < queue.length; cursor++) for (const edge of graph.get(queue[cursor].id) ?? []) add(edge.to, addTransportCosts(queue[cursor].cost, edge.cost ?? {}));
+  for (let cursor = 0; cursor < queue.length; cursor++) for (const edge of graph.get(queue[cursor].id) ?? [])
+    add(edge.to, addTransportCosts(queue[cursor].cost, edge.cost ?? {}), queue[cursor], edge);
   return paths;
 }
 

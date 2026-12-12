@@ -7,7 +7,7 @@ import { createChunkSections } from './chunk-sections.mjs';
 import { CACHE_SECTION_OFFSET } from './data/surface-grid.mjs';
 import { itemIcon } from './icons.mjs';
 import { createChunkQuestList } from './chunk-quest-filters.mjs';
-import { travelIntoChunk } from './teleports.mjs';
+import { travelIntoChunk, partnerRouteReason } from './teleports.mjs';
 import { appendPreviewTasks } from './preview-additions.mjs';
 
 // Main-screen chunks; shared values and callbacks live in the explicit screen context.
@@ -117,10 +117,14 @@ export function createScreenChunks(c) {
     if (!area && c.member().selected.includes(id) && c.state.rules?.['roll.selected'] === false) facts.append(c.el('p', `Hand selections are disabled for ${c.member().name}. The saved selection is kept.`, 'status-detail'));
     const connection = mine ? null : c.result?.partnerConnections?.byChunk?.[id];
     if (connection) {
-      facts.append(c.el('p', connection.connected ? `Connected ${c.state.members.length === 2 ? 'partner' : 'group'} chunk · usable by ${c.member().name}` : `${c.state.members.length === 2 ? 'Partner' : 'Group'} chunk · no round trip for ${c.member().name}`, 'status-detail'));
+      facts.append(c.el('p', connection.connected ? `Connected ${c.state.members.length === 2 ? 'partner' : 'group'} chunk · usable by ${c.member().name}` : `${c.state.members.length === 2 ? 'Partner' : 'Group'} chunk · no verified round trip for ${c.member().name}`, 'status-detail'));
       const travel = c.el('div', undefined, 'form-stack');
       if (connection.connected) travel.append(c.el('p', `Route there: ${connection.out}`, 'status-detail'), c.el('p', `Route back: ${connection.back}`, 'status-detail'));
-      else travel.append(c.el('p', connection.reason, 'status-detail'));
+      else {
+        travel.append(c.el('p', partnerRouteReason(connection.reason), 'status-detail'));
+        if (connection.out) travel.append(c.el('p', `Route there: ${connection.out}`, 'status-detail'));
+        travel.append(c.el('p', 'Check Info → Teleports for missing charges, lodestones and custom routes.', 'status-detail'));
+      }
       travel.append(c.el('p', `Connected ${c.state.members.length === 2 ? 'partner' : 'group'} chunks provide resources and training. Their tasks still belong to the player who unlocked them.`, 'status-detail'));
       facts.append(c.details('Partner connection', travel));
     }
