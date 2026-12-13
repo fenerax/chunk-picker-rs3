@@ -37,10 +37,20 @@ function cachedSurfaceReachability(transportMemo, world, state, unlocked, overri
   return reached;
 }
 
+const componentWorldCache = new WeakMap();
+function getComponentWorld(world) {
+  let cached = componentWorldCache.get(world);
+  if (!cached) {
+    cached = { ...world, cacheWalking: undefined, componentNodes: true, sectionTopology: world.cacheWalking.topology, sectionRoutes: new Map() };
+    componentWorldCache.set(world, cached);
+  }
+  return cached;
+}
+
 /** Pure directed travel over unlocked surface sections. Entry dependencies are
  * source -> destination, never inferred reciprocal edges or geometric paths.
  * sectionsByMember bounds each owner's reachable map before sharing. */
-export function evaluatePartnerConnections(world, state, memberId, { sectionsByMember = {}, lodestones = surfaceLodestones, sectionOverrides, walkingRoutes = [], transportRoutes, transportFactsByMember, typedRoutes, personalTravelSeeds, transportBudgetOverride, transportMemo, _bound } = {}) {
+export function evaluatePartnerConnections(world, state, memberId, { sectionsByMember = {}, lodestones = surfaceLodestones, sectionOverrides, walkingRoutes = [], transportRoutes, transportFactsByMember, typedRoutes, personalTravelSeeds, transportBudgetOverride, transportMemo, _bound, _homeReturns } = {}) {
   const catalogue = transportRoutes ?? world.transportRoutes;
   const focusedMember = state.members.find(owner => owner.id === memberId);
   const automatic = automaticTransportEnabled(state) && transportAccessEnabled(state);
@@ -94,14 +104,20 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
         && !componentBlocked(world, id, blocked));
     }
     const roots = personalTravelSeeds ?? [...cachedSurfaceReachability(transportMemo, world, state, focused.unlocked, blocked, f2p)];
+    let cachedHomeReturns;
     if (typed.length) {
       const claimed = new Set(state.members.flatMap(owner => owner.unlocked ?? []));
-      const focusedReach = expandTransportReachability(world, state, memberId, new Set(roots), { claimed,
+      const rootSet = new Set(roots);
+      const focusedPaths = transportReachabilityPaths(world, state, memberId, rootSet, { claimed,
         sectionOverrides: blocked, transportRoutes: catalogue, transportFactsByMember: transportFactsByMember ?? world.transportFactsByMember, transportMemo,
         typedRoutes: _bound ? typed : undefined, transportBudgetOverride: _bound ? {} : transportBudgetOverride,
         _physicalUpper: _bound === 'upper', _proofLower: _bound === 'lower', _skipNoop: !!_bound });
-      for (const owner of state.members) if (owner.id !== memberId) canonical[owner.id] = sorted(new Set([...canonical[owner.id],
-        ...[...focusedReach].filter(id => (owner.unlocked ?? []).includes(baseOf(id)))]));
+      if (!_bound && focusedPaths.returnPaths) cachedHomeReturns = { roots: rootSet, returnPaths: focusedPaths.returnPaths };
+      for (const owner of state.members) if (owner.id !== memberId) {
+        const ownerUnlocked = new Set(owner.unlocked ?? []);
+        canonical[owner.id] = sorted(new Set([...canonical[owner.id],
+          ...[...focusedPaths.keys()].filter(id => ownerUnlocked.has(baseOf(id)))]));
+      }
     }
     const allCanonical = new Set();
     for (const ids of Object.values(canonical)) for (let i = 0; i < ids.length; i++) allCanonical.add(ids[i]);
@@ -111,9 +127,9 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
     const stones = lodestones.map(stone => ({ ...stone, location: landing(stone.location ?? stone.chunkId) })).filter(stone => stone.location);
     const routes = walkingRoutes.flatMap(([from, to]) => componentLocations(world, from).flatMap(source => componentLocations(world, to)
       .filter(target => world.cacheWalking.topology.get(baseOf(target))?.get(target.split('-')[1])?.includes(source)).map(target => [source, target])));
-    const result = evaluatePartnerConnections({ ...world, cacheWalking: undefined, componentNodes: true, sectionTopology: world.cacheWalking.topology, sectionRoutes: new Map() }, converted, memberId,
+    const result = evaluatePartnerConnections(getComponentWorld(world), converted, memberId,
       { sectionsByMember: canonical, sectionOverrides: blocked, walkingRoutes: routes, lodestones: stones, typedRoutes: typed,
-        transportRoutes: catalogue, transportFactsByMember: transportFactsByMember ?? world.transportFactsByMember, personalTravelSeeds: roots, transportMemo, _bound,
+        transportRoutes: catalogue, transportFactsByMember: transportFactsByMember ?? world.transportFactsByMember, personalTravelSeeds: roots, transportMemo, _bound, _homeReturns: cachedHomeReturns,
         transportBudgetOverride: transportBudgetOverride ?? (typed.length
           ? transportBudget(state, memberId, transportFactsByMember ?? world.transportFactsByMember, world, undefined, transportMemo) : {}) });
     result.components = result.sections;
@@ -213,10 +229,12 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
   const journeyRoots = personalTravelSeeds ? new Set([...focusedSeeds].filter(id => personal.has(id))) : personal;
   const journeys = typed.length || automatic;
   const outsideHome = !_bound && automatic && typed.some(route => route.available && route.global && route.to && !nodes.has(route.to));
-  const homeReturns = outsideHome ? transportReachabilityPaths(world, state, memberId, journeyRoots, {
+  const reuseHomeReturns = outsideHome && _homeReturns
+    && journeyRoots.size === _homeReturns.roots.size && [...journeyRoots].every(id => _homeReturns.roots.has(id));
+  const homeReturns = !outsideHome ? null : reuseHomeReturns ? _homeReturns.returnPaths : transportReachabilityPaths(world, state, memberId, journeyRoots, {
     claimed: new Set(state.members.flatMap(owner => owner.unlocked ?? [])), sectionOverrides: blocked,
     transportRoutes: catalogue, transportFactsByMember: transportFactsByMember ?? world.transportFactsByMember,
-    typedRoutes: typed, transportMemo, transportBudgetOverride: budget, lodestones, _skipNoop: true }).returnPaths : null;
+    typedRoutes: typed, transportMemo, transportBudgetOverride: budget, lodestones, _skipNoop: true }).returnPaths;
   const via = !_bound && typed.some(route => route.available && route.jewellery) ? new WeakMap() : null;
   const outward = journeys ? affordableTransportPaths([...journeyRoots].map(id => ({ id })), costOut, budget, via, globalFrom.length ? { globalFrom } : undefined) : null;
   if (outward) for (const id of out.keys()) if (!outward.has(id)) out.delete(id);

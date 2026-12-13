@@ -472,6 +472,7 @@ export function affordableTransportPaths(seeds, graph, budget, via, globalEdges)
   const globalFrom = globalEdges?.globalFrom;
   const globalToBySource = globalEdges?.globalToBySource;
   const allNodes = globalEdges?.allNodes;
+  const interleave = globalEdges?.interleave === true;
   const expandedGlobalFrom = globalFrom?.length ? [] : null;
   const expandedGlobalTo = globalToBySource?.size ? [] : null;
   function add(id, cost, previous, edge) {
@@ -495,7 +496,56 @@ export function affordableTransportPaths(seeds, graph, budget, via, globalEdges)
   for (let cursor = 0; cursor < queue.length; cursor++) {
     const cur = queue[cursor];
     const edges = graph.get(cur.id);
-    if (edges) {
+    const broadcasts = expandedGlobalTo ? globalToBySource.get(cur.id) : undefined;
+    let activeBroadcasts;
+    if (broadcasts) {
+      for (let i = 0; i < broadcasts.length; i++) {
+        const edge = broadcasts[i];
+        const nextCost = addTransportCosts(cur.cost, edge.cost ?? {});
+        if (!affordableTransportCost(nextCost, budget)) continue;
+        let dominated = false;
+        for (let j = 0; j < expandedGlobalTo.length; j++) if (dominatesCost(expandedGlobalTo[j], nextCost)) { dominated = true; break; }
+        if (!dominated) (activeBroadcasts ??= []).push({ edge, nextCost });
+      }
+    }
+    if (interleave && activeBroadcasts && edges?.length) {
+      const localByTarget = new Map();
+      for (let i = 0; i < edges.length; i++) {
+        const edge = edges[i];
+        let list = localByTarget.get(edge.to);
+        if (!list) { list = []; localByTarget.set(edge.to, list); }
+        list.push(edge);
+      }
+      const capHits = new Uint8Array(activeBroadcasts.length);
+      for (let j = 0; j < allNodes.length; j++) {
+        const target = allNodes[j];
+        const local = localByTarget.get(target);
+        if (local) {
+          for (let k = 0; k < local.length; k++) add(target, addTransportCosts(cur.cost, local[k].cost ?? {}), cur, local[k]);
+          localByTarget.delete(target);
+        }
+        for (let k = 0; k < activeBroadcasts.length; k++) {
+          if (!add(target, activeBroadcasts[k].nextCost, cur, activeBroadcasts[k].edge)) capHits[k] = 1;
+        }
+      }
+      if (localByTarget.size) {
+        for (const [target, local] of localByTarget) {
+          for (let k = 0; k < local.length; k++) add(target, addTransportCosts(cur.cost, local[k].cost ?? {}), cur, local[k]);
+        }
+      }
+      for (let k = 0; k < activeBroadcasts.length; k++) {
+        if (capHits[k]) continue;
+        const nextCost = activeBroadcasts[k].nextCost;
+        let dominated = false;
+        for (let j = 0; j < expandedGlobalTo.length; j++) if (dominatesCost(expandedGlobalTo[j], nextCost)) { dominated = true; break; }
+        if (dominated) continue;
+        let w = 0;
+        for (let j = 0; j < expandedGlobalTo.length; j++) if (!dominatesCost(nextCost, expandedGlobalTo[j])) expandedGlobalTo[w++] = expandedGlobalTo[j];
+        expandedGlobalTo.length = w;
+        expandedGlobalTo.push(nextCost);
+      }
+      activeBroadcasts = undefined;
+    } else if (edges) {
       for (let i = 0; i < edges.length; i++) {
         const edge = edges[i];
         add(edge.to, addTransportCosts(cur.cost, edge.cost ?? {}), cur, edge);
@@ -518,26 +568,21 @@ export function affordableTransportPaths(seeds, graph, budget, via, globalEdges)
         }
       }
     }
-    if (expandedGlobalTo) {
-      const broadcasts = globalToBySource.get(cur.id);
-      if (broadcasts) {
-        for (let i = 0; i < broadcasts.length; i++) {
-          const edge = broadcasts[i];
-          const nextCost = addTransportCosts(cur.cost, edge.cost ?? {});
-          if (!affordableTransportCost(nextCost, budget)) continue;
-          let dominated = false;
-          for (let j = 0; j < expandedGlobalTo.length; j++) if (dominatesCost(expandedGlobalTo[j], nextCost)) { dominated = true; break; }
-          if (dominated) continue;
-          let capHit = false;
-          for (let j = 0; j < allNodes.length; j++) {
-            if (!add(allNodes[j], nextCost, cur, edge)) capHit = true;
-          }
-          if (!capHit) {
-            let w = 0;
-            for (let j = 0; j < expandedGlobalTo.length; j++) if (!dominatesCost(nextCost, expandedGlobalTo[j])) expandedGlobalTo[w++] = expandedGlobalTo[j];
-            expandedGlobalTo.length = w;
-            expandedGlobalTo.push(nextCost);
-          }
+    if (activeBroadcasts) {
+      for (let i = 0; i < activeBroadcasts.length; i++) {
+        const { edge, nextCost } = activeBroadcasts[i];
+        let dominated = false;
+        for (let j = 0; j < expandedGlobalTo.length; j++) if (dominatesCost(expandedGlobalTo[j], nextCost)) { dominated = true; break; }
+        if (dominated) continue;
+        let capHit = false;
+        for (let j = 0; j < allNodes.length; j++) {
+          if (!add(allNodes[j], nextCost, cur, edge)) capHit = true;
+        }
+        if (!capHit) {
+          let w = 0;
+          for (let j = 0; j < expandedGlobalTo.length; j++) if (!dominatesCost(nextCost, expandedGlobalTo[j])) expandedGlobalTo[w++] = expandedGlobalTo[j];
+          expandedGlobalTo.length = w;
+          expandedGlobalTo.push(nextCost);
         }
       }
     }
@@ -604,6 +649,7 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   const graph = cached?.graph ?? new Map();
   const baseNodes = cached?.baseNodes ?? new Set();
   const globalFrom = cached?.globalFrom ?? [];
+  const externalIncomingBases = cached?.externalIncomingBases ?? new Set();
   const edge = (from, to, cost = {}) => {
     if (!eligible(from) || !eligible(to)) return;
     baseNodes.add(from); baseNodes.add(to);
@@ -627,7 +673,11 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
         for (const [part, incoming] of parts) {
           const to = `${base}-${part}`;
           if (eligible(to)) baseNodes.add(to);
-          for (const source of incoming) edge(source, to);
+          for (const source of incoming) {
+            const sourceBase = baseOf(source);
+            if (!owned.has(sourceBase)) externalIncomingBases.add(sourceBase);
+            edge(source, to);
+          }
         }
       }
     } else {
@@ -636,12 +686,20 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
           const to = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
           if (eligible(to)) baseNodes.add(to);
           for (const source of incoming) {
-            if (cache || isWalkingSectionEdge(world, base, part, source)) edge(!cache && source.endsWith('-0') ? baseOf(source) : source, to);
+            if (cache || isWalkingSectionEdge(world, base, part, source)) {
+              const sourceBase = baseOf(source);
+              if (!owned.has(sourceBase)) externalIncomingBases.add(sourceBase);
+              edge(!cache && source.endsWith('-0') ? sourceBase : source, to);
+            }
           }
         }
       }
     }
-    for (const leg of transportEdges(routes)) edge(leg.from, leg.to, leg.cost);
+    for (const leg of transportEdges(routes)) {
+      const fromBase = baseOf(leg.from);
+      if (!owned.has(fromBase) && owned.has(baseOf(leg.to))) externalIncomingBases.add(fromBase);
+      edge(leg.from, leg.to, leg.cost);
+    }
     for (let i = 0; i < routes.length; i++) {
       const route = routes[i];
       if (route.available && route.global && eligible(route.to)) {
@@ -661,7 +719,7 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
     ? (cachedBudget ?? transportBudget(state, memberId, transportFactsByMember, world, undefined, transportMemo))
     : cachedBudget;
   const budget = transportBudgetOverride ?? defaultBudget;
-  if (!cached) graphCache?.set(graphKey, { graph, baseNodes, globalFrom, routes, facts: transportFactsByMember, budget: defaultBudget });
+  if (!cached) graphCache?.set(graphKey, { graph, baseNodes, globalFrom, externalIncomingBases, routes, facts: transportFactsByMember, budget: defaultBudget });
   else if (cached.budget === undefined && defaultBudget !== undefined) { cached.facts = transportFactsByMember; cached.budget = defaultBudget; }
   const reachCache = evaluationCache(transportMemo, 'reachabilityPaths', world, state);
   const reachKey = reachCache && JSON.stringify([graphKey, [...initial], _requireReturn]);
@@ -712,24 +770,31 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
       if (to && outward.has(to) && reviewedLodestoneUsable(catalogue, routes, stone, to, _proofLower, rowsById)) returns.push(to);
     }
   }
-  // Reversing an expanded graph visits each origin's local legs and then
-  // its global legs, followed by origins that have only global legs.
+  // Reverse local legs directly; global/return broadcasts expand on demand in
+  // original graph order while dominance pruning skips redundant O(V*G) sweeps.
   const reverse = new Map();
   function reverseLeg(to, from, cost) {
     let list = reverse.get(to);
     if (!list) reverse.set(to, list = []);
     list.push({ to: from, cost });
   }
-  function reverseGlobals(from) {
-    for (const leg of globalFrom) reverseLeg(leg.to, from, leg.cost);
-    for (const to of returns) reverseLeg(to, from, {});
-  }
   for (const [from, edges] of graph) {
-    for (const leg of edges) reverseLeg(leg.to, from, leg.cost);
-    reverseGlobals(from);
+    for (let i = 0; i < edges.length; i++) reverseLeg(edges[i].to, from, edges[i].cost);
   }
+  let reverseGlobalEdges;
   if (globalFrom.length || returns.length) {
-    for (const id of nodes) if (!graph.has(id) && eligible(id)) reverseGlobals(id);
+    const globalToBySource = new Map();
+    const addGlobal = (src, cost) => {
+      let list = globalToBySource.get(src);
+      if (!list) globalToBySource.set(src, list = []);
+      list.push({ cost });
+    };
+    for (let i = 0; i < globalFrom.length; i++) addGlobal(globalFrom[i].to, globalFrom[i].cost);
+    for (let i = 0; i < returns.length; i++) addGlobal(returns[i], {});
+    const allNodes = [];
+    for (const from of graph.keys()) allNodes.push(from);
+    for (const id of nodes) if (!graph.has(id) && eligible(id)) allNodes.push(id);
+    reverseGlobalEdges = { globalToBySource, allNodes, interleave: true };
   }
   const returnSeeds = [...seeds];
   // A usable home teleport can land just outside claimed territory and walk
@@ -738,7 +803,7 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   // proof already supplies its own candidate bound, so it never recurses here.
   if (!_requireReturn) for (let i = 0; i < routes.length; i++) {
     const route = routes[i];
-    if (route.available && route.global && route.to && !owned.has(baseOf(route.to))) {
+    if (route.available && route.global && route.to && !owned.has(baseOf(route.to)) && externalIncomingBases.has(baseOf(route.to))) {
       const anchor = transportReachabilityPaths(world, state, memberId, initial, { claimed: new Set([...owned, baseOf(route.to)]),
         sectionOverrides: overrides, transportRoutes, transportFactsByMember, lodestones, transportMemo, typedRoutes: routes,
         transportBudgetOverride: budget, _requireReturn: true, _skipNoop: true });
@@ -749,7 +814,7 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
       }
     }
   }
-  const back = affordableTransportPaths(returnSeeds, reverse, budget);
+  const back = affordableTransportPaths(returnSeeds, reverse, budget, undefined, reverseGlobalEdges);
   const roundTrips = new Map();
   for (const [id, costs] of outward) {
     const backCosts = back.get(id);

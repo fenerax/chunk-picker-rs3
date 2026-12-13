@@ -293,10 +293,25 @@ export function reachableSections(world, state, memberId, registry = defaultRegi
 
 /** Map/UI travel evidence; task access supplies its richer gated section sets. */
 export function partnerConnections(world, state, memberId, registry = defaultRegistry, transportMemo) {
+  let memoMap;
+  if (transportMemo) {
+    let byWorld = transportMemo.partnerConnections;
+    if (!byWorld) transportMemo.partnerConnections = byWorld = new WeakMap();
+    let byState = byWorld.get(world);
+    if (!byState) byWorld.set(world, byState = new WeakMap());
+    let byRegistry = byState.get(state);
+    if (!byRegistry) byState.set(state, byRegistry = new WeakMap());
+    memoMap = byRegistry.get(registry);
+    if (!memoMap) byRegistry.set(registry, memoMap = new Map());
+    const cached = memoMap.get(memberId);
+    if (cached) return cached;
+  }
   const memo = transportMemo ?? {};
   const noTransportState = state.rules?.[TRANSPORT_ACCESS_RULE] ? { ...state, rules: { ...state.rules, [TRANSPORT_ACCESS_RULE]: false } } : null;
-  return evaluatePartnerConnections(world, state, memberId, { sectionOverrides: effectiveSectionOverrides(state, memberContext(state, memberId, registry).member), sectionsByMember: Object.fromEntries(state.members.map(owner => [owner.id, reachableSections(world, state, owner.id, registry, memo)])),
+  const result = evaluatePartnerConnections(world, state, memberId, { sectionOverrides: effectiveSectionOverrides(state, memberContext(state, memberId, registry).member), sectionsByMember: Object.fromEntries(state.members.map(owner => [owner.id, reachableSections(world, state, owner.id, registry, memo)])),
     ...(noTransportState ? { personalTravelSeeds: reachableSections(world, noTransportState, memberId, registry, memo) } : {}), transportMemo: memo });
+  memoMap?.set(memberId, result);
+  return result;
 }
 
 // A frozen Map/Set still permits set/add. Proxy copied collections instead, with
