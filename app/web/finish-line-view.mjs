@@ -3,6 +3,7 @@ import { memberDisplay } from './screen-ui.mjs';
 import { buildFinishLineModel } from './finish-line-model.mjs';
 import { createFinishLineCopy } from './finish-line-copy.mjs';
 import { loadBiSMemberResult } from './bis-results.mjs';
+import { ensureIdentityDataset } from '../dataset-runtime.mjs';
 
 /** Shared checklist, with personal facts and a small explicit editing mode. */
 export function renderFinishLine(c, model, { edit = false, expanded = new Set(), save, addCustom, canTick = () => false, customDraft = '', onCustomDraft = () => {} } = {}) {
@@ -89,7 +90,7 @@ export function createFinishLineView(c) {
   let active, sequence = 0, loading;
   const current = run => active && run === sequence && c.dialogCurrent(active.generation);
   async function savedResults() {
-    await c.ensureFullDefinitions?.();
+    await Promise.all([c.ensureFullDefinitions?.(), c.dataset?.ensureIdentity ? c.dataset.ensureIdentity() : ensureIdentityDataset()]);
     const results = new Map();
     for (const member of c.state.members) {
       try { results.set(member.id, await loadBiSMemberResult(c, member.id)); }

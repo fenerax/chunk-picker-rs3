@@ -79,11 +79,26 @@ export function createScreenStartup(c) {
     c.$('accounts-open')?.addEventListener('click', () => { if (c.sessionAdmin) void accounts.open().catch(c.showError); });
     const overlayPanel = createOverlayPanel({ api: c.api, el: c.el, button: c.button, openDialog: c.openDialog, dialogCurrent: c.dialogCurrent, dialog: c.$('tool-dialog'), members: () => c.state?.members ?? [] });
     c.$('overlays-open')?.addEventListener('click', () => { if (c.sessionAdmin) void overlayPanel.open().catch(c.showError); });
+    const assetPrefix = c.dataset?.assetPrefix || '';
+    const isMultiPickerPath = /^\/pickers\//.test(globalThis.location?.pathname ?? '');
+    // Versioned display/rule/world definitions and the task catalogue are
+    // content-addressed and picker-independent. On single-picker reloads,
+    // starting them alongside /api/session overlaps disk-cache JSON parsing
+    // with the session round-trip without delaying cold loads or changing
+    // multi-picker session initialization order.
+    let preloadedDefinitions, preloadedRules, preloadedDisplayWorld;
+    if (assetPrefix && !isMultiPickerPath) {
+      preloadedDefinitions = read(`${assetPrefix}/data/display-definitions.json`);
+      preloadedRules = read(`${assetPrefix}/data/rule-definitions.json`);
+      preloadedDisplayWorld = read(`${assetPrefix}/data/display-world.json`);
+      for (const pending of [preloadedDefinitions, preloadedRules, preloadedDisplayWorld]) pending.catch(() => {});
+      if (c.taskCatalogue && !c.taskCatalogue.ready()) void c.taskCatalogue.load();
+    }
     const viewerSession = invites.loadSession(read).then(session => { setStartupSession(session); if (session.multiPicker) c.panelContext?.pickerSession.initialize(session); c.applySession(session); account.setSession(session); accounts.setSession(session); if (c.$('overlays-open')) c.$('overlays-open').hidden = !c.sessionAdmin; feedbackSessionReady = true; feedbackPanel.setSession(session); return session; });
     globalThis.addEventListener?.('pagehide', () => feedbackPanel.pause());
     globalThis.addEventListener?.('pageshow', event => { if (event.persisted) { c.streamSafe.refreshFromStorage(); feedbackPanel.start(); } });
     c.$('invites-open').addEventListener('click', () => invites.open().catch(c.showError));
-    const activeSession = await viewerSession;
+    const activeSession = await viewerSession.catch(error => { startup.abort(); throw error; });
     let sessionExpiredNotified = false;
     c.onSessionExpired = () => {
       if (sessionExpiredNotified) return;
@@ -99,7 +114,6 @@ export function createScreenStartup(c) {
     c.memberId ??= c.sessionMember ?? c.owners[0]?.id;
     c.syncViewCache?.();
     void c.paintStartupView();
-    const assetPrefix = c.dataset?.assetPrefix || '';
     // On reloads of a versioned document, the task catalogue is already in HTTP
     // disk cache; priming it alongside /api/state lets the first /api/tasks
     // read use compact play-v2 without delaying cold loads if it misses.
@@ -107,9 +121,9 @@ export function createScreenStartup(c) {
     const terrainManifest = c.supportsFeature?.('mapMetadata') === false ? Promise.resolve(null) : loadTerrainManifest();
     const [loaded, data, rules, displayWorld, session] = await Promise.all([
       read('/api/state'),
-      read(assetPrefix ? `${assetPrefix}/data/display-definitions.json` : '/api/definitions?view=display-v1'),
-      read(assetPrefix ? `${assetPrefix}/data/rule-definitions.json` : '/api/rules'),
-      read(assetPrefix ? `${assetPrefix}/data/display-world.json` : '/api/display-world'),
+      preloadedDefinitions ?? read(assetPrefix ? `${assetPrefix}/data/display-definitions.json` : '/api/definitions?view=display-v1'),
+      preloadedRules ?? read(assetPrefix ? `${assetPrefix}/data/rule-definitions.json` : '/api/rules'),
+      preloadedDisplayWorld ?? read(assetPrefix ? `${assetPrefix}/data/display-world.json` : '/api/display-world'),
       viewerSession,
     ]).catch(error => { startup.abort(); throw error; });
     installPictureFallbacks(document);

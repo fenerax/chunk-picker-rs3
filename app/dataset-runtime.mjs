@@ -15,8 +15,11 @@ export let selectedDataset = await (async () => {
   }
   // Versioned module URLs (/v/<16-hex>/...) carry a content digest covering the
   // dataset, so their runtime and catalogue JSONs can be served from disk cache.
+  // Split authored identity tables (~2.9 MB) out of initial boot; they are only
+  // needed on demand by Profile, Finish Line and Group Goal item search.
   const versionPrefix = /^\/v\/[a-f0-9]{16}(?=\/)/.exec(new URL(import.meta.url).pathname)?.[0] ?? '';
-  const payload = await readStartupJSON(`${versionPrefix}/data/dataset-runtime.json`,
+  const payload = await readStartupJSON(
+    versionPrefix ? `${versionPrefix}/data/dataset-runtime-core.json` : '/data/dataset-runtime.json',
     versionPrefix ? { cache: 'default' } : undefined).catch(error => { showStartupError(error); throw error; });
   function decode(value) {
     if (value === null || typeof value !== 'object') return value;
@@ -47,10 +50,24 @@ export let selectedDataset = await (async () => {
     return value;
   }
   const rawValues = payload.values, decodedValues = new Map(), cache = new Map();
+  let identityLoaded = !versionPrefix, identityLoading;
+  function ensureIdentity() {
+    if (identityLoaded) return Promise.resolve();
+    if (!identityLoading) {
+      identityLoading = readStartupJSON(`${versionPrefix}/data/dataset-runtime-identity.json`, { cache: 'default' })
+        .then(extra => {
+          for (const [key, value] of Object.entries(extra?.values ?? {})) rawValues[key] = value;
+          identityLoaded = true;
+        })
+        .catch(error => { identityLoading = undefined; throw error; });
+    }
+    return identityLoading;
+  }
   return Object.freeze({ ...payload.dataset, capabilities: payload.capabilities,
     gameDefaults: payload.gameDefaults, definitionOverlays: payload.definitionOverlays ?? [],
     ...(versionPrefix ? { assetPrefix: versionPrefix } : {}),
     status: () => payload.dataset,
+    ensureIdentity,
     value(key) {
       if (decodedValues.has(key)) return decodedValues.get(key);
       if (!Object.hasOwn(rawValues, key)) throw new Error('Game data does not contain the requested catalogue.');
@@ -91,6 +108,7 @@ if (node && process.env.RS3_TEST_DATASET_RECEIPT) {
 }
 
 export const datasetJSON = key => selectedDataset.json(key);
+export const ensureIdentityDataset = () => selectedDataset.ensureIdentity ? selectedDataset.ensureIdentity() : Promise.resolve();
 function freeze(value) {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
     if (value instanceof Map) for (const row of value.values()) freeze(row);

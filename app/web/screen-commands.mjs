@@ -362,10 +362,7 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     c.completedView.refresh();
     c.journal?.refresh();
     c.perfMark('state-adopted', { revision: c.state.revision, memberId: c.memberId });
-    if (loadTasks) {
-      if (c.deferredTaskRender) void c.loadTasks();
-      else c.scheduleTasks();
-    }
+    if (loadTasks) c.scheduleTasks();
   }
 
   Object.assign(c, { api, readRequest, command, taskDisplayState, removeChunkPreview, toggleChunk, previewChunkCommand, applyRuneMetrics, adopt, recoverPendingCommand, hasPendingCommand, pendingCommandPaused });

@@ -2357,6 +2357,12 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   };
   let activationPending;
   const PRIVATE_IMMUTABLE = 'private, max-age=31536000, immutable';
+  const DEFERRED_IDENTITY_KEYS = new Set([
+    'app/data/identity-registry.mjs#authoredTasks',
+    'app/data/identity-registry.mjs#authoredEntities',
+    'app/data/identity-registry.mjs#authoredGoals',
+    'app/data/identity-registry.mjs#authoredSources',
+  ]);
   const ruleDefinitionsBytes = Buffer.from(JSON.stringify({
     definitions: ruleRegistry.definitions.map(({ candidates, exclude, ...metadata }) => metadata),
   }));
@@ -2447,6 +2453,21 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
           cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
         }));
         await sendRepresentation(request, response, rep, { conditional: !guest }); return;
+      }
+      else if (versioned && route === '/data/dataset-runtime-core.json') {
+        const cacheKey = `dataset-runtime-core:${browserDatasetDigest}:immutable`;
+        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(Buffer.from(JSON.stringify({
+          ...browserDataset,
+          values: Object.fromEntries(Object.entries(browserDataset?.values ?? {}).filter(([key]) => !DEFERRED_IDENTITY_KEYS.has(key))),
+        })), { cacheControl: PRIVATE_IMMUTABLE }));
+        await sendRepresentation(request, response, rep, { conditional: true }); return;
+      }
+      else if (versioned && route === '/data/dataset-runtime-identity.json') {
+        const cacheKey = `dataset-runtime-identity:${browserDatasetDigest}:immutable`;
+        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(Buffer.from(JSON.stringify({
+          values: Object.fromEntries(Object.entries(browserDataset?.values ?? {}).filter(([key]) => DEFERRED_IDENTITY_KEYS.has(key))),
+        })), { cacheControl: PRIVATE_IMMUTABLE }));
+        await sendRepresentation(request, response, rep, { conditional: true }); return;
       }
       else if (versioned && route === '/data/display-definitions.json') {
         const cacheKey = `display-definitions:${dataset.digest}:immutable`;

@@ -76,6 +76,21 @@ test('real browser entry and optional full-state tools serve every module depend
   const versionPrefix = versionedMain.slice(0, -'/main.mjs'.length);
   assert.equal((await get(versionedMain)).headers.get('cache-control'), 'private, max-age=31536000, immutable');
   assert.equal((await fetch(new URL(versionedMain, origin), { redirect: 'manual' })).status, 401, 'Authenticated versioned entry');
+  const coreResp = await get(`${versionPrefix}/data/dataset-runtime-core.json`);
+  const idResp = await get(`${versionPrefix}/data/dataset-runtime-identity.json`);
+  const fullResp = await get('/data/dataset-runtime.json');
+  assert.equal(coreResp.status, 200);
+  assert.equal(idResp.status, 200);
+  assert.equal(coreResp.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  assert.equal(idResp.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  assert.equal((await fetch(new URL(`${versionPrefix}/data/dataset-runtime-core.json`, origin), { redirect: 'manual' })).status, 401);
+  assert.equal((await fetch(new URL(`${versionPrefix}/data/dataset-runtime-identity.json`, origin), { redirect: 'manual' })).status, 401);
+  assert.equal((await get('/data/dataset-runtime-core.json')).status, 404);
+  assert.equal((await get('/data/dataset-runtime-identity.json')).status, 404);
+  const [coreData, idData, fullData] = await Promise.all([coreResp.json(), idResp.json(), fullResp.json()]);
+  assert.deepEqual(Object.keys({ ...coreData.values, ...idData.values }).sort(), Object.keys(fullData.values).sort());
+  assert.ok(!Object.hasOwn(coreData.values, 'app/data/identity-registry.mjs#authoredTasks'));
+  assert.ok(Object.hasOwn(idData.values, 'app/data/identity-registry.mjs#authoredTasks'));
   assert.ok(seen.has(`${versionPrefix}/data/slayer-unlock-gates.mjs`), 'Versioned graph rewrites ../data/ imports cleanly');
   // Optional reference tools retain their own unversioned graph even when main
   // uses versioned routes. The main-only public candidate check cannot exercise this seam.

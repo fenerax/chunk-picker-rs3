@@ -5,6 +5,7 @@ import { loadBiSMemberResult } from './bis-results.mjs';
 import { createInfoPanels } from './info-panels.mjs';
 import { loadIcons, skillIcon, itemIcon } from './icons.mjs';
 import { taskItemIcon } from './task-artwork.mjs';
+import { ensureIdentityDataset } from '../dataset-runtime.mjs';
 
 const value = number => number == null ? '—' : number.toLocaleString();
 const date = at => at ? new Date(at).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : '';
@@ -139,7 +140,12 @@ export function createProfileView(c) {
       content.setAttribute('aria-busy', 'true');
       const refresh = message => content.replaceChildren(c.el('p', message, 'status-detail'), c.button('Refresh profile', load));
       try {
-        const [result, , rollStats] = await Promise.all([savedResult(memberId), (c.loadIcons ?? loadIcons)(), recordedDates(revision)]);
+        const [result, , rollStats] = await Promise.all([
+          savedResult(memberId),
+          (c.loadIcons ?? loadIcons)(),
+          recordedDates(revision),
+          c.dataset?.ensureIdentity ? c.dataset.ensureIdentity() : ensureIdentityDataset(),
+        ]);
         if (!current(request)) return;
         if (revision !== c.state.revision) { refresh('Your save changed. Refresh to see the latest profile.'); return; }
         const model = buildProfileModel(c.state, memberId, result, c.definitions, rollStats);
