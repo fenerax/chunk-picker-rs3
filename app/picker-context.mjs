@@ -146,7 +146,27 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       sharedBrowserDataset.capabilities?.features?.originalSync === true
       || JSON.stringify(sharedBrowserDataset.gameDefaults ?? null) !== JSON.stringify(neutralDataset.gameDefaults)
     ));
-    let displayDefsDigest, displayWorldDigest, ruleDefsDigest, coreDigest, identityDigest, cachedAssets;
+    let displayDefsDigest, panelDefsDigest, displayWorldDigest, ruleDefsDigest, coreDigest, identityDigest, cachedAssets;
+    const panelDefinitionsPayload = () => ({
+      equipment: parsedDefinitions.equipment ?? {},
+      challenges: {
+        ...(parsedDefinitions.challenges?.Quest ? { Quest: parsedDefinitions.challenges.Quest } : {}),
+        ...(parsedDefinitions.challenges?.Diary ? { Diary: parsedDefinitions.challenges.Diary } : {}),
+        ...(parsedDefinitions.challenges?.Extra ? { Extra: parsedDefinitions.challenges.Extra } : {}),
+      },
+    });
+    const ensurePanelDefs = () => {
+      const make = () => Buffer.from(JSON.stringify(panelDefinitionsPayload()));
+      if (!panelDefsDigest) {
+        const bytes = make();
+        panelDefsDigest = sha256(bytes);
+        runtime.staticCache.set(`panel-definitions:${panelDefsDigest}:immutable`,
+          createRepresentation(bytes, { cacheControl: PRIVATE_IMMUTABLE }));
+      }
+      return runtime.staticCache.get(`panel-definitions:${panelDefsDigest}:immutable`)
+        ?? runtime.staticCache.set(`panel-definitions:${panelDefsDigest}:immutable`,
+          createRepresentation(make(), { cacheControl: PRIVATE_IMMUTABLE }));
+    };
     const ensureDisplayDefs = () => {
       const make = () => Buffer.from(JSON.stringify({ chunks: parsedDefinitions.chunks }));
       if (!displayDefsDigest) {
@@ -235,6 +255,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     const getBrowserAssets = () => {
       if (cachedAssets) return cachedAssets;
       ensureDisplayDefs();
+      ensurePanelDefs();
       ensureDisplayWorld();
       ensureRuleDefs();
       ensureNeutralCore();
@@ -242,11 +263,11 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       const addonSeed = privateAddon?.features.originalSync ? (privateAddon.addonSha256 ?? 'original-sync') : '';
       cachedAssets = computeBrowserAssetManifest({
         root: ROOT, webRoot, datasetDigest: dataset.digest,
-        extraSeed: `${coreDigest}\0${identityDigest}\0${displayDefsDigest}\0${displayWorldDigest}\0${ruleDefsDigest}\0${addonSeed}`,
+        extraSeed: `${coreDigest}\0${identityDigest}\0${displayDefsDigest}\0${panelDefsDigest}\0${displayWorldDigest}\0${ruleDefsDigest}\0${addonSeed}`,
       });
       return cachedAssets;
     };
-    return { legacyDiffers, ensureDisplayDefs, ensureDisplayWorld, ensureRuleDefs, ensureNeutralCore,
+    return { legacyDiffers, ensureDisplayDefs, ensurePanelDefs, panelDefinitionsPayload, ensureDisplayWorld, ensureRuleDefs, ensureNeutralCore,
       ensureIdentity, ensureDatasetFull, ensureRuntimeMeta, getBrowserAssets };
   })();
   const admitStream = pickerLimits ? (key, response) => pickerLimits.stream({ accountId: key }, pickerId, response) : legacyAdmitStream;
@@ -1704,6 +1725,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
           if (route === '/api/definitions') {
             const view = new URL(request.url, 'http://localhost').searchParams.get('view');
             if (view === 'map-layers-v1') { await sendCached(request, response, cachedValue('map-layer-definitions', () => projectMapLayerData(parsedDefinitions))); return; }
+            if (view === 'panel-v1') { await sendCached(request, response, cachedValue('panel-definitions', () => sharedStatic.panelDefinitionsPayload())); return; }
             const display = view === 'display-v1';
             await sendCached(request, response, display ? cachedValue('display-definitions', () => ({ chunks: parsedDefinitions.chunks })) : runtime.definitionCache); return;
           }
@@ -2614,6 +2636,9 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       }
       else if (versioned && route === '/data/display-definitions.json') {
         await sendRepresentation(request, response, sharedStatic.ensureDisplayDefs(), { conditional: true }); return;
+      }
+      else if (versioned && route === '/data/panel-definitions.json') {
+        await sendRepresentation(request, response, sharedStatic.ensurePanelDefs(), { conditional: true }); return;
       }
       else if (versioned && route === '/data/display-world.json') {
         await sendRepresentation(request, response, sharedStatic.ensureDisplayWorld(), { conditional: true }); return;

@@ -427,10 +427,30 @@ export function createScreenLoading(c) {
     c.planningResults.set(key, value); return value;
   }
 
+  async function ensurePanelDefinitions() {
+    if (c.definitionsAreFull || c.definitionsHavePanels) return c.definitions;
+    if (!c.panelDefinitionsRequest) {
+      const prefix = c.dataset?.assetPrefix || '';
+      const readPanel = () => (prefix
+        ? c.api(`${prefix}/data/panel-definitions.json`).catch(error => (error?.status === 404 ? c.api('/api/definitions?view=panel-v1') : Promise.reject(error)))
+        : c.api('/api/definitions?view=panel-v1')
+      ).catch(error => (error?.status === 404 ? ensureFullDefinitions() : Promise.reject(error)));
+      c.panelDefinitionsRequest = readPanel().then(value => {
+        if (!c.definitionsAreFull) {
+          c.definitions = { ...(c.definitions ?? {}), equipment: value.equipment ?? {},
+            challenges: { ...(c.definitions?.challenges ?? {}), ...(value.challenges ?? {}) } };
+        }
+        c.definitionsHavePanels = true;
+        return c.definitions;
+      }).finally(() => { c.panelDefinitionsRequest = undefined; });
+    }
+    return c.panelDefinitionsRequest;
+  }
+
   async function ensureFullDefinitions() {
     if (c.definitionsAreFull) return c.definitions;
     if (!c.fullDefinitionsRequest) {
-      c.fullDefinitionsRequest = c.api('/api/definitions').then(value => { c.definitions = value; c.definitionsAreFull = true; return value; })
+      c.fullDefinitionsRequest = c.api('/api/definitions').then(value => { c.definitions = value; c.definitionsAreFull = true; c.definitionsHavePanels = true; return value; })
         .finally(() => { c.fullDefinitionsRequest = undefined; });
     }
     return c.fullDefinitionsRequest;
@@ -532,5 +552,5 @@ export function createScreenLoading(c) {
     return value;
   }
 
-  Object.assign(c, { foregroundProjection, foregroundCompatible, foregroundTaskPath, scheduleTasks, earlyTaskScopeCurrent, discardEarlyTasks, hasProvisionalTasks, beginGameplayAttempt, inlineTaskRequest, offerInlineTasks, inlineTasksReady, paintDeferredTasks, takeInlineTasks, finishGameplayAttempt, clearClaimedEarlyTasks, savedTaskPath, primeSavedTasks, fetchSavedTasks, foregroundSettled, ensureForegroundSettled, advisoryApi, workerStatus, alignTaskResult, reconcileForegroundMode, loadTasks, runTaskLoad, showTaskLoadError, ensureResult, ensurePlanningResult, ensureFullDefinitions, ensureFullResult, ensureChunkSearch, acceptTaskResult, completedResult });
+  Object.assign(c, { foregroundProjection, foregroundCompatible, foregroundTaskPath, scheduleTasks, earlyTaskScopeCurrent, discardEarlyTasks, hasProvisionalTasks, beginGameplayAttempt, inlineTaskRequest, offerInlineTasks, inlineTasksReady, paintDeferredTasks, takeInlineTasks, finishGameplayAttempt, clearClaimedEarlyTasks, savedTaskPath, primeSavedTasks, fetchSavedTasks, foregroundSettled, ensureForegroundSettled, advisoryApi, workerStatus, alignTaskResult, reconcileForegroundMode, loadTasks, runTaskLoad, showTaskLoadError, ensureResult, ensurePlanningResult, ensurePanelDefinitions, ensureFullDefinitions, ensureFullResult, ensureChunkSearch, acceptTaskResult, completedResult });
 }

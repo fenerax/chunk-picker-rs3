@@ -115,7 +115,7 @@ export function createProfileView(c) {
       // Spectators only read retained results. A newly created viewer link can
       // have a saved task list before full BiS details have been retained.
       if (error.code !== 'TASK_RESULTS_UNAVAILABLE') throw error;
-      await c.ensureFullDefinitions?.();
+      await (c.ensurePanelDefinitions ?? c.ensureFullDefinitions)?.();
       const revision = c.state.revision;
       return [c.result, c.normalPlayResults?.get(memberId), c.duoResultCache?.results().get(memberId)]
         .find(result => result?.memberId === memberId && result.stateRevision === revision)

@@ -500,7 +500,8 @@ export function createScreenTasks(c) {
       .find(value => value?.memberId === ownerId && value.stateRevision === revision && value.currentBiS);
     if (existing) return existing;
     if (!c.bisResultRequests.has(key)) {
-      const request = Promise.all([c.api(`/api/tasks?view=bis-v1&memberId=${encodeURIComponent(ownerId)}`), c.ensureFullDefinitions()]).then(([value]) => value);
+      const loadDefs = c.ensurePanelDefinitions ?? c.ensureFullDefinitions;
+      const request = Promise.all([c.api(`/api/tasks?view=bis-v1&memberId=${encodeURIComponent(ownerId)}`), loadDefs?.()]).then(([value]) => value);
       c.bisResultRequests.set(key, request);
       request.finally(() => c.bisResultRequests.delete(key)).catch(() => {});
     }

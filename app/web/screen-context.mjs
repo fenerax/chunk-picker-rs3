@@ -24,6 +24,8 @@ export function createScreenContext() {
     deathChunks: undefined,
     definitions: undefined,
     definitionsAreFull: undefined,
+    definitionsHavePanels: undefined,
+    panelDefinitionsRequest: undefined,
     dialogGeneration: undefined,
     dockObserver: undefined,
     dockPanels: undefined,

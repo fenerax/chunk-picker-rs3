@@ -90,7 +90,7 @@ export function createFinishLineView(c) {
   let active, sequence = 0, loading;
   const current = run => active && run === sequence && c.dialogCurrent(active.generation);
   async function savedResults() {
-    await Promise.all([c.ensureFullDefinitions?.(), c.dataset?.ensureIdentity ? c.dataset.ensureIdentity() : ensureIdentityDataset()]);
+    await Promise.all([(c.ensurePanelDefinitions ?? c.ensureFullDefinitions)?.(), c.dataset?.ensureIdentity ? c.dataset.ensureIdentity() : ensureIdentityDataset()]);
     const entries = await Promise.all(c.state.members.map(async member => {
       try { return [member.id, await loadBiSMemberResult(c, member.id)]; }
       catch (error) {

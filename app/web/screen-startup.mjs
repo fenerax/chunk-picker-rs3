@@ -185,8 +185,16 @@ export function createScreenStartup(c) {
     c.adopt(loaded.state, loaded.pools, undefined, false);
     // Start the critical foreground task read before secondary metadata fetches
     // and map centering so it takes the first available connection slot.
-    let catalogueQueued = false;
+    let catalogueQueued = false, idlePanelWarmQueued = false;
     c.tasksPainted = () => {
+      if (!idlePanelWarmQueued && assetPrefix && !isMultiPickerPath && !c.panelContext?.guest) {
+        idlePanelWarmQueued = true;
+        setTimeout(() => {
+          if (c.panelContext?.pickerSession?.stopped) return;
+          void c.dataset?.ensureIdentity?.().catch(() => {});
+          void c.ensurePanelDefinitions?.().catch(() => {});
+        }, 250);
+      }
       if (catalogueQueued || !c.taskCatalogue || c.taskCatalogue.ready()) return;
       catalogueQueued = true;
       let started = false;
