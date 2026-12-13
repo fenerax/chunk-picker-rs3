@@ -67,7 +67,7 @@ import { getInteriorArea } from './core/interior-maps.mjs';
 import { chunkSectionsPayload } from './core/chunk-sections.mjs';
 import { projectDisplayWorld } from './display-world.mjs';
 import { projectMapLayerData } from './map-layer-data.mjs';
-import { projectPlayState, projectPlayResult, PLAY_VIEW } from './play-view.mjs';
+import { projectPlayState, projectPlayResult, projectBiSResult, PLAY_VIEW, BIS_VIEW } from './play-view.mjs';
 import { PLAY_V2_VIEW, isPlayTaskView } from './play-v2.mjs';
 import { PLAY_V2_FIELDS, PLAY_V2_DIGEST, isCatalogueDigest } from './play-v2-fields.mjs';
 import { pinnedOwnedMigrationInputs } from './owned-preparation.mjs';
@@ -473,7 +473,9 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   // the browser loaded, and play-v1 otherwise, in the same response.
   const viewFor = request => {
     const url = new URL(request.url, 'http://localhost'), view = url.searchParams.get('view');
-    return view === PLAY_VIEW || (view === PLAY_V2_VIEW && url.pathname === '/api/tasks') ? PLAY_VIEW : undefined;
+    if (view === PLAY_VIEW || (view === PLAY_V2_VIEW && url.pathname === '/api/tasks')) return PLAY_VIEW;
+    if (view === BIS_VIEW && url.pathname === '/api/tasks') return BIS_VIEW;
+    return undefined;
   };
   // The catalogue digest a play-v2 GET names: '' when it names none, undefined
   // for any other request.
@@ -701,7 +703,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     return Object.keys(twins).length ? { ...twins, [PLAY_V2_DIGEST]: evaluation[PLAY_V2_DIGEST] } : {};
   }
   const SAVED_TASK_BYTES = 32 * 1024 * 1024;
-  const retainedRowBytes = row => [...new Set(['playJSON', 'duoJSON', 'duoSidebarJSON', 'duoInspectionJSON', ...Object.values(PLAY_V2_FIELDS)]
+  const retainedRowBytes = row => [...new Set(['playJSON', 'bisJSON', 'duoJSON', 'duoSidebarJSON', 'duoInspectionJSON', ...Object.values(PLAY_V2_FIELDS)]
     .map(key => row[key]).filter(Boolean))].reduce((sum, bytes) => sum + bytes.length, 0);
   const retainedTotalBytes = () => [...savedTaskResults.values()].reduce((sum, row) => sum + row.bytes, 0);
   // Compact twins are optional: they go before inspection bytes, before a list
@@ -732,6 +734,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         fullResponseBytes: resultJSON.length - 1 + savedTaskSuffix(fullBodyRevision, memberId).length,
         fullETag: `"${createHash('sha256').update(fullGzip).digest('hex')}"` } : {}),
       ...(playJSON ? { playJSON } : {}),
+      ...(evaluation.bisJSON ? { bisJSON: evaluation.bisJSON } : {}),
       ...(evaluation.duoJSON ? { duoJSON: evaluation.duoJSON } : {}),
       ...(evaluation.duoSidebarJSON ? { duoSidebarJSON: evaluation.duoSidebarJSON } : {}),
       ...retainedPlayV2(evaluation) };
@@ -741,6 +744,9 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     if (previous) forgetSavedWhyChain(previous);
     savedTaskResults.delete(memberId);
     if (entry.bytes > SAVED_TASK_BYTES) dropRetainedPlayV2(entry);
+    if (entry.bytes > SAVED_TASK_BYTES && entry.bisJSON) {
+      entry.bytes -= entry.bisJSON.length; delete entry.bisJSON;
+    }
     if (entry.bytes > SAVED_TASK_BYTES && entry.duoInspectionJSON) {
       entry.bytes -= entry.duoInspectionJSON.length; delete entry.duoInspectionJSON;
     }
@@ -751,6 +757,10 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     for (const row of savedTaskResults.values()) {
       if (retainedTotalBytes() <= SAVED_TASK_BYTES) break;
       dropRetainedPlayV2(row);
+    }
+    for (const row of savedTaskResults.values()) {
+      if (retainedTotalBytes() <= SAVED_TASK_BYTES) break;
+      if (row.bisJSON) { row.bytes -= row.bisJSON.length; delete row.bisJSON; }
     }
     for (const row of savedTaskResults.values()) {
       if (retainedTotalBytes() <= SAVED_TASK_BYTES) break;
@@ -783,6 +793,11 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     // A full result is compressed once. Display-only revisions reuse its exact
     // evidence; the viewer applies this authoritative current revision header.
     response.setHeader('X-RS3-State-Revision', String(revision));
+    if (entry?.revision === revision && view === BIS_VIEW && entry.bisJSON) {
+      const suffix = JSON.stringify({ stateRevision: revision, memberId, cache: { hit: true, savedResult: true, worker: false } });
+      await jsonBytes(request, response, 200, Buffer.concat([entry.bisJSON.subarray(0, entry.bisJSON.length - 1), Buffer.from(`,${suffix.slice(1)}`)]));
+      return;
+    }
     if (entry?.revision === revision && view !== PLAY_VIEW && entry.fullGzip) {
       // Only retained gzip and streamed identity are available here. A br-only
       // client can get 406 rather than forcing a fresh large encoding.
@@ -1875,8 +1890,11 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             const chunkId = query.get('chunkId');
             const type = route === '/api/predict' ? 'predict' : route === '/api/death-estimates' ? 'death-estimates' : route === '/api/chunk-planning' ? 'chunk-planning' : 'evaluate';
             const savedTasks = savedTaskResults.get(memberId), revision = store.getInfo().revision;
+            const requestedView = viewFor(request);
             if (route === '/api/tasks' && taskWorker.getHealth().status === 'sleeping' && savedTasks?.revision === revision
-              && (viewFor(request) === PLAY_VIEW ? savedTasks.playJSON : savedTasks.fullGzip && savedTasks.fullBodyRevision === revision)) {
+              && (requestedView === PLAY_VIEW ? savedTasks.playJSON
+                : requestedView === BIS_VIEW ? (savedTasks.bisJSON || savedTasks.fullGzip && savedTasks.fullBodyRevision === revision)
+                : savedTasks.fullGzip && savedTasks.fullBodyRevision === revision)) {
               await readSavedTasks(request, response); return;
             }
             if (route === '/api/tasks' && query.get('projection') === DUO_INSPECTION_VIEW
@@ -1930,7 +1948,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
               if (response.writableFinished) scheduleClaimCleanup();
               else if (!response.destroyed) response.once('finish', scheduleClaimCleanup);
             } : undefined;
-            try { evaluation = await evaluatedTasks(state, memberId, type, chunkId, controller.signal, chunkIds, type === 'evaluate' && viewFor(request) === PLAY_VIEW ? PLAY_VIEW : 'full', serialized ? captured.stateInput : undefined, evaluationLane, duoSidebarProjection, type === 'evaluate' && viewFor(request) !== PLAY_VIEW, afterRemembered); }
+            const taskView = type === 'evaluate' && (requestedView === PLAY_VIEW || requestedView === BIS_VIEW) ? requestedView : 'full';
+            try { evaluation = await evaluatedTasks(state, memberId, type, chunkId, controller.signal, chunkIds, taskView, serialized ? captured.stateInput : undefined, evaluationLane, duoSidebarProjection, type === 'evaluate' && taskView === 'full', afterRemembered); }
             finally { request.off('aborted', disconnected); response.off('close', disconnected); }
             if (response.destroyed) return;
             if (duoInspectionProjection) {
@@ -1968,12 +1987,12 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
               }
             }
             if (selectedKey) await loadPlayBytes(evaluation, [selectedKey]);
-            const bytes = type === 'evaluate' ? viewFor(request) === PLAY_VIEW ? selectedKey && evaluation[selectedKey] : evaluation.resultJSON : undefined;
+            const bytes = type === 'evaluate' ? (requestedView === PLAY_VIEW ? selectedKey && evaluation[selectedKey] : requestedView === BIS_VIEW ? evaluation.bisJSON : evaluation.resultJSON) : undefined;
             if (bytes) {
               await jsonBytes(request, response, 200, Buffer.concat([bytes.subarray(0, bytes.length - 1), Buffer.from(`,${suffix.slice(1)}`)])); return;
             }
             // Only a direct worker client lacks bytes; a play-v2 request gets play-v1.
-            const result = type === 'evaluate' && viewFor(request) === PLAY_VIEW ? projectPlayResult(evaluation.result) : evaluation.result;
+            const result = type === 'evaluate' ? (requestedView === PLAY_VIEW ? projectPlayResult(evaluation.result) : requestedView === BIS_VIEW ? projectBiSResult(evaluation.result) : evaluation.result) : evaluation.result;
             await json(request, response, 200, { ...result, stateRevision: state.revision, memberId,
               ...(type === 'death-estimates' ? { candidateIds: chunkIds } : {}),
               cache: { ...evaluation.result.cache, hit: evaluation.hit, evaluationMs: evaluation.evaluationMs, timingMs: evaluation.timingMs, requestMs: performance.now() - started, worker: true } }); return;

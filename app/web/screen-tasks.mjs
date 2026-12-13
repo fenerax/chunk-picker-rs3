@@ -493,6 +493,24 @@ export function createScreenTasks(c) {
     } });
   }
 
+  async function ensureBiSResult(ownerId) {
+    const revision = c.state.revision, key = `${revision}:${ownerId}`;
+    c.bisResults ??= new Map(); c.bisResultRequests ??= new Map();
+    const existing = [c.fullResult, c.result, c.duoDetails?.get(key), c.bisResults.get(key)]
+      .find(value => value?.memberId === ownerId && value.stateRevision === revision && value.currentBiS);
+    if (existing) return existing;
+    if (!c.bisResultRequests.has(key)) {
+      const request = Promise.all([c.api(`/api/tasks?view=bis-v1&memberId=${encodeURIComponent(ownerId)}`), c.ensureFullDefinitions()]).then(([value]) => value);
+      c.bisResultRequests.set(key, request);
+      request.finally(() => c.bisResultRequests.delete(key)).catch(() => {});
+    }
+    const value = c.bisResults.get(key) ?? await c.bisResultRequests.get(key);
+    if (revision !== c.state.revision || value.stateRevision !== revision || value.memberId !== ownerId) throw new Error('The saved gear changed while loading. Try again.');
+    if (c.bisResults.size >= c.state.members.length) c.bisResults.clear();
+    c.bisResults.set(key, value);
+    return value;
+  }
+
   async function ensureDuoDetails(ownerId, guardDialog = true, requireDuo = true) {
     if (ownerId === c.memberId) return c.ensureFullResult(guardDialog);
     const selected = c.memberId, revision = c.state.revision, generation = c.dialogGeneration;
@@ -773,7 +791,7 @@ export function createScreenTasks(c) {
   // View-only links never start calculations; a player's next visit fills them in.
   const viewerTaskWait = () => `Tasks will appear here when ${c.state.members.map(owner => owner.name).join(' or ')} opens the picker. This page updates by itself.`;
 
-  Object.assign(c, { viewerTaskWait, buildTaskFactsCache, taskFacts, backlogForm, taskRow, paintTaskJobs, settlePendingTaskWindows, cancelPendingTaskWindows, taskWindows, revealTaskRow, grouped, activeTaskFilters, bindTaskSearch, renderBacklog, renderCompleted, duoEnabled, duoResults, startDuoTaskLoad, duoInspectionResults, startDuoInspectionLoad, refreshDuoInspection, ensureDuoDetails, attachDuoHover, duoView, renderDuoTasks, renderTasks });
+  Object.assign(c, { viewerTaskWait, buildTaskFactsCache, taskFacts, backlogForm, taskRow, paintTaskJobs, settlePendingTaskWindows, cancelPendingTaskWindows, taskWindows, revealTaskRow, grouped, activeTaskFilters, bindTaskSearch, renderBacklog, renderCompleted, duoEnabled, duoResults, startDuoTaskLoad, duoInspectionResults, startDuoInspectionLoad, refreshDuoInspection, ensureBiSResult, ensureDuoDetails, attachDuoHover, duoView, renderDuoTasks, renderTasks });
 
   if (typeof createTaskFocus === 'function') c.taskFocus = createTaskFocus({ document, host: () => c.$('active-tasks'),
     scope: () => JSON.stringify([c.duoEnabled(), c.memberId, c.sandbox.signature(), c.dialogGeneration, !!c.$('tool-dialog').open, c.duoTaskView?.filter(), c.duoTaskView?.personalFilter()]),

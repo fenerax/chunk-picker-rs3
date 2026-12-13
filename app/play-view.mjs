@@ -4,6 +4,7 @@ import { identityValue } from './tasks/identity-dictionary.mjs';
 import { ownedCatalogueRow } from './tasks/owned-catalogue-view.mjs';
 
 export const PLAY_VIEW = 'play-v1';
+export const BIS_VIEW = 'bis-v1';
 const factKeys = ['id', 'label', 'category', 'status', 'hidden', 'obligation', 'aliases', 'completionGroup', 'completionIds'];
 const displayKeys = ['level', 'primary', 'generated', 'equipmentName', 'item', 'rawLabel', 'wiki'];
 
@@ -184,5 +185,16 @@ export function projectPlayResult(result, { reuse = true } = {}) {
     ...(result.bossGates ? { bossGates: result.bossGates.map(({ id, boss, monsters, open, openedBy, reason, condition, missing, gear }) => ({ id, boss, monsters, open, openedBy, reason, condition, missing, gearItems: gear?.items ?? [] })) } : {}),
     ...(result.partnerConnections ? { partnerConnections: result.partnerConnections } : {}),
     ...(result.collectionPlanning ? { collectionPlanning: { completionGroups: result.collectionPlanning.completionGroups } } : {}),
+  };
+}
+
+/** Compact BiS + task-identity projection for Profile, Finish Line and gear
+ * comparisons. Omits Activity Info and raw task records/item sources. */
+export function projectBiSResult(result, playResult = projectPlayResult(result)) {
+  return {
+    format: BIS_VIEW,
+    tasks: playResult.tasks,
+    ...(result.currentBiS ? { currentBiS: result.currentBiS } : {}),
+    ...(result.metrics ? { metrics: result.metrics } : {}),
   };
 }

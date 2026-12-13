@@ -91,15 +91,14 @@ export function createFinishLineView(c) {
   const current = run => active && run === sequence && c.dialogCurrent(active.generation);
   async function savedResults() {
     await Promise.all([c.ensureFullDefinitions?.(), c.dataset?.ensureIdentity ? c.dataset.ensureIdentity() : ensureIdentityDataset()]);
-    const results = new Map();
-    for (const member of c.state.members) {
-      try { results.set(member.id, await loadBiSMemberResult(c, member.id)); }
+    const entries = await Promise.all(c.state.members.map(async member => {
+      try { return [member.id, await loadBiSMemberResult(c, member.id)]; }
       catch (error) {
         if (error.code !== 'TASK_RESULTS_UNAVAILABLE') throw error;
-        results.set(member.id, { memberId: member.id, stateRevision: c.state.revision, tasks: [] });
+        return [member.id, { memberId: member.id, stateRevision: c.state.revision, tasks: [] }];
       }
-    }
-    return results;
+    }));
+    return new Map(entries);
   }
   function load(force = false) {
     if (!active || !c.dialogCurrent(active.generation)) return Promise.resolve();

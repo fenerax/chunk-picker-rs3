@@ -338,7 +338,7 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     }
     if (previousRevision === undefined) c.panelContext?.account?.refreshMenu?.();
     c.taskFactsCache = undefined; c.statePools = pools ?? {};
-    c.duoLoadError = undefined; c.duoDetails.clear();
+    c.duoLoadError = undefined; c.duoDetails.clear(); c.bisResults?.clear();
     for (const value of reusedDuo) c.duoResultCache.remember({ ...value, stateRevision: next.revision });
     if (!c.compatibleTaskRevision(previousRevision)) c.planningResults.clear();
     if (!c.state.members.some(item => item.id === c.memberId)) c.memberId = c.state.members[0]?.id;

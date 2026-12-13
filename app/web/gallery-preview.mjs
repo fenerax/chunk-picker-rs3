@@ -34,6 +34,7 @@ async function build() {
   const open = c.openDialog;
   c.openDialog = (...args) => { const generation = open(...args); c.$('tool-dialog').append(note); return generation; };
   Object.assign(c, safety); // Never initialize the live command or live-update factories.
+  c.ensureBiSResult = async id => fixtures.resultFor(id);
   c.ensureDuoDetails = async id => fixtures.resultFor(id);
   c.completedResult = async id => fixtures.resultFor(id);
   c.normalPlayResults = new Map(c.state.members.map(member => [member.id, fixtures.resultFor(member.id)]));

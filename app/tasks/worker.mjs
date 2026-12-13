@@ -30,7 +30,7 @@ import { createCollectionEngine, selectCollectionGoals } from './collection.mjs'
 import { estimateChunk } from './time-estimates.mjs';
 import { resolveDeathSettings } from '../core/death-settings.mjs';
 import { decodeLegacyText, hasGameplayMigration } from './migration.mjs';
-import { projectPlayResult, projectPlayTask } from '../play-view.mjs';
+import { projectPlayResult, projectPlayTask, projectBiSResult, PLAY_VIEW, BIS_VIEW } from '../play-view.mjs';
 import { projectDuoSidebarResult } from '../duo-play-view.mjs';
 import { buildTaskCatalogue, encodePlayV2JSON } from '../play-v2.mjs';
 import { PLAY_V2_FIELDS, PLAY_V2_DIGEST } from '../play-v2-fields.mjs';
@@ -435,14 +435,26 @@ function viewContextState(state) {
     ...(state.identityRegistry ? { identityRegistry: compactViewIdentityRegistry(state) } : {}),
   };
 }
-function appendViews(result, timingMs) {
+function appendCurrentBiS(result, timingMs) {
   const context = viewContexts.get(result);
-  if (!context) return result;
+  if (!context || result.currentBiS) return result;
   const { equipment, state, memberId } = context;
   const personalResult = { ...result, equipment: result.equipment.filter(row => row.obligation !== false) };
   result.currentBiS = timed(timingMs, 'currentBiSMs', () => buildCurrentBiS(result, equipment, state, memberId, definitions, personalResult));
+  if (result.activityInfo) viewContexts.delete(result);
+  return result;
+}
+function appendActivityInfo(result, timingMs) {
+  const context = viewContexts.get(result);
+  if (!context || result.activityInfo) return result;
+  const { state, memberId } = context;
   result.activityInfo = timed(timingMs, 'activityMs', () => buildActivityInfo(result, state, memberId, definitions));
-  viewContexts.delete(result);
+  if (result.currentBiS) viewContexts.delete(result);
+  return result;
+}
+function appendViews(result, timingMs) {
+  appendCurrentBiS(result, timingMs);
+  appendActivityInfo(result, timingMs);
   return result;
 }
 function evaluateFull(state, memberId, { includeViews = true, timingMs, cacheSizing = false, pickerId, playFastPath = false } = {}) {
@@ -491,7 +503,8 @@ function evaluateFull(state, memberId, { includeViews = true, timingMs, cacheSiz
     result.collectionPlanning.obligationIds = result.collectionPlanning.obligationIds.filter(id => !retired.has(id));
   }
   if (!result.metrics.playOnly || includeViews) viewContexts.set(result, { equipment, state: viewContextState(state), memberId });
-  if (includeViews) appendViews(result, timingMs);
+  if (includeViews === 'bis') appendCurrentBiS(result, timingMs);
+  else if (includeViews) appendViews(result, timingMs);
   let availableCount = 0;
   for (const task of result.tasks) if (task.status === 'available' && task.obligation !== false) availableCount++;
   result.metrics.availableCount = availableCount;
@@ -559,10 +572,13 @@ function snapshotFor(state, memberId, timingMs, input, includeViews = true, pick
   if (snapshot?.playOnly) { snapshot = undefined; hit = false; }
   if (!snapshot) {
     const baseline = evaluateFull(state, memberId, { includeViews, timingMs, pickerId, playFastPath });
-    snapshot = { baseline, includeViews, estimates: new Map() };
+    snapshot = { baseline, includeViews: includeViews === true, estimates: new Map() };
     if (baseline.metrics.playOnly) snapshot.playOnly = true;
   }
-  else if (includeViews && !snapshot.includeViews) {
+  else if (includeViews === 'bis' && !snapshot.baseline.currentBiS) {
+    appendCurrentBiS(snapshot.baseline, timingMs);
+  }
+  else if (includeViews === true && !snapshot.includeViews) {
     // Advisory lanes need the complete obligations, but not the separate BiS
     // and activity panels. A later full caller must receive both views.
     appendViews(snapshot.baseline, timingMs);
@@ -1087,8 +1103,10 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
         notifyPredictionMetadata();
         parentPort.postMessage({ id, result: { cancelled: true }, evaluationMs: timingMs.totalMs, timingMs }); return;
       }
-      const compact = type === 'evaluate' && resultTransport === 'json-shared-v1' && resultView === 'play-v1';
-      const { snapshot } = snapshotFor(state, memberId, timingMs, input, type !== 'predict' && type !== 'chunk-planning' && !compact, pickerId,
+      const compact = type === 'evaluate' && resultTransport === 'json-shared-v1' && resultView === PLAY_VIEW;
+      const bisView = type === 'evaluate' && resultView === BIS_VIEW;
+      const neededViews = type === 'predict' || type === 'chunk-planning' || compact ? false : bisView ? 'bis' : true;
+      const { snapshot } = snapshotFor(state, memberId, timingMs, input, neededViews, pickerId,
         type === 'evaluate' && resultTransport === 'json-shared-v1', compact);
       eligibilitySeeded &&= snapshot.baseline.metrics.eligibilityCacheHit === true;
       if (type === 'predict') {
@@ -1180,14 +1198,17 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
       ? projectDuoSidebarResult(playResult, state, registry, memberId) : undefined;
     const duoSidebarJSON = duoSidebar ? sharedJSON(duoSidebar) : undefined;
     const playJSON = playResult ? sharedJSON(playResult) : undefined;
+    const bisJSON = type === 'evaluate' && resultTransport === 'json-shared-v1' && resultView === BIS_VIEW && playResult
+      ? sharedJSON(projectBiSResult(result, playResult)) : undefined;
     const payload = type === 'sandbox' && resultTransport === 'json-shared-v1'
       ? { sandboxJSON: timed(timingMs, 'sandboxSerializationMs', () => sharedJSON({ ...result, cache: undefined })), resultCache: result.cache }
       : type === 'evaluate' && resultTransport === 'json-shared-v1'
-      ? { ...(resultView !== 'play-v1' ? { resultJSON: sharedJSON(result) } : {}), playJSON,
+      ? { ...(resultView !== PLAY_VIEW && resultView !== BIS_VIEW ? { resultJSON: sharedJSON(result) } : {}),
+        ...(bisJSON ? { bisJSON } : {}), playJSON,
         ...(duoProjection && duoSidebarJSON ? { duoJSON: duoSidebarJSON } : {}),
         ...(duoSidebarProjection && duoSidebarJSON ? { duoSidebarJSON } : {}), cancelled: !!result.cancelled,
         // Browsers ask play-v1 task views for compact replies; full views stay full.
-        ...(resultView === 'play-v1' && !result.cancelled ? playV2Projections({ playJSON: [playResult, playJSON],
+        ...(resultView === PLAY_VIEW && !result.cancelled ? playV2Projections({ playJSON: [playResult, playJSON],
           ...(duoProjection && duoSidebar ? { duoJSON: [duoSidebar, duoSidebarJSON] } : {}),
           ...(duoSidebarProjection && duoSidebar ? { duoSidebarJSON: [duoSidebar, duoSidebarJSON] } : {}) }, compactBudget) : {}) }
       : { result };
@@ -1198,7 +1219,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     // the disposable warm store behind the reply via deferred bookkeeping so
     // synchronous disk I/O stays off the interactive roll path.
     const deferWarmPut = shouldPersistWarm && stateTransport !== undefined
-      && (type === 'roll-pool' || type === 'evaluate' && resultTransport === 'json-shared-v1' && resultView === 'play-v1');
+      && (type === 'roll-pool' || type === 'evaluate' && resultTransport === 'json-shared-v1' && (resultView === 'play-v1' || resultView === BIS_VIEW));
     if (shouldPersistWarm && !deferWarmPut) warmResults.put(warmKey, reply);
     if (type === 'predict' && reportProgress && !partnerWorkStarted) parentPort.postMessage({ id, type: 'progress', partnerSkipped: true });
     if (reportProgress) reportMissingColdSolverPacks(id);

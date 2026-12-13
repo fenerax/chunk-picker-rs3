@@ -578,6 +578,30 @@ test('task catalogue is read-authenticated, ETag-revalidated and digest-checked,
   assert.equal((await (await api('/api/state?view=play-v2')).json()).format, undefined);
 });
 
+test('bis-v1 task view serves compact BiS matching full view and upgrades cleanly to full details', async t => {
+  const initialState = createGroupState([{ id: 'player1', name: 'Player 1' }, { id: 'player2', name: 'Player 2' }]);
+  initialState.members[0].unlocked = ['12341'];
+  const { api, origin } = await fixture(t, { definitions: taskDefinitions, initialState });
+  const bis = await (await api('/api/tasks?memberId=player1&view=bis-v1')).json();
+  assert.equal(bis.format, 'bis-v1');
+  assert.equal(bis.memberId, 'player1');
+  assert.equal(bis.stateRevision, 0);
+  assert.ok(bis.currentBiS && typeof bis.currentBiS === 'object');
+  assert.equal(bis.activityInfo, undefined);
+  assert.ok(Array.isArray(bis.tasks));
+  const full = await (await api('/api/tasks?memberId=player1')).json();
+  assert.deepEqual(bis.currentBiS, full.currentBiS);
+  assert.ok(full.activityInfo && typeof full.activityInfo === 'object');
+  // View-only invitations can read the retained bis-v1 reply without waking a worker.
+  const created = await (await api('/api/invites', { label: 'Spectator', viewer: true })).json();
+  const joined = await fetch(created.link, { redirect: 'manual' });
+  assert.equal(joined.status, 303);
+  const viewerCookie = joined.headers.get('set-cookie').split(';')[0];
+  const viewerBis = await (await fetch(`${origin}/api/tasks?memberId=player1&view=bis-v1`, { headers: { Cookie: viewerCookie } })).json();
+  assert.equal(viewerBis.format, 'bis-v1');
+  assert.deepEqual(viewerBis.currentBiS, bis.currentBiS);
+});
+
 test('display preference saves reuse task facts at the new revision while personal completion invalidates them', async t => {
   const initialState = createGroupState([{ id: 'player1', name: 'Player 1' }, { id: 'player2', name: 'Player 2' }]);
   initialState.members[0].unlocked = ['12341'];

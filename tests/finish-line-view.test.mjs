@@ -144,3 +144,20 @@ test('rapid edits pause the next command until the first save refreshes the disp
   const currentInclude = f.nodes.find(row => row.attributes['aria-label'] === 'Include Strength'); currentInclude.checked = false;
   const next = currentInclude.listeners.change(); assert.equal(f.h.calls.length, 2); resolve(); await next;
 });
+
+test('finish line loads member BiS views in parallel via ensureBiSResult when available', async () => {
+  const f = harness();
+  const pending = new Map();
+  let inFlight = 0, maxInFlight = 0;
+  f.h.ensureBiSResult = memberId => new Promise(resolve => {
+    inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+    pending.set(memberId, () => { inFlight--; resolve({ memberId, stateRevision: f.h.state.revision, tasks: [], currentBiS: { owned: { recordedObtained: [] } } }); });
+  });
+  f.h.ensureDuoDetails = async () => { throw new Error('should prefer ensureBiSResult'); };
+  const opening = f.view.open();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(maxInFlight, 2, 'both members requested concurrently');
+  for (const done of pending.values()) done();
+  await opening;
+  assert.ok(f.nodes.some(row => row.textContent === 'Edit draft'));
+});

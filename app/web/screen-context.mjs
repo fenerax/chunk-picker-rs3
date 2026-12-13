@@ -28,6 +28,8 @@ export function createScreenContext() {
     dockObserver: undefined,
     dockPanels: undefined,
     duoCoordination: undefined,
+    bisResultRequests: undefined,
+    bisResults: undefined,
     duoDetailRequests: undefined,
     duoDetails: undefined,
     duoHovers: undefined,
@@ -148,6 +150,8 @@ export function createScreenContext() {
   c.pendingChunkChanges = [];
   c.lastDuoResults = [];
   c.duoRowsReady = false;
+  c.bisResults = new Map();
+  c.bisResultRequests = new Map();
   c.duoDetails = new Map();
   c.duoDetailRequests = new Map();
   c.duoHovers = new Map();
