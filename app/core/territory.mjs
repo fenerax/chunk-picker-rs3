@@ -37,20 +37,27 @@ function cachedSurfaceReachability(transportMemo, world, state, unlocked, overri
   return reached;
 }
 
-const componentWorldCache = new WeakMap();
-function getComponentWorld(world) {
-  let cached = componentWorldCache.get(world);
-  if (!cached) {
-    cached = { ...world, cacheWalking: undefined, componentNodes: true, sectionTopology: world.cacheWalking.topology, sectionRoutes: new Map() };
-    componentWorldCache.set(world, cached);
+// Scoped to transportMemo so each immutable evaluation/roll-pool reuses one
+// component-world snapshot without outliving cache-release or world mutation.
+const componentWorldByMemo = new WeakMap();
+function getComponentWorld(world, transportMemo) {
+  if (transportMemo && typeof transportMemo === 'object') {
+    let byWorld = componentWorldByMemo.get(transportMemo);
+    if (!byWorld) componentWorldByMemo.set(transportMemo, byWorld = new WeakMap());
+    let cached = byWorld.get(world);
+    if (!cached) {
+      cached = { ...world, cacheWalking: undefined, componentNodes: true, sectionTopology: world.cacheWalking.topology, sectionRoutes: new Map() };
+      byWorld.set(world, cached);
+    }
+    return cached;
   }
-  return cached;
+  return { ...world, cacheWalking: undefined, componentNodes: true, sectionTopology: world.cacheWalking.topology, sectionRoutes: new Map() };
 }
 
 /** Pure directed travel over unlocked surface sections. Entry dependencies are
  * source -> destination, never inferred reciprocal edges or geometric paths.
  * sectionsByMember bounds each owner's reachable map before sharing. */
-export function evaluatePartnerConnections(world, state, memberId, { sectionsByMember = {}, lodestones = surfaceLodestones, sectionOverrides, walkingRoutes = [], transportRoutes, transportFactsByMember, typedRoutes, personalTravelSeeds, transportBudgetOverride, transportMemo, _bound, _homeReturns } = {}) {
+export function evaluatePartnerConnections(world, state, memberId, { sectionsByMember = {}, lodestones = surfaceLodestones, sectionOverrides, walkingRoutes = [], transportRoutes, transportFactsByMember, typedRoutes, personalTravelSeeds, transportBudgetOverride, transportMemo, _bound } = {}) {
   const catalogue = transportRoutes ?? world.transportRoutes;
   const focusedMember = state.members.find(owner => owner.id === memberId);
   const automatic = automaticTransportEnabled(state) && transportAccessEnabled(state);
@@ -104,15 +111,12 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
         && !componentBlocked(world, id, blocked));
     }
     const roots = personalTravelSeeds ?? [...cachedSurfaceReachability(transportMemo, world, state, focused.unlocked, blocked, f2p)];
-    let cachedHomeReturns;
     if (typed.length) {
       const claimed = new Set(state.members.flatMap(owner => owner.unlocked ?? []));
-      const rootSet = new Set(roots);
-      const focusedPaths = transportReachabilityPaths(world, state, memberId, rootSet, { claimed,
+      const focusedPaths = transportReachabilityPaths(world, state, memberId, new Set(roots), { claimed,
         sectionOverrides: blocked, transportRoutes: catalogue, transportFactsByMember: transportFactsByMember ?? world.transportFactsByMember, transportMemo,
         typedRoutes: _bound ? typed : undefined, transportBudgetOverride: _bound ? {} : transportBudgetOverride,
         _physicalUpper: _bound === 'upper', _proofLower: _bound === 'lower', _skipNoop: !!_bound });
-      if (!_bound && focusedPaths.returnPaths) cachedHomeReturns = { roots: rootSet, returnPaths: focusedPaths.returnPaths };
       for (const owner of state.members) if (owner.id !== memberId) {
         const ownerUnlocked = new Set(owner.unlocked ?? []);
         canonical[owner.id] = sorted(new Set([...canonical[owner.id],
@@ -127,9 +131,9 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
     const stones = lodestones.map(stone => ({ ...stone, location: landing(stone.location ?? stone.chunkId) })).filter(stone => stone.location);
     const routes = walkingRoutes.flatMap(([from, to]) => componentLocations(world, from).flatMap(source => componentLocations(world, to)
       .filter(target => world.cacheWalking.topology.get(baseOf(target))?.get(target.split('-')[1])?.includes(source)).map(target => [source, target])));
-    const result = evaluatePartnerConnections(getComponentWorld(world), converted, memberId,
+    const result = evaluatePartnerConnections(getComponentWorld(world, transportMemo), converted, memberId,
       { sectionsByMember: canonical, sectionOverrides: blocked, walkingRoutes: routes, lodestones: stones, typedRoutes: typed,
-        transportRoutes: catalogue, transportFactsByMember: transportFactsByMember ?? world.transportFactsByMember, personalTravelSeeds: roots, transportMemo, _bound, _homeReturns: cachedHomeReturns,
+        transportRoutes: catalogue, transportFactsByMember: transportFactsByMember ?? world.transportFactsByMember, personalTravelSeeds: roots, transportMemo, _bound,
         transportBudgetOverride: transportBudgetOverride ?? (typed.length
           ? transportBudget(state, memberId, transportFactsByMember ?? world.transportFactsByMember, world, undefined, transportMemo) : {}) });
     result.components = result.sections;
@@ -229,9 +233,7 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
   const journeyRoots = personalTravelSeeds ? new Set([...focusedSeeds].filter(id => personal.has(id))) : personal;
   const journeys = typed.length || automatic;
   const outsideHome = !_bound && automatic && typed.some(route => route.available && route.global && route.to && !nodes.has(route.to));
-  const reuseHomeReturns = outsideHome && _homeReturns
-    && journeyRoots.size === _homeReturns.roots.size && [...journeyRoots].every(id => _homeReturns.roots.has(id));
-  const homeReturns = !outsideHome ? null : reuseHomeReturns ? _homeReturns.returnPaths : transportReachabilityPaths(world, state, memberId, journeyRoots, {
+  const homeReturns = !outsideHome ? null : transportReachabilityPaths(world, state, memberId, journeyRoots, {
     claimed: new Set(state.members.flatMap(owner => owner.unlocked ?? [])), sectionOverrides: blocked,
     transportRoutes: catalogue, transportFactsByMember: transportFactsByMember ?? world.transportFactsByMember,
     typedRoutes: typed, transportMemo, transportBudgetOverride: budget, lodestones, _skipNoop: true }).returnPaths;

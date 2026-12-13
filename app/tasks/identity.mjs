@@ -55,39 +55,49 @@ let identityMapsReady = false;
 let identityRegistryVersionCache;
 function ensureIdentityMaps() {
   if (identityMapsReady) return;
-  identityMapsReady = true;
-  identityRegistryVersionCache = datasetValue("app/data/identity-registry.mjs#identityRegistryVersion");
+  const version = datasetValue("app/data/identity-registry.mjs#identityRegistryVersion");
   const authoredTasks = datasetValue("app/data/identity-registry.mjs#authoredTasks");
   const authoredEntities = datasetValue("app/data/identity-registry.mjs#authoredEntities");
   const authoredGoals = datasetValue("app/data/identity-registry.mjs#authoredGoals");
   const authoredSources = datasetValue("app/data/identity-registry.mjs#authoredSources");
-  for (const [id, category, rawLabel, oldLabels = []] of authoredTasks) {
-    register({ id, kind: 'task', category, label: plain(rawLabel), rawLabel,
-      aliases: [rawLabel, legacyTaskId(category, rawLabel), ...oldLabels.flatMap(old => {
-        const [oldCategory, label] = Array.isArray(old) ? old : [category, old];
-        return [label, legacyTaskId(oldCategory, label)];
-      })] });
-  }
-  for (const [id, category, rawLabel] of verifiedProgressAliases) {
-    const alias = legacyTaskId(category, rawLabel);
-    register({ ...entryMap.get(id), aliases: [rawLabel, alias] });
-  }
-  for (const [id, kind, name, oldNames = []] of authoredEntities) {
-    register({ id, kind: 'entity', entityKind: kind, label: name, aliases: [] });
-    for (const alias of [name, ...oldNames]) {
-      addEntityAlias(kind, alias, id);
-      // Reference stars and [+] are presentation/table markers, not entities.
-      addEntityAlias(kind, normalized(alias).replaceAll('*', '').replaceAll('[+]', ''), id);
+  try {
+    identityRegistryVersionCache = version;
+    for (const [id, category, rawLabel, oldLabels = []] of authoredTasks) {
+      register({ id, kind: 'task', category, label: plain(rawLabel), rawLabel,
+        aliases: [rawLabel, legacyTaskId(category, rawLabel), ...oldLabels.flatMap(old => {
+          const [oldCategory, label] = Array.isArray(old) ? old : [category, old];
+          return [label, legacyTaskId(oldCategory, label)];
+        })] });
     }
+    for (const [id, category, rawLabel] of verifiedProgressAliases) {
+      const alias = legacyTaskId(category, rawLabel);
+      register({ ...entryMap.get(id), aliases: [rawLabel, alias] });
+    }
+    for (const [id, kind, name, oldNames = []] of authoredEntities) {
+      register({ id, kind: 'entity', entityKind: kind, label: name, aliases: [] });
+      for (const alias of [name, ...oldNames]) {
+        addEntityAlias(kind, alias, id);
+        // Reference stars and [+] are presentation/table markers, not entities.
+        addEntityAlias(kind, normalized(alias).replaceAll('*', '').replaceAll('[+]', ''), id);
+      }
+    }
+    for (const [id, kind, rawLabel, aliases = [], category = kind === 'equipment' ? 'BiS' : 'Extra'] of authoredGoals) {
+      register({ id, kind, category, label: plain(rawLabel), rawLabel,
+        aliases: [rawLabel, legacyTaskId(category, rawLabel), ...aliases] });
+    }
+    for (const [id, names, objectives] of authoredSources) for (const name of names) for (const objective of objectives) addAlias(sourceMap, `${objective}\u0000${normalized(name)}`, id);
+    // The authored maps are complete and read-only from here: shared keys keep
+    // their IDs, in insertion order, as a frozen array.
+    for (const map of [aliasMap, entityMap, sourceMap]) for (const [key, ids] of map) if (typeof ids !== 'string') map.set(key, Object.freeze([...ids]));
+    identityMapsReady = true;
+  } catch (error) {
+    entryMap.clear();
+    aliasMap.clear();
+    entityMap.clear();
+    sourceMap.clear();
+    identityRegistryVersionCache = undefined;
+    throw error;
   }
-  for (const [id, kind, rawLabel, aliases = [], category = kind === 'equipment' ? 'BiS' : 'Extra'] of authoredGoals) {
-    register({ id, kind, category, label: plain(rawLabel), rawLabel,
-      aliases: [rawLabel, legacyTaskId(category, rawLabel), ...aliases] });
-  }
-  for (const [id, names, objectives] of authoredSources) for (const name of names) for (const objective of objectives) addAlias(sourceMap, `${objective}\u0000${normalized(name)}`, id);
-  // The authored maps are complete and read-only from here: shared keys keep
-  // their IDs, in insertion order, as a frozen array.
-  for (const map of [aliasMap, entityMap, sourceMap]) for (const [key, ids] of map) if (typeof ids !== 'string') map.set(key, Object.freeze([...ids]));
 }
 const idsOf = value => typeof value === 'string' ? [value] : value;
 

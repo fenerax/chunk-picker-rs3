@@ -14,13 +14,27 @@ export let selectedDataset = await (async () => {
     return resolveDataset(workerData?.datasetSelection ?? {});
   }
   // Versioned module URLs (/v/<16-hex>/...) carry a content digest covering the
-  // dataset, so their runtime and catalogue JSONs can be served from disk cache.
-  // Split authored identity tables (~2.9 MB) out of initial boot; they are only
-  // needed on demand by Profile, Finish Line and Group Goal item search.
+  // dataset, so their neutral core and identity JSONs can be served from disk
+  // cache. Legacy roster/capability metadata stays in a revalidated endpoint so
+  // it never enters a 1-year immutable browser cache.
+  const DEFERRED_IDENTITY_KEYS = [
+    'app/data/identity-registry.mjs#authoredTasks',
+    'app/data/identity-registry.mjs#authoredEntities',
+    'app/data/identity-registry.mjs#authoredGoals',
+    'app/data/identity-registry.mjs#authoredSources',
+  ];
   const versionPrefix = /^\/v\/[a-f0-9]{16}(?=\/)/.exec(new URL(import.meta.url).pathname)?.[0] ?? '';
-  const payload = await readStartupJSON(
-    versionPrefix ? `${versionPrefix}/data/dataset-runtime-core.json` : '/data/dataset-runtime.json',
-    versionPrefix ? { cache: 'default' } : undefined).catch(error => { showStartupError(error); throw error; });
+  const needsLegacyMeta = Boolean(versionPrefix)
+    && globalThis.document?.querySelector?.('meta[name="rs3-runtime-scope"]')?.getAttribute?.('content') === 'legacy';
+  const [payload, runtimeMeta] = await Promise.all([
+    readStartupJSON(versionPrefix ? `${versionPrefix}/data/dataset-runtime-core.json` : '/data/dataset-runtime.json',
+      versionPrefix ? { cache: 'default' } : undefined),
+    needsLegacyMeta ? readStartupJSON('/data/dataset-runtime-meta.json', { cache: 'no-cache' }) : Promise.resolve(null),
+  ]).catch(error => { showStartupError(error); throw error; });
+  if (runtimeMeta) {
+    if (runtimeMeta.capabilities) payload.capabilities = runtimeMeta.capabilities;
+    if (runtimeMeta.gameDefaults) payload.gameDefaults = runtimeMeta.gameDefaults;
+  }
   function decode(value) {
     if (value === null || typeof value !== 'object') return value;
     if (Array.isArray(value)) {
@@ -49,17 +63,50 @@ export let selectedDataset = await (async () => {
     }
     return value;
   }
+  async function fetchBoundedJSON(url, cacheMode) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 30000) : null;
+    try {
+      const response = await fetch(url, { credentials: 'same-origin', cache: cacheMode, ...(controller ? { signal: controller.signal } : {}) });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        const error = new Error(data?.message || `HTTP ${response.status}`);
+        error.status = response.status;
+        if (data?.code) error.code = data.code;
+        throw error;
+      }
+      return data;
+    } finally { if (timer !== null) clearTimeout(timer); }
+  }
   const rawValues = payload.values, decodedValues = new Map(), cache = new Map();
-  let identityLoaded = !versionPrefix, identityLoading;
+  let identityLoaded = !versionPrefix || DEFERRED_IDENTITY_KEYS.every(key => Object.hasOwn(rawValues, key));
+  let identityLoading;
   function ensureIdentity() {
     if (identityLoaded) return Promise.resolve();
     if (!identityLoading) {
-      identityLoading = readStartupJSON(`${versionPrefix}/data/dataset-runtime-identity.json`, { cache: 'default' })
-        .then(extra => {
-          for (const [key, value] of Object.entries(extra?.values ?? {})) rawValues[key] = value;
-          identityLoaded = true;
-        })
-        .catch(error => { identityLoading = undefined; throw error; });
+      identityLoading = (async () => {
+        let extra;
+        try {
+          extra = await fetchBoundedJSON(`${versionPrefix}/data/dataset-runtime-identity.json`, 'default');
+        } catch (error) {
+          // After a code-only deploy changes the version prefix, fall back once
+          // to the unversioned runtime payload when the dataset digest matches.
+          if (error?.status !== 404) throw error;
+          const fallback = await fetchBoundedJSON('/data/dataset-runtime.json', 'no-cache').catch(() => null);
+          if (!fallback || fallback.dataset?.digest !== payload.dataset?.digest) {
+            throw Object.assign(new Error('A newer version of the picker is available. Refresh the page.'), {
+              status: 404, code: 'ASSET_VERSION_CHANGED',
+            });
+          }
+          extra = fallback;
+        }
+        const values = extra?.values;
+        if (!values || typeof values !== 'object' || !DEFERRED_IDENTITY_KEYS.every(key => Object.hasOwn(values, key))) {
+          throw new Error('Identity catalogue payload is incomplete.');
+        }
+        for (const key of DEFERRED_IDENTITY_KEYS) rawValues[key] = values[key];
+        identityLoaded = true;
+      })().catch(error => { identityLoading = undefined; throw error; });
     }
     return identityLoading;
   }
@@ -73,6 +120,7 @@ export let selectedDataset = await (async () => {
       if (!Object.hasOwn(rawValues, key)) throw new Error('Game data does not contain the requested catalogue.');
       const decoded = decode(rawValues[key]);
       decodedValues.set(key, decoded);
+      delete rawValues[key];
       return decoded;
     },
     json(key) {

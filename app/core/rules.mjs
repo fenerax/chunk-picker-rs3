@@ -456,6 +456,7 @@ export function evaluateRollPool(world, state, memberId, registry = defaultRegis
     }
     return blockers;
   };
+  const memo = transportMemo ?? {};
   // Built-in exclusions cannot reject an already eligible destination when
   // another inclusion reason is added. Skip redundant supply evaluation only
   // with this trusted registry; custom hooks can inspect every travel reason.
@@ -485,7 +486,6 @@ export function evaluateRollPool(world, state, memberId, registry = defaultRegis
       .some(route => route.available && (!unnecessary(route.to?.split('-')[0])
         || !route.global && route.bidirectional && !unnecessary(route.from?.split('-')[0])));
   } : undefined;
-  const memo = transportMemo ?? {};
   const trustedContext = { ...hookContext, needsAutomaticTravel, transportMemo: memo };
   let customContext;
   const contextFor = definition => {

@@ -125,15 +125,130 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   const originalPasteEnabled = process.env.RS3_ORIGINAL_IMPORT_PASTE === '1';
   const originalMapCodeEnabled = process.env.RS3_ORIGINAL_IMPORT_MAP_CODE === '1';
   const originalSyncIntegration = pickerId === 'legacy' ? configuredOriginalSync : null;
-  const browserDataset = pickerId === 'legacy' || !sharedBrowserDataset ? sharedBrowserDataset : {
-    ...sharedBrowserDataset,
-    capabilities: { ...sharedBrowserDataset.capabilities,
-      features: { ...sharedBrowserDataset.capabilities.features, originalSync: false } },
-    // The browser learns its roster from authenticated state, not operator data.
-    gameDefaults: { members: [], masterLabel: 'Administrator' },
-  };
-  const browserDatasetBytes = browserDataset ? Buffer.from(JSON.stringify(browserDataset)) : null;
-  const browserDatasetDigest = browserDatasetBytes ? createHash('sha256').update(browserDatasetBytes).digest('hex') : '';
+  const isLegacyPicker = pickerId === 'legacy';
+  const PRIVATE_IMMUTABLE = 'private, max-age=31536000, immutable';
+  const DEFERRED_IDENTITY_KEYS = new Set([
+    'app/data/identity-registry.mjs#authoredTasks',
+    'app/data/identity-registry.mjs#authoredEntities',
+    'app/data/identity-registry.mjs#authoredGoals',
+    'app/data/identity-registry.mjs#authoredSources',
+  ]);
+  const sharedStatic = runtime._sharedStatic ??= (() => {
+    const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+    const neutralDataset = sharedBrowserDataset ? {
+      ...sharedBrowserDataset,
+      capabilities: { ...sharedBrowserDataset.capabilities,
+        features: { ...sharedBrowserDataset.capabilities.features, originalSync: false } },
+      // The browser learns its roster from authenticated state, not operator data.
+      gameDefaults: { members: [], masterLabel: 'Administrator' },
+    } : null;
+    const legacyDiffers = Boolean(sharedBrowserDataset && (
+      sharedBrowserDataset.capabilities?.features?.originalSync === true
+      || JSON.stringify(sharedBrowserDataset.gameDefaults ?? null) !== JSON.stringify(neutralDataset.gameDefaults)
+    ));
+    let displayDefsDigest, displayWorldDigest, ruleDefsDigest, coreDigest, identityDigest, cachedAssets;
+    const ensureDisplayDefs = () => {
+      const make = () => Buffer.from(JSON.stringify({ chunks: parsedDefinitions.chunks }));
+      if (!displayDefsDigest) {
+        const bytes = make();
+        displayDefsDigest = sha256(bytes);
+        runtime.staticCache.set(`display-definitions:${displayDefsDigest}:immutable`,
+          createRepresentation(bytes, { cacheControl: PRIVATE_IMMUTABLE }));
+      }
+      return runtime.staticCache.get(`display-definitions:${displayDefsDigest}:immutable`)
+        ?? runtime.staticCache.set(`display-definitions:${displayDefsDigest}:immutable`,
+          createRepresentation(make(), { cacheControl: PRIVATE_IMMUTABLE }));
+    };
+    const ensureDisplayWorld = () => {
+      const make = () => Buffer.from(JSON.stringify(projectDisplayWorld(indexedWorld)));
+      if (!displayWorldDigest) {
+        const bytes = make();
+        displayWorldDigest = sha256(bytes);
+        runtime.staticCache.set(`display-world:${displayWorldDigest}:immutable`,
+          createRepresentation(bytes, { cacheControl: PRIVATE_IMMUTABLE }));
+      }
+      return runtime.staticCache.get(`display-world:${displayWorldDigest}:immutable`)
+        ?? runtime.staticCache.set(`display-world:${displayWorldDigest}:immutable`,
+          createRepresentation(make(), { cacheControl: PRIVATE_IMMUTABLE }));
+    };
+    const ensureRuleDefs = () => {
+      const make = () => Buffer.from(JSON.stringify({
+        definitions: ruleRegistry.definitions.map(({ candidates, exclude, ...metadata }) => metadata),
+      }));
+      if (!ruleDefsDigest) {
+        const bytes = make();
+        ruleDefsDigest = sha256(bytes);
+        runtime.staticCache.set(`rule-definitions:${ruleDefsDigest}:immutable`,
+          createRepresentation(bytes, { cacheControl: PRIVATE_IMMUTABLE }));
+      }
+      return runtime.staticCache.get(`rule-definitions:${ruleDefsDigest}:immutable`)
+        ?? runtime.staticCache.set(`rule-definitions:${ruleDefsDigest}:immutable`,
+          createRepresentation(make(), { cacheControl: PRIVATE_IMMUTABLE }));
+    };
+    const ensureNeutralCore = () => {
+      const make = () => Buffer.from(JSON.stringify({
+        ...neutralDataset,
+        values: Object.fromEntries(Object.entries(neutralDataset?.values ?? {}).filter(([key]) => !DEFERRED_IDENTITY_KEYS.has(key))),
+      }));
+      if (!coreDigest) {
+        const bytes = make();
+        coreDigest = sha256(bytes);
+        runtime.staticCache.set(`dataset-runtime-core:${coreDigest}:immutable`,
+          createRepresentation(bytes, { cacheControl: PRIVATE_IMMUTABLE }));
+      }
+      return runtime.staticCache.get(`dataset-runtime-core:${coreDigest}:immutable`)
+        ?? runtime.staticCache.set(`dataset-runtime-core:${coreDigest}:immutable`,
+          createRepresentation(make(), { cacheControl: PRIVATE_IMMUTABLE }));
+    };
+    const ensureIdentity = () => {
+      const make = () => Buffer.from(JSON.stringify({
+        values: Object.fromEntries(Object.entries(neutralDataset?.values ?? {}).filter(([key]) => DEFERRED_IDENTITY_KEYS.has(key))),
+      }));
+      if (!identityDigest) {
+        const bytes = make();
+        identityDigest = sha256(bytes);
+        runtime.staticCache.set(`dataset-runtime-identity:${identityDigest}:immutable`,
+          createRepresentation(bytes, { cacheControl: PRIVATE_IMMUTABLE }));
+      }
+      return runtime.staticCache.get(`dataset-runtime-identity:${identityDigest}:immutable`)
+        ?? runtime.staticCache.set(`dataset-runtime-identity:${identityDigest}:immutable`,
+          createRepresentation(make(), { cacheControl: PRIVATE_IMMUTABLE }));
+    };
+    const ensureDatasetFull = ({ legacy = false, guest = false, versioned = false } = {}) => {
+      // Versioned immutable runtime payloads are always neutral so legacy
+      // roster/source-map defaults never persist in a 1-year browser cache.
+      const useLegacy = legacy && !versioned;
+      const cacheKey = `dataset-runtime:${useLegacy ? 'legacy' : 'neutral'}:${dataset.digest}:${guest}:${versioned}`;
+      return runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(
+        Buffer.from(JSON.stringify(useLegacy ? sharedBrowserDataset : neutralDataset)),
+        { cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE },
+      ));
+    };
+    const ensureRuntimeMeta = legacy => {
+      const target = legacy ? sharedBrowserDataset : neutralDataset;
+      const cacheKey = `dataset-runtime-meta:${legacy ? 'legacy' : 'owned'}:${dataset.digest}`;
+      return runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(
+        Buffer.from(JSON.stringify({ capabilities: target?.capabilities, gameDefaults: target?.gameDefaults })),
+        { cacheControl: PRIVATE_REVALIDATE },
+      ));
+    };
+    const getBrowserAssets = () => {
+      if (cachedAssets) return cachedAssets;
+      ensureDisplayDefs();
+      ensureDisplayWorld();
+      ensureRuleDefs();
+      ensureNeutralCore();
+      ensureIdentity();
+      const addonSeed = privateAddon?.features.originalSync ? (privateAddon.addonSha256 ?? 'original-sync') : '';
+      cachedAssets = computeBrowserAssetManifest({
+        root: ROOT, webRoot, datasetDigest: dataset.digest,
+        extraSeed: `${coreDigest}\0${identityDigest}\0${displayDefsDigest}\0${displayWorldDigest}\0${ruleDefsDigest}\0${addonSeed}`,
+      });
+      return cachedAssets;
+    };
+    return { legacyDiffers, ensureDisplayDefs, ensureDisplayWorld, ensureRuleDefs, ensureNeutralCore,
+      ensureIdentity, ensureDatasetFull, ensureRuntimeMeta, getBrowserAssets };
+  })();
   const admitStream = pickerLimits ? (key, response) => pickerLimits.stream({ accountId: key }, pickerId, response) : legacyAdmitStream;
   const taskWorker = sharedTaskWorker?.forPicker?.(pickerId) ?? sharedTaskWorker;
   let lastPickerActivity = -Infinity, writableStreams = 0;
@@ -1479,7 +1594,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             await sendState(request, response, view, info); return;
           }
           if (route === '/api/dataset-status') { await json(request, response, 200, dataset.status()); return; }
-          if (route === '/api/dataset-runtime') { await sendCached(request, response, cachedValue(`dataset-runtime:${dataset.digest}`, () => browserDataset)); return; }
+          if (route === '/api/dataset-runtime') { await sendRepresentation(request, response, sharedStatic.ensureDatasetFull({ legacy: isLegacyPicker }), { conditional: true }); return; }
           if (route === '/api/dataset-input') {
             if (new URL(request.url, 'http://localhost').searchParams.get('digest') !== dataset.digest) throw httpError(409, 'Game data changed. Reload the picker.');
             const key = new URL(request.url, 'http://localhost').searchParams.get('key');
@@ -1607,11 +1722,23 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
           }
           if (route === '/api/house-storage-catalogue') { await json(request, response, 200, houseStorageCatalogue); return; }
           if (route === '/api/task-catalogue') {
-            // Immutable static task text for play-v2 task lists, revalidated by ETag.
-            const requestedDigest = new URL(request.url, 'http://localhost').searchParams.get('digest');
+            // Static task text for play-v2 task lists: immutable when requested
+            // by its exact published catalogue digest, revalidated otherwise.
+            const params = new URL(request.url, 'http://localhost').searchParams;
+            const requestedDigest = params.get('digest');
             if (requestedDigest !== null && requestedDigest !== dataset.digest) throw httpError(409, 'Game data changed. Reload the picker.');
             const catalogue = await awaitTaskCatalogue();
             if (!catalogue) throw httpError(503, 'Task data is unavailable for this save.');
+            const requestedCatalogue = params.get('catalogue');
+            const publishedDigest = taskWorker?.taskCatalogue?.catalogueDigest;
+            if (requestedCatalogue && publishedDigest && requestedCatalogue === publishedDigest) {
+              const cacheKey = `task-catalogue-immutable:${publishedDigest}`;
+              const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(catalogue.bytes, {
+                identityETag: `"${publishedDigest}"`,
+                cacheControl: PRIVATE_IMMUTABLE,
+              }));
+              await sendRepresentation(request, response, rep, { conditional: true }); return;
+            }
             await sendCached(request, response, catalogue); return;
           }
           if (route === '/api/teleports') {
@@ -2323,7 +2450,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         return;
       }
       await json(request, response, status, { message: status === 500 ? 'The save could not be completed. Your previous save remains available.' : error.code === 'ENOENT' ? 'Not found.' : redactInviteTokens(error.message),
-        ...(['TASK_RESULTS_UNAVAILABLE', 'TASK_DETAILS_UNAVAILABLE', 'TASK_WHY_UNAVAILABLE', 'SAVED_WHY_BUSY', 'STORAGE_BUDGET_EXCEEDED', 'DUPLICATE_CHARACTER_NAME'].includes(error.code) || error.code === 'PICKER_UPDATING' || /^(?:REQUEST_|ACTION_SESSION_)/.test(error.code ?? '') ? { code: error.code } : {}),
+        ...(['TASK_RESULTS_UNAVAILABLE', 'TASK_DETAILS_UNAVAILABLE', 'TASK_WHY_UNAVAILABLE', 'SAVED_WHY_BUSY', 'STORAGE_BUDGET_EXCEEDED', 'DUPLICATE_CHARACTER_NAME', 'ASSET_VERSION_CHANGED'].includes(error.code) || error.code === 'PICKER_UPDATING' || /^(?:REQUEST_|ACTION_SESSION_)/.test(error.code ?? '') ? { code: error.code } : {}),
         ...(error.code === 'ACTION_SESSION_RETIRED' && error.safeToRetry === true ? { safeToRetry: true } : {}),
         ...(error.code === 'REVISION_CONFLICT' ? await viewEnvelope(error.importConflict ? store.getState() : error.state, viewFor(request)) : {}),
         ...(error.code === 'REVISION_CONFLICT' && error.claimOnlyChanges === true ? { claimOnlyChanges: true } : {}),
@@ -2356,22 +2483,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     } finally { lease?.finish(); }
   };
   let activationPending;
-  const PRIVATE_IMMUTABLE = 'private, max-age=31536000, immutable';
-  const DEFERRED_IDENTITY_KEYS = new Set([
-    'app/data/identity-registry.mjs#authoredTasks',
-    'app/data/identity-registry.mjs#authoredEntities',
-    'app/data/identity-registry.mjs#authoredGoals',
-    'app/data/identity-registry.mjs#authoredSources',
-  ]);
-  const ruleDefinitionsBytes = Buffer.from(JSON.stringify({
-    definitions: ruleRegistry.definitions.map(({ candidates, exclude, ...metadata }) => metadata),
-  }));
-  const ruleDefinitionsDigest = createHash('sha256').update(ruleDefinitionsBytes).digest('hex');
-  let cachedBrowserAssets;
-  const getBrowserAssets = () => cachedBrowserAssets ??= computeBrowserAssetManifest({
-    root: ROOT, webRoot, datasetDigest: dataset.digest,
-    extraSeed: `${browserDatasetDigest}\0${ruleDefinitionsDigest}\0${privateAddon?.features.originalSync ? (privateAddon.addonSha256 ?? 'original-sync') : ''}`,
-  });
+  const getBrowserAssets = sharedStatic.getBrowserAssets;
   async function serveStatic(request, response, route, { guest = false } = {}) {
       if (request.method !== 'GET' && request.method !== 'HEAD') throw httpError(405, 'Method not allowed.');
       if (guest && route === '/art-status.json') {
@@ -2381,7 +2493,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       if (!guest && route.startsWith('/v/')) {
         const match = /^\/v\/([a-f0-9]{16})(\/.+)$/.exec(route);
         const assets = getBrowserAssets();
-        if (!match || match[1] !== assets.version || match[2] === '/' || match[2].startsWith('/assets/')) throw httpError(404, 'Not found.');
+        if (!match || match[2].startsWith('/assets/')) throw httpError(404, 'Not found.');
+        if (match[1] !== assets.version) throw Object.assign(httpError(404, 'A newer version of the picker is available. Reload the page.'), { code: 'ASSET_VERSION_CHANGED' });
         versioned = true;
         versionPrefix = assets.prefix;
         route = match[2];
@@ -2448,58 +2561,25 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else if (['/training/mining-rates.mjs', '/training/mining-rules.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'training'), route.slice('/training/'.length));
       else if (['/dataset-runtime.mjs', '/startup-read.mjs', '/play-v2-hydrate.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app'), route.slice(1));
       else if (route === '/data/dataset-runtime.json') {
-        const cacheKey = `dataset-runtime:${browserDatasetDigest}:${guest}:${versioned}`;
-        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(browserDatasetBytes ?? Buffer.from(JSON.stringify(browserDataset)), {
-          cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
-        }));
-        await sendRepresentation(request, response, rep, { conditional: !guest }); return;
+        await sendRepresentation(request, response, sharedStatic.ensureDatasetFull({ legacy: isLegacyPicker, guest, versioned }), { conditional: !guest }); return;
+      }
+      else if (!versioned && !guest && route === '/data/dataset-runtime-meta.json') {
+        await sendRepresentation(request, response, sharedStatic.ensureRuntimeMeta(isLegacyPicker), { conditional: true }); return;
       }
       else if (versioned && route === '/data/dataset-runtime-core.json') {
-        const cacheKey = `dataset-runtime-core:${browserDatasetDigest}:immutable`;
-        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(Buffer.from(JSON.stringify({
-          ...browserDataset,
-          values: Object.fromEntries(Object.entries(browserDataset?.values ?? {}).filter(([key]) => !DEFERRED_IDENTITY_KEYS.has(key))),
-        })), { cacheControl: PRIVATE_IMMUTABLE }));
-        await sendRepresentation(request, response, rep, { conditional: true }); return;
+        await sendRepresentation(request, response, sharedStatic.ensureNeutralCore(), { conditional: true }); return;
       }
       else if (versioned && route === '/data/dataset-runtime-identity.json') {
-        const cacheKey = `dataset-runtime-identity:${browserDatasetDigest}:immutable`;
-        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(Buffer.from(JSON.stringify({
-          values: Object.fromEntries(Object.entries(browserDataset?.values ?? {}).filter(([key]) => DEFERRED_IDENTITY_KEYS.has(key))),
-        })), { cacheControl: PRIVATE_IMMUTABLE }));
-        await sendRepresentation(request, response, rep, { conditional: true }); return;
+        await sendRepresentation(request, response, sharedStatic.ensureIdentity(), { conditional: true }); return;
       }
       else if (versioned && route === '/data/display-definitions.json') {
-        const cacheKey = `display-definitions:${dataset.digest}:immutable`;
-        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(Buffer.from(JSON.stringify({ chunks: parsedDefinitions.chunks })), {
-          cacheControl: PRIVATE_IMMUTABLE,
-        }));
-        await sendRepresentation(request, response, rep, { conditional: true }); return;
+        await sendRepresentation(request, response, sharedStatic.ensureDisplayDefs(), { conditional: true }); return;
       }
       else if (versioned && route === '/data/display-world.json') {
-        const cacheKey = `display-world:${dataset.digest}:immutable`;
-        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(Buffer.from(JSON.stringify(projectDisplayWorld(indexedWorld))), {
-          cacheControl: PRIVATE_IMMUTABLE,
-        }));
-        await sendRepresentation(request, response, rep, { conditional: true }); return;
+        await sendRepresentation(request, response, sharedStatic.ensureDisplayWorld(), { conditional: true }); return;
       }
       else if (versioned && route === '/data/rule-definitions.json') {
-        const cacheKey = `rule-definitions:${ruleDefinitionsDigest}:immutable`;
-        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(ruleDefinitionsBytes, {
-          cacheControl: PRIVATE_IMMUTABLE,
-        }));
-        await sendRepresentation(request, response, rep, { conditional: true }); return;
-      }
-      else if (versioned && route === '/data/task-catalogue.json') {
-        const catalogue = await awaitTaskCatalogue();
-        if (!catalogue) throw httpError(503, 'Task data is unavailable for this save.');
-        const identityEncoded = await catalogue.encoded('identity');
-        const cacheKey = `task-catalogue-immutable:${dataset.digest}:${identityEncoded.etag}`;
-        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(catalogue.bytes, {
-          identityETag: identityEncoded.etag,
-          cacheControl: PRIVATE_IMMUTABLE,
-        }));
-        await sendRepresentation(request, response, rep, { conditional: true }); return;
+        await sendRepresentation(request, response, sharedStatic.ensureRuleDefs(), { conditional: true }); return;
       }
       else if (route.startsWith('/data/') && route.endsWith('.json')) {
         const requestedDigest = new URL(request.url, 'http://localhost').searchParams.get('digest');
@@ -2561,11 +2641,16 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else if (['/setup-guide.mjs', '/setup-guide.css', '/perf-hud.mjs', '/perf-hud.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (route === '/core/setup-guide.mjs') file = await containedFile(path.join(ROOT, 'app', 'core'), 'setup-guide.mjs');
       else if (route === '/original-sync.mjs' && privateAddon?.features.originalSync) {
-        let bytes = await privateAddon.read('app/web/original-sync.mjs');
-        if (guest) bytes = Buffer.from(rewriteVersionedModule(bytes.toString('utf8'), route, '/guest'));
-        else if (versioned) bytes = Buffer.from(rewriteVersionedModule(bytes.toString('utf8'), route, versionPrefix));
-        await sendRepresentation(request, response, createRepresentation(bytes, { type: MIME['.mjs'],
-          cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE, compress: true }), { conditional: !guest }); return;
+        const cacheKey = `original-sync:${privateAddon.addonSha256 ?? ''}:${guest}:${versionPrefix}`;
+        let cached = runtime.staticCache.get(cacheKey);
+        if (!cached) {
+          let bytes = await privateAddon.read('app/web/original-sync.mjs');
+          if (guest) bytes = Buffer.from(rewriteVersionedModule(bytes.toString('utf8'), route, '/guest'));
+          else if (versioned) bytes = Buffer.from(rewriteVersionedModule(bytes.toString('utf8'), route, versionPrefix));
+          cached = runtime.staticCache.set(cacheKey, createRepresentation(bytes, { type: MIME['.mjs'],
+            cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE, compress: true }));
+        }
+        await sendRepresentation(request, response, cached, { conditional: !guest }); return;
       }
       else if (['/style.css', '/map-pin-groups.css', '/main.mjs', '/command-state.mjs', '/map.mjs', '/map-tools.mjs', '/map-pins.mjs', '/map-info.mjs', '/map-terrain.mjs', '/map-pin-renderer.mjs', '/chunk-planning.mjs', '/death-chunks.mjs', '/death-settings.mjs', '/info-panels.mjs', '/settings-panel.mjs', '/runemetrics.mjs', '/original-sync.mjs', '/invites.mjs', '/favicon.svg'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/style.css', '/map-pin-groups.css', '/main.mjs', '/command-state.mjs', '/map.mjs', '/map-tools.mjs', '/map-pins.mjs', '/map-terrain.mjs', '/map-pin-renderer.mjs', '/chunk-planning.mjs', '/death-chunks.mjs', '/death-settings.mjs', '/info-panels.mjs', '/settings-panel.mjs', '/runemetrics.mjs', '/original-sync.mjs', '/icons.mjs', '/interior-view.mjs', '/chunk-sections.mjs', '/sticker-picker.mjs', '/history-text.mjs', '/feedback.mjs', '/updates.mjs', '/task-icon-painter.mjs', '/favicon.svg'].includes(route)) file = await containedFile(webRoot, route.slice(1));
@@ -2619,14 +2704,16 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else throw httpError(404, 'Not found.');
       const metadata = await stat(file);
       const expected = iconFile ?? interiorFile ?? terrainFile ?? art.pack.expected(file);
-      const key = `${file}:${metadata.size}:${metadata.mtimeMs}:${metadata.ctimeMs}:${expected?.sha256 ?? ''}:${guest}:${versionPrefix}:${route === '/' ? getBrowserAssets().version : ''}`;
+      const runtimeScope = !guest && route === '/' && isLegacyPicker && sharedStatic.legacyDiffers ? 'legacy' : '';
+      const taskCatalogueDigest = !guest && route === '/' ? (taskWorker?.taskCatalogue?.catalogueDigest ?? '') : '';
+      const key = `${file}:${metadata.size}:${metadata.mtimeMs}:${metadata.ctimeMs}:${expected?.sha256 ?? ''}:${guest}:${versionPrefix}:${route === '/' ? `${getBrowserAssets().version}:${runtimeScope}:${taskCatalogueDigest}` : ''}`;
       let cached = runtime.staticCache.get(key);
       if (!cached) {
         let bytes = await readFile(file);
         if (expected && (bytes.length !== expected.bytes || createHash('sha256').update(bytes).digest('hex') !== expected.sha256)) throw httpError(404, `${iconFile ? 'Icon' : terrainFile ? 'Terrain asset' : 'Interior tile'} does not match its manifest.`);
         const extension = path.extname(file).toLowerCase();
         if (route === '/' && extension === '.html') {
-          bytes = Buffer.from(guest ? rewriteHtmlStylesheets(bytes.toString('utf8'), '/app.css') : rewriteVersionedHtml(bytes.toString('utf8'), getBrowserAssets()));
+          bytes = Buffer.from(guest ? rewriteHtmlStylesheets(bytes.toString('utf8'), '/app.css') : rewriteVersionedHtml(bytes.toString('utf8'), { ...getBrowserAssets(), runtimeScope, taskCatalogueDigest }));
         }
         // Preserve the member module graph inside the guest or versioned namespace,
         // including web modules whose ../ imports normally resolve at the site root.

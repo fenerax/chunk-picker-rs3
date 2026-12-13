@@ -80,19 +80,20 @@ export function createScreenStartup(c) {
     const overlayPanel = createOverlayPanel({ api: c.api, el: c.el, button: c.button, openDialog: c.openDialog, dialogCurrent: c.dialogCurrent, dialog: c.$('tool-dialog'), members: () => c.state?.members ?? [] });
     c.$('overlays-open')?.addEventListener('click', () => { if (c.sessionAdmin) void overlayPanel.open().catch(c.showError); });
     const assetPrefix = c.dataset?.assetPrefix || '';
-    const isMultiPickerPath = /^\/pickers\//.test(globalThis.location?.pathname ?? '');
-    // Versioned display/rule/world definitions and the task catalogue are
-    // content-addressed and picker-independent. On single-picker reloads,
-    // starting them alongside /api/session overlaps disk-cache JSON parsing
-    // with the session round-trip without delaying cold loads or changing
-    // multi-picker session initialization order.
+    const isMultiPickerPath = /^\/pickers\//.test(globalThis.location?.pathname ?? '')
+      || /[?&]character=/.test(globalThis.location?.search ?? '');
+    const pinnedCatalogue = globalThis.document?.querySelector?.('meta[name="rs3-task-catalogue"]')?.getAttribute?.('content') || '';
+    // Versioned display/rule/world definitions and the content-addressed task
+    // catalogue are picker-independent. On single-picker reloads, starting them
+    // alongside /api/session overlaps disk-cache JSON parsing with the session
+    // round-trip without delaying cold loads or changing multi-picker ordering.
     let preloadedDefinitions, preloadedRules, preloadedDisplayWorld;
     if (assetPrefix && !isMultiPickerPath) {
       preloadedDefinitions = read(`${assetPrefix}/data/display-definitions.json`);
       preloadedRules = read(`${assetPrefix}/data/rule-definitions.json`);
       preloadedDisplayWorld = read(`${assetPrefix}/data/display-world.json`);
       for (const pending of [preloadedDefinitions, preloadedRules, preloadedDisplayWorld]) pending.catch(() => {});
-      if (c.taskCatalogue && !c.taskCatalogue.ready()) void c.taskCatalogue.load();
+      if (/^[a-f0-9]{64}$/.test(pinnedCatalogue) && c.taskCatalogue && !c.taskCatalogue.ready()) void c.taskCatalogue.load();
     }
     const viewerSession = invites.loadSession(read).then(session => { setStartupSession(session); if (session.multiPicker) c.panelContext?.pickerSession.initialize(session); c.applySession(session); account.setSession(session); accounts.setSession(session); if (c.$('overlays-open')) c.$('overlays-open').hidden = !c.sessionAdmin; feedbackSessionReady = true; feedbackPanel.setSession(session); return session; });
     globalThis.addEventListener?.('pagehide', () => feedbackPanel.pause());
@@ -114,16 +115,18 @@ export function createScreenStartup(c) {
     c.memberId ??= c.sessionMember ?? c.owners[0]?.id;
     c.syncViewCache?.();
     void c.paintStartupView();
-    // On reloads of a versioned document, the task catalogue is already in HTTP
-    // disk cache; priming it alongside /api/state lets the first /api/tasks
-    // read use compact play-v2 without delaying cold loads if it misses.
-    if (assetPrefix && c.taskCatalogue && !c.taskCatalogue.ready()) void c.taskCatalogue.load();
+    // On reloads of a versioned document, the content-addressed task catalogue
+    // is already in HTTP disk cache; priming it alongside /api/state lets the
+    // first /api/tasks read use compact play-v2 without delaying cold loads.
+    if (/^[a-f0-9]{64}$/.test(pinnedCatalogue) && c.taskCatalogue && !c.taskCatalogue.ready()) void c.taskCatalogue.load();
+    const readVersionedOrApi = (preloaded, versionedPath, apiPath) => (preloaded ?? read(assetPrefix ? `${assetPrefix}${versionedPath}` : apiPath))
+      .catch(error => (assetPrefix && error?.status === 404 ? read(apiPath) : Promise.reject(error)));
     const terrainManifest = c.supportsFeature?.('mapMetadata') === false ? Promise.resolve(null) : loadTerrainManifest();
     const [loaded, data, rules, displayWorld, session] = await Promise.all([
       read('/api/state'),
-      preloadedDefinitions ?? read(assetPrefix ? `${assetPrefix}/data/display-definitions.json` : '/api/definitions?view=display-v1'),
-      preloadedRules ?? read(assetPrefix ? `${assetPrefix}/data/rule-definitions.json` : '/api/rules'),
-      preloadedDisplayWorld ?? read(assetPrefix ? `${assetPrefix}/data/display-world.json` : '/api/display-world'),
+      readVersionedOrApi(preloadedDefinitions, '/data/display-definitions.json', '/api/definitions?view=display-v1'),
+      readVersionedOrApi(preloadedRules, '/data/rule-definitions.json', '/api/rules'),
+      readVersionedOrApi(preloadedDisplayWorld, '/data/display-world.json', '/api/display-world'),
       viewerSession,
     ]).catch(error => { startup.abort(); throw error; });
     installPictureFallbacks(document);

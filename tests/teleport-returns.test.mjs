@@ -277,6 +277,44 @@ test('exact component partner journeys retain the foot-reachable home return in 
   assert.ok(!oneWay.bases.includes(foot));
 });
 
+test('partner outside-home anchor return survives focused transportNoop and respects empty lodestones', () => {
+  const f = fixture(), component = base => `${base}-1000001`;
+  const ids = [island, lumbridge, burthorpe, foot];
+  f.world.cacheWalking = { provenance: { mapId: 28 }, fallback: new Set(), mapping: [],
+    components: new Map(ids.map(base => [component(base), { free: true }])),
+    topology: new Map(ids.map(base => [base, new Map([['1000001', base === island ? [component(foot)] : base === foot ? [component(island)] : []]])])),
+    legacyToComponents: new Map(ids.map(base => [`${base}-0`, [component(base)]])),
+    componentToLegacy: new Map(ids.map(base => [component(base), [`${base}-0`]])),
+    tileComponents: new Map(f.catalogue.stations.map(row => [`28:0:${row.x}:${row.y}`, component(row.chunkId)])) };
+  // Focused player reaches partner via a personal teleport (so focused typed
+  // reachability is a no-op), while an unmet ferry makes partner lower/upper
+  // bounds diverge so full partner evaluation must prove the outside-home return.
+  f.state.members[0].teleports = [{ id: 'personal-hop', label: 'Personal hop', destination: lumbridge, available: true, consumable: false }];
+  f.catalogue.routes = [
+    stone(foot, 'default'),
+    { id: 'ferry-back', name: 'Locked ferry', kind: 'ferry', from: lumbridge, to: island, bidirectional: false,
+      f2p: true, members: false, consumable: false, requirements: requirements({ quests: ['Unfinished Quest'] }) },
+  ];
+  configureAutomaticTransport(f.world, { engine: { evaluate: (input, memberId) => ({ items: [], training: {}, access: {
+    components: input.members.find(row => row.id === memberId).unlocked.map(component), bases: [], sections: [] } }) } });
+  const uncached = evaluatePartnerConnections(f.world, f.state, 'explorer', { transportRoutes: f.catalogue, lodestones: [] });
+  const memoized = evaluatePartnerConnections(f.world, f.state, 'explorer', { transportRoutes: f.catalogue, lodestones: [], transportMemo: {} });
+  assert.equal(uncached.byChunk[lumbridge].connected, true, 'Outside-home anchor proves return even when outer focused reachability is a no-op');
+  assert.deepEqual(memoized, uncached, 'Memoized partner connections match uncached evaluation');
+  // Custom empty lodestones must not borrow default surface lodestones from an outer proof.
+  f.world.cacheWalking.topology.get(island).set('1000001', []);
+  f.state.members[0].unlocked = [lumbridge];
+  f.state.members[1].unlocked = [burthorpe];
+  f.state.members[0].teleports = [{ id: 'personal-hop', label: 'Personal hop', destination: burthorpe, available: true, consumable: false }];
+  f.catalogue.routes = [
+    stone(foot, 'default'),
+    { id: 'ferry-back', name: 'Locked ferry', kind: 'ferry', from: burthorpe, to: lumbridge, bidirectional: false,
+      f2p: true, members: false, consumable: false, requirements: requirements({ quests: ['Unfinished Quest'] }) },
+  ];
+  const noStones = evaluatePartnerConnections(f.world, f.state, 'explorer', { transportRoutes: f.catalogue, lodestones: [], transportMemo: {} });
+  assert.equal(noStones.byChunk[burthorpe].connected, false, 'Empty custom lodestones must not admit a default surface lodestone return');
+});
+
 test('return decisions survive unrelated commands and invalidate on journey input mutations', () => {
   const f = fixture(), cache = createTeleportReturnCache();
   let computes = 0;

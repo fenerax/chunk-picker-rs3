@@ -167,7 +167,17 @@ export function createGroupGoals(c) {
       if (!matches.length) editor.matches.append(c.el('p', 'No picker matches. Try another name.', 'group-goal-note'));
       else if (matches.length > 8) editor.matches.append(c.el('p', 'First 8 matches. Keep typing to narrow the list.', 'group-goal-note'));
     } catch (error) {
-      if (current()) { editor.matches.replaceChildren(c.el('p', 'Could not load links. Type again to retry.', 'group-goal-note')); c.showError(error); }
+      if (current()) {
+        if (error?.code === 'ASSET_VERSION_CHANGED') {
+          editor.matches.replaceChildren(
+            c.el('p', 'A newer version of the picker is available. Refresh the page to search item links.', 'group-goal-note'),
+            c.button('Refresh picker', () => globalThis.location?.reload?.()),
+          );
+        } else {
+          editor.matches.replaceChildren(c.el('p', 'Could not load links. Type again to retry.', 'group-goal-note'));
+          c.showError(error);
+        }
+      }
     }
   }
 

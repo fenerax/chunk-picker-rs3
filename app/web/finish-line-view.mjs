@@ -160,10 +160,17 @@ export function createFinishLineView(c) {
       active.content.setAttribute('aria-busy', String(!!active.saving));
       if (active.saving) for (const node of active.content.querySelectorAll?.('input,button') ?? []) node.disabled = true;
       if (focusLabel) [...active.content.querySelectorAll?.('[aria-label]') ?? []].find(node => node.getAttribute('aria-label') === focusLabel)?.focus();
-    } catch {
+    } catch (error) {
       if (!current(run)) return;
       active.rendered = undefined;
-      active.content.replaceChildren(c.el('p', 'Finish line could not be loaded. Try again.', 'status-detail'), c.button('Refresh finish line', () => load(true)));
+      if (error?.code === 'ASSET_VERSION_CHANGED') {
+        active.content.replaceChildren(
+          c.el('p', 'A newer version of the picker is available. Refresh the page to view the finish line.', 'status-detail'),
+          c.button('Refresh picker', () => globalThis.location?.reload?.()),
+        );
+      } else {
+        active.content.replaceChildren(c.el('p', 'Finish line could not be loaded. Try again.', 'status-detail'), c.button('Refresh finish line', () => load(true)));
+      }
       active.content.setAttribute('aria-busy', 'false');
     }
     })();

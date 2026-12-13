@@ -87,6 +87,13 @@ test('real browser entry and optional full-state tools serve every module depend
   assert.equal((await fetch(new URL(`${versionPrefix}/data/dataset-runtime-identity.json`, origin), { redirect: 'manual' })).status, 401);
   assert.equal((await get('/data/dataset-runtime-core.json')).status, 404);
   assert.equal((await get('/data/dataset-runtime-identity.json')).status, 404);
+  const metaResp = await get('/data/dataset-runtime-meta.json');
+  assert.equal(metaResp.status, 200);
+  assert.match(metaResp.headers.get('cache-control') ?? '', /no-cache|must-revalidate/);
+  assert.equal((await fetch(new URL('/data/dataset-runtime-meta.json', origin), { redirect: 'manual' })).status, 401);
+  const staleResp = await get('/v/0000000000000000/main.mjs');
+  assert.equal(staleResp.status, 404);
+  assert.equal((await staleResp.json()).code, 'ASSET_VERSION_CHANGED');
   const [coreData, idData, fullData] = await Promise.all([coreResp.json(), idResp.json(), fullResp.json()]);
   assert.deepEqual(Object.keys({ ...coreData.values, ...idData.values }).sort(), Object.keys(fullData.values).sort());
   assert.ok(!Object.hasOwn(coreData.values, 'app/data/identity-registry.mjs#authoredTasks'));

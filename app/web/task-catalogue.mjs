@@ -23,8 +23,8 @@ export function createTaskCatalogue({ read, digest, assetPrefix = () => '', enab
     if (typeof datasetDigest !== 'string' || !datasetDigest) return Promise.resolve(undefined);
     loading = (async () => {
       try {
-        const prefix = assetPrefix();
-        const url = prefix ? `${prefix}/data/task-catalogue.json` : `/api/task-catalogue?digest=${encodeURIComponent(datasetDigest)}`;
+        const pinned = globalThis.document?.querySelector?.('meta[name="rs3-task-catalogue"]')?.getAttribute?.('content') || '';
+        const url = `/api/task-catalogue?digest=${encodeURIComponent(datasetDigest)}${/^[a-f0-9]{64}$/.test(pinned) ? `&catalogue=${pinned}` : ''}`;
         const { response, value } = await read(url);
         // 503: no task worker has published it yet. A later paint asks again.
         if (response.status === 503) { retryAt = now() + 30_000; return undefined; }

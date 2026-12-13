@@ -8,7 +8,7 @@ import { buildWorld } from '../app/data/world.mjs';
 import { createTaskEngine, taskId } from '../app/tasks/engine.mjs';
 import { createRuleRegistry, evaluateRollPool, reachableSections } from '../app/core/rules.mjs';
 import { evaluatePartnerConnections } from '../app/core/territory.mjs';
-import { resolveTransportStation, evaluateTransportRoutes, expandTransportReachability, transportReachabilityPaths, validateTransportFacts, reviewedLodestoneUsable } from '../app/core/transport-access.mjs';
+import { resolveTransportStation, evaluateTransportRoutes, expandTransportReachability, transportReachabilityPaths, validateTransportFacts, reviewedLodestoneUsable, affordableTransportPaths } from '../app/core/transport-access.mjs';
 import { buildTransportPreview, renderTransportPreview } from '../scripts/preview-transport-access.mjs';
 import { TRANSPORT_ROUTES } from '../app/data/transport-routes.mjs';
 
@@ -347,4 +347,18 @@ test('explicit transport memo preserves distinct initial node forms and never ca
   assert.equal(freshPaid.has('12855'), true);
   assert.equal(cachedPaid.has('12855'), true, 'default player budget reaches 12855 after an empty override call');
   assert.equal(nullOverridePaid.has('12855'), true, 'null transportBudgetOverride falls back to player budget');
+});
+
+test('interleaved reverse-global broadcasts match materialized node-major order even without local reverse edges', () => {
+  const allNodes = ['src', 'n1', 'n2'];
+  const budget = { 'currencies:a': 100, 'currencies:b': 100 };
+  const broadcasts = Array.from({ length: 70 }, (_, i) => ({ cost: { 'currencies:a': i + 1, 'currencies:b': 70 - i } }));
+  const materialized = new Map([['src', allNodes.flatMap(to => broadcasts.map(b => ({ to, cost: b.cost })))]]);
+  const expected = affordableTransportPaths([{ id: 'src' }], materialized, budget);
+  const interleaved = affordableTransportPaths([{ id: 'src' }], new Map(), budget, undefined, {
+    globalToBySource: new Map([['src', broadcasts]]),
+    allNodes,
+    interleave: true,
+  });
+  assert.deepEqual([...interleaved.entries()], [...expected.entries()]);
 });

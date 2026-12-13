@@ -107,16 +107,21 @@ test('MP12A-1: owned picker dataset responses omit shared-game identity and map 
   assert.deepEqual(leakedRoutes, [], 'Shared-game defaults must not cross the owned-picker response boundary');
 });
 
-test('MP12A-2: legacy and owned pickers do not share cached dataset-runtime or asset versions in either order', async t => {
+test('MP12A-2: legacy and owned pickers share neutral versioned assets while isolating revalidated runtime metadata in either order', async t => {
   for (const order of ['legacy-first', 'owned-first']) {
     const f = await fixture(t), cookie = await f.login(subjects[0]);
     const readLegacy = async () => {
       const shell = await f.privateSend('/'); assert.equal(shell.status, 200);
       const prefix = /^\/v\/[a-f0-9]{16}/.exec(shell.text.match(/src="(\/v\/[a-f0-9]{16}\/main\.mjs)"/)?.[1] ?? '')?.[0];
       assert.ok(prefix, `${order}: legacy shell exposes versioned prefix`);
+      assert.match(shell.text, /<meta name="rs3-runtime-scope" content="legacy">/, `${order}: legacy shell marks runtime scope`);
       const unversioned = await f.privateSend('/data/dataset-runtime.json'); assert.equal(unversioned.status, 200);
+      const meta = await f.privateSend('/data/dataset-runtime-meta.json'); assert.equal(meta.status, 200);
+      assert.match(meta.headers['cache-control'] ?? '', /no-cache|must-revalidate/, `${order}: legacy meta must revalidate`);
       const versioned = await f.privateSend(`${prefix}/data/dataset-runtime.json`); assert.equal(versioned.status, 200);
-      return { prefix, unversioned: unversioned.json(), versioned: versioned.json() };
+      const versionedCore = await f.privateSend(`${prefix}/data/dataset-runtime-core.json`); assert.equal(versionedCore.status, 200);
+      assert.equal(versionedCore.headers['cache-control'], 'private, max-age=31536000, immutable');
+      return { prefix, unversioned: unversioned.json(), meta: meta.json(), versioned: versioned.json(), versionedCore: versionedCore.json() };
     };
     const readOwned = async () => {
       let shell = await f.send('/', cookie);
@@ -127,18 +132,29 @@ test('MP12A-2: legacy and owned pickers do not share cached dataset-runtime or a
       assert.equal(shell.status, 200);
       const prefix = /^\/v\/[a-f0-9]{16}/.exec(shell.text.match(/src="(\/v\/[a-f0-9]{16}\/main\.mjs)"/)?.[1] ?? '')?.[0];
       assert.ok(prefix, `${order}: owned shell exposes versioned prefix`);
+      assert.doesNotMatch(shell.text, /rs3-runtime-scope/, `${order}: owned shell omits legacy scope`);
       const unversioned = await f.send('/data/dataset-runtime.json', cookie); assert.equal(unversioned.status, 200);
+      const meta = await f.send('/data/dataset-runtime-meta.json', cookie); assert.equal(meta.status, 200);
+      assert.match(meta.headers['cache-control'] ?? '', /no-cache|must-revalidate/, `${order}: owned meta must revalidate`);
       const versioned = await f.send(`${prefix}/data/dataset-runtime.json`, cookie); assert.equal(versioned.status, 200);
-      return { prefix, unversioned: unversioned.json(), versioned: versioned.json() };
+      const versionedCore = await f.send(`${prefix}/data/dataset-runtime-core.json`, cookie); assert.equal(versionedCore.status, 200);
+      return { prefix, unversioned: unversioned.json(), meta: meta.json(), versioned: versioned.json(), versionedCore: versionedCore.json() };
     };
     const [legacy, owned] = order === 'legacy-first'
       ? [await readLegacy(), await readOwned()]
       : (([o, l]) => [l, o])([await readOwned(), await readLegacy()]);
-    assert.notEqual(legacy.prefix, owned.prefix, `${order}: distinct browserDataset yields distinct asset version`);
+    assert.equal(legacy.prefix, owned.prefix, `${order}: executable assets share one universal version prefix across pickers`);
     assert.deepEqual(legacy.unversioned.gameDefaults.members, legacyMembers, `${order}: legacy unversioned keeps legacy roster`);
-    assert.deepEqual(legacy.versioned.gameDefaults.members, legacyMembers, `${order}: legacy versioned keeps legacy roster`);
+    assert.deepEqual(legacy.meta.gameDefaults.members, legacyMembers, `${order}: legacy meta keeps legacy roster`);
+    assert.deepEqual(legacy.versioned.gameDefaults, { members: [], masterLabel: 'Administrator' }, `${order}: immutable versioned runtime omits legacy roster`);
+    assert.deepEqual(legacy.versionedCore.gameDefaults, { members: [], masterLabel: 'Administrator' }, `${order}: immutable versioned core omits legacy roster`);
     assert.deepEqual(owned.unversioned.gameDefaults, { members: [], masterLabel: 'Administrator' }, `${order}: owned unversioned stays neutral`);
+    assert.deepEqual(owned.meta.gameDefaults, { members: [], masterLabel: 'Administrator' }, `${order}: owned meta stays neutral`);
     assert.deepEqual(owned.versioned.gameDefaults, { members: [], masterLabel: 'Administrator' }, `${order}: owned versioned stays neutral`);
+    assert.deepEqual(owned.versionedCore.gameDefaults, { members: [], masterLabel: 'Administrator' }, `${order}: owned versioned core stays neutral`);
+    const stale = await f.send('/v/0000000000000000/main.mjs', cookie);
+    assert.equal(stale.status, 404);
+    assert.equal(stale.json().code, 'ASSET_VERSION_CHANGED');
   }
 });
 

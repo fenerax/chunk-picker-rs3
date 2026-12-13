@@ -156,9 +156,16 @@ export function createProfileView(c) {
             ensureResult: () => loadBiSMemberResult(c, memberId), canWrite: () => false, canWriteMember: () => false,
             showTask: task => c.openDialog(task.label, c.el('p', c.plain(task.explanation ?? task.label))) }).currentBiS('Recorded obtained');
         } : undefined }));
-      } catch {
+      } catch (error) {
         if (!current(request)) return;
-        refresh(revision !== c.state.revision ? 'Your save changed. Refresh to see the latest profile.' : 'Profile could not be loaded. Try again.');
+        if (error?.code === 'ASSET_VERSION_CHANGED') {
+          content.replaceChildren(
+            c.el('p', 'A newer version of the picker is available. Refresh the page to view Profile.', 'status-detail'),
+            c.button('Refresh picker', () => globalThis.location?.reload?.()),
+          );
+        } else {
+          refresh(revision !== c.state.revision ? 'Your save changed. Refresh to see the latest profile.' : 'Profile could not be loaded. Try again.');
+        }
       } finally { if (current(request)) content.setAttribute('aria-busy', 'false'); }
     }
     chooser.addEventListener('change', load); await load();

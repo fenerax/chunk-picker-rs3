@@ -16,6 +16,8 @@ const partOf = id => {
   const dash = id.indexOf('-');
   return dash === -1 ? '0' : id.slice(dash + 1);
 };
+const EMPTY_BUDGET = Object.freeze({});
+
 // Only the shipped catalogue is deeply frozen. Custom rows can change in place.
 let shippedIndex;
 function getCatalogueIndex(catalogue) {
@@ -508,21 +510,32 @@ export function affordableTransportPaths(seeds, graph, budget, via, globalEdges)
         if (!affordableTransportCost(nextCost, budget)) continue;
         let dominated = false;
         for (let j = 0; j < expandedGlobalTo.length; j++) if (dominatesCost(expandedGlobalTo[j], nextCost)) { dominated = true; break; }
-        if (!dominated) (activeBroadcasts ??= []).push({ edge, nextCost });
+        if (dominated) continue;
+        if (activeBroadcasts) {
+          for (let j = 0; j < activeBroadcasts.length; j++) if (dominatesCost(activeBroadcasts[j].nextCost, nextCost)) { dominated = true; break; }
+          if (dominated) continue;
+          let w = 0;
+          for (let j = 0; j < activeBroadcasts.length; j++) if (!dominatesCost(nextCost, activeBroadcasts[j].nextCost)) activeBroadcasts[w++] = activeBroadcasts[j];
+          activeBroadcasts.length = w;
+          activeBroadcasts.push({ edge, nextCost });
+        } else activeBroadcasts = [{ edge, nextCost }];
       }
     }
-    if (interleave && activeBroadcasts && edges?.length) {
-      const localByTarget = new Map();
-      for (let i = 0; i < edges.length; i++) {
-        const edge = edges[i];
-        let list = localByTarget.get(edge.to);
-        if (!list) { list = []; localByTarget.set(edge.to, list); }
-        list.push(edge);
+    if (interleave && activeBroadcasts) {
+      let localByTarget;
+      if (edges?.length) {
+        localByTarget = new Map();
+        for (let i = 0; i < edges.length; i++) {
+          const edge = edges[i];
+          let list = localByTarget.get(edge.to);
+          if (!list) { list = []; localByTarget.set(edge.to, list); }
+          list.push(edge);
+        }
       }
       const capHits = new Uint8Array(activeBroadcasts.length);
       for (let j = 0; j < allNodes.length; j++) {
         const target = allNodes[j];
-        const local = localByTarget.get(target);
+        const local = localByTarget?.get(target);
         if (local) {
           for (let k = 0; k < local.length; k++) add(target, addTransportCosts(cur.cost, local[k].cost ?? {}), cur, local[k]);
           localByTarget.delete(target);
@@ -531,7 +544,7 @@ export function affordableTransportPaths(seeds, graph, budget, via, globalEdges)
           if (!add(target, activeBroadcasts[k].nextCost, cur, activeBroadcasts[k].edge)) capHits[k] = 1;
         }
       }
-      if (localByTarget.size) {
+      if (localByTarget?.size) {
         for (const [target, local] of localByTarget) {
           for (let k = 0; k < local.length; k++) add(target, addTransportCosts(cur.cost, local[k].cost ?? {}), cur, local[k]);
         }
@@ -608,7 +621,7 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   }
   if (!_skipNoop && typedRoutes === undefined && automaticTransportEnabled(state) && transportAccessEnabled(state)) {
     const common = { claimed: owned, sectionOverrides: overrides, transportRoutes, transportFactsByMember, lodestones, transportMemo,
-      transportBudgetOverride: {}, _skipNoop: true };
+      transportBudgetOverride: EMPTY_BUDGET, _skipNoop: true };
     const lower = transportReachabilityPaths(world, state, memberId, initial, { ...common, typedRoutes: EMPTY_ROUTES, _proofLower: true });
     const upper = transportReachabilityPaths(world, state, memberId, initial, { ...common,
       typedRoutes: physicalTransportRoutes(world, state, memberId, { transportRoutes, transportFactsByMember, sectionOverrides: overrides, transportMemo }), _physicalUpper: true });
@@ -804,6 +817,10 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   // back in. Prove that return against these same roots, without admitting the
   // outside landing as an outward task/resource node. Availability's internal
   // proof already supplies its own candidate bound, so it never recurses here.
+  // Soundness of externalIncomingBases assumes non-negative route costs and
+  // initial roots inside claimed territory (a landing with no direct edge into
+  // claimed territory could only reach roots via another global teleport, which
+  // is already available directly at no greater cost).
   if (!_requireReturn) for (let i = 0; i < routes.length; i++) {
     const route = routes[i];
     if (route.available && route.global && route.to && !owned.has(baseOf(route.to)) && externalIncomingBases.has(baseOf(route.to))) {
