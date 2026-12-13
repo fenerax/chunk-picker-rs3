@@ -1059,7 +1059,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       }
     }
     const shared = state.rules?.['access.shared'] !== false && state.members.some(owner => owner.id !== memberId && owner.unlocked?.length);
-    let ownAccess, connections, connectionKey, access;
+    let ownAccess, connections, connectionKey, retainedConnections, retainedConnectionKey, access;
     const ownItems = new Set(), ownTaskKeys = new Set();
     const travelSections = access => [...(accessIndex.world.cacheWalking ? access.components : access.sections)].sort();
     let cachedAccess, accessTaskReads, accessTaskOrder;
@@ -1150,10 +1150,17 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       const walkingRoutes = walkingConnections(accessIndex, accessValidTasks);
       const personalTravelSeeds = state.rules?.['access.transport'] === true ? travelSections(memoAccess(accessIndex,
         { ...state, rules: { ...state.rules, 'access.transport': false } }, memberId, { collectSources: false })) : undefined;
-      const key = JSON.stringify([travelSections(ownAccess), sectionsByMember, walkingRoutes]);
+      const ownTravel = travelSections(ownAccess);
+      const key = JSON.stringify([ownTravel, sectionsByMember, walkingRoutes, personalTravelSeeds]);
       if (key !== connectionKey) {
         connectionKey = key;
-        connections = evaluatePartnerConnections(accessIndex.world, state, memberId, { sectionsByMember: { ...sectionsByMember, [memberId]: travelSections(ownAccess) }, sectionOverrides: effectiveSectionOverrides(state, member), walkingRoutes, lodestones, personalTravelSeeds, transportMemo: replay.transportMemo });
+        const connCache = (replay.partnerConnections ??= new Map());
+        const cacheKey = `main\0${key}`;
+        connections = connCache.get(cacheKey);
+        if (!connections) {
+          connections = evaluatePartnerConnections(accessIndex.world, state, memberId, { sectionsByMember: { ...sectionsByMember, [memberId]: ownTravel }, sectionOverrides: effectiveSectionOverrides(state, member), walkingRoutes, lodestones, personalTravelSeeds, transportMemo: replay.transportMemo });
+          connCache.set(cacheKey, connections);
+        }
       }
       const bases = new Set([...ownAccess.bases, ...connections.bases]);
       const sections = new Set([...ownAccess.sections, ...connections.sections]);
@@ -1163,9 +1170,20 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         const retainedSections = Object.fromEntries(state.members.map(owner => [owner.id,
           [...(owner.id === memberId ? retainedOwn : memoAccess(accessIndex.retained, state, owner.id,
             { collectSources: false })).sections]]));
-        const retainedConnections = evaluatePartnerConnections(accessIndex.retainedResourceWorld, state, memberId,
-          { sectionsByMember: retainedSections, sectionOverrides: effectiveSectionOverrides(state, member),
-            walkingRoutes: walkingConnections(accessIndex.retained, accessValidTasks).filter(([from, to]) => accessIndex.resourceBoundaryAllowed(from, to)), lodestones, transportMemo: replay.transportMemo });
+        const retainedWalking = walkingConnections(accessIndex.retained, accessValidTasks).filter(([from, to]) => accessIndex.resourceBoundaryAllowed(from, to));
+        const retainedKey = JSON.stringify([retainedSections, retainedWalking]);
+        if (retainedKey !== retainedConnectionKey) {
+          retainedConnectionKey = retainedKey;
+          const connCache = (replay.partnerConnections ??= new Map());
+          const cacheKey = `retained\0${retainedKey}`;
+          retainedConnections = connCache.get(cacheKey);
+          if (!retainedConnections) {
+            retainedConnections = evaluatePartnerConnections(accessIndex.retainedResourceWorld, state, memberId,
+              { sectionsByMember: retainedSections, sectionOverrides: effectiveSectionOverrides(state, member),
+                walkingRoutes: retainedWalking, lodestones, transportMemo: replay.transportMemo });
+            connCache.set(cacheKey, retainedConnections);
+          }
+        }
         retainedTerritory = { bases: new Set([...retainedOwn.bases, ...retainedConnections.bases]),
           sections: new Set([...retainedOwn.sections, ...retainedConnections.sections]), transportNoop: retainedConnections.transportNoop === true };
       }

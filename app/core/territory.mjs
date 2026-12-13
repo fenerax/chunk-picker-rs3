@@ -10,6 +10,32 @@ const baseOf = id => {
   return dash === -1 ? id : id.slice(0, dash);
 };
 const sorted = values => [...values].sort();
+const neighborSetsCache = new WeakMap();
+function neighborSetsFor(neighbors) {
+  let sets = neighborSetsCache.get(neighbors);
+  if (!sets) {
+    sets = new Map();
+    for (const [base, list] of neighbors) sets.set(base, new Set(list));
+    neighborSetsCache.set(neighbors, sets);
+  }
+  return sets;
+}
+function cachedSurfaceReachability(transportMemo, world, state, unlocked, overrides, f2p) {
+  if (!transportMemo) return surfaceReachability(world, new Set(unlocked ?? []), overrides, { f2p });
+  let byWorld = transportMemo.surfaceReachability;
+  if (!byWorld) transportMemo.surfaceReachability = byWorld = new WeakMap();
+  let byState = byWorld.get(world);
+  if (!byState) byWorld.set(world, byState = new WeakMap());
+  let entries = byState.get(state);
+  if (!entries) byState.set(state, entries = new Map());
+  const key = JSON.stringify([unlocked ?? [], overrides ?? {}, f2p]);
+  let reached = entries.get(key);
+  if (!reached) {
+    reached = surfaceReachability(world, new Set(unlocked ?? []), overrides ?? {}, { f2p });
+    entries.set(key, reached);
+  }
+  return reached;
+}
 
 /** Pure directed travel over unlocked surface sections. Entry dependencies are
  * source -> destination, never inferred reciprocal edges or geometric paths.
@@ -48,6 +74,14 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
     const focused = state.members.find(owner => owner.id === memberId);
     if (!focused) throw new TypeError(`Unknown member: ${memberId}`);
     const blocked = sectionOverrides ?? focused.sectionOverrides ?? {};
+    const f2p = state.rules?.['content.f2p'] !== false;
+    const admittedEndpoints = new Set();
+    for (let i = 0; i < typed.length; i++) {
+      const route = typed[i];
+      if (!route.available) continue;
+      if (route.from) admittedEndpoints.add(route.from);
+      if (route.to) admittedEndpoints.add(route.to);
+    }
     const canonical = {};
     for (const owner of state.members) {
       const supplied = sectionsByMember[owner.id] ?? [];
@@ -55,13 +89,11 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
         || world.cacheWalking.fallback.has(baseOf(id)) && id.includes('-'));
       const reached = Object.hasOwn(sectionsByMember, owner.id)
         ? new Set(explicitComponents.length ? explicitComponents : supplied.flatMap(id => componentLocations(world, id, { landing: true })))
-        : surfaceReachability(world, new Set(owner.unlocked ?? []), owner.sectionOverrides ?? {},
-          { f2p: state.rules?.['content.f2p'] !== false });
-      const admittedEndpoints = new Set(typed.filter(route => route.available).flatMap(route => [route.from, route.to]));
+        : cachedSurfaceReachability(transportMemo, world, state, owner.unlocked, owner.sectionOverrides ?? {}, f2p);
       canonical[owner.id] = [...reached].filter(id => (!world.cacheWalking.blockedRegions?.has(baseOf(id)) || admittedEndpoints.has(id))
         && !componentBlocked(world, id, blocked));
     }
-    const roots = personalTravelSeeds ?? [...surfaceReachability(world, new Set(focused.unlocked ?? []), blocked, { f2p: state.rules?.['content.f2p'] !== false })];
+    const roots = personalTravelSeeds ?? [...cachedSurfaceReachability(transportMemo, world, state, focused.unlocked, blocked, f2p)];
     if (typed.length) {
       const claimed = new Set(state.members.flatMap(owner => owner.unlocked ?? []));
       const focusedReach = expandTransportReachability(world, state, memberId, new Set(roots), { claimed,
@@ -121,11 +153,12 @@ export function evaluatePartnerConnections(world, state, memberId, { sectionsByM
     for (const id of owned) { nodes.add(id); const base = baseOf(id); if (!byBase.has(base)) byBase.set(base, new Set()); byBase.get(base).add(id); }
   }
   const outgoing = new Map(), incoming = new Map(), edgeDetails = new Map(), costOut = new Map(), costBack = new Map();
+  const neighborSets = neighborSetsFor(world.neighbors);
   const addEdge = (from, to, typed = false, cost = {}, detail) => {
     if (!nodes.has(from) || !nodes.has(to)) return;
     // Nonlocal retained dependencies include boats and unverified typos. They
     // do not establish an adjacent walking boundary for this travel policy.
-    if (!typed && baseOf(from) !== baseOf(to) && !(world.neighbors.get(baseOf(from)) ?? []).includes(baseOf(to))) return;
+    if (!typed && baseOf(from) !== baseOf(to) && !neighborSets.get(baseOf(from))?.has(baseOf(to))) return;
     if (!outgoing.has(from)) outgoing.set(from, new Set()); outgoing.get(from).add(to);
     if (!incoming.has(to)) incoming.set(to, new Set()); incoming.get(to).add(from);
     if (!costOut.has(from)) costOut.set(from, []); costOut.get(from).push({ to, cost, detail });

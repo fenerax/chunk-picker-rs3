@@ -601,9 +601,12 @@ function rollPoolFor(state, memberId, draft) {
       { state, world: rollWorld, catalogue: getSandboxCatalogue(), taskIndex });
     state = applySandboxChanges(state, memberId, normalized.changes, getSandboxCatalogue(), taskIndex);
   }
-  return rollPools.get(state, memberId) ?? rollPools.set(state, memberId, {
-    pool: evaluateRollPool(rollWorld, state, memberId, registry),
-    partnerConnections: partnerConnections(rollWorld, state, memberId, registry),
+  const cached = rollPools.get(state, memberId);
+  if (cached) return cached;
+  const transportMemo = {};
+  return rollPools.set(state, memberId, {
+    pool: evaluateRollPool(rollWorld, state, memberId, registry, transportMemo),
+    partnerConnections: partnerConnections(rollWorld, state, memberId, registry, transportMemo),
   });
 }
 function predictionFor(state, memberId, chunkId, snapshot, timingMs, source = state, pickerId) {

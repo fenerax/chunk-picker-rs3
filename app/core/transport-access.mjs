@@ -42,6 +42,17 @@ export function indexTransportRows(rows) {
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const kinds = new Set(['canoe', 'boat', 'ferry', 'carpet', 'cart', 'glider', 'balloon', 'portal', 'shortcut', 'stairs', 'ladder', 'cave', 'teleport', 'lodestone']);
 const EMPTY_ROUTES = Object.freeze([]);
+const topologyOrderCache = new WeakMap();
+function topologyOrderFor(topology) {
+  let order = topologyOrderCache.get(topology);
+  if (!order) {
+    order = new Map();
+    let index = 0;
+    for (const base of topology.keys()) order.set(base, index++);
+    topologyOrderCache.set(topology, order);
+  }
+  return order;
+}
 export const transportAccessEnabled = state => state.rules?.[TRANSPORT_ACCESS_RULE] === true;
 
 // Task and roll evaluators supply a fresh memo for each immutable evaluation.
@@ -591,12 +602,30 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   if (!cached) {
     // At the 64-label limit discovery order affects which journeys survive.
     // Walk the topology in its authored order, independent of unlock order.
-    for (const [base, parts] of topology ?? []) if (owned.has(base)) {
-      for (const [part, incoming] of parts) {
-        const to = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
-        if (eligible(to)) baseNodes.add(to);
-        for (const source of incoming) {
-          if (cache || isWalkingSectionEdge(world, base, part, source)) edge(!cache && source.endsWith('-0') ? baseOf(source) : source, to);
+    if (cache && topology && topology.size > owned.size * 2) {
+      const order = topologyOrderFor(topology);
+      const ownedOrdered = [];
+      for (const base of owned) {
+        const idx = order.get(base);
+        if (idx !== undefined) ownedOrdered.push([idx, base]);
+      }
+      ownedOrdered.sort((a, b) => a[0] - b[0]);
+      for (let i = 0; i < ownedOrdered.length; i++) {
+        const base = ownedOrdered[i][1], parts = topology.get(base);
+        for (const [part, incoming] of parts) {
+          const to = `${base}-${part}`;
+          if (eligible(to)) baseNodes.add(to);
+          for (const source of incoming) edge(source, to);
+        }
+      }
+    } else {
+      for (const [base, parts] of topology ?? []) if (owned.has(base)) {
+        for (const [part, incoming] of parts) {
+          const to = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
+          if (eligible(to)) baseNodes.add(to);
+          for (const source of incoming) {
+            if (cache || isWalkingSectionEdge(world, base, part, source)) edge(!cache && source.endsWith('-0') ? baseOf(source) : source, to);
+          }
         }
       }
     }
