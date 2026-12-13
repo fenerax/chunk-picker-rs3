@@ -3388,7 +3388,7 @@ test('Quests search loads full activity progress, filters before the cap, and co
   await questSearchChip(h, 'Can do now').emit('click'); await flush();
   assert.deepEqual(searchLabels(h), ['New ready quest', 'Started ready quest']);
   const query = dialogNodes(h).find(node => node.type === 'search'); query.value = 'started'; await query.emit('input');
-  const debounce = [...h.timers.values()].find(timer => timer.delay === 120); assert.ok(debounce); await debounce.action(); await flush();
+  const debounce = [...h.timers.values()].find(timer => timer.delay === 20); assert.ok(debounce); await debounce.action(); await flush();
   assert.deepEqual(searchLabels(h), ['Started ready quest']);
   h.context.questSearchSlim.tasks = [{ id: 'quest:blocked', label: 'Started blocked quest', category: 'Quest', status: 'blocked' }, { id: 'mining:test', label: 'Mining task', category: 'Mining', status: 'available' }];
   query.value = ''; mode.value = 'Tasks'; await mode.emit('change');

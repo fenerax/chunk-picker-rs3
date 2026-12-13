@@ -4,6 +4,8 @@ import { taskIcon } from './browser-task-icons.mjs';
 import { loadIcons, itemIcon, skillIcon } from './icons.mjs';
 import { createTaskIconPainter } from './task-icon-painter.mjs';
 
+export const SEARCH_INPUT_DEBOUNCE_MS = 20;
+
 export function createSearchDialog(c) {
   let dispose;
   const clear = () => { dispose?.(); dispose = undefined; };
@@ -194,7 +196,7 @@ export function createSearchDialog(c) {
     const invalidate = () => { requestId++; clearTimeout(timer); matchIds = []; taskLocationStatus = ''; c.map?.setSearchMatches?.([]); results.setAttribute('aria-busy', 'true'); count.textContent = 'Searching…'; };
     search.addEventListener('input', () => {
       const start = globalThis.performance?.now();
-      invalidate(); timer = setTimeout(() => { if (dialogCurrent()) void render(start); }, 120);
+      invalidate(); timer = setTimeout(() => { if (dialogCurrent()) void render(start); }, SEARCH_INPUT_DEBOUNCE_MS);
     });
     const questFilters = createActivityFilterControls(c, { tab: 'Quest search', quests: true, activity: false, onChange: () => { invalidate(); return render(); } });
     const showQuestFilters = () => { questFilters.element.hidden = c.sandbox.active || mode.value !== 'Quests'; };

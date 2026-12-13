@@ -118,6 +118,7 @@ export function createScreenContext() {
     deferredTaskRender: false,
     taskRequest: undefined,
     updates: undefined,
+    warmActionSession: undefined,
     world: undefined,
   };
   c.viewCache = createViewCache();
