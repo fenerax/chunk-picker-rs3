@@ -132,6 +132,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     // The browser learns its roster from authenticated state, not operator data.
     gameDefaults: { members: [], masterLabel: 'Administrator' },
   };
+  const browserDatasetBytes = browserDataset ? Buffer.from(JSON.stringify(browserDataset)) : null;
+  const browserDatasetDigest = browserDatasetBytes ? createHash('sha256').update(browserDatasetBytes).digest('hex') : '';
   const admitStream = pickerLimits ? (key, response) => pickerLimits.stream({ accountId: key }, pickerId, response) : legacyAdmitStream;
   const taskWorker = sharedTaskWorker?.forPicker?.(pickerId) ?? sharedTaskWorker;
   let lastPickerActivity = -Infinity, writableStreams = 0;
@@ -2355,7 +2357,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   let cachedBrowserAssets;
   const getBrowserAssets = () => cachedBrowserAssets ??= computeBrowserAssetManifest({
     root: ROOT, webRoot, datasetDigest: dataset.digest,
-    extraSeed: privateAddon?.features.originalSync ? 'original-sync' : '',
+    extraSeed: `${browserDatasetDigest}\0${privateAddon?.features.originalSync ? (privateAddon.addonSha256 ?? 'original-sync') : ''}`,
   });
   async function serveStatic(request, response, route, { guest = false } = {}) {
       if (request.method !== 'GET' && request.method !== 'HEAD') throw httpError(405, 'Method not allowed.');
@@ -2366,7 +2368,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       if (!guest && route.startsWith('/v/')) {
         const match = /^\/v\/([a-f0-9]{16})(\/.+)$/.exec(route);
         const assets = getBrowserAssets();
-        if (!match || match[1] !== assets.version || match[2] === '/') throw httpError(404, 'Not found.');
+        if (!match || match[1] !== assets.version || match[2] === '/' || match[2].startsWith('/assets/')) throw httpError(404, 'Not found.');
         versioned = true;
         versionPrefix = assets.prefix;
         route = match[2];
@@ -2433,8 +2435,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else if (['/training/mining-rates.mjs', '/training/mining-rules.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'training'), route.slice('/training/'.length));
       else if (['/dataset-runtime.mjs', '/startup-read.mjs', '/play-v2-hydrate.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app'), route.slice(1));
       else if (route === '/data/dataset-runtime.json') {
-        const cacheKey = `dataset-runtime:${dataset.digest}:${guest}:${versioned}`;
-        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(Buffer.from(JSON.stringify(browserDataset)), {
+        const cacheKey = `dataset-runtime:${browserDatasetDigest}:${guest}:${versioned}`;
+        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(browserDatasetBytes ?? Buffer.from(JSON.stringify(browserDataset)), {
           cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
         }));
         await sendRepresentation(request, response, rep, { conditional: !guest }); return;

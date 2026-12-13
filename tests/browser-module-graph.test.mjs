@@ -51,8 +51,10 @@ test('real browser entry and optional full-state tools serve every module depend
       const source = await response.text();
       if (route === '/' || route === '/guest/') {
         for (const match of source.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["']/g)) enqueue(match[1], route);
+        for (const match of source.matchAll(/<link\b[^>]*\brel=["']modulepreload["'][^>]*\bhref=["']([^"']+)["']/g)) enqueue(match[1], route);
       } else if (/\.mjs(?:\?|$)/.test(route)) {
         assert.match(response.headers.get('content-type'), /javascript/, route);
+        const routePrefix = /^(\/v\/[a-f0-9]{16})\//.exec(route)?.[1] ?? '';
         for (const match of source.matchAll(/(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["']([^"']+)["']/g)) {
           // These dynamic imports execute only in dataset-runtime's Node branches,
           // including the opt-in CI dataset receipt writer.
@@ -61,7 +63,7 @@ test('real browser entry and optional full-state tools serve every module depend
           assert.ok(match[1].startsWith('.') || guest && match[1].startsWith('/guest/') || !guest && /^\/v\/[a-f0-9]{16}\//.test(match[1]), `Browser-safe import in ${route}: ${match[1]}`);
           enqueue(match[1], route);
         }
-        for (const match of source.matchAll(/datasetJSON\(["'](app\/data\/[^"']+\.json)["']\)/g)) enqueue((guest ? '/guest' : '') + match[1].slice(3), route);
+        for (const match of source.matchAll(/datasetJSON\(["'](app\/data\/[^"']+\.json)["']\)/g)) enqueue((guest ? '/guest' : routePrefix) + match[1].slice(3), route);
       } else {
         assert.match(response.headers.get('content-type'), /application\/json/, route);
         assert.doesNotThrow(() => JSON.parse(source), route);

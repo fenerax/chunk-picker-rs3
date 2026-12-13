@@ -19,7 +19,7 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
   // Guest transports serve no catalogue; their task lists stay play-v1.
   c.taskCatalogue = createTaskCatalogue({ read: transportRead, digest: () => c.dataset?.digest, enabled: () => !c.panelContext?.guest });
   const readRequest = playV2RequestReader(transportRead, () => c.taskCatalogue);
-  let durableCommands, recoveredForm, connectionNoticeShown = false, actionSessionWarmed = false;
+  let durableCommands, recoveredForm, connectionNoticeShown = false;
   const showSaveRetry = createSaveRecovery(c, {
     retry: () => {
       const task = c.queue.then(() => c.recoverPendingCommand({ retry: true }));
@@ -167,13 +167,6 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
   }
   function hasPendingCommand() { try { return Boolean(commandClient().pending()); } catch { return true; } }
   function pendingCommandPaused() { try { return commandClient().paused(); } catch { return false; } }
-  function warmActionSession() {
-    if (actionSessionWarmed || !c.canWrite() || c.sandbox?.active || c.sessionReadOnly || c.panelContext?.guest
-      || c.panelContext?.pickerSession?.stopped || globalThis.__rs3BenchReadOnly) return;
-    actionSessionWarmed = true;
-    void commandClient().prepare?.();
-  }
-
   function command(payload, reviewedRevision, reviewedNote, reviewCurrent, chunkPreview, onRecovered) {
     if (!c.canWrite()) return Promise.reject(new Error('This link is view only.'));
     if (c.sandbox.active) return c.sandbox.command(payload);
@@ -372,5 +365,5 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     if (loadTasks) c.scheduleTasks();
   }
 
-  Object.assign(c, { api, readRequest, command, taskDisplayState, removeChunkPreview, toggleChunk, previewChunkCommand, applyRuneMetrics, adopt, recoverPendingCommand, hasPendingCommand, pendingCommandPaused, warmActionSession });
+  Object.assign(c, { api, readRequest, command, taskDisplayState, removeChunkPreview, toggleChunk, previewChunkCommand, applyRuneMetrics, adopt, recoverPendingCommand, hasPendingCommand, pendingCommandPaused });
 }

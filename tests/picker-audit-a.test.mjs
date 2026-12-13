@@ -107,6 +107,41 @@ test('MP12A-1: owned picker dataset responses omit shared-game identity and map 
   assert.deepEqual(leakedRoutes, [], 'Shared-game defaults must not cross the owned-picker response boundary');
 });
 
+test('MP12A-2: legacy and owned pickers do not share cached dataset-runtime or asset versions in either order', async t => {
+  for (const order of ['legacy-first', 'owned-first']) {
+    const f = await fixture(t), cookie = await f.login(subjects[0]);
+    const readLegacy = async () => {
+      const shell = await f.privateSend('/'); assert.equal(shell.status, 200);
+      const prefix = /^\/v\/[a-f0-9]{16}/.exec(shell.text.match(/src="(\/v\/[a-f0-9]{16}\/main\.mjs)"/)?.[1] ?? '')?.[0];
+      assert.ok(prefix, `${order}: legacy shell exposes versioned prefix`);
+      const unversioned = await f.privateSend('/data/dataset-runtime.json'); assert.equal(unversioned.status, 200);
+      const versioned = await f.privateSend(`${prefix}/data/dataset-runtime.json`); assert.equal(versioned.status, 200);
+      return { prefix, unversioned: unversioned.json(), versioned: versioned.json() };
+    };
+    const readOwned = async () => {
+      let shell = await f.send('/', cookie);
+      if (shell.status === 303 && shell.headers.location) {
+        const next = new URL(shell.headers.location, origin);
+        shell = await f.send(next.pathname + next.search, cookie);
+      }
+      assert.equal(shell.status, 200);
+      const prefix = /^\/v\/[a-f0-9]{16}/.exec(shell.text.match(/src="(\/v\/[a-f0-9]{16}\/main\.mjs)"/)?.[1] ?? '')?.[0];
+      assert.ok(prefix, `${order}: owned shell exposes versioned prefix`);
+      const unversioned = await f.send('/data/dataset-runtime.json', cookie); assert.equal(unversioned.status, 200);
+      const versioned = await f.send(`${prefix}/data/dataset-runtime.json`, cookie); assert.equal(versioned.status, 200);
+      return { prefix, unversioned: unversioned.json(), versioned: versioned.json() };
+    };
+    const [legacy, owned] = order === 'legacy-first'
+      ? [await readLegacy(), await readOwned()]
+      : (([o, l]) => [l, o])([await readOwned(), await readLegacy()]);
+    assert.notEqual(legacy.prefix, owned.prefix, `${order}: distinct browserDataset yields distinct asset version`);
+    assert.deepEqual(legacy.unversioned.gameDefaults.members, legacyMembers, `${order}: legacy unversioned keeps legacy roster`);
+    assert.deepEqual(legacy.versioned.gameDefaults.members, legacyMembers, `${order}: legacy versioned keeps legacy roster`);
+    assert.deepEqual(owned.unversioned.gameDefaults, { members: [], masterLabel: 'Administrator' }, `${order}: owned unversioned stays neutral`);
+    assert.deepEqual(owned.versioned.gameDefaults, { members: [], masterLabel: 'Administrator' }, `${order}: owned versioned stays neutral`);
+  }
+});
+
 test('MP13: legacy dataset payload bytes are unchanged with routing absent or present', async t => {
   const { datasetBrowserPayload } = await import('../app/dataset-catalogues.mjs');
   for (const enabled of [false, true]) {

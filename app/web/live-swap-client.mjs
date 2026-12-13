@@ -283,19 +283,6 @@ export function createLiveSwapCommandClient({ storage = sessionStorage(), fetch 
     },
     confirm: ({ signal, lazy = false } = {}) => lazy ? (scheduleAcknowledgement(), Promise.resolve())
       : Promise.resolve().then(async () => { clearTimeout(ackTimer); const record = read(); if (record && !record.body && !record.unsent) await acknowledge(record, signal); }),
-    // Pre-open a saving session once the writable screen has settled, so the
-    // first save avoids an extra registration round trip and disk sync.
-    prepare: () => serialize(async () => {
-      if (!documentActive || stopped || !canSaveAddress()) return;
-      let record = read();
-      if (record?.session || record?.body || record?.unsent || record?.paused) return;
-      record ??= { version: 2, clientId: uuid(), session: null, confirmed: 0, lastReceipt: null, body: null };
-      if (!uuidPattern.test(record.clientId)) return;
-      const ownership = ensureOwnership(record); if (ownership) await ownership;
-      const { response, value } = await request('/api/action-session', JSON.stringify({ clientId: record.clientId }), undefined, 5000);
-      if (!response.ok || !validSession(value) || value.sequence !== 0 || value.acknowledged !== 0 || !documentActive || stopped) return;
-      persist({ ...record, session: { slot: value.slot, generation: value.generation, sequence: 0, ...(value.scope ? { scope: value.scope } : {}) } });
-    }).catch(() => {}),
     send: (body, { signal, retry = false, inlineTasks } = {}) => serialize(async () => {
       const path = commandPath(inlineTasks);
       let record = read();

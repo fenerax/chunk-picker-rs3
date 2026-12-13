@@ -757,15 +757,15 @@ export function createScreenTasks(c) {
     if (!areaList.parentElement || areaList.parentElement.open) areaList.replaceChildren(c.list(view?.access.areas ?? []));
     c.taskRenderDone = c.paintTaskJobs(jobs, generation).then(async painted => {
       if (painted && generation === c.taskRenderGeneration) c.taskFocus?.finish();
-      const readyToShow = painted && generation === c.taskRenderGeneration && view && view === c.result && view.memberId === c.memberId && view.stateRevision === c.state.revision
+      const viewCurrent = () => generation === c.taskRenderGeneration && view && view === c.result && view.memberId === c.memberId && view.stateRevision === c.state?.revision
         && (!groupOn || duoReady) && !(c.inlineTaskResult && c.latestEventRevision > view.stateRevision);
       // DOM rows are already committed here; interactions.tasks() schedules the standard two-frame paint check.
-      if (readyToShow) c.perfHud?.interactions?.tasks();
+      if (painted && viewCurrent()) c.perfHud?.interactions?.tasks(false, viewCurrent);
       if (painted && typeof requestAnimationFrame === 'function') await new Promise(resolve => requestAnimationFrame(resolve));
       if (!painted || generation !== c.taskRenderGeneration) { c.cancelPendingTaskWindows?.(generation); return false; }
       if (typeof c.inlineTaskResult === 'undefined' || !c.inlineTaskResult) c.settlePendingTaskWindows?.(generation);
       if (duoReady && c.duoEnabled()) c.perfMark('duo-tasks-shown', { revision: c.state.revision, memberId: c.memberId, filter, generation });
-      if (c.foregroundSettled?.()) { c.deathChunks?.refresh(); c.syncPredictionIntents?.(); if (typeof c.warmActionSession === 'function') c.warmActionSession(); }
+      if (c.foregroundSettled?.()) { c.deathChunks?.refresh(); c.syncPredictionIntents?.(); }
       return painted;
     });
   }

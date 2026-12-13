@@ -33,7 +33,16 @@ export function createHelperView({ viewCache, api, getState, getMemberId, getRes
         isCurrent: () => generation === request && !page.hidden && scope === currentScope(),
         onPlan: (skill, level) => { requestedTarget = { skill, level }; active = 'training'; void render(); } });
       requestedTarget = undefined;
-    } catch (error) { if (generation === request) { const retry = el('button', 'Try again'); retry.addEventListener('click', render); host.replaceChildren(el('p', `Could not open this tool. ${error.message}`, 'helper-error'), retry); } }
+    } catch (error) {
+      if (generation === request) {
+        const retry = el('button', 'Try again'); retry.type = 'button'; retry.addEventListener('click', render);
+        const refresh = el('button', 'Refresh picker'); refresh.type = 'button'; refresh.addEventListener('click', () => globalThis.location?.reload());
+        const detail = /^\/v\/[a-f0-9]{16}\//.test(new URL(import.meta.url).pathname)
+          ? `Could not open this tool. If the picker was updated, refresh to load the latest version. (${error.message})`
+          : `Could not open this tool. ${error.message}`;
+        host.replaceChildren(el('p', detail, 'helper-error'), refresh, retry);
+      }
+    }
     finally { if (generation === request) host.setAttribute('aria-busy', 'false'); }
   }
   function watch() {

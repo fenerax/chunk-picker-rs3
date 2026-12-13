@@ -40,6 +40,7 @@ export let selectedDataset = await (async () => {
       return out;
     }
     for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
       const row = value[key];
       if (row !== null && typeof row === 'object') value[key] = decode(row);
     }
@@ -91,7 +92,7 @@ function freeze(value) {
     if (value instanceof Map) for (const row of value.values()) freeze(row);
     else if (value instanceof Set) for (const row of value) freeze(row);
     else if (Array.isArray(value)) for (let i = 0; i < value.length; i++) freeze(value[i]);
-    else for (const key in value) freeze(value[key]);
+    else for (const key in value) if (Object.hasOwn(value, key)) freeze(value[key]);
     Object.freeze(value);
   }
   return value;

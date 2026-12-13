@@ -667,14 +667,14 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   const reachKey = reachCache && JSON.stringify([graphKey, [...initial], _requireReturn]);
   if (reachCache) {
     const prev = reachCache.get(reachKey);
-    if (prev && prev.routes === routes && prev.budget === budget && prev.lodestones === lodestones) {
+    if (prev && prev.transportRoutes === transportRoutes && prev.routes === routes && prev.budget === budget && prev.lodestones === lodestones) {
       topCache?.set(topKey, { transportRoutes, transportFactsByMember, lodestones, result: prev.result });
       return prev.result;
     }
   }
   const outward = affordableTransportPaths(seeds, graph, budget, undefined, globalFrom.length ? { globalFrom } : undefined);
   if (_physicalUpper || !_requireReturn && (!automaticTransportEnabled(state) || !transportAccessEnabled(state))) {
-    reachCache?.set(reachKey, { routes, budget, lodestones, result: outward });
+    reachCache?.set(reachKey, { transportRoutes, routes, budget, lodestones, result: outward });
     topCache?.set(topKey, { transportRoutes, transportFactsByMember, lodestones, result: outward });
     return outward;
   }
@@ -764,7 +764,7 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
     if (validCosts.length) roundTrips.set(id, validCosts);
   }
   Object.defineProperty(roundTrips, 'returnPaths', { value: back });
-  reachCache?.set(reachKey, { routes, budget, lodestones, result: roundTrips });
+  reachCache?.set(reachKey, { transportRoutes, routes, budget, lodestones, result: roundTrips });
   topCache?.set(topKey, { transportRoutes, transportFactsByMember, lodestones, result: roundTrips });
   return roundTrips;
 }

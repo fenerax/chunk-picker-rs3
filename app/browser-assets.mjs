@@ -6,8 +6,7 @@ import { rewriteHtmlStylesheets } from './stylesheet-bundle.mjs';
 
 const STATIC_IMPORT_RE = /(?:^|[;\n])\s*import\s+(?:[\s\S]*?\bfrom\s+)?["'](\.[^"']+\.mjs)["']/g;
 const MODULE_IMPORT_RE = /((?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'])(\.[^"']+)(["'])/g;
-const CSS_URL_RE = /url\((['"]?)\/(?!\/|v\/|guest\/)/g;
-const MODULE_CSS_RE = /(["'])\/(?!guest\/|v\/)([a-zA-Z0-9./_-]+\.css)\1/g;
+const CSS_URL_RE = /url\((['"]?)\/(?!\/|v\/|guest\/|assets\/)/g;
 
 function resolveStaticModuleFile(root, webRoot, route) {
   if (route.startsWith('/core/')) return path.join(root, 'app', 'core', route.slice('/core/'.length));
@@ -74,9 +73,10 @@ export function computeBrowserAssetManifest({ root, webRoot, datasetDigest = '',
 }
 
 export function rewriteVersionedModule(source, innerRoute, prefix) {
-  return source
-    .replace(MODULE_IMPORT_RE, (_, before, specifier, after) => `${before}${prefix}${new URL(specifier, `http://localhost${innerRoute}`).pathname}${after}`)
-    .replace(MODULE_CSS_RE, `$1${prefix}/$2$1`);
+  return source.replace(
+    MODULE_IMPORT_RE,
+    (_, before, specifier, after) => `${before}${prefix}${new URL(specifier, `http://localhost${innerRoute}`).pathname}${after}`,
+  );
 }
 
 export function rewriteVersionedCss(css, prefix) {

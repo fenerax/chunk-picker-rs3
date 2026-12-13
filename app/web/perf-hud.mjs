@@ -54,11 +54,11 @@ export function createInteractionTracker(c, send, {
         op.revision = revision;
         if (member !== c.memberId || duo !== group() || revision < c.state?.revision) op.finish('interrupted');
       },
-      tasks(failed) {
+      tasks(failed, valid) {
         if (op.revision === undefined) return;
-        if (!current()) op.finish('interrupted');
+        if (!current() || (valid && !valid())) op.finish('interrupted');
         else if (failed) op.finish('failed');
-        else op.paint(current);
+        else op.paint(valid ? () => current() && valid() : current);
       },
     };
     if (active.size >= MAX_PENDING) active.values().next().value.finish('interrupted');
@@ -80,7 +80,7 @@ export function createInteractionTracker(c, send, {
       if (repeatable) lastPress.set(element, time);
       begin(family, previous !== undefined && time - previous <= 1500)?.paint();
     },
-    tasks(failed = false) { for (const op of active) op.tasks(failed); },
+    tasks(failed = false, valid) { for (const op of active) op.tasks(failed, valid); },
     interrupt() { for (const op of active) op.finish('interrupted'); lastPress = new WeakMap(); },
   };
 }

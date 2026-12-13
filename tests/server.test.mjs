@@ -264,6 +264,10 @@ test('browser entry point and its module dependencies are served through exact a
   const versionedBundled = await api(sheetLinks[0], undefined, { headers: { 'Accept-Encoding': 'gzip' } });
   assert.equal(versionedBundled.status, 200);
   assert.equal(versionedBundled.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  const versionedCss = await versionedBundled.text();
+  assert.ok(versionedCss.includes(`url(${versionPrefix}/favicon.svg)`), 'Versioned stylesheet rewrites hashed web assets');
+  assert.ok(!versionedCss.includes(`${versionPrefix}/assets/`), 'Versioned stylesheet does not advertise unhashed /assets/ URLs as immutable');
+  assert.equal((await api(`${versionPrefix}/assets/fontawesome/fa-solid-900.woff2`)).status, 404, 'External /assets/ routes are not served under /v/<digest>/');
   const versionedMain = await api(`${versionPrefix}/main.mjs`);
   assert.equal(versionedMain.status, 200);
   assert.equal(versionedMain.headers.get('cache-control'), 'private, max-age=31536000, immutable');
