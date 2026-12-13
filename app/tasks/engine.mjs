@@ -2748,7 +2748,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         status = 'blocked';
         for (let i = 0; i < blockers.length; i++) if (blockers[i].kind === 'unsupported') { status = 'unsupported'; break; }
       }
-      const rowSources = status === 'available' ? projectTaskSources(task) : fastEmptyList;
+      const rowSources = projectTaskSources(task);
       const row = fastRow(task, true, excludedRecipe, (blockers.length > 0 || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary),
         status, blockers, rowSources, false, emptyFilters);
       if (task.questDependencyTaskIds) row.dependencyTaskIds = task.questDependencyTaskIds.slice();
@@ -3555,7 +3555,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   }
   // Dataset-bound engines serve shared workers; injected definitions retain
   // the existing small-cache default for direct callers.
-  const eligibilityCache = createEligibilityCache({ limit: dataset ? 64 : 2, budget: eligibilityBudget, ownedCatalogueSemantics });
+  const eligibilityCache = createEligibilityCache({ limit: dataset ? 64 : 2, budget: eligibilityBudget, ownedCatalogueSemantics, deferBookkeeping });
   const computeProfiledEligibility = PROFILE_ENABLED ? (...args) => profile.span('eligibility', () => computeEligibility(...args)) : computeEligibility;
   const howInputs = new WeakMap();
   const projectedState = state => ({ ...state, members: state.members.map(owner => projectMemberTaskFacts(state, owner, catalogue)) });

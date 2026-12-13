@@ -37,7 +37,7 @@ import { PLAY_V2_FIELDS, PLAY_V2_DIGEST } from '../play-v2-fields.mjs';
 import { gzipJSONObjectPrefix } from './gzip-prefix.mjs';
 import { chunkPlanningLookup, chunkPlanningLookupSteps } from './chunk-planning-index.mjs';
 import { projectMapTaskLocations } from './map-task-locations.mjs';
-import { createTaskReuseFingerprint } from './unlock-reuse.mjs';
+import { createTaskReuseFingerprint, createRollPoolTaskFingerprint } from './unlock-reuse.mjs';
 import { STATE_SNAPSHOT_LIMIT } from './state-transfer.mjs';
 import { createStateSnapshotCache, stateInputRetentionLedger } from './retained-data.mjs';
 import { serviceMemoryBudget, boundedMemoryOption } from '../service-memory-budget.mjs';
@@ -589,10 +589,11 @@ function snapshotFor(state, memberId, timingMs, input, includeViews = true, pick
   return { snapshot, hit };
 }
 const taskReuseFingerprint = createTaskReuseFingerprint({ ownedCatalogueSemantics: workerData.ownedCatalogueSemantics === true });
+const rollPoolTaskFingerprint = createRollPoolTaskFingerprint({ ownedCatalogueSemantics: workerData.ownedCatalogueSemantics === true });
 // Rebuild native roll topology here; explicit worlds retain their supplied indexes.
 const rollWorld = workerData.world?.neighbors ? workerData.world : buildWorld(definitions, engineOptions);
 configureAutomaticTransport(rollWorld, { definitions, engine });
-const rollPools = createRollPoolCache(rollWorld, registry, { inputKey: taskReuseFingerprint });
+const rollPools = createRollPoolCache(rollWorld, registry, { inputKey: rollPoolTaskFingerprint });
 function rollPoolFor(state, memberId, draft) {
   if (draft !== undefined) {
     let taskIndex = sandboxTaskIndexes.get(state);

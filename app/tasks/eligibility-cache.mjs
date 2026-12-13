@@ -5,6 +5,7 @@ import { serialize, deserialize, DefaultDeserializer } from 'node:v8';
 import { zstdCompressSync, zstdDecompressSync, constants } from 'node:zlib';
 import { automaticTravelInputKey } from '../core/travel-inputs.mjs';
 import { hasResidentIdentities } from '../core/resident-copy.mjs';
+import { createSnapshotHeapMeter } from './snapshot-hot-set.mjs';
 
 // Use the conservative travel proof boundary: every personal completion and
 // explicit backlog value remains an input. Challenge satisfaction is overlaid
@@ -251,15 +252,72 @@ export function createEligibilityBudget({ byteLimit = 384 * 1024 * 1024, entryLi
   });
 }
 
-export function createEligibilityCache({ limit = 2, byteLimit = 128 * 1024 * 1024, budget, ownedCatalogueSemantics = false } = {}) {
+function shallowCopyPlayResult(raw) {
+  const tasks = new Array(raw.tasks.length);
+  for (let i = 0; i < raw.tasks.length; i++) {
+    const row = raw.tasks[i];
+    const copy = { ...row };
+    if (row.processingPrimary !== undefined) Object.defineProperty(copy, 'processingPrimary', { value: row.processingPrimary });
+    tasks[i] = copy;
+  }
+  const nonEnum = Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(raw.metrics))
+    .filter(([, descriptor]) => !descriptor.enumerable));
+  const metrics = Object.defineProperties({ ...raw.metrics }, nonEnum);
+  const copy = { ...raw, tasks, diagnostics: Array.isArray(raw.diagnostics) ? raw.diagnostics.slice() : raw.diagnostics, metrics };
+  if (raw.processing !== undefined) Object.defineProperty(copy, 'processing', { value: raw.processing });
+  return copy;
+}
+
+export function createEligibilityCache({ limit = 2, byteLimit = 128 * 1024 * 1024, budget, ownedCatalogueSemantics = false, deferBookkeeping } = {}) {
   if (!Number.isSafeInteger(limit) || limit < 0 || !Number.isSafeInteger(byteLimit) || byteLimit < 0) throw new TypeError('Invalid eligibility cache bound.');
   budget ??= createEligibilityBudget({ byteLimit });
   const entries = new Map();
+  const playLimit = Math.min(limit, 2);
+  const playEntries = new Map();
+  const pendingPlay = new Map();
   const proofIds = new WeakMap(), proofOwner = randomUUID(); let proofSequence = 0;
   let retainedBytes = 0;
   const discard = (key, bytes) => {
     if (!entries.delete(key)) return;
     retainedBytes -= backingBytes(bytes); budget.forget(bytes);
+  };
+  const discardPlay = (key, token) => {
+    const entry = playEntries.get(key);
+    if (!entry || (token !== undefined && entry.token !== token)) return;
+    playEntries.delete(key);
+    budget.forget(entry.token);
+  };
+  const admitPlayNow = (key, raw) => {
+    if (playLimit <= 0 || entries.has(key) || budget.byteLimit === 0 || budget.entryLimit === 0 || budget.eligibilityByteLimit === 0) return;
+    discardPlay(key);
+    const maxBytes = Math.min(budget.eligibilityByteLimit, budget.byteLimit);
+    let cost;
+    try {
+      const meter = createSnapshotHeapMeter({ byteLimit: maxBytes });
+      meter.visit(raw); meter.visit(key);
+      cost = meter.bytes;
+    } catch { return; }
+    if (!Number.isSafeInteger(cost) || cost > maxBytes) return;
+    while (playEntries.size >= playLimit) {
+      const [oldest, entry] = playEntries.entries().next().value;
+      discardPlay(oldest, entry.token);
+    }
+    const token = {};
+    if (budget.admit(token, () => discardPlay(key, token), { cost, owner: 'eligibility' })) {
+      playEntries.set(key, { token, result: raw, cost });
+    }
+  };
+  const retainPlay = (key, raw) => {
+    if (playLimit <= 0 || entries.has(key) || budget.byteLimit === 0 || budget.entryLimit === 0 || budget.eligibilityByteLimit === 0) return;
+    if (!deferBookkeeping) { admitPlayNow(key, raw); return; }
+    pendingPlay.delete(key);
+    while (pendingPlay.size >= playLimit) pendingPlay.delete(pendingPlay.keys().next().value);
+    pendingPlay.set(key, raw);
+    deferBookkeeping(() => {
+      if (pendingPlay.get(key) !== raw) return;
+      pendingPlay.delete(key);
+      admitPlayNow(key, raw);
+    });
   };
   let compactionPending = false;
   const compactWhenIdle = () => {
@@ -287,7 +345,11 @@ export function createEligibilityCache({ limit = 2, byteLimit = 128 * 1024 * 102
     discard(key, bytes);
   };
   return {
-    clear() { for (const [key, bytes] of entries) discard(key, bytes); },
+    clear() {
+      pendingPlay.clear();
+      for (const [key, entry] of [...playEntries]) discardPlay(key, entry.token);
+      for (const [key, bytes] of entries) discard(key, bytes);
+    },
     get size() { return entries.size; },
     get bytes() { return retainedBytes; },
     exportProof(key, maxBytes) {
@@ -366,11 +428,31 @@ export function createEligibilityCache({ limit = 2, byteLimit = 128 * 1024 * 102
         try { result = copyResult(cached, budget.measuringResult); }
         catch { discard(key, cached); cached = undefined; }
       }
+      if (!cached && playFastPath) {
+        const pending = pendingPlay.get(key);
+        const retainedPlay = pending ?? playEntries.get(key)?.result;
+        if (retainedPlay) {
+          if (!pending) {
+            const entry = playEntries.get(key);
+            playEntries.delete(key); playEntries.set(key, entry);
+            if (!budget.touch(entry.token)) throw new Error('Eligibility cache accounting mismatch.');
+          }
+          const copy = shallowCopyPlayResult(retainedPlay);
+          Object.defineProperty(copy.metrics, 'eligibilityCacheHit', { value: true });
+          return applyCompletionOverlay(copy, state, memberId);
+        }
+      }
       if (!cached) {
         // Release the oldest retained proof before computing a full replacement.
         if (!playFastPath && entries.size >= limit) evict();
         result = compute();
         if (result.metrics?.playOnly) {
+          if (playFastPath) {
+            const copy = shallowCopyPlayResult(result);
+            retainPlay(key, result);
+            Object.defineProperty(copy.metrics, 'eligibilityCacheHit', { value: false });
+            return applyCompletionOverlay(copy, state, memberId);
+          }
           Object.defineProperty(result.metrics, 'eligibilityCacheHit', { value: false });
           return applyCompletionOverlay(result, state, memberId);
         }
@@ -382,6 +464,7 @@ export function createEligibilityCache({ limit = 2, byteLimit = 128 * 1024 * 102
         // Oversized proofs are returned normally but never retained. Global
         // eviction removes the owning variant's reference as well as the ledger.
         if (budget.admit(bytes, () => discard(key, bytes))) {
+          pendingPlay.delete(key); discardPlay(key);
           entries.set(key, bytes); retainedBytes += backingBytes(bytes); compactWhenIdle();
         }
       }

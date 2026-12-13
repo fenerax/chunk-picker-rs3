@@ -28,7 +28,7 @@ import { createGunzip } from 'node:zlib';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { isImportRoute, readBackupRequest, sendPreparedBackup } from './backup-transfer.mjs';
-import { createTaskReuseFingerprint } from './tasks/unlock-reuse.mjs';
+import { createTaskReuseFingerprint, createRollPoolTaskFingerprint } from './tasks/unlock-reuse.mjs';
 import { deferredTaskInput } from './tasks/deferred-input.mjs';
 import { createPoolRanking } from './tasks/pool-ranking.mjs';
 import { openStore } from './storage/store.mjs';
@@ -287,7 +287,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   const evaluatedTasks = (...args) => trackJob(() => evaluatedTasksWork(...args));
   const rememberTaskResult = (...args) => trackJob(() => rememberTaskResultWork(...args));
   const ownedCatalogueSemantics = ownedFormat2 !== false;
-  let rollPoolCache = createRollPoolCache(indexedWorld, ruleRegistry, { inputKey: createTaskReuseFingerprint({ ownedCatalogueSemantics }) });
+  let rollPoolCache = createRollPoolCache(indexedWorld, ruleRegistry, { inputKey: createRollPoolTaskFingerprint({ ownedCatalogueSemantics }) });
   async function evaluatedRollPoolWork(state, memberId, draft, timing = {}) {
     const cached = draft === undefined && rollPoolCache.get(state, memberId);
     if (cached?.partnerConnections !== undefined) { timing.source = 'cache'; noteTiming(timing); return cached; }
