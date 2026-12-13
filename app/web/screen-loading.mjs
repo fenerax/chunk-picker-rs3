@@ -233,6 +233,17 @@ export function createScreenLoading(c) {
     if (inline) return Promise.resolve(inline);
     if (c.earlyTaskLoad && !c.earlyTaskScopeCurrent(c.earlyTaskLoad)) c.discardEarlyTasks();
     const path = c.savedTaskPath(memberId, revision, projection, peerFor), record = c.earlyTaskLoad;
+    const prefetched = c.startupTaskPrefetch?.get(path);
+    if (prefetched) {
+      c.startupTaskPrefetch.delete(path);
+      if (!c.startupTaskPrefetch.size) c.startupTaskPrefetch = undefined;
+      const abort = () => prefetched.controller.abort();
+      if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
+      return prefetched.promise.catch(error => {
+        if (signal?.aborted) throw error;
+        return c.api(path, undefined, signal);
+      }).finally(() => signal?.removeEventListener('abort', abort));
+    }
     const entry = record?.requests.get(memberId);
     if (!entry || !record.acknowledged || revision !== record.revision || !c.earlyTaskScopeCurrent(record)
       || (peerFor ? peerFor !== record.attempt.memberId : projection !== record.attempt.projection)) return c.api(path, undefined, signal);

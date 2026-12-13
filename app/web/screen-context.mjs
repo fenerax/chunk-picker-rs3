@@ -51,6 +51,7 @@ export function createScreenContext() {
     openFeedback: undefined,
     pendingGameplayAttempt: undefined,
     earlyTaskLoad: undefined,
+    startupTaskPrefetch: undefined,
     inlineTaskLoad: undefined,
     gameplayAttemptSequence: 0,
     latestEventRevision: 0,

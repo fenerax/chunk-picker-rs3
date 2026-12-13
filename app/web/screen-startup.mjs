@@ -87,12 +87,13 @@ export function createScreenStartup(c) {
     // catalogue are picker-independent. On single-picker reloads, starting them
     // alongside /api/session overlaps disk-cache JSON parsing with the session
     // round-trip without delaying cold loads or changing multi-picker ordering.
-    let preloadedDefinitions, preloadedRules, preloadedDisplayWorld;
+    let preloadedState, preloadedDefinitions, preloadedRules, preloadedDisplayWorld;
     if (assetPrefix && !isMultiPickerPath) {
+      preloadedState = read('/api/state');
       preloadedDefinitions = read(`${assetPrefix}/data/display-definitions.json`);
       preloadedRules = read(`${assetPrefix}/data/rule-definitions.json`);
       preloadedDisplayWorld = read(`${assetPrefix}/data/display-world.json`);
-      for (const pending of [preloadedDefinitions, preloadedRules, preloadedDisplayWorld]) pending.catch(() => {});
+      for (const pending of [preloadedState, preloadedDefinitions, preloadedRules, preloadedDisplayWorld]) pending.catch(() => {});
       if (/^[a-f0-9]{64}$/.test(pinnedCatalogue) && c.taskCatalogue && !c.taskCatalogue.ready()) void c.taskCatalogue.load();
     }
     const viewerSession = invites.loadSession(read).then(session => { setStartupSession(session); if (session.multiPicker) c.panelContext?.pickerSession.initialize(session); c.applySession(session); account.setSession(session); accounts.setSession(session); if (c.$('overlays-open')) c.$('overlays-open').hidden = !c.sessionAdmin; feedbackSessionReady = true; feedbackPanel.setSession(session); return session; });
@@ -122,13 +123,40 @@ export function createScreenStartup(c) {
     const readVersionedOrApi = (preloaded, versionedPath, apiPath) => (preloaded ?? read(assetPrefix ? `${assetPrefix}${versionedPath}` : apiPath))
       .catch(error => (assetPrefix && error?.status === 404 ? read(apiPath) : Promise.reject(error)));
     const terrainManifest = c.supportsFeature?.('mapMetadata') === false ? Promise.resolve(null) : loadTerrainManifest();
+    const statePromise = preloadedState ?? read('/api/state');
+    // As soon as state arrives, overlap the initial task list reads with
+    // definitions/world hydration and ChunkMap construction.
+    const primeInitialTasks = !isMultiPickerPath && !c.panelContext?.guest && typeof c.savedTaskPath === 'function'
+      ? statePromise.then(loaded => {
+        if (startup.signal.aborted || c.panelContext?.pickerSession?.stopped || !loaded?.state?.members?.length) return;
+        let selected;
+        try { selected = (activeSession.multiPicker ? gameStorage() : localStorage).getItem('duo-member'); } catch {}
+        if (!loaded.state.members.some(item => item.id === selected)) selected = loaded.state.members.find(item => item.id === c.sessionMember)?.id ?? loaded.state.members[0].id;
+        const group = loaded.state.members.length > 1 && c.$('group-view')?.checked !== false;
+        const projection = group ? 'duo-sidebar-v1' : undefined;
+        const rev = loaded.state.revision;
+        const paths = [c.savedTaskPath(selected, rev, projection),
+          ...(group ? loaded.state.members.filter(m => m.id !== selected).map(m => c.savedTaskPath(m.id, rev, undefined, selected)) : [])];
+        c.startupTaskPrefetch = new Map();
+        for (const taskPath of paths) {
+          const controller = new AbortController();
+          const promise = c.api(taskPath, undefined, controller.signal);
+          promise.catch(() => {});
+          c.startupTaskPrefetch.set(taskPath, { controller, promise });
+        }
+      }).catch(() => {}) : undefined;
     const [loaded, data, rules, displayWorld, session] = await Promise.all([
-      read('/api/state'),
+      statePromise,
       readVersionedOrApi(preloadedDefinitions, '/data/display-definitions.json', '/api/definitions?view=display-v1'),
       readVersionedOrApi(preloadedRules, '/data/rule-definitions.json', '/api/rules'),
       readVersionedOrApi(preloadedDisplayWorld, '/data/display-world.json', '/api/display-world'),
       viewerSession,
-    ]).catch(error => { startup.abort(); throw error; });
+    ]).catch(error => {
+      startup.abort();
+      if (c.startupTaskPrefetch) { for (const entry of c.startupTaskPrefetch.values()) entry.controller.abort(); c.startupTaskPrefetch = undefined; }
+      throw error;
+    });
+    void primeInitialTasks;
     installPictureFallbacks(document);
     const pictureNotice = c.el('p', undefined, 'art-status'); pictureNotice.setAttribute('role', 'status');
     c.$('map-stage').append(pictureNotice);
@@ -168,6 +196,10 @@ export function createScreenStartup(c) {
       setTimeout(load, typeof requestAnimationFrame === 'function' ? 1000 : 0);
     };
     void c.loadTasks();
+    if (c.startupTaskPrefetch) {
+      for (const entry of c.startupTaskPrefetch.values()) entry.controller.abort();
+      c.startupTaskPrefetch = undefined;
+    }
     c.map.centerOnUnlocked(); c.saved('Saved', false, c.state.revision);
     // Optional presentation and status polls start after the critical task read is on the wire.
     void loadArtStatus();
