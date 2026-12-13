@@ -28,7 +28,7 @@ export function createScreenPanels(c) {
     beginPlanning: retry => c.perfHud?.interactions?.begin('planning', retry),
     openXpChoices: id => c.openXpChoices(id),
     centerOnChunk: id => c.map.centerOnChunk(id), preferences: c.preferences, el: c.el, button: c.button, input: c.input, select: c.select, field: c.field, details: c.details, list: c.list, openDialog: c.openDialog, command: c.command, api: c.api, applyRuneMetrics: c.applyRuneMetrics, showError: c.showError, plain: c.plain, showTask: c.showTask,
-    showChunk: id => { c.closeDialog(); c.map.centerOnChunk(id); c.showChunk(id); }, ensureResult: c.ensureFullResult, ensureMemberResult: id => loadBiSMemberResult(c, id), ensurePlanningResult: c.ensurePlanningResult, rulesDialog: c.rulesDialog, startingChunk: () => c.mapTools.startingChunk(), mapDisplay: c.mapDisplay.open,
+    showChunk: id => { c.closeDialog(); c.map.centerOnChunk(id); c.showChunk(id); }, ensureResult: c.ensureFullResult, ensureBiSResult: id => c.sandbox.active ? c.ensureFullResult() : loadBiSMemberResult(c, id), ensureMemberResult: id => loadBiSMemberResult(c, id), ensurePlanningResult: c.ensurePlanningResult, rulesDialog: c.rulesDialog, startingChunk: () => c.mapTools.startingChunk(), mapDisplay: c.mapDisplay.open,
     predictUnlock: c.predictUnlock, unlockable: id => c.canWrite() && !!c.world?.surface.has(String(id)) && !c.member().unlocked.includes(String(id)) };
 
   c.panelContext.canWriteMember = id => c.canWrite() && !c.sandbox.active && (!c.sessionMember || c.sessionMember === id);

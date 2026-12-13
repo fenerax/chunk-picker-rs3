@@ -117,8 +117,8 @@ export function createInfoPanels(context) {
   const requestCurrent = request => context.memberId() === request.memberId && context.state().members.some(member => member.id === request.memberId)
     && (request.generation === undefined || context.dialogGeneration?.() === request.generation)
     && (!request.wasOpen || context.isDialogOpen?.() !== false);
-  async function requestedResult(request) {
-    try { return await ensureResult(); }
+  async function requestedResult(request, loader = ensureResult) {
+    try { return await loader(); }
     catch (error) { if (requestCurrent(request)) throw error; return undefined; }
   }
   function capture(result, request) {
@@ -515,7 +515,7 @@ export function createInfoPanels(context) {
     // The calculation can take a few seconds, so the dialog opens first, as Profile does.
     const memberId = context.memberId(), loading = openDialog('Current BiS', paragraph('Loading…', 'status-detail'));
     const request = { memberId, generation: loading ?? context.dialogGeneration?.(), wasOpen: true };
-    const result = await requestedResult(request), view = result?.currentBiS;
+    const result = await requestedResult(request, context.ensureBiSResult ? () => context.ensureBiSResult(memberId) : ensureResult), view = result?.currentBiS;
     if (!requestCurrent(request)) {
       // Don't leave our own Loading… behind when the selected player changed underneath it.
       if (context.dialogGeneration?.() === request.generation && context.isDialogOpen?.() !== false) openDialog('Current BiS', empty('The selected player changed. Open Current BiS again.'));
