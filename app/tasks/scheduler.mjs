@@ -242,6 +242,16 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
     taskCatalogue = Object.freeze({ datasetDigest: message.datasetDigest, catalogueDigest: message.catalogueDigest, bytes: Buffer.from(new Uint8Array(message.bytes)) });
     for (const done of [...taskCatalogueWaiters]) done();
   };
+  const bisPreparedListeners = new Set();
+  options.onBiSPrepared = message => {
+    if (closed || !(message.bisJSON instanceof SharedArrayBuffer) || !message.bisJSON.byteLength
+      || typeof message.memberId !== 'string' || typeof message.input !== 'string') return;
+    const event = { pickerId: message.pickerId ?? 'legacy-shared', memberId: message.memberId,
+      revision: message.revision, input: message.input, bisJSON: Buffer.from(new Uint8Array(message.bisJSON)) };
+    for (const listener of bisPreparedListeners) {
+      try { listener(event); } catch { /* Background BiS cache updates never interrupt worker relays. */ }
+    }
+  };
   if (maxCalculators !== undefined) {
     positive(maxCalculators, 'maxCalculators');
     // RSS accounting and emergency retirement need an owned process. Thread
@@ -253,7 +263,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
         ? scheduledWorkerInput(group === 'foreground' || options.workerPreparation.persistent ? options.workerPreparation.input() : options.workerData, includeCatalogue) : options.workerData,
       sessions, clock: options.idleClock, memoryUsage: options.calculatorMemoryUsage,
       onWorker: options.onWorker, onCalculatorLifecycle: options.onCalculatorLifecycle, onCalculatorTransition: options.onCalculatorTransition,
-      onReady: native ? message => options.workerPreparation.accept(message) : undefined, onTaskCatalogue: options.onTaskCatalogue,
+      onReady: native ? message => options.workerPreparation.accept(message) : undefined, onTaskCatalogue: options.onTaskCatalogue, onBiSPrepared: options.onBiSPrepared,
       idleMs: options.idleMs ?? Number(process.env.RS3_WORKER_IDLE_MS ?? 600000), startupDeadlineMs: options.startupDeadlineMs });
   }
   // When a calculator pool enforces count and RSS limits, admit background
@@ -392,6 +402,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
       };
       facade.subscribePrepared = listener => scheduler.subscribePrepared(event => { if (!abandoned && event.pickerId === pickerId) listener(event); });
       facade.subscribePredictions = listener => scheduler.subscribePredictions(event => { if (!abandoned && event.pickerId === pickerId) listener(event); });
+      facade.subscribeBiSPrepared = listener => scheduler.subscribeBiSPrepared(event => { if (!abandoned && event.pickerId === pickerId) listener(event); });
       facade.canPrewarmTasks = (usePrediction = false) => !abandoned && scheduler.canPrewarmTasks(usePrediction, pickerId);
       facade.notePredictionUse = () => { if (!abandoned) scheduler.notePredictionUse(); };
       facade.resumePrewarm = () => { if (!abandoned) scheduler.resumePrewarm(); };
@@ -439,6 +450,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
     subscribeResidency(listener) { residencyListeners.add(listener); return () => residencyListeners.delete(listener); },
     subscribePrepared(listener) { preparationListeners.add(listener); return () => preparationListeners.delete(listener); },
     subscribePredictions(listener) { predictionListeners.add(listener); return () => predictionListeners.delete(listener); },
+    subscribeBiSPrepared(listener) { bisPreparedListeners.add(listener); return () => bisPreparedListeners.delete(listener); },
     peekPrediction(state, memberId, chunkId, input, pickerId = 'legacy-shared') {
       pickerId = pickerJobId(pickerId);
       const picker = pickerState(pickerId);
@@ -705,7 +717,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
     close(timeoutMs = 10000) {
       if (!closePromise) {
         closed = true; options.workerPreparation.cancelPublication?.();
-        sessions?.clear(); listeners.clear(); residencyListeners.clear(); predictionListeners.clear(); preparationListeners.clear(); clearUnlockResults();
+        sessions?.clear(); listeners.clear(); residencyListeners.clear(); predictionListeners.clear(); preparationListeners.clear(); bisPreparedListeners.clear(); clearUnlockResults();
         closePromise = Promise.all([foreground.close(timeoutMs), death?.close(timeoutMs), prediction?.close(timeoutMs), duo?.close(timeoutMs),
           options.calculatorPool?.close(timeoutMs)]).finally(() => options.workerPreparation.clear());
       }
@@ -736,7 +748,7 @@ export const PREDICT_CANCELLED_GRACE_MS = 4000;
 export const EVALUATE_CANCELLED_GRACE_MS = 3000;
 
 /** One worker, bounded snapshots, and a bounded lifetime restart budget. */
-async function createWorkerLane({ workerData, workerPreparation, workerFactory = nativeWorker, includeReadyCatalogue = true, onCreated, onEvaluation, onSleep, onEligibilitySeedRequest, onTaskCatalogue,
+async function createWorkerLane({ workerData, workerPreparation, workerFactory = nativeWorker, includeReadyCatalogue = true, onCreated, onEvaluation, onSleep, onEligibilitySeedRequest, onTaskCatalogue, onBiSPrepared,
   maxQueue = 128, waitDeadlineMs = 240000, maxQueuedInputBytes = 64 * 1024 * 1024, coalesceQueued = true,
   deadlineMs = 30000, firstCalculationDeadlineMs = Math.max(120000, deadlineMs), startupDeadlineMs = 30000, maxRestarts = 3, backoffMs = 250, maxBackoffMs = 5000, cacheLimit = 8,
   cacheByteLimit = 128 * 1024 * 1024, maxPrewarmQueue = 256, strictRevision = false, shareSnapshots = false, duoResults = false,
@@ -1436,6 +1448,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       if (message.type === 'bookkeeping-state') { if (ownGeneration === generation && !closed) workerBookkeepingPending = !!message.pending; return; }
       if (message.type === 'bookkeeping-flushed') { if (ownGeneration === generation && !closed) workerBookkeepingPending = false; return; }
       if (message.type === 'task-catalogue') { if (ownGeneration === generation && !closed) onTaskCatalogue?.(message); return; }
+      if (message.type === 'bis-prepared') { if (ownGeneration === generation && !closed) onBiSPrepared?.(message); return; }
       const final = !['ready', 'progress', 'prediction-prepared'].includes(message.type);
       if (ownGeneration !== generation || closed || !active || message.id !== active.id) {
         releaseEligibilityChunk(message);

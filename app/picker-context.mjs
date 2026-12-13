@@ -665,9 +665,11 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   // Preserve completed bytes while calculators sleep. Viewers only read these;
   // they never touch scheduler admission, cache LRU, prewarming or worker timers.
   const savedTaskResults = new Map();
+  const pendingBiSPrepared = new Map();
   function clearSavedTaskResults() {
     for (const entry of savedTaskResults.values()) forgetSavedWhyChain(entry);
     savedTaskResults.clear();
+    pendingBiSPrepared.clear();
   }
   const retainedFullBytes = row => row.fullGzip?.length ?? 0;
   const taskFingerprint = () => calculationState().input;
@@ -728,13 +730,16 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     if (input !== savedTaskFingerprint || closed) return;
     revision = store.getInfo().revision;
     const previous = savedTaskResults.get(memberId);
+    const pendingBiS = pendingBiSPrepared.get(memberId);
+    const preparedBiS = pendingBiS?.input === input ? pendingBiS.bisJSON : undefined;
+    pendingBiSPrepared.delete(memberId);
     const entry = { ...(previous?.revision === revision ? previous : {}), revision, memberId,
       ...(fullGzip ? { fullGzip, fullBytes: resultJSON.length,
         fullBodyRevision,
         fullResponseBytes: resultJSON.length - 1 + savedTaskSuffix(fullBodyRevision, memberId).length,
         fullETag: `"${createHash('sha256').update(fullGzip).digest('hex')}"` } : {}),
       ...(playJSON ? { playJSON } : {}),
-      ...(evaluation.bisJSON ? { bisJSON: evaluation.bisJSON } : {}),
+      ...(evaluation.bisJSON || preparedBiS ? { bisJSON: evaluation.bisJSON ?? preparedBiS } : {}),
       ...(evaluation.duoJSON ? { duoJSON: evaluation.duoJSON } : {}),
       ...(evaluation.duoSidebarJSON ? { duoSidebarJSON: evaluation.duoSidebarJSON } : {}),
       ...retainedPlayV2(evaluation) };
@@ -1033,6 +1038,19 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     if (closed || input !== savedTaskFingerprint) return;
     poolRanking.remember(input, memberId, chunkId, result);
     if (poolRanking.interestedMembers().size) schedulePredictions();
+  });
+  const unsubscribeBiSPrepared = taskWorker?.subscribeBiSPrepared?.(({ input, memberId, bisJSON }) => {
+    if (closed || input !== savedTaskFingerprint || !Buffer.isBuffer(bisJSON)) return;
+    const revision = store.getInfo().revision;
+    const entry = savedTaskResults.get(memberId);
+    if (!entry || entry.revision !== revision) {
+      if (bisJSON.length <= SAVED_TASK_BYTES) pendingBiSPrepared.set(memberId, { input, bisJSON });
+      return;
+    }
+    if (entry.bisJSON) return;
+    if (retainedTotalBytes() + bisJSON.length > SAVED_TASK_BYTES) return;
+    entry.bisJSON = bisJSON;
+    entry.bytes = retainedRowBytes(entry);
   });
   async function evaluatedTasksWork(state, memberId, type = 'evaluate', chunkId, signal, chunkIds = [], resultView = 'full', stateInput, evaluationLane = 'foreground', duoSidebarProjection = false, retainFull = false, afterRemembered, playV2Deadline) {
     const side = type === 'chunk-planning' || type === 'death-estimates' || type === 'evaluate' && resultView === 'full' && nativeForegroundState && requiredTaskMembers.size > 0;
@@ -1891,6 +1909,9 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             const type = route === '/api/predict' ? 'predict' : route === '/api/death-estimates' ? 'death-estimates' : route === '/api/chunk-planning' ? 'chunk-planning' : 'evaluate';
             const savedTasks = savedTaskResults.get(memberId), revision = store.getInfo().revision;
             const requestedView = viewFor(request);
+            if (route === '/api/tasks' && requestedView === BIS_VIEW && savedTasks?.revision === revision && savedTasks.bisJSON) {
+              await readSavedTasks(request, response); return;
+            }
             if (route === '/api/tasks' && taskWorker.getHealth().status === 'sleeping' && savedTasks?.revision === revision
               && (requestedView === PLAY_VIEW ? savedTasks.playJSON
                 : requestedView === BIS_VIEW ? (savedTasks.bisJSON || savedTasks.fullGzip && savedTasks.fullBodyRevision === revision)
@@ -2980,7 +3001,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         await readinessPrepared; readinessPrepared = undefined;
         closeTiming('closePreparationMs', phaseStarted); phaseStarted = performance.now();
         startupWarmup = undefined;
-        unsubscribe(); unsubscribeWorker?.(); unsubscribeResidency?.(); unsubscribePredictions?.(); unsubscribePrepared?.();
+        unsubscribe(); unsubscribeWorker?.(); unsubscribeResidency?.(); unsubscribePredictions?.(); unsubscribePrepared?.(); unsubscribeBiSPrepared?.();
         await overlays.close();
         await Promise.all([signInFlow.close(), accounts.close(), invites.close(), closeOwnedFeedback(), usage.close(), gamePlugin.close()]);
         closeTiming('closeSidecarsMs', phaseStarted); phaseStarted = performance.now();

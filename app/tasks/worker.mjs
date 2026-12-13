@@ -16,7 +16,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { createTaskEngine, taskId, plainLabel } from './engine.mjs';
 import { legacyTaskId, resolveIdentity } from './identity.mjs';
 import { applySkillGuideTasks } from '../data/skill-guides.mjs';
-import { prepareChunkPredictionState, predictChunkFromPreparedState } from '../core/planning.mjs';
+import { prepareChunkPredictionState, predictChunkFromPreparedState, predictChunkFromValidatedState } from '../core/planning.mjs';
 import { hasResidentIdentities } from '../core/resident-copy.mjs';
 import { identityEntries, identityValue } from './identity-dictionary.mjs';
 import { createRuleRegistry, createRollPoolCache, evaluateRollPool, partnerConnections } from '../core/rules.mjs';
@@ -435,12 +435,19 @@ function viewContextState(state) {
     ...(state.identityRegistry ? { identityRegistry: compactViewIdentityRegistry(state) } : {}),
   };
 }
+function computeCurrentBiS(result, timingMs) {
+  const context = viewContexts.get(result);
+  if (!context) return result.currentBiS;
+  const { equipment, state, memberId } = context;
+  const personalResult = { ...result, equipment: result.equipment.filter(row => row.obligation !== false) };
+  return timingMs
+    ? timed(timingMs, 'currentBiSMs', () => buildCurrentBiS(result, equipment, state, memberId, definitions, personalResult))
+    : buildCurrentBiS(result, equipment, state, memberId, definitions, personalResult);
+}
 function appendCurrentBiS(result, timingMs) {
   const context = viewContexts.get(result);
   if (!context || result.currentBiS) return result;
-  const { equipment, state, memberId } = context;
-  const personalResult = { ...result, equipment: result.equipment.filter(row => row.obligation !== false) };
-  result.currentBiS = timed(timingMs, 'currentBiSMs', () => buildCurrentBiS(result, equipment, state, memberId, definitions, personalResult));
+  result.currentBiS = computeCurrentBiS(result, timingMs);
   if (result.activityInfo) viewContexts.delete(result);
   return result;
 }
@@ -563,7 +570,7 @@ const pickerSnapshotKey = (pickerId, input) => JSON.stringify([pickerId, input])
 // one key the revision, and rules still separate states at an unchanged revision.
 const calculationKey = (state, memberId, input) => [typeof input === 'string' ? null : state.revision, memberId, input ?? null, state.rules, state.taskRules,
   state.members.map(owner => [owner.id, owner.taskRules, state.legacy?.maps?.[owner.sourceMapId]?.rules])];
-function snapshotFor(state, memberId, timingMs, input, includeViews = true, pickerId = 'legacy-shared', httpEvaluation = false, playFastPath = false) {
+function snapshotFor(state, memberId, timingMs, input, includeViews = true, pickerId = 'legacy-shared', httpEvaluation = false, playFastPath = false, onBeforeAdmit) {
   const key = JSON.stringify(calculationKey(state, memberId, input));
   let snapshot = snapshots.get(key), hit = !!snapshot;
   // A play-only snapshot marker only records that this key was evaluated so
@@ -600,7 +607,7 @@ function snapshotFor(state, memberId, timingMs, input, includeViews = true, pick
   // uncharged working set, exactly as before set(); the next cache reader
   // drains it first, so it is never recomputed. Other kinds keep extending
   // and refreshing an admitted record, so they admit inline.
-  if (httpEvaluation) bookkeeping.defer(() => completeCache.set(key, admitted, state, pickerId));
+  if (httpEvaluation) bookkeeping.defer(() => { onBeforeAdmit?.(snapshot); completeCache.set(key, admitted, state, pickerId); });
   else completeCache.set(key, admitted, state, pickerId);
   return { snapshot, hit };
 }
@@ -626,10 +633,11 @@ function rollPoolFor(state, memberId, draft) {
     partnerConnections: partnerConnections(rollWorld, state, memberId, registry, transportMemo),
   });
 }
-function predictionFor(state, memberId, chunkId, snapshot, timingMs, source = state, pickerId) {
+function predictionFor(state, memberId, chunkId, snapshot, timingMs, source = state, pickerId, trustedState = false) {
   let evaluations = 0;
   const planningEngine = { ...engine, evaluate: (input, member) => evaluations++ === 0 ? snapshot.baseline : evaluateFull(input, member, { includeViews: false, timingMs, pickerId }) };
   return timed(timingMs, 'predictionMs', () => {
+    if (trustedState) return predictChunkFromValidatedState(state, memberId, chunkId, { world: rollWorld, engine: planningEngine });
     // A cached sandbox draft keeps its prediction but not its state; the caller's state carries the revision.
     if (!snapshot.predictionState || snapshot.predictionRevision !== source.revision) {
       snapshot.predictionState = prepareChunkPredictionState(state, registry);
@@ -988,6 +996,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     if (type !== 'roll-pool') { latestRevisions.set(pickerId, Math.max(pickerRevision(pickerId), state.revision)); pruneWarmRetries(pickerId); }
     // Calculation caches receive an opaque picker-scoped input. Legacy callers
     // keep their previous cache keys, including revision-only inputs.
+    const rawInput = input;
     if (pickerId !== 'legacy-shared') input = JSON.stringify([pickerId, input ?? state.revision]);
     // Multi-member Previews persist only with a complete partner pair.
     const incompletePreviewPair = value => type === 'predict' && state.members.length > 1 && !value?.partnerUnlockReuse;
@@ -1012,7 +1021,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
       if (restored.playJSON || restored.unlockReuse) queuePlayV2Catalogue();
       return;
     }
-    let result, unlockReuse, partnerUnlockReuse;
+    let result, unlockReuse, partnerUnlockReuse, setBisPlayResult;
     if (type === 'prepare-rules') {
       timed(timingMs, 'preparationMs', () => engine.prepare(state.rules));
       result = { prepared: true };
@@ -1106,8 +1115,19 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
       const compact = type === 'evaluate' && resultTransport === 'json-shared-v1' && resultView === PLAY_VIEW;
       const bisView = type === 'evaluate' && resultView === BIS_VIEW;
       const neededViews = type === 'predict' || type === 'chunk-planning' || compact ? false : bisView ? 'bis' : true;
+      let bisPlayResult;
+      setBisPlayResult = value => { bisPlayResult = value; };
+      const prepareBackgroundBiS = compact && reportProgress ? snap => {
+        if (snap.playOnly || snap.baseline?.cancelled || !bisPlayResult || state.revision < pickerRevision(pickerId)) return;
+        try {
+          const currentBiS = snap.baseline.currentBiS ?? computeCurrentBiS(snap.baseline);
+          if (!currentBiS) return;
+          const bisJSON = sharedJSON(projectBiSResult({ ...snap.baseline, currentBiS }, bisPlayResult));
+          parentPort.postMessage({ type: 'bis-prepared', pickerId, memberId, revision: state.revision, input: rawInput, bisJSON });
+        } catch { /* Optional background BiS warm-up never interrupts admission. */ }
+      } : undefined;
       const { snapshot } = snapshotFor(state, memberId, timingMs, input, neededViews, pickerId,
-        type === 'evaluate' && resultTransport === 'json-shared-v1', compact);
+        type === 'evaluate' && resultTransport === 'json-shared-v1', compact, prepareBackgroundBiS);
       eligibilitySeeded &&= snapshot.baseline.metrics.eligibilityCacheHit === true;
       if (type === 'predict') {
         // Let panel closure cancel a completed baseline before starting the
@@ -1120,7 +1140,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
           return;
         }
       }
-      const prediction = type === 'predict' ? predictionFor(state, memberId, chunkId, snapshot, timingMs, state, pickerId) : null;
+      const prediction = type === 'predict' ? predictionFor(state, memberId, chunkId, snapshot, timingMs, state, pickerId, reportProgress) : null;
       if (prediction && predictionProgress && previewProgress) {
         // Native Preview callers can display the completed delta before even
         // building reusable task projections. Ordinary/protocol clients retain
@@ -1191,7 +1211,9 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     // The HTTP thread can cache and send these immutable bytes without cloning
     // or serializing the full task graph. Direct worker clients keep objects.
     // snapshotFor queued this evaluation's admission; it measures the final graph.
-    const playResult = type === 'evaluate' && resultTransport === 'json-shared-v1' ? mapPlayResult(result, false) : undefined;
+    const playResult = type === 'evaluate' && resultTransport === 'json-shared-v1'
+      ? resultView === BIS_VIEW ? projectPlayResult(result) : mapPlayResult(result, false) : undefined;
+    if (playResult && typeof setBisPlayResult === 'function') setBisPlayResult(playResult);
     // Both group lanes need the owner's ordinary Completed and Backlog rows,
     // including completion families absent from the active presentation.
     const duoSidebar = playResult && resultView === 'play-v1' && (duoProjection || duoSidebarProjection)
