@@ -420,6 +420,8 @@ export function reviewedLodestoneUsable(catalogue = TRANSPORT_ROUTES, rows, ston
   return !hasReviewed || !lower && anyAvailable;
 }
 
+const automaticBudgetCache = new WeakMap();
+
 export function transportBudget(state, memberId, transportFactsByMember, world, automaticContext, transportMemo) {
   const member = state.members.find(value => value.id === memberId);
   // Route evaluation has already validated/projected these facts. Reusing its
@@ -431,17 +433,18 @@ export function transportBudget(state, memberId, transportFactsByMember, world, 
     : personalFacts(state, member, transportFactsByMember?.[memberId]);
   const context = automaticContext ?? (derive ? deriveAutomaticTransport(world, state, memberId, { transportFactsByMember, transportMemo }) : null);
   // Planning, return proofs and partner access all read the same potentially
-  // large supply list. Only reuse a budget for the exact derived context in
-  // this calculation. Explicit declarations and per-journey overrides stay separate.
-  const budgets = context && transportMemo ? (transportMemo.automaticBudgets ??= new WeakMap()) : null;
-  const known = budgets?.get(context);
-  if (known) return known;
+  // large supply list. Only reuse a budget for the exact derived context.
+  // Explicit declarations and per-journey overrides stay separate.
+  if (context) {
+    const cached = automaticBudgetCache.get(context);
+    if (cached) return cached;
+  }
   const facts = context?.facts ?? explicit;
   const budget = {};
   for (const field of ['items', 'currencies']) for (const [key, count] of Object.entries(facts[field] ?? {})) budget[`${field}:${key}`] = count;
   for (const [key, confirmed] of Object.entries(facts.confirmations ?? {})) if (confirmed && key.startsWith('roundtrip:')) budget[`uses:${key.slice(10)}`] = 2;
   for (const [key, count] of Object.entries(context?.renewableBudget ?? {})) budget[key] = Math.max(budget[key] ?? 0, count);
-  budgets?.set(context, Object.freeze(budget));
+  if (context) automaticBudgetCache.set(context, Object.freeze(budget));
   return budget;
 }
 

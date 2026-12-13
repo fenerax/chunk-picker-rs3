@@ -9,7 +9,7 @@ export const automaticTransportEnabled = state => state.rules?.[AUTOMATIC_TRANSP
 // This policy also lets the physical proof reject a route before deriving
 // supplies; a force-usable declaration still bypasses that personal gate.
 export const automaticConfirmationRequiresDeclaration = key => key === 'wilderness-pvp-warning-accepted';
-const configurations = new WeakMap(), engines = new WeakMap(), baselines = new WeakMap(), derived = new WeakMap();
+const configurations = new WeakMap(), engines = new WeakMap(), baselines = new WeakMap(), derived = new WeakMap(), derivedByEngine = new WeakMap();
 // Sticky until the evaluator dies: neither these hidden roots nor their full
 // lifetime has an enforced byte census yet. Never certify an affected engine.
 const unledgeredEngines = new WeakSet();
@@ -26,11 +26,15 @@ export function registerAutomaticTransportEngineFactory(factory) { engineFactory
 export function configureAutomaticTransport(world, configuration) {
   teleportReturnCache.clear(world);
   const previous = configurations.get(world);
-  if (previous?.engine !== configuration.engine) baselines.delete(previous?.engine ?? world);
+  if (previous?.engine !== configuration.engine) {
+    baselines.delete(previous?.engine ?? world);
+    if (previous?.engine) derivedByEngine.delete(previous.engine);
+  }
   configurations.set(world, configuration);
   engines.delete(world);
   baselines.delete(world);
   derived.delete(world);
+  if (configuration.engine) derivedByEngine.delete(configuration.engine);
   return world;
 }
 
@@ -39,7 +43,7 @@ export function configureAutomaticTransport(world, configuration) {
 export function releaseAutomaticTransportCaches(world) {
   teleportReturnCache.clear(world);
   const engine = configurations.get(world)?.engine ?? engines.get(world);
-  if (engine) baselines.delete(engine);
+  if (engine) { baselines.delete(engine); derivedByEngine.delete(engine); }
   engines.delete(world); baselines.delete(world); derived.delete(world);
 }
 
@@ -118,10 +122,27 @@ export function deriveAutomaticTransport(world, state, memberId, { baseline, tra
   const signature = automaticTransportEnabled(state) ? travelSignature(transportMemo, state, transportFactsByMember) : null;
   const owner = configurations.get(world)?.engine ?? engines.get(world);
   if (signature && owner) unledgeredEngines.add(owner);
-  let cached = derived.get(world);
-  if (signature && !baseline && cached?.signature === signature && cached.byMember.has(memberId)) return cached.byMember.get(memberId);
-  if (signature && (!cached || cached.signature !== signature)) {
-    cached = { signature, byMember: new Map() }; derived.set(world, cached);
+  const shareByEngine = Boolean(signature && !baseline && owner && world.cacheWalking);
+  let cached;
+  if (shareByEngine) {
+    let entries = derivedByEngine.get(owner);
+    if (!entries) { entries = new Map(); derivedByEngine.set(owner, entries); }
+    cached = entries.get(signature);
+    if (cached?.byMember.has(memberId)) {
+      entries.delete(signature); entries.set(signature, cached);
+      return cached.byMember.get(memberId);
+    }
+    if (!cached) {
+      cached = { signature, byMember: new Map() };
+      entries.set(signature, cached);
+      while (entries.size > 2) entries.delete(entries.keys().next().value);
+    }
+  } else {
+    cached = derived.get(world);
+    if (signature && !baseline && cached?.signature === signature && cached.byMember.has(memberId)) return cached.byMember.get(memberId);
+    if (signature && (!cached || cached.signature !== signature)) {
+      cached = { signature, byMember: new Map() }; derived.set(world, cached);
+    }
   }
   const facts = Object.fromEntries(['levels', 'quests', 'items', 'currencies', 'conditions', 'confirmations'].map(field => [field, { ...explicit[field] }]));
   const estimatedLevels = new Set(), observedLevels = new Set(), renewableBudget = {}, itemEvidence = new Map();
@@ -148,24 +169,66 @@ export function deriveAutomaticTransport(world, state, memberId, { baseline, tra
   }
   const tasks = new Map((result?.tasks ?? []).map(task => [task.id, task]));
   const renewableTasks = new Map();
-  const renewableSource = (source, visiting = new Set()) => {
-    if (['spawn', 'shop', 'drop', 'object'].includes(source.kind)) return true;
-    if (source.kind !== 'task' || visiting.has(source.taskId)) return false;
-    if (renewableTasks.has(source.taskId)) return renewableTasks.get(source.taskId);
+  const taskInputCache = new Map();
+  const visiting = new Set();
+  const renewableSource = source => {
+    const kind = source.kind;
+    if (kind === 'spawn' || kind === 'shop' || kind === 'drop' || kind === 'object') return true;
+    if (kind !== 'task' || visiting.has(source.taskId)) return false;
+    const known = renewableTasks.get(source.taskId);
+    if (known !== undefined) return known;
     const task = tasks.get(source.taskId);
-    if (!task || ['Quest', 'Diary', 'Achievement'].includes(task.category)) return false;
-    const inputs = new Map();
-    for (const input of task.sources ?? []) if (input.item) {
-      const sources = inputs.get(input.item) ?? []; sources.push(input); inputs.set(input.item, sources);
+    if (!task || task.category === 'Quest' || task.category === 'Diary' || task.category === 'Achievement') {
+      renewableTasks.set(source.taskId, false);
+      return false;
     }
-    if (task.record?.Items?.length && !inputs.size) return false;
-    for (const field of ['Objects', 'NPCs', 'Monsters', 'Shops']) if (task.record?.[field]?.length
-      && !(task.sources ?? []).some(input => input.kind === field.toLowerCase() && input.locations?.length)) return false;
-    const next = new Set([...visiting, source.taskId]);
-    const renewable = [...inputs.values()].every(sources => sources.some(input => renewableSource(input, next)));
-    // A cyclic alternative's failure is path-dependent; only successes are
-    // reusable. The task engine already excludes unsupported source cycles.
-    if (renewable) renewableTasks.set(source.taskId, true);
+    let grouped = taskInputCache.get(source.taskId);
+    if (grouped === undefined) {
+      const inputs = new Map();
+      const tSources = task.sources ?? [];
+      for (let i = 0; i < tSources.length; i++) {
+        const input = tSources[i];
+        if (input.item) {
+          let list = inputs.get(input.item);
+          if (!list) { list = []; inputs.set(input.item, list); }
+          list.push(input);
+        }
+      }
+      if (task.record?.Items?.length && !inputs.size) {
+        grouped = null;
+      } else {
+        let spatialOk = true;
+        for (const field of ['Objects', 'NPCs', 'Monsters', 'Shops']) {
+          if (task.record?.[field]?.length) {
+            const lower = field.toLowerCase();
+            let hit = false;
+            for (let i = 0; i < tSources.length; i++) {
+              if (tSources[i].kind === lower && tSources[i].locations?.length) { hit = true; break; }
+            }
+            if (!hit) { spatialOk = false; break; }
+          }
+        }
+        grouped = spatialOk ? [...inputs.values()] : null;
+      }
+      taskInputCache.set(source.taskId, grouped);
+    }
+    if (grouped === null) {
+      renewableTasks.set(source.taskId, false);
+      return false;
+    }
+    const topLevel = visiting.size === 0;
+    visiting.add(source.taskId);
+    let renewable = true;
+    for (let i = 0; i < grouped.length; i++) {
+      const list = grouped[i];
+      let ok = false;
+      for (let j = 0; j < list.length; j++) if (renewableSource(list[j])) { ok = true; break; }
+      if (!ok) { renewable = false; break; }
+    }
+    visiting.delete(source.taskId);
+    // A cyclic alternative's failure is path-dependent; top-level failure and
+    // any success are path-independent and reusable.
+    if (renewable || topLevel) renewableTasks.set(source.taskId, renewable);
     return renewable;
   };
   for (const item of result?.items ?? []) {

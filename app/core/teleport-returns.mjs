@@ -81,14 +81,25 @@ export function requireTeleportReturns(world, state, memberId, rows, options = {
   // bearing on this proof. World geometry is immutable for a world's lifetime;
   // configure/releaseAutomaticTransportCaches also clear these decisions.
   const catalogue = options.transportRoutes ?? TRANSPORT_ROUTES;
-  const key = options.returnProofCache === false ? null : JSON.stringify([
-    memberId, f2p, [...initial], [...claimed], overrides, budget, estimatedHome, !!options._physicalUpper, !!options._proofLower,
-    rows.map(row => [row.id, row.from, row.to, row.available, row.global, row.kind, row.bidirectional, row.cost, !!row.jewellery]),
-    (member.teleports ?? []).filter(row => row.available && (!row.consumable || state.rules?.['roll.consumableTeleports'])).map(row => row.destination),
-    (options.lodestones ?? surfaceLodestones).map(row => [row.chunkId, row.location, row.f2p]),
-    (catalogue.stations ?? []).map(row => [row.id, row.chunkId]),
-    (catalogue.routes ?? []).map(row => [row.id, row.kind, row.to]),
-  ]);
+  let key = null;
+  if (options.returnProofCache !== false) {
+    // Only budget entries referenced by candidate route costs (plus coins for
+    // carpet fare diagnostics) can affect affordableTransportCost inside compute().
+    const relevantKeys = new Set(['currencies:coins']);
+    for (let i = 0; i < rows.length; i++) {
+      const cost = rows[i].cost;
+      if (cost) for (const k in cost) if (Object.hasOwn(cost, k)) relevantKeys.add(k);
+    }
+    const relevantBudget = [...relevantKeys].sort().map(k => [k, budget[k] ?? null]);
+    key = JSON.stringify([
+      memberId, f2p, [...initial], [...claimed], overrides, relevantBudget, estimatedHome, !!options._physicalUpper, !!options._proofLower,
+      rows.map(row => [row.id, row.from, row.to, row.available, row.global, row.kind, row.bidirectional, row.cost, !!row.jewellery]),
+      (member.teleports ?? []).filter(row => row.available && (!row.consumable || state.rules?.['roll.consumableTeleports'])).map(row => row.destination),
+      (options.lodestones ?? surfaceLodestones).map(row => [row.chunkId, row.location, row.f2p]),
+      (catalogue.stations ?? []).map(row => [row.id, row.chunkId]),
+      (catalogue.routes ?? []).map(row => [row.id, row.kind, row.to]),
+    ]);
+  }
   const back = key === null ? compute() : (options.returnProofCache ?? teleportReturnCache).evaluate(world, key, compute);
   // Distinguish a missing fare from a missing way home. Raise only coins in
   // this diagnostic proof; quests, items, geometry and confirmations still gate it.
