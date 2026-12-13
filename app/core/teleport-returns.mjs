@@ -45,7 +45,7 @@ export function requireTeleportReturns(world, state, memberId, rows, options = {
     const to = personalLanding(world, row.destination);
     if (to) escapes.push({ to, cost: {} });
   }
-  const budget = options.transportBudgetOverride ?? transportBudget(state, memberId, options.transportFactsByMember, world, options.automaticContext);
+  const budget = options.transportBudgetOverride ?? transportBudget(state, memberId, options.transportFactsByMember, world, options.automaticContext, options.transportMemo);
   const compute = () => {
     // Derive the budget once, rather than rescanning task/fact inputs for each
     // landing. The graph and Pareto journey evaluator remain unchanged.

@@ -44,8 +44,8 @@ const kinds = new Set(['canoe', 'boat', 'ferry', 'carpet', 'cart', 'glider', 'ba
 const EMPTY_ROUTES = Object.freeze([]);
 export const transportAccessEnabled = state => state.rules?.[TRANSPORT_ACCESS_RULE] === true;
 
-// Only the task evaluator supplies this memo, with a fresh lifetime for each
-// immutable evaluation. Actual and hypothetical saves never share entries.
+// Task and roll evaluators supply a fresh memo for each immutable evaluation.
+// Actual and hypothetical saves never share entries.
 // Explicit and automatic transport both read only the state, the member's
 // overrides and the identity-checked catalogue and facts, so both reuse it.
 // personalFacts does not read the world; its memo entries share one key.
@@ -419,11 +419,18 @@ export function transportBudget(state, memberId, transportFactsByMember, world, 
   const explicit = automaticContext ? null : derive ? (validateTransportFacts(transportFactsByMember?.[memberId] ?? member.transportFacts ?? {}), null)
     : personalFacts(state, member, transportFactsByMember?.[memberId]);
   const context = automaticContext ?? (derive ? deriveAutomaticTransport(world, state, memberId, { transportFactsByMember, transportMemo }) : null);
+  // Planning, return proofs and partner access all read the same potentially
+  // large supply list. Only reuse a budget for the exact derived context in
+  // this calculation. Explicit declarations and per-journey overrides stay separate.
+  const budgets = context && transportMemo ? (transportMemo.automaticBudgets ??= new WeakMap()) : null;
+  const known = budgets?.get(context);
+  if (known) return known;
   const facts = context?.facts ?? explicit;
   const budget = {};
   for (const field of ['items', 'currencies']) for (const [key, count] of Object.entries(facts[field] ?? {})) budget[`${field}:${key}`] = count;
   for (const [key, confirmed] of Object.entries(facts.confirmations ?? {})) if (confirmed && key.startsWith('roundtrip:')) budget[`uses:${key.slice(10)}`] = 2;
   for (const [key, count] of Object.entries(context?.renewableBudget ?? {})) budget[key] = Math.max(budget[key] ?? 0, count);
+  budgets?.set(context, Object.freeze(budget));
   return budget;
 }
 
@@ -567,22 +574,16 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
     return ok;
   };
   const topology = cache?.topology ?? world.sectionTopology;
-  const inTopology = id => {
-    const base = baseOf(id), part = partOf(id);
-    const canonical = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
-    return id === canonical && Boolean(topology?.get(base)?.has(part));
-  };
   const graphCache = evaluationCache(transportMemo, 'graphs', world, state);
-  const extras = graphCache ? [...new Set(initial)].filter(id => eligible(id) && !inTopology(id)).sort() : [];
-  const graphKey = graphCache && JSON.stringify([memberId, [...owned].sort(), overrides, extras, _physicalUpper, _proofLower]);
+  const graphKey = graphCache && JSON.stringify([memberId, [...owned].sort(), overrides, _physicalUpper, _proofLower]);
   const previous = graphCache?.get(graphKey);
   const cached = previous?.routes === routes ? previous : null;
   const graph = cached?.graph ?? new Map();
-  const nodes = cached?.nodes ?? new Set(initial);
+  const baseNodes = cached?.baseNodes ?? new Set();
   const globalFrom = cached?.globalFrom ?? [];
   const edge = (from, to, cost = {}) => {
     if (!eligible(from) || !eligible(to)) return;
-    nodes.add(from); nodes.add(to);
+    baseNodes.add(from); baseNodes.add(to);
     let list = graph.get(from);
     if (!list) { list = []; graph.set(from, list); }
     list.push({ to, cost });
@@ -593,7 +594,7 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
     for (const [base, parts] of topology ?? []) if (owned.has(base)) {
       for (const [part, incoming] of parts) {
         const to = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
-        if (eligible(to)) nodes.add(to);
+        if (eligible(to)) baseNodes.add(to);
         for (const source of incoming) {
           if (cache || isWalkingSectionEdge(world, base, part, source)) edge(!cache && source.endsWith('-0') ? baseOf(source) : source, to);
         }
@@ -603,11 +604,15 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
     for (let i = 0; i < routes.length; i++) {
       const route = routes[i];
       if (route.available && route.global && eligible(route.to)) {
-        nodes.add(route.to);
+        baseNodes.add(route.to);
         globalFrom.push({ to: route.to, cost: route.cost ?? {} });
       }
     }
   }
+  // Preserve initial-first insertion order for return paths while reusing the
+  // topology/transport graph across callers with different walking roots.
+  const nodes = new Set(initial);
+  for (const id of baseNodes) nodes.add(id);
   const seeds = [];
   for (const id of initial) if (eligible(id)) seeds.push({ id });
   const cachedBudget = cached && cached.facts === transportFactsByMember ? cached.budget : undefined;
@@ -615,7 +620,7 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
     ? (cachedBudget ?? transportBudget(state, memberId, transportFactsByMember, world, undefined, transportMemo))
     : cachedBudget;
   const budget = transportBudgetOverride ?? defaultBudget;
-  if (!cached) graphCache?.set(graphKey, { graph, nodes, globalFrom, routes, facts: transportFactsByMember, budget: defaultBudget });
+  if (!cached) graphCache?.set(graphKey, { graph, baseNodes, globalFrom, routes, facts: transportFactsByMember, budget: defaultBudget });
   else if (cached.budget === undefined && defaultBudget !== undefined) { cached.facts = transportFactsByMember; cached.budget = defaultBudget; }
   const outward = affordableTransportPaths(seeds, graph, budget, undefined, globalFrom.length ? { globalFrom } : undefined);
   if (_physicalUpper || !_requireReturn && (!automaticTransportEnabled(state) || !transportAccessEnabled(state))) return outward;
