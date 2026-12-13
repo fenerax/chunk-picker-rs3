@@ -87,7 +87,9 @@ const plainObject = value => value !== null && typeof value === 'object' && !Arr
 // out of scope, so a new reader cannot be bypassed silently.
 const ALWAYS_CHUNKINFO = ['manualMonsters', 'manualEquipment', 'manualPrimary', 'passiveSkill', 'maxSkill', 'slayerLocked', 'assignedXpRewards'];
 const UNMIGRATED_CHUNKINFO = [['manualSections'], ['manualAreas', 'areaOverrides'], ['backloggedSources', 'sourceBacklogs']];
-const PRESENTATION_CHUNKINFO = ['checkedAllTasks', 'checkedChallenges', 'completedChallenges', 'backlog', 'favoriteTasks', 'altChallenges', 'manualTasks'];
+const PRESENTATION_CHUNKINFO = ['checkedAllTasks', 'checkedChallenges', 'completedChallenges', 'backlog', 'favoriteTasks', 'altChallenges', 'manualTasks',
+  // Original-picker UI caches/inputs never read by the task engine or closure.
+  'activeTasks', 'possibleAreas', 'prevValueLevelInput'];
 const CHUNKINFO_KEYS = new Set([...ALWAYS_CHUNKINFO, ...UNMIGRATED_CHUNKINFO.map(([field]) => field), ...PRESENTATION_CHUNKINFO]);
 // The map branches the original-picker import keeps (core/state.mjs
 // GAMEPLAY_KEYS). rules, chunkinfo and manualPrimary are checked below; the
