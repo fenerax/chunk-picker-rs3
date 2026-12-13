@@ -17,7 +17,7 @@ function displayCommand(type) {
 export function createScreenCommands(c, { commandClient: providedClient } = {}) {
   const transportRead = createRequestReader({ fetch: (...args) => c.panelContext?.pickerSession ? c.panelContext?.pickerSession.fetch(...args) : fetch(...args) });
   // Guest transports serve no catalogue; their task lists stay play-v1.
-  c.taskCatalogue = createTaskCatalogue({ read: transportRead, digest: () => c.dataset?.digest, enabled: () => !c.panelContext?.guest });
+  c.taskCatalogue = createTaskCatalogue({ read: transportRead, digest: () => c.dataset?.digest, assetPrefix: () => c.dataset?.assetPrefix || '', enabled: () => !c.panelContext?.guest });
   const readRequest = playV2RequestReader(transportRead, () => c.taskCatalogue);
   let durableCommands, recoveredForm, connectionNoticeShown = false;
   const showSaveRetry = createSaveRecovery(c, {
@@ -362,7 +362,10 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     c.completedView.refresh();
     c.journal?.refresh();
     c.perfMark('state-adopted', { revision: c.state.revision, memberId: c.memberId });
-    if (loadTasks) c.scheduleTasks();
+    if (loadTasks) {
+      if (c.deferredTaskRender) void c.loadTasks();
+      else c.scheduleTasks();
+    }
   }
 
   Object.assign(c, { api, readRequest, command, taskDisplayState, removeChunkPreview, toggleChunk, previewChunkCommand, applyRuneMetrics, adopt, recoverPendingCommand, hasPendingCommand, pendingCommandPaused });

@@ -49,6 +49,7 @@ export let selectedDataset = await (async () => {
   const values = decode(payload.values), cache = new Map();
   return Object.freeze({ ...payload.dataset, capabilities: payload.capabilities,
     gameDefaults: payload.gameDefaults, definitionOverlays: payload.definitionOverlays ?? [],
+    ...(versionPrefix ? { assetPrefix: versionPrefix } : {}),
     status: () => payload.dataset,
     value(key) {
       if (!Object.hasOwn(values, key)) throw new Error('Game data does not contain the requested catalogue.');

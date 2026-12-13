@@ -79,7 +79,7 @@ export function createScreenStartup(c) {
     c.$('accounts-open')?.addEventListener('click', () => { if (c.sessionAdmin) void accounts.open().catch(c.showError); });
     const overlayPanel = createOverlayPanel({ api: c.api, el: c.el, button: c.button, openDialog: c.openDialog, dialogCurrent: c.dialogCurrent, dialog: c.$('tool-dialog'), members: () => c.state?.members ?? [] });
     c.$('overlays-open')?.addEventListener('click', () => { if (c.sessionAdmin) void overlayPanel.open().catch(c.showError); });
-    const viewerSession = invites.loadSession(read).then(session => { setStartupSession(session); if (session.multiPicker) c.panelContext?.pickerSession.initialize(session); c.applySession(session); account.setSession(session); accounts.setSession(session); if (c.$('overlays-open')) c.$('overlays-open').hidden = !c.sessionAdmin; feedbackSessionReady = true; c.backupStatus.start(); feedbackPanel.setSession(session); feedbackPanel.start(); return session; });
+    const viewerSession = invites.loadSession(read).then(session => { setStartupSession(session); if (session.multiPicker) c.panelContext?.pickerSession.initialize(session); c.applySession(session); account.setSession(session); accounts.setSession(session); if (c.$('overlays-open')) c.$('overlays-open').hidden = !c.sessionAdmin; feedbackSessionReady = true; feedbackPanel.setSession(session); return session; });
     globalThis.addEventListener?.('pagehide', () => feedbackPanel.pause());
     globalThis.addEventListener?.('pageshow', event => { if (event.persisted) { c.streamSafe.refreshFromStorage(); feedbackPanel.start(); } });
     c.$('invites-open').addEventListener('click', () => invites.open().catch(c.showError));
@@ -99,11 +99,19 @@ export function createScreenStartup(c) {
     c.memberId ??= c.sessionMember ?? c.owners[0]?.id;
     c.syncViewCache?.();
     void c.paintStartupView();
-    // Artwork is optional presentation. It must never hold the map's first paint.
-    void loadArtStatus();
+    const assetPrefix = c.dataset?.assetPrefix || '';
+    // On reloads of a versioned document, the task catalogue is already in HTTP
+    // disk cache; priming it alongside /api/state lets the first /api/tasks
+    // read use compact play-v2 without delaying cold loads if it misses.
+    if (assetPrefix && c.taskCatalogue && !c.taskCatalogue.ready()) void c.taskCatalogue.load();
     const terrainManifest = c.supportsFeature?.('mapMetadata') === false ? Promise.resolve(null) : loadTerrainManifest();
-    const [loaded, data, rules, displayWorld, session] = await Promise.all([read('/api/state'), read('/api/definitions?view=display-v1'), read('/api/rules'), read('/api/display-world'), viewerSession])
-      .catch(error => { startup.abort(); throw error; });
+    const [loaded, data, rules, displayWorld, session] = await Promise.all([
+      read('/api/state'),
+      read(assetPrefix ? `${assetPrefix}/data/display-definitions.json` : '/api/definitions?view=display-v1'),
+      read(assetPrefix ? `${assetPrefix}/data/rule-definitions.json` : '/api/rules'),
+      read(assetPrefix ? `${assetPrefix}/data/display-world.json` : '/api/display-world'),
+      viewerSession,
+    ]).catch(error => { startup.abort(); throw error; });
     installPictureFallbacks(document);
     const pictureNotice = c.el('p', undefined, 'art-status'); pictureNotice.setAttribute('role', 'status');
     c.$('map-stage').append(pictureNotice);
@@ -127,6 +135,27 @@ export function createScreenStartup(c) {
       onChunkHold: (id, point) => c.chunkMenu(id, point.clientX, point.clientY, 'touch'),
       onContext: (id, x, y, pointerType) => c.chunkMenu(id, x, y, pointerType) });
     c.perfMark?.('map-constructed');
+    c.$('chunk-close').addEventListener('click', () => { c.disposeAccessSections(); c.map.setConnectionChunk(null); });
+    bindTaskViewPreferences(c.$);
+    c.adopt(loaded.state, loaded.pools, undefined, false);
+    // Start the critical foreground task read before secondary metadata fetches
+    // and map centering so it takes the first available connection slot.
+    let catalogueQueued = false;
+    c.tasksPainted = () => {
+      if (catalogueQueued || !c.taskCatalogue || c.taskCatalogue.ready()) return;
+      catalogueQueued = true;
+      let started = false;
+      const load = () => { if (started) return; started = true; catalogueQueued = false; void c.taskCatalogue.load(); };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(load, 0));
+      // A hidden tab runs no animation frames; it still loads shortly after.
+      setTimeout(load, typeof requestAnimationFrame === 'function' ? 1000 : 0);
+    };
+    void c.loadTasks();
+    c.map.centerOnUnlocked(); c.saved('Saved', false, c.state.revision);
+    // Optional presentation and status polls start after the critical task read is on the wire.
+    void loadArtStatus();
+    c.backupStatus.start();
+    feedbackPanel.start();
     loadIcons().then(loaded => { c.taskIconPainter.settle(loaded); c.categoryIconPainter.settle(loaded); });
     terrainManifest.then(async manifest => {
       c.map.setMapAssets(manifest, { pins: [] });
@@ -139,24 +168,6 @@ export function createScreenStartup(c) {
       c.renderLegend();
     }).catch(c.showError);
     if (c.supportsFeature?.('mapMetadata') !== false) loadMapInformation().then(information => { if (information) c.map.setMapInformation(information); });
-    c.$('chunk-close').addEventListener('click', () => { c.disposeAccessSections(); c.map.setConnectionChunk(null); });
-    bindTaskViewPreferences(c.$);
-    c.adopt(loaded.state, loaded.pools, undefined, false); c.map.centerOnUnlocked(); c.saved('Saved', false, c.state.revision);
-    // The static task catalogue loads only once a task list has painted for the
-    // current revision, so it never competes with the first list, and a failed
-    // or superseded load does not fetch it. Later reads and rolls switch to
-    // compact play-v2 lists once it is ready and stay on play-v1 until then.
-    let catalogueQueued = false;
-    c.tasksPainted = () => {
-      if (catalogueQueued || !c.taskCatalogue || c.taskCatalogue.ready()) return;
-      catalogueQueued = true;
-      let started = false;
-      const load = () => { if (started) return; started = true; catalogueQueued = false; void c.taskCatalogue.load(); };
-      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(load, 0));
-      // A hidden tab runs no animation frames; it still loads shortly after.
-      setTimeout(load, typeof requestAnimationFrame === 'function' ? 1000 : 0);
-    };
-    void c.loadTasks();
     c.duoCoordination = createDuoCoordination({ canWrite: c.canWrite, api: c.api, viewer: session ?? {}, getState: () => ({ revision: c.state.revision, members: c.state.members, sandboxActive: c.sandbox.active }),
       lookups: () => { const names = c.historyLookups(); return { ...names, chunkName: id => c.advanced() ? `${names.chunkName(id)} (${id})` : names.chunkName(id) }; }, el: c.el, button: c.button, openDialog: c.openDialog, closeDialog: c.closeDialog, command: c.command, openHistory: c.historyDialog,
       undoButton: c.$('undo'), undoFocusFallback: () => c.phoneLayout?.isPhone ? c.$('phone-tab-map') : c.$('info-tools')?.querySelector('summary'), ownHost: c.$('undo-own'), catchUpHost: c.$('duo-catchup'), liveHost: c.$('duo-live'),

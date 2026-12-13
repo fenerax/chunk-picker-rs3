@@ -2606,27 +2606,33 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     };
     if (transportBaseline && !proof) {
       if (projectionFast) { obligationCache.release(); ownRootProofs.clear(); }
-      const serializedAccess = serializeAccess(access);
+      const baselineAccess = { bases: [...access.bases], sections: [...access.sections], components: [...access.components] };
       const itemsList = [...items].sort().map(name => ({ name, sources: sourceList(name) }));
-      const processingRows = [];
-      for (const task of compiled) {
-        const blocked = valid.has(task.key) ? membershipByTask.get(task).length > 0 || f2p && task.record['Not F2P']
-          : check(task).length > 0;
+      const processingRows = new Array(compiled.length);
+      for (let i = 0; i < compiled.length; i++) {
+        const task = compiled[i];
+        const isValid = valid.has(task.key);
+        const blocked = isValid ? (membershipByTask.get(task).length > 0 || f2p && task.record['Not F2P'])
+          : (staticBlocked.has(task) && !task.manualChecks.length ? true : check(task, false, true).length > 0);
         // Seeded validity must be closed: discovery would admit any in-scope
         // invalid row that passes check in the converged state.
         if (seededBaseline && !blocked && isTaskEligible(task)) return { fastPlayDeclined: 'seed-incomplete' };
-        const winner = setWinners.get(task.record.Set);
-        const unavailable = blocked || task.category === 'Extra' && winner && winner.key !== task.key && valid.has(task.key);
-        processingRows.push({ id: task.id, category: task.category, rawLabel: task.rawLabel, level: task.level, record: task.record,
-          personalCompleted: recordedCompleted.has(task.id), processingPrimary: !!primaryEligible(task, true), status: unavailable ? 'blocked' : 'available' });
+        const winner = task.record.Set ? setWinners.get(task.record.Set) : undefined;
+        const unavailable = blocked || task.category === 'Extra' && winner && winner.key !== task.key && isValid;
+        const personalDone = recordedCompleted.has(task.id);
+        processingRows[i] = { id: task.id, category: task.category, rawLabel: task.rawLabel, level: task.level, record: task.record,
+          personalCompleted: personalDone, processingPrimary: (!unavailable || personalDone) && !!task.record.Primary && !!primaryEligible(task, true), status: unavailable ? 'blocked' : 'available' };
       }
       if (replay) replay.baselineSkills = { levels, passive, trained };
       processing = selectProcessingSources(processingRows, itemsList,
         Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, { passiveLevel: passive[skill], primary: trained.has(skill),
-          manualPrimary: playerControls.primaryOverrides[skill] === true }])), rules, definitions, serializedAccess, ordinaryProcessingInput);
+          manualPrimary: playerControls.primaryOverrides[skill] === true }])), rules, definitions, processingAccess(), ordinaryProcessingInput);
       const needed = new Set(), queue = [];
       const enqueue = id => { if (id && !needed.has(id) && byId.has(id)) { needed.add(id); queue.push(byId.get(id)); } };
-      for (const item of itemsList) for (const source of item.sources) if (source.kind === 'task') enqueue(source.taskId);
+      for (let i = 0; i < itemsList.length; i++) {
+        const srcs = itemsList[i].sources;
+        for (let j = 0; j < srcs.length; j++) if (srcs[j].kind === 'task') enqueue(srcs[j].taskId);
+      }
       const producerRows = [];
       for (let i = 0; i < queue.length; i++) {
         const task = queue[i];
@@ -2636,7 +2642,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       }
       const baselineResult = {
         tasks: producerRows,
-        access: serializedAccess,
+        access: baselineAccess,
         items: itemsList,
         training: Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, { level: levels[skill] }])),
         diagnostics: [],
@@ -2733,7 +2739,6 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (isValid && f2p && record['Not F2P']) blockers.push(canonicalBlocker('membership', 'This activity requires membership.'));
       const winner = record.Set ? setWinners.get(record.Set) : undefined;
       if (isValid && task.category === 'Extra' && winner && winner.key !== task.key) blockers.push(canonicalBlocker('outclassed', `${winner.label} is the preferred reachable task in ${record.Set}.`));
-      const rowSources = projectTaskSources(task);
       const isProcessing = processingTasks.has(task);
       const sourceEligible = !isProcessing || admitted.has(task.id) || completedTask(task);
       const excludedRecipe = !sourceEligible && !blockers.length;
@@ -2743,6 +2748,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         status = 'blocked';
         for (let i = 0; i < blockers.length; i++) if (blockers[i].kind === 'unsupported') { status = 'unsupported'; break; }
       }
+      const rowSources = status === 'available' ? projectTaskSources(task) : fastEmptyList;
       const row = fastRow(task, true, excludedRecipe, (blockers.length > 0 || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary),
         status, blockers, rowSources, false, emptyFilters);
       if (task.questDependencyTaskIds) row.dependencyTaskIds = task.questDependencyTaskIds.slice();

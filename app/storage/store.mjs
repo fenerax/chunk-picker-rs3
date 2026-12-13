@@ -1995,9 +1995,6 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     for (const listener of listeners) {
       try { listener({ revision: current.revision, ...(renamedMemberIds.length ? { renamedMemberIds } : {}), ...(operation === 'replace' ? { restored: true } : {}), ...(ownershipChanged ? { ownershipChanged: true } : {}), ...(noteEdit ? { noteEdit: true } : {}), ...(choicesChanged ? { choicesChanged: true } : {}) }); } catch { /* A subscriber cannot roll back a committed write. */ }
     }
-    // Let already-requested task lanes receive the committed snapshot before
-    // preparing the response pools.
-    if (ownershipChanged) await new Promise(resolve => setImmediate(resolve));
     if (skipSnapshot) return;
     return cleanup ? structuredClone({ revision: current.revision, taskClaims: current.taskClaims, history: current.history })
       : serializedResult ? { ...await preparedCommandSnapshot(baseline, omitUnchanged, view), ...(receiptResult ? { receipt: receiptResult } : {}) } : cloneCurrent();

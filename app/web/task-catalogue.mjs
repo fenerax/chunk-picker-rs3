@@ -11,7 +11,7 @@ const TASKS_ROUTE = /^\/api\/tasks(?:\?|$)/;
  * it is ready, and whenever it is disabled, a reply fails to hydrate or carries
  * another catalogue digest, every task read stays on (or returns to) play-v1.
  */
-export function createTaskCatalogue({ read, digest, enabled = () => true, now = () => Date.now() }) {
+export function createTaskCatalogue({ read, digest, assetPrefix = () => '', enabled = () => true, now = () => Date.now() }) {
   let index, loading, failed = false, retryAt = 0;
 
   const ready = () => !!index && !failed && enabled();
@@ -23,7 +23,9 @@ export function createTaskCatalogue({ read, digest, enabled = () => true, now = 
     if (typeof datasetDigest !== 'string' || !datasetDigest) return Promise.resolve(undefined);
     loading = (async () => {
       try {
-        const { response, value } = await read(`/api/task-catalogue?digest=${encodeURIComponent(datasetDigest)}`);
+        const prefix = assetPrefix();
+        const url = prefix ? `${prefix}/data/task-catalogue.json` : `/api/task-catalogue?digest=${encodeURIComponent(datasetDigest)}`;
+        const { response, value } = await read(url);
         // 503: no task worker has published it yet. A later paint asks again.
         if (response.status === 503) { retryAt = now() + 30_000; return undefined; }
         if (!response.ok) { failed = true; return undefined; }

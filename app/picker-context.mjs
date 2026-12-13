@@ -1130,17 +1130,20 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     if (!taskResultsUnchanged) {
       if (taskWorker) (taskWorker.setRevision ?? taskWorker.supersede).call(taskWorker, revision, gameplay);
       awaitForeground(revision);
-      // Refresh the active play view from the durable revision while the store
-      // independently rebuilds travel/pools. Existing scheduler keys coalesce
-      // the following HTTP reads; sleeping foreground workers are not woken.
+      // Refresh the active play view from the durable revision after the
+      // command reply's fast roll-pool has been queued on the foreground lane.
       if (ownershipChanged && nativeForegroundState && refreshMemberId && taskWorker?.getHealth().resident) {
-        const captured = calculationState(), group = requiredTaskMembers.size > 1;
-        for (const memberId of requiredTaskMembers) {
-          if (!knownTaskMembers.has(memberId)) continue;
-          void evaluatedTasks(captured.metadata, memberId, 'evaluate', undefined, undefined, [], PLAY_VIEW,
-            captured.stateInput, memberId === refreshMemberId ? 'foreground' : 'duo',
-            group && memberId === refreshMemberId).catch(() => {});
-        }
+        const targetRevision = revision, membersToRefresh = [...requiredTaskMembers], activeMember = refreshMemberId;
+        setImmediate(() => {
+          if (closed || store.getInfo().revision !== targetRevision || !taskWorker?.getHealth().resident) return;
+          const captured = calculationState(), group = membersToRefresh.length > 1;
+          for (const memberId of membersToRefresh) {
+            if (!knownTaskMembers.has(memberId)) continue;
+            void evaluatedTasks(captured.metadata, memberId, 'evaluate', undefined, undefined, [], PLAY_VIEW,
+              captured.stateInput, memberId === activeMember ? 'foreground' : 'duo',
+              group && memberId === activeMember).catch(() => {});
+          }
+        });
       }
     } else {
       if (foregroundCompletedRevision >= revision - 1) {
@@ -2354,10 +2357,14 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   };
   let activationPending;
   const PRIVATE_IMMUTABLE = 'private, max-age=31536000, immutable';
+  const ruleDefinitionsBytes = Buffer.from(JSON.stringify({
+    definitions: ruleRegistry.definitions.map(({ candidates, exclude, ...metadata }) => metadata),
+  }));
+  const ruleDefinitionsDigest = createHash('sha256').update(ruleDefinitionsBytes).digest('hex');
   let cachedBrowserAssets;
   const getBrowserAssets = () => cachedBrowserAssets ??= computeBrowserAssetManifest({
     root: ROOT, webRoot, datasetDigest: dataset.digest,
-    extraSeed: `${browserDatasetDigest}\0${privateAddon?.features.originalSync ? (privateAddon.addonSha256 ?? 'original-sync') : ''}`,
+    extraSeed: `${browserDatasetDigest}\0${ruleDefinitionsDigest}\0${privateAddon?.features.originalSync ? (privateAddon.addonSha256 ?? 'original-sync') : ''}`,
   });
   async function serveStatic(request, response, route, { guest = false } = {}) {
       if (request.method !== 'GET' && request.method !== 'HEAD') throw httpError(405, 'Method not allowed.');
@@ -2440,6 +2447,38 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
           cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
         }));
         await sendRepresentation(request, response, rep, { conditional: !guest }); return;
+      }
+      else if (versioned && route === '/data/display-definitions.json') {
+        const cacheKey = `display-definitions:${dataset.digest}:immutable`;
+        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(Buffer.from(JSON.stringify({ chunks: parsedDefinitions.chunks })), {
+          cacheControl: PRIVATE_IMMUTABLE,
+        }));
+        await sendRepresentation(request, response, rep, { conditional: true }); return;
+      }
+      else if (versioned && route === '/data/display-world.json') {
+        const cacheKey = `display-world:${dataset.digest}:immutable`;
+        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(Buffer.from(JSON.stringify(projectDisplayWorld(indexedWorld))), {
+          cacheControl: PRIVATE_IMMUTABLE,
+        }));
+        await sendRepresentation(request, response, rep, { conditional: true }); return;
+      }
+      else if (versioned && route === '/data/rule-definitions.json') {
+        const cacheKey = `rule-definitions:${ruleDefinitionsDigest}:immutable`;
+        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(ruleDefinitionsBytes, {
+          cacheControl: PRIVATE_IMMUTABLE,
+        }));
+        await sendRepresentation(request, response, rep, { conditional: true }); return;
+      }
+      else if (versioned && route === '/data/task-catalogue.json') {
+        const catalogue = await awaitTaskCatalogue();
+        if (!catalogue) throw httpError(503, 'Task data is unavailable for this save.');
+        const identityEncoded = await catalogue.encoded('identity');
+        const cacheKey = `task-catalogue-immutable:${dataset.digest}:${identityEncoded.etag}`;
+        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(catalogue.bytes, {
+          identityETag: identityEncoded.etag,
+          cacheControl: PRIVATE_IMMUTABLE,
+        }));
+        await sendRepresentation(request, response, rep, { conditional: true }); return;
       }
       else if (route.startsWith('/data/') && route.endsWith('.json')) {
         const requestedDigest = new URL(request.url, 'http://localhost').searchParams.get('digest');
