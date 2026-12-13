@@ -552,13 +552,25 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   typedRoutes, transportBudgetOverride, _physicalUpper = false, _proofLower = false, _skipNoop = false, _requireReturn = false } = {}) {
   const member = state.members.find(value => value.id === memberId), owned = new Set(claimed ?? member.unlocked ?? []);
   const overrides = sectionOverrides ?? member.sectionOverrides ?? {};
+  const topCache = !_skipNoop && typedRoutes === undefined && transportBudgetOverride === undefined ? evaluationCache(transportMemo, 'reachabilityTop', world, state) : null;
+  const topKey = topCache && JSON.stringify([memberId, [...owned].sort(), overrides, [...initial], _requireReturn]);
+  if (topCache) {
+    const hit = topCache.get(topKey);
+    if (hit && hit.transportRoutes === transportRoutes && hit.transportFactsByMember === transportFactsByMember && hit.lodestones === lodestones) return hit.result;
+  }
   if (!_skipNoop && typedRoutes === undefined && automaticTransportEnabled(state) && transportAccessEnabled(state)) {
     const common = { claimed: owned, sectionOverrides: overrides, transportRoutes, transportFactsByMember, lodestones, transportMemo,
       transportBudgetOverride: {}, _skipNoop: true };
     const lower = transportReachabilityPaths(world, state, memberId, initial, { ...common, typedRoutes: EMPTY_ROUTES, _proofLower: true });
     const upper = transportReachabilityPaths(world, state, memberId, initial, { ...common,
       typedRoutes: physicalTransportRoutes(world, state, memberId, { transportRoutes, transportFactsByMember, sectionOverrides: overrides, transportMemo }), _physicalUpper: true });
-    if (lower.size === upper.size && [...upper.keys()].every(id => lower.has(id))) { lower.transportNoop = true; return lower; }
+    if (lower.size === upper.size && [...upper.keys()].every(id => lower.has(id))) {
+      const result = new Map(lower);
+      result.transportNoop = true;
+      if (lower.returnPaths) Object.defineProperty(result, 'returnPaths', { value: lower.returnPaths });
+      topCache?.set(topKey, { transportRoutes, transportFactsByMember, lodestones, result });
+      return result;
+    }
   }
   const routes = typedRoutes ?? evaluateTransportRoutes(world, state, memberId, { transportRoutes, transportFactsByMember, sectionOverrides: overrides, transportMemo });
   const f2p = state.rules?.['content.f2p'] !== false, cache = world.cacheWalking;
@@ -651,8 +663,21 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   const budget = transportBudgetOverride ?? defaultBudget;
   if (!cached) graphCache?.set(graphKey, { graph, baseNodes, globalFrom, routes, facts: transportFactsByMember, budget: defaultBudget });
   else if (cached.budget === undefined && defaultBudget !== undefined) { cached.facts = transportFactsByMember; cached.budget = defaultBudget; }
+  const reachCache = evaluationCache(transportMemo, 'reachabilityPaths', world, state);
+  const reachKey = reachCache && JSON.stringify([graphKey, [...initial], _requireReturn]);
+  if (reachCache) {
+    const prev = reachCache.get(reachKey);
+    if (prev && prev.routes === routes && prev.budget === budget && prev.lodestones === lodestones) {
+      topCache?.set(topKey, { transportRoutes, transportFactsByMember, lodestones, result: prev.result });
+      return prev.result;
+    }
+  }
   const outward = affordableTransportPaths(seeds, graph, budget, undefined, globalFrom.length ? { globalFrom } : undefined);
-  if (_physicalUpper || !_requireReturn && (!automaticTransportEnabled(state) || !transportAccessEnabled(state))) return outward;
+  if (_physicalUpper || !_requireReturn && (!automaticTransportEnabled(state) || !transportAccessEnabled(state))) {
+    reachCache?.set(reachKey, { routes, budget, lodestones, result: outward });
+    topCache?.set(topKey, { transportRoutes, transportFactsByMember, lodestones, result: outward });
+    return outward;
+  }
   // The original walking bound remains the only journey root. A typed
   // arrival must have a directed return with the combined journey affordable;
   // ownership or a newly reached endpoint cannot provide a free return.
@@ -739,6 +764,8 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
     if (validCosts.length) roundTrips.set(id, validCosts);
   }
   Object.defineProperty(roundTrips, 'returnPaths', { value: back });
+  reachCache?.set(reachKey, { routes, budget, lodestones, result: roundTrips });
+  topCache?.set(topKey, { transportRoutes, transportFactsByMember, lodestones, result: roundTrips });
   return roundTrips;
 }
 

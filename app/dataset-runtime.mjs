@@ -18,14 +18,33 @@ export let selectedDataset = await (async () => {
   const versionPrefix = /^\/v\/[a-f0-9]{16}(?=\/)/.exec(new URL(import.meta.url).pathname)?.[0] ?? '';
   const payload = await readStartupJSON(`${versionPrefix}/data/dataset-runtime.json`,
     versionPrefix ? { cache: 'default' } : undefined).catch(error => { showStartupError(error); throw error; });
-  const decode = value => {
-    if (value?.$datasetType === 'Undefined') return undefined;
-    if (value?.$datasetType === 'Set') return new Set(value.entries.map(decode));
-    if (value?.$datasetType === 'Map') return new Map(value.entries.map(([key, row]) => [decode(key), decode(row)]));
-    if (Array.isArray(value)) return value.map(decode);
-    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, row]) => [key, decode(row)]));
+  function decode(value) {
+    if (value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        const item = value[i];
+        if (item !== null && typeof item === 'object') value[i] = decode(item);
+      }
+      return value;
+    }
+    const tag = value.$datasetType;
+    if (tag === 'Undefined') return undefined;
+    if (tag === 'Set') {
+      const entries = value.entries, out = new Set();
+      for (let i = 0; i < entries.length; i++) out.add(decode(entries[i]));
+      return out;
+    }
+    if (tag === 'Map') {
+      const entries = value.entries, out = new Map();
+      for (let i = 0; i < entries.length; i++) out.set(decode(entries[i][0]), decode(entries[i][1]));
+      return out;
+    }
+    for (const key in value) {
+      const row = value[key];
+      if (row !== null && typeof row === 'object') value[key] = decode(row);
+    }
     return value;
-  };
+  }
   const values = decode(payload.values), cache = new Map();
   return Object.freeze({ ...payload.dataset, capabilities: payload.capabilities,
     gameDefaults: payload.gameDefaults, definitionOverlays: payload.definitionOverlays ?? [],
@@ -71,7 +90,8 @@ function freeze(value) {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
     if (value instanceof Map) for (const row of value.values()) freeze(row);
     else if (value instanceof Set) for (const row of value) freeze(row);
-    else for (const row of Object.values(value)) freeze(row);
+    else if (Array.isArray(value)) for (let i = 0; i < value.length; i++) freeze(value[i]);
+    else for (const key in value) freeze(value[key]);
     Object.freeze(value);
   }
   return value;
