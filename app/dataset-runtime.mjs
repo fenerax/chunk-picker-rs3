@@ -46,14 +46,17 @@ export let selectedDataset = await (async () => {
     }
     return value;
   }
-  const values = decode(payload.values), cache = new Map();
+  const rawValues = payload.values, decodedValues = new Map(), cache = new Map();
   return Object.freeze({ ...payload.dataset, capabilities: payload.capabilities,
     gameDefaults: payload.gameDefaults, definitionOverlays: payload.definitionOverlays ?? [],
     ...(versionPrefix ? { assetPrefix: versionPrefix } : {}),
     status: () => payload.dataset,
     value(key) {
-      if (!Object.hasOwn(values, key)) throw new Error('Game data does not contain the requested catalogue.');
-      return values[key];
+      if (decodedValues.has(key)) return decodedValues.get(key);
+      if (!Object.hasOwn(rawValues, key)) throw new Error('Game data does not contain the requested catalogue.');
+      const decoded = decode(rawValues[key]);
+      decodedValues.set(key, decoded);
+      return decoded;
     },
     json(key) {
       const route = key.startsWith('app/data/') ? `${versionPrefix}/data/${key.slice('app/data/'.length)}`
