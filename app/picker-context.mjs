@@ -19,6 +19,7 @@ import { prepareGameStorage, datasetFeature, unavailableDatasetFeature, preserve
 import { datasetCatalogueKey, datasetLocalMetadataBytes } from './dataset-catalogues.mjs';
 import { serveGallery } from './gallery-route.mjs';
 import { extractBundledStylesheets, rewriteHtmlStylesheets } from './stylesheet-bundle.mjs';
+import { computeBrowserAssetManifest, rewriteVersionedCss, rewriteVersionedHtml, rewriteVersionedModule } from './browser-assets.mjs';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2350,10 +2351,25 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     } finally { lease?.finish(); }
   };
   let activationPending;
+  const PRIVATE_IMMUTABLE = 'private, max-age=31536000, immutable';
+  let cachedBrowserAssets;
+  const getBrowserAssets = () => cachedBrowserAssets ??= computeBrowserAssetManifest({
+    root: ROOT, webRoot, datasetDigest: dataset.digest,
+    extraSeed: privateAddon?.features.originalSync ? 'original-sync' : '',
+  });
   async function serveStatic(request, response, route, { guest = false } = {}) {
       if (request.method !== 'GET' && request.method !== 'HEAD') throw httpError(405, 'Method not allowed.');
       if (guest && route === '/art-status.json') {
         await json(request, response, 200, await art.status()); return;
+      }
+      let versioned = false, versionPrefix = '';
+      if (!guest && route.startsWith('/v/')) {
+        const match = /^\/v\/([a-f0-9]{16})(\/.+)$/.exec(route);
+        const assets = getBrowserAssets();
+        if (!match || match[1] !== assets.version || match[2] === '/') throw httpError(404, 'Not found.');
+        versioned = true;
+        versionPrefix = assets.prefix;
+        route = match[2];
       }
       let file;
       let iconFile;
@@ -2379,14 +2395,15 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
           const sheetFile = await containedFile(webRoot, href.slice(1));
           return { href, file: sheetFile, meta: await stat(sheetFile) };
         }));
-        const key = `app-css:${guest}:${indexFile}:${indexMeta.size}:${indexMeta.mtimeMs}:${resolved.map(item => `${item.href}:${item.meta.size}:${item.meta.mtimeMs}:${item.meta.ctimeMs}`).join('|')}`;
+        const key = `app-css:${guest}:${versionPrefix}:${indexFile}:${indexMeta.size}:${indexMeta.mtimeMs}:${resolved.map(item => `${item.href}:${item.meta.size}:${item.meta.mtimeMs}:${item.meta.ctimeMs}`).join('|')}`;
         let cached = runtime.staticCache.get(key);
         if (!cached) {
           let css = (await Promise.all(resolved.map(item => readFile(item.file, 'utf8')))).join('\n');
           if (guest) css = css.replace(/url\((['"]?)\/(?!\/)/g, 'url($1/guest/');
+          else if (versioned) css = rewriteVersionedCss(css, versionPrefix);
           cached = runtime.staticCache.set(key, createRepresentation(Buffer.from(css), {
             type: MIME['.css'],
-            cacheControl: guest ? PRIVATE_NO_STORE : PRIVATE_REVALIDATE,
+            cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
             compress: true,
           }));
         }
@@ -2416,14 +2433,23 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else if (['/training/mining-rates.mjs', '/training/mining-rules.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'training'), route.slice('/training/'.length));
       else if (['/dataset-runtime.mjs', '/startup-read.mjs', '/play-v2-hydrate.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app'), route.slice(1));
       else if (route === '/data/dataset-runtime.json') {
-        await sendCached(request, response, cachedValue(`dataset-runtime:${dataset.digest}`, () => browserDataset)); return;
+        const cacheKey = `dataset-runtime:${dataset.digest}:${guest}:${versioned}`;
+        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(Buffer.from(JSON.stringify(browserDataset)), {
+          cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
+        }));
+        await sendRepresentation(request, response, rep, { conditional: !guest }); return;
       }
       else if (route.startsWith('/data/') && route.endsWith('.json')) {
         const requestedDigest = new URL(request.url, 'http://localhost').searchParams.get('digest');
         if (requestedDigest && requestedDigest !== dataset.digest) throw httpError(409, 'Game data changed. Reload the picker.');
         const key = datasetCatalogueKey(route, dataset);
         if (!key) throw httpError(404, 'Not found.');
-        await sendCached(request, response, createRepresentation(dataset.bytes(key))); return;
+        const immutableData = !guest && (versioned || requestedDigest === dataset.digest);
+        const cacheKey = `dataset-json:${dataset.digest}:${key}:${guest}:${immutableData}`;
+        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(dataset.bytes(key), {
+          cacheControl: guest ? PRIVATE_NO_STORE : immutableData ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
+        }));
+        await sendRepresentation(request, response, rep, { conditional: !guest }); return;
       }
       else if (['/training/woodcutting-rates.mjs', '/training/woodcutting-rules.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'training'), route.slice('/training/'.length));
       else if (['/pool-ranking.mjs', '/map-availability.mjs'].includes(route)) file = await containedFile(webRoot, route.slice(1));
@@ -2473,8 +2499,11 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else if (['/setup-guide.mjs', '/setup-guide.css', '/perf-hud.mjs', '/perf-hud.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (route === '/core/setup-guide.mjs') file = await containedFile(path.join(ROOT, 'app', 'core'), 'setup-guide.mjs');
       else if (route === '/original-sync.mjs' && privateAddon?.features.originalSync) {
-        const bytes = await privateAddon.read('app/web/original-sync.mjs');
-        await sendCached(request, response, createRepresentation(bytes, { type: MIME['.mjs'] })); return;
+        let bytes = await privateAddon.read('app/web/original-sync.mjs');
+        if (guest) bytes = Buffer.from(rewriteVersionedModule(bytes.toString('utf8'), route, '/guest'));
+        else if (versioned) bytes = Buffer.from(rewriteVersionedModule(bytes.toString('utf8'), route, versionPrefix));
+        await sendRepresentation(request, response, createRepresentation(bytes, { type: MIME['.mjs'],
+          cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE, compress: true }), { conditional: !guest }); return;
       }
       else if (['/style.css', '/map-pin-groups.css', '/main.mjs', '/command-state.mjs', '/map.mjs', '/map-tools.mjs', '/map-pins.mjs', '/map-info.mjs', '/map-terrain.mjs', '/map-pin-renderer.mjs', '/chunk-planning.mjs', '/death-chunks.mjs', '/death-settings.mjs', '/info-panels.mjs', '/settings-panel.mjs', '/runemetrics.mjs', '/original-sync.mjs', '/invites.mjs', '/favicon.svg'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/style.css', '/map-pin-groups.css', '/main.mjs', '/command-state.mjs', '/map.mjs', '/map-tools.mjs', '/map-pins.mjs', '/map-terrain.mjs', '/map-pin-renderer.mjs', '/chunk-planning.mjs', '/death-chunks.mjs', '/death-settings.mjs', '/info-panels.mjs', '/settings-panel.mjs', '/runemetrics.mjs', '/original-sync.mjs', '/icons.mjs', '/interior-view.mjs', '/chunk-sections.mjs', '/sticker-picker.mjs', '/history-text.mjs', '/feedback.mjs', '/updates.mjs', '/task-icon-painter.mjs', '/favicon.svg'].includes(route)) file = await containedFile(webRoot, route.slice(1));
@@ -2528,26 +2557,30 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else throw httpError(404, 'Not found.');
       const metadata = await stat(file);
       const expected = iconFile ?? interiorFile ?? terrainFile ?? art.pack.expected(file);
-      const key = `${file}:${metadata.size}:${metadata.mtimeMs}:${metadata.ctimeMs}:${expected?.sha256 ?? ''}:${guest}`;
+      const key = `${file}:${metadata.size}:${metadata.mtimeMs}:${metadata.ctimeMs}:${expected?.sha256 ?? ''}:${guest}:${versionPrefix}:${route === '/' ? getBrowserAssets().version : ''}`;
       let cached = runtime.staticCache.get(key);
       if (!cached) {
         let bytes = await readFile(file);
         if (expected && (bytes.length !== expected.bytes || createHash('sha256').update(bytes).digest('hex') !== expected.sha256)) throw httpError(404, `${iconFile ? 'Icon' : terrainFile ? 'Terrain asset' : 'Interior tile'} does not match its manifest.`);
         const extension = path.extname(file).toLowerCase();
-        if (route === '/' && extension === '.html') bytes = Buffer.from(rewriteHtmlStylesheets(bytes.toString('utf8'), '/app.css'));
-        // Preserve the member module graph inside the guest namespace, including
-        // web modules whose ../ imports normally resolve at the site root.
+        if (route === '/' && extension === '.html') {
+          bytes = Buffer.from(guest ? rewriteHtmlStylesheets(bytes.toString('utf8'), '/app.css') : rewriteVersionedHtml(bytes.toString('utf8'), getBrowserAssets()));
+        }
+        // Preserve the member module graph inside the guest or versioned namespace,
+        // including web modules whose ../ imports normally resolve at the site root.
         if (guest && extension === '.mjs') bytes = Buffer.from(bytes.toString('utf8').replace(
           /((?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'])(\.[^"']+)(["'])/g,
           (_, before, specifier, after) => `${before}/guest${new URL(specifier, `http://localhost${route}`).pathname}${after}`));
+        else if (versioned && extension === '.mjs') bytes = Buffer.from(rewriteVersionedModule(bytes.toString('utf8'), route, versionPrefix));
         if (guest && extension === '.css') bytes = Buffer.from(bytes.toString('utf8').replace(/url\((['"]?)\/(?!\/)/g, 'url($1/guest/'));
+        else if (versioned && extension === '.css') bytes = Buffer.from(rewriteVersionedCss(bytes.toString('utf8'), versionPrefix));
         // Optional panels insert stylesheets after startup as well.
         if (guest && extension === '.mjs') bytes = Buffer.from(bytes.toString('utf8').replace(/(["'])\/(?!guest\/)([a-zA-Z0-9./_-]+\.css)\1/g, '$1/guest/$2$1'));
         // Dates and v1 names are revalidated. Only paths carrying a content
         // digest can advertise immutable bytes across application updates.
-        const immutable = route.startsWith('/assets/') && /[.-][a-f0-9]{12,}(?:[./-]|$)/i.test(route);
+        const immutable = versioned || route.startsWith('/assets/') && /[.-][a-f0-9]{12,}(?:[./-]|$)/i.test(route);
         cached = runtime.staticCache.set(key, createRepresentation(bytes, { type: MIME[extension] ?? 'application/octet-stream',
-          cacheControl: guest ? PRIVATE_NO_STORE : immutable ? 'private, max-age=31536000, immutable' : PRIVATE_REVALIDATE,
+          cacheControl: guest ? PRIVATE_NO_STORE : immutable ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
           compress: ['.html', '.css', '.mjs', '.json', '.svg'].includes(extension) }));
       }
       await sendRepresentation(request, response, cached);

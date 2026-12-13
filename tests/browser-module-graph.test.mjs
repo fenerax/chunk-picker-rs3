@@ -56,8 +56,9 @@ test('real browser entry and optional full-state tools serve every module depend
         for (const match of source.matchAll(/(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["']([^"']+)["']/g)) {
           // These dynamic imports execute only in dataset-runtime's Node branches,
           // including the opt-in CI dataset receipt writer.
-          if (route.endsWith('/dataset-runtime.mjs') && (['./datasets.mjs', './dataset-inputs.mjs', '/guest/datasets.mjs', '/guest/dataset-inputs.mjs', 'node:worker_threads', 'node:fs'].includes(match[1]))) continue;
-          assert.ok(match[1].startsWith('.') || guest && match[1].startsWith('/guest/'), `Browser-safe import in ${route}: ${match[1]}`);
+          if (route.endsWith('/dataset-runtime.mjs') && (['./datasets.mjs', './dataset-inputs.mjs', '/guest/datasets.mjs', '/guest/dataset-inputs.mjs', 'node:worker_threads', 'node:fs'].includes(match[1])
+            || /^\/v\/[a-f0-9]{16}\/(?:datasets|dataset-inputs)\.mjs$/.test(match[1]))) continue;
+          assert.ok(match[1].startsWith('.') || guest && match[1].startsWith('/guest/') || !guest && /^\/v\/[a-f0-9]{16}\//.test(match[1]), `Browser-safe import in ${route}: ${match[1]}`);
           enqueue(match[1], route);
         }
         for (const match of source.matchAll(/datasetJSON\(["'](app\/data\/[^"']+\.json)["']\)/g)) enqueue((guest ? '/guest' : '') + match[1].slice(3), route);
@@ -68,10 +69,15 @@ test('real browser entry and optional full-state tools serve every module depend
     }
   }
   await walk();
-  assert.ok(seen.has('/main.mjs'), 'Use the script entry declared by the real shell');
-  // Optional reference tools retain their own graph even when main does not
-  // import it. The main-only public candidate check cannot exercise this seam.
-  queue.push('/core/state.mjs', '/core/planning.mjs');
+  const versionedMain = [...seen].find(route => /^\/v\/[a-f0-9]{16}\/main\.mjs$/.test(route));
+  assert.ok(versionedMain, 'Use the versioned script entry declared by the real shell');
+  const versionPrefix = versionedMain.slice(0, -'/main.mjs'.length);
+  assert.equal((await get(versionedMain)).headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  assert.equal((await fetch(new URL(versionedMain, origin), { redirect: 'manual' })).status, 401, 'Authenticated versioned entry');
+  assert.ok(seen.has(`${versionPrefix}/data/slayer-unlock-gates.mjs`), 'Versioned graph rewrites ../data/ imports cleanly');
+  // Optional reference tools retain their own unversioned graph even when main
+  // uses versioned routes. The main-only public candidate check cannot exercise this seam.
+  queue.push('/main.mjs', '/core/state.mjs', '/core/planning.mjs');
   await walk();
   for (const route of ['/core/rules.mjs', '/core/transport-access.mjs', '/core/teleport-returns.mjs', '/core/teleport-return-cache.mjs', '/core/plugin-item-evidence.mjs']) {
     assert.ok(seen.has(route), `Traversed ${route}`);

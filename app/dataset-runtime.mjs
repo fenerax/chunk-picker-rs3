@@ -13,8 +13,11 @@ export let selectedDataset = await (async () => {
     encode = encodeDatasetValue;
     return resolveDataset(workerData?.datasetSelection ?? {});
   }
-  // About 3 MB of game data: revalidate so an unchanged copy costs a 304, not a download on every load.
-  const payload = await readStartupJSON('/data/dataset-runtime.json').catch(error => { showStartupError(error); throw error; });
+  // Versioned module URLs (/v/<16-hex>/...) carry a content digest covering the
+  // dataset, so their runtime and catalogue JSONs can be served from disk cache.
+  const versionPrefix = /^\/v\/[a-f0-9]{16}(?=\/)/.exec(new URL(import.meta.url).pathname)?.[0] ?? '';
+  const payload = await readStartupJSON(`${versionPrefix}/data/dataset-runtime.json`,
+    versionPrefix ? { cache: 'default' } : undefined).catch(error => { showStartupError(error); throw error; });
   const decode = value => {
     if (value?.$datasetType === 'Undefined') return undefined;
     if (value?.$datasetType === 'Set') return new Set(value.entries.map(decode));
@@ -32,10 +35,13 @@ export let selectedDataset = await (async () => {
       return values[key];
     },
     json(key) {
-      const route = key.startsWith('app/data/') ? `/data/${key.slice('app/data/'.length)}`
+      const route = key.startsWith('app/data/') ? `${versionPrefix}/data/${key.slice('app/data/'.length)}`
         : key === 'app/web/gallery-fixture-data.json' ? '/gallery-fixture-data.json'
           : `/api/dataset-input?key=${encodeURIComponent(key)}`;
-      if (!cache.has(key)) cache.set(key, readStartupJSON(`${route}${route.includes('?') ? '&' : '?'}digest=${payload.dataset.digest}`)
+      const immutable = key.startsWith('app/data/');
+      if (!cache.has(key)) cache.set(key, readStartupJSON(
+        `${route}${route.includes('?') ? '&' : '?'}digest=${payload.dataset.digest}`,
+        immutable ? { cache: 'default' } : undefined)
         .catch(error => { cache.delete(key); showStartupError(error); throw error; }));
       return cache.get(key);
     },
