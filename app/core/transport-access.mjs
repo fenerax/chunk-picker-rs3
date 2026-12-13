@@ -676,7 +676,20 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   if (!cached) {
     // At the 64-label limit discovery order affects which journeys survive.
     // Walk the topology in its authored order, independent of unlock order.
-    if (cache && topology && topology.size > owned.size * 2) {
+    const visitBase = (base, parts) => {
+      for (const [part, incoming] of parts) {
+        const to = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
+        if (eligible(to)) baseNodes.add(to);
+        for (const source of incoming) {
+          if (cache || isWalkingSectionEdge(world, base, part, source)) {
+            const sourceBase = baseOf(source);
+            if (!owned.has(sourceBase)) externalIncomingBases.add(sourceBase);
+            edge(!cache && source.endsWith('-0') ? sourceBase : source, to);
+          }
+        }
+      }
+    };
+    if ((cache || world.componentNodes) && topology && topology.size > owned.size * 2) {
       const order = topologyOrderFor(topology);
       const ownedOrdered = [];
       for (const base of owned) {
@@ -685,31 +698,11 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
       }
       ownedOrdered.sort((a, b) => a[0] - b[0]);
       for (let i = 0; i < ownedOrdered.length; i++) {
-        const base = ownedOrdered[i][1], parts = topology.get(base);
-        for (const [part, incoming] of parts) {
-          const to = `${base}-${part}`;
-          if (eligible(to)) baseNodes.add(to);
-          for (const source of incoming) {
-            const sourceBase = baseOf(source);
-            if (!owned.has(sourceBase)) externalIncomingBases.add(sourceBase);
-            edge(source, to);
-          }
-        }
+        const base = ownedOrdered[i][1];
+        visitBase(base, topology.get(base));
       }
     } else {
-      for (const [base, parts] of topology ?? []) if (owned.has(base)) {
-        for (const [part, incoming] of parts) {
-          const to = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
-          if (eligible(to)) baseNodes.add(to);
-          for (const source of incoming) {
-            if (cache || isWalkingSectionEdge(world, base, part, source)) {
-              const sourceBase = baseOf(source);
-              if (!owned.has(sourceBase)) externalIncomingBases.add(sourceBase);
-              edge(!cache && source.endsWith('-0') ? sourceBase : source, to);
-            }
-          }
-        }
-      }
+      for (const [base, parts] of topology ?? []) if (owned.has(base)) visitBase(base, parts);
     }
     for (const leg of transportEdges(routes)) {
       const fromBase = baseOf(leg.from);
