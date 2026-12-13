@@ -259,8 +259,15 @@ test('browser entry point and its module dependencies are served through exact a
   assert.equal(sheetLinks.length, 1, 'Served shell bundles startup stylesheets into one request');
   assert.match(sheetLinks[0], /^\/v\/[a-f0-9]{16}\/app\.css$/, 'Served shell uses a content-versioned immutable stylesheet');
   const versionPrefix = sheetLinks[0].slice(0, -'/app.css'.length);
+  const scriptLinks = [...shellHtml.matchAll(/<script\s+type="module"\s+src="([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(scriptLinks, [`${versionPrefix}/app.mjs`], 'Served shell loads the single versioned browser module bundle');
   const preloadLinks = [...shellHtml.matchAll(/<link\s+rel="modulepreload"\s+href="([^"]+)"/g)].map(match => match[1]);
-  assert.ok(preloadLinks.length >= 20 && preloadLinks.every(href => href.startsWith(`${versionPrefix}/`)), 'Served shell preloads the versioned static module graph');
+  assert.equal(preloadLinks.length, 0, 'Bundled shell needs no per-module modulepreload waterfall');
+  const versionedBundle = await api(`${versionPrefix}/app.mjs`, undefined, { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(versionedBundle.status, 200);
+  assert.equal(versionedBundle.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  assert.equal(versionedBundle.headers.get('content-encoding'), 'gzip');
+  assert.equal((await fetch(`${origin}${versionPrefix}/app.mjs`)).status, 401, 'Versioned bundle requires authentication');
   const versionedBundled = await api(sheetLinks[0], undefined, { headers: { 'Accept-Encoding': 'gzip' } });
   assert.equal(versionedBundled.status, 200);
   assert.equal(versionedBundled.headers.get('cache-control'), 'private, max-age=31536000, immutable');

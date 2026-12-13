@@ -20,6 +20,7 @@ import { datasetCatalogueKey, datasetLocalMetadataBytes } from './dataset-catalo
 import { serveGallery } from './gallery-route.mjs';
 import { extractBundledStylesheets, rewriteHtmlStylesheets } from './stylesheet-bundle.mjs';
 import { computeBrowserAssetManifest, rewriteVersionedCss, rewriteVersionedHtml, rewriteVersionedModule } from './browser-assets.mjs';
+import { buildBrowserModuleBundle } from './module-bundle.mjs';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2594,6 +2595,20 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
           cached = runtime.staticCache.set(key, createRepresentation(Buffer.from(css), {
             type: MIME['.css'],
             cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
+            compress: true,
+          }));
+        }
+        await sendRepresentation(request, response, cached); return;
+      }
+      if (route === '/app.mjs' && !guest) {
+        const prefix = versioned ? versionPrefix : '';
+        const key = `app-mjs:${prefix}:${getBrowserAssets().version}`;
+        let cached = runtime.staticCache.get(key);
+        if (!cached) {
+          const { source } = buildBrowserModuleBundle({ root: ROOT, webRoot, entryRoute: '/main.mjs', prefix });
+          cached = runtime.staticCache.set(key, createRepresentation(Buffer.from(source), {
+            type: MIME['.mjs'],
+            cacheControl: versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
             compress: true,
           }));
         }

@@ -8,7 +8,7 @@ const STATIC_IMPORT_RE = /(?:^|[;\n])\s*(?:import|export)\s+(?:[\s\S]*?\bfrom\s+
 const MODULE_IMPORT_RE = /((?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'])(\.[^"']+)(["'])/g;
 const CSS_URL_RE = /url\((['"]?)\/(?!\/|v\/|guest\/|assets\/)/g;
 
-function resolveStaticModuleFile(root, webRoot, route) {
+export function resolveStaticModuleFile(root, webRoot, route) {
   if (route.startsWith('/core/')) return path.join(root, 'app', 'core', route.slice('/core/'.length));
   if (route.startsWith('/data/')) return path.join(root, 'app', 'data', route.slice('/data/'.length));
   if (route.startsWith('/tasks/')) return path.join(root, 'app', 'tasks', route.slice('/tasks/'.length));
@@ -83,15 +83,16 @@ export function rewriteVersionedCss(css, prefix) {
   return css.replace(CSS_URL_RE, `url($1${prefix}/`);
 }
 
-export function rewriteVersionedHtml(html, { prefix, preloads = [], runtimeScope = '', taskCatalogueDigest = '' }) {
+export function rewriteVersionedHtml(html, { prefix, preloads = [], runtimeScope = '', taskCatalogueDigest = '', bundledEntry = true }) {
   let out = rewriteHtmlStylesheets(html, `${prefix}/app.css`);
   out = out.replace(/(<link\s+rel=["']icon["'][^>]*\bhref=["'])\/favicon\.svg(["'])/, `$1${prefix}/favicon.svg$2`);
   const metaTags = [];
   if (runtimeScope === 'legacy') metaTags.push('  <meta name="rs3-runtime-scope" content="legacy">');
   if (/^[a-f0-9]{64}$/.test(taskCatalogueDigest)) metaTags.push(`  <meta name="rs3-task-catalogue" content="${taskCatalogueDigest}">`);
-  const preloadTags = preloads.map(href => `  <link rel="modulepreload" href="${href}">`);
+  const preloadTags = bundledEntry ? [] : preloads.map(href => `  <link rel="modulepreload" href="${href}">`);
   const headExtras = [...metaTags, ...preloadTags].join('\n');
-  const replacement = `${headExtras ? `${headExtras}\n  ` : ''}<script type="module" src="${prefix}/main.mjs"></script>`;
+  const entryHref = `${prefix}/${bundledEntry ? 'app.mjs' : 'main.mjs'}`;
+  const replacement = `${headExtras ? `${headExtras}\n  ` : ''}<script type="module" src="${entryHref}"></script>`;
   out = out.replace(/<script\s+type=["']module["']\s+src=["']\/main\.mjs["']><\/script>/, replacement);
   return out;
 }

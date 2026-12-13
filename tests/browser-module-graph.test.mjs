@@ -71,9 +71,12 @@ test('real browser entry and optional full-state tools serve every module depend
     }
   }
   await walk();
-  const versionedMain = [...seen].find(route => /^\/v\/[a-f0-9]{16}\/main\.mjs$/.test(route));
-  assert.ok(versionedMain, 'Use the versioned script entry declared by the real shell');
-  const versionPrefix = versionedMain.slice(0, -'/main.mjs'.length);
+  const versionedApp = [...seen].find(route => /^\/v\/[a-f0-9]{16}\/app\.mjs$/.test(route));
+  assert.ok(versionedApp, 'Use the versioned bundled script entry declared by the real shell');
+  const versionPrefix = versionedApp.slice(0, -'/app.mjs'.length);
+  assert.equal((await get(versionedApp)).headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  assert.equal((await fetch(new URL(versionedApp, origin), { redirect: 'manual' })).status, 401, 'Authenticated versioned bundle entry');
+  const versionedMain = `${versionPrefix}/main.mjs`;
   assert.equal((await get(versionedMain)).headers.get('cache-control'), 'private, max-age=31536000, immutable');
   assert.equal((await fetch(new URL(versionedMain, origin), { redirect: 'manual' })).status, 401, 'Authenticated versioned entry');
   const coreResp = await get(`${versionPrefix}/data/dataset-runtime-core.json`);
@@ -91,13 +94,16 @@ test('real browser entry and optional full-state tools serve every module depend
   assert.equal(metaResp.status, 200);
   assert.match(metaResp.headers.get('cache-control') ?? '', /no-cache|must-revalidate/);
   assert.equal((await fetch(new URL('/data/dataset-runtime-meta.json', origin), { redirect: 'manual' })).status, 401);
-  const staleResp = await get('/v/0000000000000000/main.mjs');
+  const staleResp = await get('/v/0000000000000000/app.mjs');
   assert.equal(staleResp.status, 404);
   assert.equal((await staleResp.json()).code, 'ASSET_VERSION_CHANGED');
   const [coreData, idData, fullData] = await Promise.all([coreResp.json(), idResp.json(), fullResp.json()]);
   assert.deepEqual(Object.keys({ ...coreData.values, ...idData.values }).sort(), Object.keys(fullData.values).sort());
   assert.ok(!Object.hasOwn(coreData.values, 'app/data/identity-registry.mjs#authoredTasks'));
   assert.ok(Object.hasOwn(idData.values, 'app/data/identity-registry.mjs#authoredTasks'));
+  // Individual versioned modules stay available for lazy dynamic imports and reference checks.
+  queue.push(versionedMain);
+  await walk();
   assert.ok(seen.has(`${versionPrefix}/data/slayer-unlock-gates.mjs`), 'Versioned graph rewrites ../data/ imports cleanly');
   // Optional reference tools retain their own unversioned graph even when main
   // uses versioned routes. The main-only public candidate check cannot exercise this seam.
