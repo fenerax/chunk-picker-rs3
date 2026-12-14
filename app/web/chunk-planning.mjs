@@ -76,7 +76,7 @@ export function createChunkPlanning(context) {
       const picture = taskIcon(task, context);
       if (picture) { const img = el('img', undefined, 'task-icon'); img.src = picture; img.alt = ''; img.width = img.height = 22; img.loading = 'lazy'; node.append(img); }
       const text = el('span', undefined, 'linked-task-text');
-      const done = context.taskCompleted?.(task) ?? (task.challengeSatisfied || task.personalCompleted);
+      const done = context.taskCompleted?.(task, result) ?? (task.challengeSatisfied || task.personalCompleted);
       const status = done ? 'completed' : task.status === 'available' ? 'doable now' : plain(task.blockers?.[0]?.detail ?? task.status);
       const detail = elsewhere(row) ? `Supplies for another chunk · ${status}` : status;
       text.append(el('span', plain(task.label), 'linked-task-label'), el('span', `${task.category} · ${detail}`, 'linked-task-meta'));

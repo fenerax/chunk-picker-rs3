@@ -49,11 +49,24 @@ export function createScreenTasks(c) {
     return { ...createTaskFactsIndex(snapshot, activeMemberId, ruleRegistry, { tasks: sourceResult?.tasks ?? [], completionGroups: sourceResult?.collectionPlanning?.completionGroups ?? {} }, { resolveSavedTaskId: c.savedTaskIds }), sourceResult };
   }
 
-  function taskFacts(task) {
+  function taskFacts(task, planning) {
     const state = taskDisplayState();
     const source = c.result ?? (typeof c.shownResult !== 'undefined' && c.shownResult?.memberId === c.memberId ? c.shownResult : undefined);
     if (c.taskFactsCache?.state !== state || c.taskFactsCache.memberId !== c.memberId || c.taskFactsCache.registry !== c.registry || c.taskFactsCache.sourceResult !== source) c.taskFactsCache = c.buildTaskFactsCache(state, c.memberId, c.registry, source);
-    return c.taskFactsCache.get(task.id, task.completionIds);
+    const cache = c.taskFactsCache;
+    // The group sidebar omits non-presented rows. A focused chunk can still
+    // include those tasks (especially clues). Index the trusted planning rows
+    // once for both tabs, keeping the sidebar's own lookup strict.
+    if (planning && planning !== source && !cache.has(task.id)) {
+      if (cache.planning?.result !== planning) {
+        const catalogue = planning.format === 'chunk-planning-v1'
+          ? { tasks: [...(source?.tasks ?? []), ...planning.rows.map(row => row.task)], collectionPlanning: source?.collectionPlanning }
+          : planning;
+        cache.planning = { result: planning, facts: c.buildTaskFactsCache(state, c.memberId, c.registry, catalogue) };
+      }
+      return cache.planning.facts.get(task.id, task.completionIds);
+    }
+    return cache.get(task.id, task.completionIds);
   }
 
   const quickBacklogs = new Set();

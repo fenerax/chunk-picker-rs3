@@ -2839,6 +2839,32 @@ test('focused planning loading across a note save keeps its answer', async () =>
   assert.equal(h.run('planningResults.size'), 0, 'a gameplay save still drops it');
 });
 
+test('Tasks and Clues include planning-only rows missing from the group sidebar', async () => {
+  const h = harness({ realPlanning: true });
+  const focused = planningResult();
+  const clue = { id: 'rs3:task:004e50', category: 'Nonskill', label: 'Monkey colony clue',
+    status: 'available', record: { ClueTier: 'easy' } };
+  focused.rows.push({ task: clue, evidence: focused.rows[0].evidence });
+  h.context.compact = { ...taskResult(7), format: 'play-v1', tasks: [focused.rows[0].task] };
+  h.context.clue = clue;
+  h.route(path => {
+    assert.ok(path.startsWith('/api/chunk-planning?'), path);
+    return focused;
+  });
+  h.run("result = compact; member().unlocked = ['12341']; state.members[1].completedTasks = [clue.id]; member().preferences.defaultChunkinfo = 'challenges'; showChunk('12341')");
+  const open = async title => {
+    const section = h.all().find(node => node.tagName === 'DETAILS' && node.children.some(child => child.textContent === title));
+    await section.emit('toggle'); await h.run('Promise.all(planningRequests.values())'); await flush();
+    assert.ok(h.find('span', 'Monkey colony clue'), title);
+    assert.ok(h.find('span', 'Nonskill · completed'), title);
+  };
+  await open('Possible Tasks');
+  await h.click('Clues');
+  await open('Clues');
+  assert.equal(h.calls.length, 1);
+  assert.throws(() => h.run('taskFacts(clue)'), /Unknown task/, 'planning does not expand the sidebar catalogue');
+});
+
 test('default Tasks tab refreshes through focused planning and task details stay explicit', async () => {
   const h = harness({ realPlanning: true });
   h.context.compact = { ...taskResult(7), format: 'play-v1', tasks: planningResult().rows.map(row => row.task) };
