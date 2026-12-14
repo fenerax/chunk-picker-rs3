@@ -78,6 +78,7 @@ export function createTaskFactsIndex(snapshot, activeMemberId, registry, { tasks
   const actualCompletions = new Set(member.completedTasks ?? []);
   return {
     state: sourceSnapshot, memberId: activeMemberId, registry,
+    has(id) { return taskIds.has(resolveId(identities, id)); },
     get(id, completionIds) {
       const plainId = plainFacts && completionIds === undefined && typeof id === 'string' ? id : undefined;
       if (plainId !== undefined) { const known = plainFacts.get(plainId); if (known) return known; }

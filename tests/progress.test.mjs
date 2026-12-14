@@ -113,8 +113,16 @@ test('main task-facts cache refreshes when worker results add new derived IDs or
   assert.strictEqual(context.taskFacts(derived), facts);
   assert.strictEqual(context.taskFactsCache, second, 'Repeated rows reuse one index for the same state and result.');
   assert.equal(goalProgress([derived], second).percent, 100);
+  const planningOnly = { id: 'drop:alternate', completionGroup: derived.completionGroup };
+  const planning = { format: 'chunk-planning-v1', rows: [{ task: derived }, { task: planningOnly }] };
+  assert.strictEqual(context.taskFacts(derived, planning), facts, 'Reuse the sidebar index for known rows.');
+  const alternate = context.taskFacts(planningOnly, planning);
+  assert.equal(alternate.group, true, 'A planning-only row can still share a completion family.');
+  assert.strictEqual(context.taskFacts(planningOnly, planning), alternate);
+  assert.throws(() => context.taskFacts(planningOnly), /Unknown task/);
   context.result = { tasks: [{ id: derived.id }] };
   assert.equal(context.taskFacts(context.result.tasks[0]).group, false, 'Replacing a result must not reuse its old family evidence.');
+  assert.throws(() => context.taskFacts(planningOnly, planning), /Unknown completion group/);
 });
 
 test('compact completion-group references preserve family progress without per-row ID arrays', () => {

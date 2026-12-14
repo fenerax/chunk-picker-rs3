@@ -415,13 +415,14 @@ export function createScreenLoading(c) {
     });
   }
 
-  async function ensurePlanningResult(id) {
+  async function ensurePlanningResult(id, { retry = false } = {}) {
     if (c.sandbox.active) return c.sandbox.ensurePlanningResult(id);
     const requestedMember = c.memberId, revision = c.state.revision, requestedChunk = String(id), sandboxScope = c.sandbox.signature();
     // Keyed by task inputs: a note save while this loads keeps the answer.
     const current = () => c.sandbox.signature() === sandboxScope && c.memberId === requestedMember && compatibleTaskRevision(revision) && String(c.chunkId) === requestedChunk && !c.$('chunk-info').hidden;
     const key = JSON.stringify([requestedMember, canonicalTaskRevision(revision), requestedChunk]);
     if (!current()) throw new Error('The viewed chunk or saved state changed. Reopen Chunk Info.');
+    if (retry) c.planningResults.delete(key);
     if (c.planningResults.has(key)) return c.planningResults.get(key);
     if (!c.planningRequests.has(key)) {
       const request = (async () => {

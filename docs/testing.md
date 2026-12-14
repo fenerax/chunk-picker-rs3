@@ -28,6 +28,14 @@ The coverage gate requires that job's native per-case report as well as the
 Linux and Windows reports, so moving a test cannot silently drop its coverage.
 Neither ordinary command is a substitute for trying the application in a real browser.
 
+Run `node scripts/ci/chunk-journey.mjs` with Chrome installed to exercise the
+actual UI, worker and save service together. The Gallery workflow runs it on
+pushes and pull requests. It creates a temporary two-player game and browser
+profile, blocks external requests, and checks a clue absent from the Group
+sidebar. It covers task filters, clue details, personal and Group views,
+two-choice predictions, accepting a choice, reopening the chunk, completing
+a task and reloading. On the shared PC use the same lock as for local tests.
+
 When testing inside a Linux container, run it with an init that reaps orphaned
 child processes (for example Docker's `--init` option). The full suite checks
 that a calculator exits when its parent disappears. A container without a
