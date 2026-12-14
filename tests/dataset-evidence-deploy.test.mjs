@@ -21,7 +21,7 @@ async function fixture(t) {
   const old = syntheticDataset(), next = syntheticDataset({ evidence: 'new source' });
   await bindDatasetStorage(dataDir, old);
   const first = await openStore({ ...storageOptions(dataDir, old), prepareState: undefined }); await first.close();
-  async function release(name, dataset, supportsEvidence = true, selectionOverrides = {}) {
+  async function release(name, dataset, supportsEvidence = true, selectionOverrides = {}, addonSpec = null) {
     const coreRoot = path.join(root, name); await mkdir(path.join(coreRoot, 'app'), { recursive: true });
     if (supportsEvidence) await writeFile(path.join(coreRoot, 'app/dataset-evidence.mjs'), '// synthetic capability marker');
     const put = async (name, value) => { const file = path.join(coreRoot, name), bytes = encode(value); await mkdir(path.dirname(file), { recursive: true }); await writeFile(file, bytes); return { path: file, sha256: sha(bytes) }; };
@@ -34,7 +34,19 @@ async function fixture(t) {
       ...Object.fromEntries(Object.entries({ data, rulesText, art }).map(([key, pin]) => [key,
         { id: { data: 'duo-data', rulesText: 'duo-rules-text', art: 'duo-art' }[key], version: '1.0.0', sha256: pin.sha256 }])), ...selectionOverrides });
     const profile = await put('profile.json', { catalogue: { definitionOverlays: dataset.definitionOverlays } });
-    const config = await put('config.json', { coreRoot, dataDir, packsDir, packs: { data, rulesText, art }, selection, profile });
+    let addons;
+    if (addonSpec) {
+      const files = [];
+      for (const [rel, body] of Object.entries(addonSpec.files)) {
+        const target = path.join(coreRoot, 'addons', rel);
+        const bytes = Buffer.from(body);
+        await mkdir(path.dirname(target), { recursive: true });
+        await writeFile(target, bytes);
+        files.push({ path: rel, sha256: sha(bytes) });
+      }
+      addons = await put('addons/addon.json', { schemaVersion: 1, features: addonSpec.features, files });
+    }
+    const config = await put('config.json', { coreRoot, dataDir, packsDir, packs: { data, rulesText, art }, selection, profile, ...(addons ? { addons } : {}) });
     const pointer = await put('pointer.json', { config });
     return readRelease(pointer.path, dataDir);
   }
@@ -90,7 +102,7 @@ test('stopped proof checks hydrate compact provenance instead of treating it as 
   await assert.rejects(checkSavedDatasetEvidence(f.dataDir, f.current, input), /cannot be proven evidence-only/);
 });
 
-test('service pack preflight admits only evidence-compatible manifests and keeps art/addon restrictions', async t => {
+test('service pack preflight admits evidence-compatible manifests and reviewed same-feature addon updates while keeping art/feature restrictions', async t => {
   const f = await fixture(t);
   assert.equal(JSON.parse(await serviceEvidenceBinding(f.current, f.candidate)).digest, f.next.digest);
   assert.equal(await serviceEvidenceBinding(f.current, f.current), undefined);
@@ -100,6 +112,24 @@ test('service pack preflight admits only evidence-compatible manifests and keeps
   for (const config of [{ ...f.candidate.config, addons: { sha256: 'changed' } },
     { ...f.candidate.config, packs: { ...f.candidate.config.packs, art: { sha256: 'changed' } } }])
     await assert.rejects(serviceEvidenceBinding(f.current, { config }), /sequential recovery/);
+
+  const baseAddon = { features: { projectUpdates: true }, files: { 'app/data/changelog.json': '{"v":1}', 'app/data/roadmap.json': '{"v":1}' } };
+  const updatedAddon = { features: { projectUpdates: true }, files: { 'app/data/changelog.json': '{"v":2}', 'app/data/roadmap.json': '{"v":1}' } };
+  const expandedAddon = { features: { projectUpdates: true, bankingInteriors: true },
+    files: { 'app/data/changelog.json': '{"v":2}', 'app/data/roadmap.json': '{"v":1}', 'app/data/banking-interiors.json': '{}' } };
+  const withAddonOld = await f.release('addon-old', f.old, true, {}, baseAddon);
+  const withAddonOnly = await f.release('addon-only', f.old, true, {}, updatedAddon);
+  const withAddonAndEvidence = await f.release('addon-evidence', f.next, true, {}, updatedAddon);
+  const withExpandedFeatures = await f.release('addon-features', f.old, true, {}, expandedAddon);
+
+  assert.equal(await serviceEvidenceBinding(withAddonOld, withAddonOnly), undefined);
+  assert.equal(JSON.parse(await serviceEvidenceBinding(withAddonOld, withAddonAndEvidence)).digest, f.next.digest);
+  await assert.rejects(serviceEvidenceBinding(f.current, withAddonOld), /sequential recovery/);
+  await assert.rejects(serviceEvidenceBinding(withAddonOld, f.current), /sequential recovery/);
+  await assert.rejects(serviceEvidenceBinding(withAddonOld, withExpandedFeatures), /feature changes require sequential recovery/);
+  // Tampered payload file behind a valid manifest pin must fail closed.
+  await writeFile(path.join(path.dirname(withAddonOnly.config.addons.path), 'app/data/changelog.json'), '{"v":999}');
+  await assert.rejects(serviceEvidenceBinding(withAddonOld, withAddonOnly), /sequential recovery/);
 });
 
 test('service preflight refuses disabling selected art behind an unchanged manifest pin', async t => {

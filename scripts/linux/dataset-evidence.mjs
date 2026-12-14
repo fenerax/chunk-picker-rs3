@@ -6,7 +6,8 @@ import { datasetEvidencePath, datasetEvidenceRecord, readDatasetEvidence, proves
 import { atomic, encode, noLinks, sha, exists } from './files.mjs';
 import { readStaticFieldBytes } from '../../app/storage/static-field.mjs';
 import { bindingBytes } from '../private-companion/release-pack-check.mjs';
-import { PACK_VERSION } from '../../app/packs.mjs';
+import { PACK_VERSION, safeArtFile } from '../../app/packs.mjs';
+import { validatePrivateAddon } from '../../app/private-addon-manifest.mjs';
 
 async function pinned(pin) {
   await noLinks(pin.path);
@@ -60,12 +61,41 @@ async function serviceSelection(config) {
   return selection;
 }
 
+async function serviceAddon(pin) {
+  const fail = () => { throw new Error('Service addon changes require sequential recovery; in-place deploy refused.'); };
+  if (!pin || typeof pin.path !== 'string' || !path.isAbsolute(pin.path) || !/^[a-f0-9]{64}$/.test(pin.sha256 ?? '')) fail();
+  try {
+    await noLinks(pin.path);
+    const manifestBytes = await readFile(pin.path);
+    if (manifestBytes.length > 1024 ** 2 || sha(manifestBytes) !== pin.sha256) fail();
+    const manifest = validatePrivateAddon(JSON.parse(manifestBytes.toString('utf8')));
+    const root = path.dirname(pin.path);
+    let total = 0;
+    for (const file of manifest.files) {
+      const target = await safeArtFile(root, file.path);
+      await noLinks(target);
+      const bytes = await readFile(target);
+      if (bytes.length > 4 * 1024 ** 2 || sha(bytes) !== file.sha256) fail();
+      total += bytes.length;
+      if (total > 32 * 1024 ** 2) fail();
+    }
+    return manifest;
+  } catch { fail(); }
+}
+
 export async function serviceEvidenceBinding(current, candidate) {
   const [from, to] = [current.config, candidate.config];
   const changed = ['data', 'rulesText'].some(key => from.packs?.[key]?.sha256 !== to.packs?.[key]?.sha256)
     || ['profile', 'selection'].some(key => from[key]?.sha256 !== to[key]?.sha256);
-  if (from.datasetId !== to.datasetId || from.packs?.art?.sha256 !== to.packs?.art?.sha256
-    || from.addons?.sha256 !== to.addons?.sha256) throw new Error('Service pack changes require sequential recovery; in-place deploy refused.');
+  if (from.datasetId !== to.datasetId || from.packs?.art?.sha256 !== to.packs?.art?.sha256)
+    throw new Error('Service pack changes require sequential recovery; in-place deploy refused.');
+  if (from.addons?.sha256 !== to.addons?.sha256) {
+    if (!from.addons || !to.addons)
+      throw new Error('Service addon changes require sequential recovery; in-place deploy refused.');
+    const [fromAddon, toAddon] = await Promise.all([serviceAddon(from.addons), serviceAddon(to.addons)]);
+    if (!isDeepStrictEqual(fromAddon.features, toAddon.features))
+      throw new Error('Service addon feature changes require sequential recovery; in-place deploy refused.');
+  }
   const [fromSelection, toSelection] = await Promise.all([serviceSelection(from), serviceSelection(to)]);
   if (!isDeepStrictEqual(fromSelection?.art, toSelection?.art))
     throw new Error('Service art selection changes require sequential recovery; in-place deploy refused.');

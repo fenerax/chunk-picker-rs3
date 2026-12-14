@@ -309,7 +309,10 @@ manifests. Source saves stay untouched during compatibility checks. Before
 activation the operator durably retains those records in `dataset-evidence.json`;
 multi-picker deployment retains them for every active, non-quarantined store
 after all stores pass. The former blanket service pack-change refusal allows
-only this proven transition; art and addon changes still use sequential recovery.
+only this proven transition; art pack changes, adding/removing the private
+addon, or changing its enabled feature set still use sequential recovery.
+In-place addon payload updates that preserve the exact enabled feature set and
+pass full manifest and file-hash verification are admitted.
 Both hash-pinned selections are checked against their declared data, rules-text
 and art manifest pins, including id, version and the path runtime will select.
 The actual art choices must stay identical: retaining an art manifest pin while
