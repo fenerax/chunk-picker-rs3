@@ -38,6 +38,7 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
   serializeMutation, checkRequestOrigin, unauthenticated = () => {}, notify = () => {}, onActivity = () => {}, clock = Date.now, savedTasks = () => null, peekPrediction = () => null, taskCatalogue = () => [], itemsBetaAsLive = false, log = console.warn, indexKey, removeKey, authorizeKey, pickerLimits, pickerId }) {
   const progressSource = createPluginProgressSource({ clock });
   const coordinates = createGameCoordinates(world);
+  const diaryDefinitions = world.definitions?.challenges?.Diary;
   const gameId = id => coordinates.pickerChunkToGameId(id);
   const keys = await openPluginKeys({ dataDir, clock, maxActiveKeysPerPlayer: pickerLimits?.config.pluginKeysPerCharacter });
   const handled = await openPluginAchievements({ dataDir, members: () => state().members, clock, log });
@@ -249,7 +250,7 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
     if (report.world?.beta === true) assembly.betaWorld = report.world;
     assembly.beta ||= report.world?.beta === true;
     if (assembly.received !== assembly.parts) return;
-    const matches = matchPluginAchievements(state(), player, assembly.complete);
+    const matches = matchPluginAchievements(state(), player, assembly.complete, diaryDefinitions);
     // Release rows after matching. Durable handled IDs make evicting old
     // snapshots safe: this small cache only acknowledges recent replays quickly.
     assembly.complete = [];

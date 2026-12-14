@@ -12,7 +12,8 @@ import { createServer } from '../app/server.mjs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SKILL_GUIDE_TASKS_RULE, SKILL_GUIDE_CORRECTIONS_RULE } from '../app/data/skill-guides.mjs';
+import { SKILL_GUIDE_TASKS_RULE, SKILL_GUIDE_CORRECTIONS_RULE, skillGuideCatalogue,
+  archivedSkillGuideCatalogue } from '../app/data/skill-guides.mjs';
 import { deserialize } from 'node:v8';
 
 const definitions = { chunks: { '12341': { Object: { Workbench: 1 } } }, challenges: {
@@ -162,5 +163,6 @@ test('browser rule dependencies and catalogue endpoint are served by an isolated
   const catalogue = await response.json(); assert.equal(catalogue.schemaVersion, 1); assert.ok(Array.isArray(catalogue.entries));
   const rawResponse = await fetch(`${origin}/data/skill-guides.2026-10-08.v1.json`, { headers: { Cookie: cookie } });
   assert.equal(rawResponse.status, 200);
-  assert.deepEqual(await rawResponse.json(), catalogue);
+  assert.deepEqual(await rawResponse.json(), archivedSkillGuideCatalogue);
+  assert.deepEqual(catalogue, skillGuideCatalogue);
 });

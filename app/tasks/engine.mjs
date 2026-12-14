@@ -73,6 +73,7 @@ export function plainLabel(value) {
 }
 // Display context only: raw keys and plainLabel remain the identity inputs.
 function displayTaskLabel(rawLabel, record) {
+  if (typeof record.DisplayLabel === 'string') rawLabel = record.DisplayLabel;
   if (!record.ClueTier || !record.ClueType) return plainLabel(rawLabel);
   const tier = String(record.ClueTier).trim().toLowerCase();
   const type = String(record.ClueType).trim().toLowerCase();
@@ -102,6 +103,7 @@ const FIELD_ALIASES = { Priamry: 'Primary', primary: 'Primary', priority: 'Prior
 const KNOWN = new Set(`Chunks Level Primary Priority Category Objects NoPet Skills Output Tasks Mix NPCs Monsters SkillsNeeded NoBoost Not F2P|Allow Virtual|Partial|Not Equip|Output Object|Shops|TotalVirtualLevelNeeded|Requirements|Categories|AllowMulti|Source|Hide drops|BaseQuest|Description|QuestPoints|Reward|XpReward|RuneScore|QuestPointsNeeded|KudosNeeded|ManualShow|CombatScore|CombatScoreNeeded|TotalLevelNeeded|Not Skiller|Label|AllowedSources|NonShop|Monster|Set|UnlocksArea|Sections|ConnectsSections|Kudos|ClueTier|ClueType|OutputVar`.split('|').flatMap((v, i) => i === 0 ? v.replace('Not F2P', 'Not_F2P').split(' ').map(x => x.replace('_', ' ')) : [v]));
 KNOWN.add('Items');
 KNOWN.add('PickerId');
+KNOWN.add('DisplayLabel');
 KNOWN.add('RequirementAlternatives');
 KNOWN.add('RequirementAlternativesDescription');
 KNOWN.add('PersonalQuestProgress');

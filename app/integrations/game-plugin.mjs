@@ -136,7 +136,7 @@ function validatePluginBank(body) {
 
 // Saved display labels flatten wiki links. Only retained raw labels with the
 // explicit family/group syntax identify an achievement; never guess a suffix.
-export function matchPluginAchievements(state, memberId, rows) {
+export function matchPluginAchievements(state, memberId, rows, diaryDefinitions) {
   const member = state.members.find(row => row.id === memberId);
   if (!member) throw new RangeError('Unknown player.');
   const mapping = new Map(), completed = new Set(member.completedTasks), matched = new Set();
@@ -145,10 +145,17 @@ export function matchPluginAchievements(state, memberId, rows) {
     const raw = task.rawLabel ?? state.identityRegistry?.entries?.[task.id]?.rawLabel ?? lookupPermanentId(task.id)?.rawLabel ?? task.label;
     const match = typeof raw === 'string' && /^~\|([^|#]+)#([^|#]+)\|~ (.+)$/.exec(raw);
     if (!match) continue;
-    const key = normalizeQuestTitle(match[3]);
-    if (!key) continue;
-    const candidates = mapping.get(key) ?? [];
-    candidates.push({ taskId: task.id, label: task.label }); mapping.set(key, candidates);
+    // A reviewed rename retains the exact group prefix and the saved task
+    // ID. Never derive aliases from a player's free-form display label.
+    const prefix = raw.slice(0, -match[3].length);
+    const display = diaryDefinitions?.[raw]?.DisplayLabel;
+    const keys = new Set([normalizeQuestTitle(match[3])]);
+    if (typeof display === 'string' && display.startsWith(prefix)) keys.add(normalizeQuestTitle(display.slice(prefix.length)));
+    for (const key of keys) {
+      if (!key) continue;
+      const candidates = mapping.get(key) ?? [];
+      candidates.push({ taskId: task.id, label: task.label }); mapping.set(key, candidates);
+    }
   }
   const candidates = [], unclear = [], seen = new Set(); let unmatchedCount = 0;
   for (const [achievementId, title] of rows) {

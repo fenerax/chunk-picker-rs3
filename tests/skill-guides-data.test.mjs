@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { skillGuideCatalogue, applySkillGuideTasks } from '../app/data/skill-guides.mjs';
+import { archivedSkillGuideCatalogue as skillGuideCatalogue, applySkillGuideTasks } from '../app/data/skill-guides.mjs';
 import { compareSkillGuides, reliableTrainingBreakpoints, isF2PGuideEntry, proposeGeneratedGuideTasks,
   reviewedGuideMetadataCorrections } from '../scripts/research/build-skill-guides.mjs';
 import { sha256RepositoryText } from '../scripts/lib/provenance-hash.mjs';

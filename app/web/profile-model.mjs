@@ -107,7 +107,7 @@ export function buildProfileModel(state, memberId, result, definitions = {}, rol
 
   const questRows = new Map();
   const eligible = record => !f2p || !enabled(record?.['Not F2P'] ?? false);
-  const isWhole = (label, record) => Object.hasOwn(record, 'QuestPoints')
+  const isWhole = (label, record) => !record.NeverShow && Object.hasOwn(record, 'QuestPoints')
     && (/ Complete the (?:quest|miniquest|subquest)$/i.test(plain(label)) || !record.BaseQuest && !/~\||Archaeology Mystery:/i.test(label));
   for (const [label, record] of Object.entries(definitions.challenges?.Quest ?? {})) {
     if (isWhole(label, record) && eligible(record)) questRows.set(resolve(permanentTaskId('Quest', label, record)), record);

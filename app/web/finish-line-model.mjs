@@ -23,7 +23,7 @@ const common = () => [component('Ring', "Explorer's ring 4")];
 export const finishLineGearTargets = datasetValue("app/web/finish-line-model.mjs#finishLineGearTargets");
 
 const notableAchievements = datasetValue("app/web/finish-line-model.mjs#notableAchievements");
-const wholeQuest = (label, record) => record && Object.hasOwn(record, 'QuestPoints')
+const wholeQuest = (label, record) => record && !record.NeverShow && Object.hasOwn(record, 'QuestPoints')
   && (/ Complete the (?:quest|miniquest|subquest)$/i.test(plain(label))
     || !record.BaseQuest && !/~\||Archaeology Mystery:/i.test(label));
 const free = record => record && !flag(record['Not F2P']) && !flag(record.members);
