@@ -7,6 +7,7 @@ import { chmod, mkdir, readFile, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { exists } from './files.mjs';
+import { currentGameplay } from './prepared-rollback.mjs';
 import { assertOperatorService, readRelease } from './runtime.mjs';
 import { clientAddress, isPrivateClient } from '../../app/security/request.mjs';
 
@@ -340,6 +341,7 @@ export async function createLiveSwapSupervisor({
         pid: process.pid,
         activeReleaseId: active?.release.pointer.releaseId ?? null,
         activeIdentity: active?.release.identity ?? null,
+        preparedRollbackVersion: 1,
         activeVersion: active?.version ?? null,
         childPid: active?.child.pid ?? null,
         standbyPid: standby?.child.pid ?? null,
@@ -403,6 +405,10 @@ export async function createLiveSwapSupervisor({
         await oldSlot.child.waitForExit(15000);
         oldClosed = true;
         await waitStorageLocksReleased(settings, 5000);
+        if (argument.checkedGameplay !== undefined && (argument.checkedCandidate !== nextSlot.release.identity ||
+            (await currentGameplay(settings)).digest !== argument.checkedGameplay)) {
+          throw Object.assign(new Error('Save or release changed during prepared handover.'), { code: 'LIVE_SWAP_PROOF_CHANGED' });
+        }
         const closeMs = Math.round(performance.now() - closeStart);
         const activateStart = performance.now();
         const activated = await nextSlot.child.call('activate', { checkpoint }, 15000);

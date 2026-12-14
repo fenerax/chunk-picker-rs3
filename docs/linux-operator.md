@@ -4,6 +4,25 @@ This kit prepares a single Linux writer for a future VPS. It installs nothing
 when checked out. Provisioning, public/private ingress acceptance, off-host
 delivery and a private-data rehearsal remain cutover work.
 
+## Prepare a rollback while the service is online
+
+After a compatible multi-picker deployment, run `operator.mjs prepare-rollback`
+with the usual operator configuration. The remote wrapper also accepts
+`prepare-rollback` with the same host and tool options as `rollback`, without
+`--go-live`. The default target is the recorded previous release. Use the
+same target for both commands. Preparation holds the operator lock while it
+rehearses all four loads on disposable copies. It leaves the writer online,
+does not switch releases and never authorizes a later activation.
+
+The normal rollback command can reuse that rehearsal for 30 minutes if both
+release identities, tools, active gameplay files and dataset bindings still
+match. The supervisor checks the digest again after writer shutdown before
+activating the standby. A stopped deployment checks each store again under
+exclusive ownership. A stale or missing rehearsal takes the ordinary path.
+Binding changes and quarantined stores are ineligible. Allow time for the
+standby to start. Read the phase receipt to distinguish preparation, handover
+and actual downtime. Never restore an older save to speed up a rollback.
+
 ## Files and Windows equivalents
 
 | Linux file | Responsibility | Existing Windows piece |

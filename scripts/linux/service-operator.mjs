@@ -17,6 +17,7 @@ import { reviewedDeploymentAdditions } from './deployment-receipt.mjs';
 import { retainReleaseDatasetEvidence, serviceEvidenceBinding } from './dataset-evidence.mjs';
 import { phaseReceipt, inPhase } from './phases.mjs';
 import { callSupervisor, defaultSupervisorSocket, supportsLiveSwapCore } from './live-swap-supervisor.mjs';
+import { matchingPreparation, preparationPath, recordPreparation } from './prepared-rollback.mjs';
 
 const PREVIOUS_RELEASE_FILE = 'previous-release.json';
 const PLANNED_STOP_WINDOW_MS = 15 * 60000;
@@ -256,7 +257,7 @@ export async function deployServiceLiveSwap({
   settings, current, candidate, argument, candidateBinding, savedIdentityAdditions,
   controller, request, capture = captureOnline, check = checkStoppedCompatibility,
   supervisorCall = callSupervisor, socketPath = defaultSupervisorSocket(settings),
-  assertStopped, timings,
+  assertStopped, timings, rollback = false,
 }) {
   if (candidate.config.host !== current.config.host || candidate.config.port !== current.config.port || candidate.config.loopbackPort !== current.config.loopbackPort) {
     return { liveSwap: false };
@@ -278,10 +279,14 @@ export async function deployServiceLiveSwap({
   let handoverComplete = false, pointerSwapped = false;
   try {
     await timings.preflight();
-    await precheckServiceOnline({ settings, current, candidate, candidateBinding, savedIdentityAdditions, request, capture, check, timings });
+    const proof = rollback && status.preparedRollbackVersion === 1 && !candidateBinding && !savedIdentityAdditions?.length
+      ? await inPhase(timings, 'rollback:match', () => matchingPreparation(settings, current, candidate, timings.document.toolsIdentity)) : null;
+    if (!proof) await precheckServiceOnline({ settings, current, candidate, candidateBinding, savedIdentityAdditions, request, capture, check, timings });
     await inPhase(timings, 'release-hash', async () => { await assertSameRelease(current); await assertSameRelease(candidate); });
     const prepared = await inPhase(timings, 'live-swap:standby', () => supervisorCall(socketPath, 'prepare-standby', { candidatePointer: argument }, { timeoutMs: 240000 }));
-    await inPhase(timings, 'live-swap:handover', () => supervisorCall(socketPath, 'handover', { requireIdle: false }, { timeoutMs: 30000 }));
+    await inPhase(timings, 'live-swap:handover', () => supervisorCall(socketPath, 'handover', {
+      requireIdle: false, ...(proof ? { checkedGameplay: proof.digest, checkedCandidate: candidate.identity } : {}),
+    }, { timeoutMs: 30000 }));
     handoverComplete = true;
     const activationFile = path.join(settings.controlDir, 'activation.json');
     await inPhase(timings, 'pointer', async () => {
@@ -308,6 +313,7 @@ export async function deployServiceLiveSwap({
     return {
       activated: true,
       liveSwap: true,
+      ...(proof ? { preparedRollback: true } : {}),
       standbyMs: prepared.standbyMs,
       totalHoldMs: resumed.totalHoldMs,
       phaseReceipt: timings.file,
@@ -353,10 +359,11 @@ export async function runServiceOperator({ settings, command, argument, evidence
   const initializeLedger = command === 'restore-clean';
   if (initializeLedger) command = 'restore';
   validateServicePaths(settings); sameService(settings, release);
-  if (command === 'rollback' && evidence !== undefined) {
+  const rollback = command === 'rollback' || command === 'prepare-rollback';
+  if (rollback && evidence !== undefined) {
     throw actionRequired('Rollback does not accept a deployment receipt; pass at most one release pointer path.');
   }
-  if (command === 'rollback' && argument !== undefined && (typeof argument !== 'string' || !path.isAbsolute(argument))) {
+  if (rollback && argument !== undefined && (typeof argument !== 'string' || !path.isAbsolute(argument))) {
     throw actionRequired('Rollback target must be an absolute pointer path.');
   }
   // Refuse every unreviewed/tampered receipt before service queries, operation
@@ -419,8 +426,8 @@ export async function runServiceOperator({ settings, command, argument, evidence
       await serviceBackupWarnings(settings);
       return healthRecovery({ settings, release, controller, request, assertStopped: stopped });
     }
-    if (!['backup', 'restore', 'quarantine-release', 'deploy', 'rollback'].includes(command)) throw new Error('Use health, backup, restore, deploy, rollback, list, inspect, relink-code or quarantine-release.');
-    if (command === 'rollback') {
+    if (!rollback && !['backup', 'restore', 'quarantine-release', 'deploy'].includes(command)) throw new Error('Use health, backup, restore, deploy, prepare-rollback, rollback, list, inspect, relink-code or quarantine-release.');
+    if (rollback) {
       const resolved = await resolveRollbackTarget({ settings, current: release, explicitPointer: argument });
       candidate = resolved.candidate;
       targetPointer = resolved.pointerPath;
@@ -428,6 +435,25 @@ export async function runServiceOperator({ settings, command, argument, evidence
       savedIdentityAdditions = [];
     }
     const wasActive = (await controller.state()).active;
+    if (command === 'prepare-rollback') {
+      await rm(preparationPath(settings), { force: true });
+      if (!wasActive || candidateBinding || await hasQuarantinedPicker(settings)) {
+        throw actionRequired('Rollback preparation requires an active, unquarantined service with unchanged dataset binding.');
+      }
+      const timings = await phaseReceipt(settings.controlDir, command);
+      try {
+        const checked = await precheckServiceOnline({ settings, current: release, candidate, candidateBinding,
+          savedIdentityAdditions, request, capture, check, timings });
+        await assertSameRelease(release);
+        await assertSameRelease(candidate);
+        await recordPreparation(settings, release, candidate, timings.document.toolsIdentity, checked);
+        await timings.finish('success');
+        return { prepared: true, phaseReceipt: timings.file };
+      } catch (error) {
+        await timings.finish('failed');
+        throw error;
+      }
+    }
     if (['restore', 'quarantine-release'].includes(command) && wasActive) throw new Error('Recovery requires a deliberately stopped service.');
     if (command === 'backup' && argument && argument !== '--stopped') throw new Error('Use backup or backup --stopped.');
     if (command === 'backup' && argument !== '--stopped' && !wasActive) throw new Error('Online backup requires an active service.');
@@ -458,7 +484,7 @@ export async function runServiceOperator({ settings, command, argument, evidence
         try {
           const swapped = await deployServiceLiveSwap({
             settings, current: release, candidate, argument: targetPointer, candidateBinding, savedIdentityAdditions,
-            controller, request, capture, check, supervisorCall, assertStopped: stopped,
+            controller, request, capture, check, supervisorCall, assertStopped: stopped, rollback,
           });
           if (swapped.liveSwap) { result = swapped; }
         } catch (error) {
@@ -473,7 +499,9 @@ export async function runServiceOperator({ settings, command, argument, evidence
           precheckedTimings = await phaseReceipt(settings.controlDir, 'activate');
           try {
             await precheckedTimings.preflight();
-            onlineIdentities = await precheckServiceOnline({
+            const proof = rollback && !candidateBinding
+              ? await inPhase(precheckedTimings, 'rollback:match', () => matchingPreparation(settings, release, candidate, precheckedTimings.document.toolsIdentity)) : null;
+            onlineIdentities = proof?.identities ?? await precheckServiceOnline({
               settings, current: release, candidate, candidateBinding, savedIdentityAdditions, request, capture, check, timings: precheckedTimings,
             });
           } catch (error) {

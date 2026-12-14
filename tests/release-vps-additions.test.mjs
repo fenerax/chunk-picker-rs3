@@ -139,6 +139,9 @@ test('remote rollback requires explicit --go-live, omits upload, and forwards op
   await releaseVps('rollback', { ...values, 'go-live': true, target: '/opt/picker/releases/rel-prev/pointer.json' }, execute);
   assert.match(calls[2].args.at(-1), /operator\.mjs' 'rollback' '\/opt\/picker\/releases\/rel-prev\/pointer\.json'$/);
   await assert.rejects(releaseVps('rollback', { ...values, 'go-live': true, target: '/opt/picker/../unsafe' }, execute), /safe absolute/);
+  await assert.rejects(releaseVps('prepare-rollback', { ...values, 'go-live': true }, execute), /cannot activate/);
+  await releaseVps('prepare-rollback', values, execute);
+  assert.match(calls[3].args.at(-1), /operator\.mjs' 'prepare-rollback'$/);
 });
 
 test('PC Quick-Release still derives and checks its additions through its existing probe chain', async t => {

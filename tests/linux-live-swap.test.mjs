@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,8 @@ const { createGroupState } = await import('../app/core/state.mjs');
 const { bindDatasetStorage } = await import('../app/dataset-binding.mjs');
 const { createLiveSwapSupervisor, callSupervisor, supportsLiveSwapCore } = await import('../scripts/linux/live-swap-supervisor.mjs');
 const { deployServiceLiveSwap, runServiceOperator } = await import('../scripts/linux/service-operator.mjs');
+const { gameplayRoots } = await import('../scripts/linux/service-checkpoint.mjs');
+const { matchingPreparation, preparationPath } = await import('../scripts/linux/prepared-rollback.mjs');
 const { serviceOperation } = await import('../scripts/linux/service-lock.mjs');
 const { releaseWindow } = await import('../scripts/linux/notify.mjs');
 const { openRegistry } = await import('../app/storage/registry.mjs');
@@ -635,7 +637,9 @@ test('runServiceOperator deploy records previous-release.json and rollback hot-s
     for (const picker of regDoc.pickers ?? []) {
       const pDir = path.join(snap, 'pickers', picker.id);
       await mkdir(pDir, { recursive: true });
-      await writeFile(path.join(pDir, 'state.json'), await readFile(path.join(dataDir, 'state.json')));
+      for (const root of gameplayRoots) {
+        if (await exists(path.join(dataDir, root))) await cp(path.join(dataDir, root), path.join(pDir, root), { recursive: true });
+      }
       await writeFile(pDir + '.dataset.json', await readFile(dataDir + '.dataset.json'));
     }
     return { serviceDir: snap, heldMs: 1, cleanup: () => rm(snap, { recursive: true, force: true }) };
@@ -676,6 +680,15 @@ test('runServiceOperator deploy records previous-release.json and rollback hot-s
   assert.equal(recorded.deployedReleaseId, 'rel-b');
   assert.equal(recorded.previousPointer, path.resolve(relA.pointerPath));
 
+  const prepare = release => runServiceOperator({
+    settings, command: 'prepare-rollback', release, controller: activeController,
+    request: async () => ({}), deployStopped: async () => assert.fail('preparation must not switch writers'),
+    capture: fakeCapture, check: fakeCheck,
+  });
+  assert.equal((await prepare(await readRelease(currentPointer, dataDir))).prepared, true);
+  assert.equal((await json(currentPointer)).releaseId, 'rel-b');
+  assert.equal(await exists(path.join(controlDir, 'maintenance.json')), false);
+
   // Write a save mutation while running rel-b.
   const writeOnB = await httpRequest(privateOrigin, '/api/command', {
     method: 'POST', headers: auth,
@@ -707,6 +720,7 @@ test('runServiceOperator deploy records previous-release.json and rollback hot-s
   assert.equal(rolledBack.fromReleaseId, 'rel-b');
   assert.equal(rolledBack.toReleaseId, 'rel-a');
   assert.equal(rolledBack.liveSwap, true);
+  assert.equal(rolledBack.preparedRollback, undefined, 'a write since rehearsal forces a fresh precheck');
   assert.ok(checkCount > checksBeforeRollback, 'rollback must run compatibility checks');
   assert.equal((await json(currentPointer)).releaseId, 'rel-a');
   assert.equal(await exists(path.join(controlDir, 'maintenance.json')), false);
@@ -721,12 +735,33 @@ test('runServiceOperator deploy records previous-release.json and rollback hot-s
   assert.equal(recordedAfter.previousReleaseId, 'rel-b');
   assert.equal(recordedAfter.deployedReleaseId, 'rel-a');
   const currentA = await readRelease(currentPointer, dataDir);
+  await prepare(currentA);
+  const file = preparationPath(settings);
+  const proof = await json(file);
+  const match = () => matchingPreparation(settings, currentA, currentB, proof.toolsIdentity);
+  assert.ok(await match());
+  assert.equal(await matchingPreparation(settings, currentB, currentA, proof.toolsIdentity), null);
+  assert.equal(await matchingPreparation(settings, currentA, currentB, 'different-tools'), null);
+  for (const change of [{ at: 0 }, { at: Date.now() + 60000 }, { version: 99 }, { digest: 'invalid' }]) {
+    await writeFile(file, encode({ ...proof, ...change }));
+    assert.equal(await match(), null);
+  }
+  await writeFile(file, '{');
+  assert.equal(await match(), null);
+  await writeFile(file, encode(proof));
+  const binding = await readFile(dataDir + '.dataset.json');
+  await writeFile(dataDir + '.dataset.json', Buffer.concat([binding, Buffer.from('\n')]));
+  try { assert.equal(await match(), null, 'a different dataset binding invalidates a rehearsal'); }
+  finally { await writeFile(dataDir + '.dataset.json', binding); }
+  const checked = checkCount;
   const rolledForward = await runServiceOperator({
     settings, command: 'rollback', release: currentA, controller: activeController,
     request: async () => ({}), deployStopped: async () => assert.fail('expected hot-swap roll-forward'),
     supervisorCall: callSupervisor, capture: fakeCapture, check: fakeCheck,
   });
   assert.equal(rolledForward.fromReleaseId, 'rel-a');
+  assert.equal(rolledForward.preparedRollback, true);
+  assert.equal(checkCount, checked, 'unchanged saves reuse the rehearsal');
   assert.equal(rolledForward.toReleaseId, 'rel-b');
   assert.equal((await httpRequest(privateOrigin, '/api/health', { headers: auth })).json().revision, 1);
 
