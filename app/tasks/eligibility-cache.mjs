@@ -50,11 +50,13 @@ export function eligibilityResultBytes(result) {
   measurement.bytes = bytes; measurement.wire = undefined;
   return bytes + measurement.overlay;
 }
+const hiddenDescriptors = value => Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(value))
+  .filter(([, descriptor]) => !descriptor.enumerable));
 function retainResult(result, measure = false) {
   const wire = serialize({ result, processing: result.processing,
+    processingMetadata: result.processing && hiddenDescriptors(result.processing),
     primary: result.tasks.map(row => row.processingPrimary),
-    metrics: Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(result.metrics))
-      .filter(([, descriptor]) => !descriptor.enumerable)) });
+    metrics: hiddenDescriptors(result.metrics) });
   if (measure) resultMeasurements.set(result, { wire: new WeakRef(wire), overlay: 0 });
   return wire;
 }
@@ -101,6 +103,7 @@ function copyResult(bytes, measure = false) {
   const wire = compressed.has(bytes) ? zstdDecompressSync(bytes) : bytes;
   const copy = compressed.has(bytes) ? deserialize(wire) : deserializePrivate(wire);
   if (measure) resultMeasurements.set(copy.result, { wire: new WeakRef(wire), overlay: 0 });
+  if (copy.processingMetadata) Object.defineProperties(copy.processing, copy.processingMetadata);
   if (copy.processing !== undefined) Object.defineProperty(copy.result, 'processing', { value: copy.processing });
   copy.result.tasks.forEach((row, index) => {
     if (copy.primary[index] !== undefined) Object.defineProperty(row, 'processingPrimary', { value: copy.primary[index] });
@@ -197,8 +200,8 @@ export function createEligibilityBudget({ byteLimit = 384 * 1024 * 1024, entryLi
       handoff = token;
       return { maxBytes, release: () => { this.forget(token); if (handoff === token) handoff = undefined; } };
     },
-    admitWithoutEviction(bytes, onEvict) {
-      return this.admit(bytes, onEvict, { preserve: [...retained.keys()] });
+    admitWithoutEviction(bytes, onEvict, { cost } = {}) {
+      return this.admit(bytes, onEvict, { cost, preserve: [...retained.keys()] });
     },
     forget(bytes) {
       const entry = retained.get(bytes);

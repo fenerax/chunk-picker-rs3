@@ -2355,23 +2355,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       };
       const buildClosureInvariant = (candidateRows, proc) => {
         if (Object.keys(proc.sourceExclusions).length > 0 || hasSeededProcessingBoost()) return null;
-        const parts = [];
-        const winners = [...setWinners.entries()].map(([setName, task]) => `${setName}=${task.key}`).sort();
-        parts.push(winners.join('|'));
-        const skillSig = [];
-        for (const skill of processingSkills) if (skillCaps[skill]) skillSig.push(`${skill}:${passive[skill]}:${trained.has(skill) ? 1 : 0}`);
-        parts.push(skillSig.join('|'));
-        parts.push((proc.conditionalTaskIds ?? []).join(','));
-        parts.push((proc.groupMembers ?? []).join('|'));
-        const avail = [];
-        for (let i = 0; i < candidateRows.length; i++) {
-          const row = candidateRows[i];
-          if (row.status === 'available' && !row.personalCompleted && recipeIds.has(row.id)) {
-            avail.push(`${row.id}:${proc.effectiveLevels[row.id] ?? row.level}:${row.processingPrimary ? 1 : 0}`);
-          }
-        }
-        parts.push(avail.join(','));
-        return parts.join('\n');
+        return closureInvariantFor(candidateRows, proc, setWinners, skill => passive[skill], skill => trained.has(skill));
       };
       if (projectOnly) {
         if (expectedClosure) {
@@ -2591,18 +2575,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
           }
         }
       }
-      const winners = [...setWinners.entries()].map(([setName, task]) => `${setName}=${task.key}`).sort();
-      const skillSig = [];
-      for (const skill of processingSkills) if (skillCaps[skill]) skillSig.push(`${skill}:${passive[skill]}:${trained.has(skill) ? 1 : 0}`);
-      const avail = [];
-      for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        if (row.status === 'available' && !row.personalCompleted && recipeIds.has(row.id)) {
-          avail.push(`${row.id}:${processing.effectiveLevels[row.id] ?? row.level}:${row.processingPrimary ? 1 : 0}`);
-        }
-      }
-      return [winners.join('|'), skillSig.join('|'), (processing.conditionalTaskIds ?? []).join(','),
-        (processing.groupMembers ?? []).join('|'), avail.join(',')].join('\n');
+      return closureInvariantFor(rows, processing, setWinners, skill => passive[skill], skill => trained.has(skill));
     };
     if (transportBaseline && !proof) {
       if (projectionFast) { obligationCache.release(); ownRootProofs.clear(); }
@@ -2971,6 +2944,21 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     return result;
   }
   const resultClosureMeta = new WeakMap();
+  function closureInvariantFor(rows, processing, setWinners, passiveLevel, primary) {
+    const winners = [...setWinners].map(([setName, task]) => `${setName}=${task.key}`).sort();
+    const skillSig = [];
+    for (const skill of processingSkills) if (skillCaps[skill]) {
+      skillSig.push(`${skill}:${passiveLevel(skill)}:${primary(skill) ? 1 : 0}`);
+    }
+    const avail = [];
+    for (const row of rows) {
+      if (row.status === 'available' && !row.personalCompleted && recipeIds.has(row.id)) {
+        avail.push(`${row.id}:${processing.effectiveLevels[row.id] ?? row.level}:${row.processingPrimary ? 1 : 0}`);
+      }
+    }
+    return [winners.join('|'), skillSig.join('|'), processing.conditionalTaskIds.join(','),
+      processing.groupMembers.join('|'), avail.join(',')].join('\n');
+  }
   const dependencyBases = new Map();
   function forgetDependencyBase(key) {
     const bytes = dependencyBases.get(key);
@@ -3043,7 +3031,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     eligibilityBudget.touch(best.bytes);
     return deserialize(best.bytes);
   }
-  function storeClosureSeed(key, state, admitted, multiAdmitted, meta) {
+  function storeClosureSeed(key, state, admitted, multiAdmitted, meta, { opportunistic = false } = {}) {
     if (!eligibilityBudget || eligibilityBudget.byteLimit === 0 || !meta?.invariant || (admitted.size === 0 && multiAdmitted.size === 0)) return;
     const unlocked = state.members.map(owner => [...new Set(owner.unlocked)]);
     const signature = unlocked.map(list => list.join(',')).join('|');
@@ -3078,7 +3066,10 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       const oldestList = closureSeeds.get(oldestKey);
       if (oldestList) for (const item of [...oldestList]) forgetClosureSeed(oldestKey, item.bytes);
     }
-    if (!eligibilityBudget.admit(bytes, () => forgetClosureSeed(key, bytes), { cost })) return;
+    const forget = () => forgetClosureSeed(key, bytes);
+    const retained = opportunistic ? eligibilityBudget.admitWithoutEviction(bytes, forget, { cost })
+      : eligibilityBudget.admit(bytes, forget, { cost });
+    if (!retained) return;
     const target = closureSeeds.get(key) ?? [];
     target.push({ bytes, unlocked, signature });
     closureSeeds.set(key, target);
@@ -3575,7 +3566,16 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     if (!eligibilityBudget || eligibilityBudget.byteLimit === 0 || !recipeIds.size) return;
     if (!state.members.every(owner => Array.isArray(owner.unlocked))) return;
     const proc = result.processing;
-    if (!proc || Object.keys(proc.sourceExclusions ?? {}).length > 0) return;
+    // Older proofs omit the selector's hidden metadata. Never approximate it
+    // from item presence alone: ordinary supplies obey per-recipe restrictions.
+    if (!proc || proc.groupWinners === undefined || Object.keys(proc.sourceExclusions ?? {}).length > 0) return;
+    const seedKey = eligibilityInputKey({ ...state, members: state.members.map(owner => ({ ...owner, unlocked: [] })) }, memberId, undefined, ownedCatalogueSemantics);
+    const seeds = closureSeeds.get(seedKey);
+    if (seeds) {
+      const signature = state.members.map(owner => [...new Set(owner.unlocked)].join(',')).join('|');
+      if (seeds.length >= 4 || seeds.some(entry => entry.signature === signature)) return;
+    } else if (closureSeeds.size >= 8) return;
+    if (!eligibilityBudget.canAdmitWithoutEviction(128 + 2 * seedKey.length)) return;
     const member = state.members.find(value => value.id === memberId);
     if (!member) return;
     const legacyMap = state.legacy?.maps?.[member.sourceMapId] ?? {};
@@ -3598,10 +3598,6 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const admitted = new Set((proc.eligibleTaskIds ?? []).filter(id => recipeIds.has(id)));
     const multiAdmitted = new Set((proc.multiTaskIds ?? []).filter(id => recipeIds.has(id)));
     if (admitted.size === 0 && multiAdmitted.size === 0) return;
-    const seedKey = eligibilityInputKey({ ...state, members: state.members.map(owner => ({ ...owner, unlocked: [] })) }, memberId, undefined, ownedCatalogueSemantics);
-    const unlocked = state.members.map(owner => [...new Set(owner.unlocked)]);
-    const signature = unlocked.map(list => list.join(',')).join('|');
-    if (closureSeeds.get(seedKey)?.some(entry => entry.signature === signature)) return;
     const setWinners = new Map();
     for (let i = 0; i < setTasks.length; i++) {
       const task = setTasks[i], row = result.tasks[task.order];
@@ -3610,30 +3606,9 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       const previous = setWinners.get(task.record.Set);
       if (!previous || Number(task.record.Priority ?? Infinity) < Number(previous.record.Priority ?? Infinity)) setWinners.set(task.record.Set, task);
     }
-    const winners = [...setWinners.entries()].map(([setName, task]) => `${setName}=${task.key}`).sort();
-    const skillSig = [];
-    const trainingInput = {};
-    for (const skill of Object.keys(skillCaps)) {
-      const training = result.training?.[skill];
-      if (!training) return;
-      trainingInput[skill] = { passiveLevel: training.passiveLevel, primary: training.primary, manualPrimary: training.manualPrimary === true };
-      if (processingSkills.has(skill) && skillCaps[skill]) skillSig.push(`${skill}:${training.passiveLevel}:${training.primary ? 1 : 0}`);
-    }
-    // Eligibility cache serialization drops non-enumerable closure metadata on
-    // result.processing; recompute those exact fields once when seeding.
-    const metaProc = proc.groupWinners !== undefined ? proc
-      : selectProcessingSources(result.tasks, result.items, trainingInput, rules, definitions, result.access);
-    if (Object.keys(metaProc.sourceExclusions ?? {}).length > 0) return;
-    const avail = [];
-    for (let i = 0; i < result.tasks.length; i++) {
-      const row = result.tasks[i];
-      if (row.status === 'available' && !row.personalCompleted && recipeIds.has(row.id)) {
-        avail.push(`${row.id}:${metaProc.effectiveLevels?.[row.id] ?? row.level}:${row.processingPrimary ? 1 : 0}`);
-      }
-    }
-    const invariant = [winners.join('|'), skillSig.join('|'), (metaProc.conditionalTaskIds ?? []).join(','),
-      (metaProc.groupMembers ?? []).join('|'), avail.join(',')].join('\n');
-    storeClosureSeed(seedKey, state, admitted, multiAdmitted, { setWinners, invariant, groupWinners: metaProc.groupWinners });
+    const invariant = closureInvariantFor(result.tasks, proc, setWinners,
+      skill => result.training[skill].passiveLevel, skill => result.training[skill].primary);
+    storeClosureSeed(seedKey, state, admitted, multiAdmitted, { setWinners, invariant, groupWinners: proc.groupWinners }, { opportunistic: true });
   }
   function evaluate(state, memberId, options) {
     state = projectedState(state);
