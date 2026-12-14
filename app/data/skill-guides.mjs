@@ -4,7 +4,11 @@ const evidence = await datasetJSON("app/data/skill-guides.2026-10-08.v1.json");
 export { SKILL_GUIDE_TASKS_RULE, SKILL_GUIDE_MILESTONES_RULE, SKILL_GUIDE_CORRECTIONS_RULE } from './skill-guide-rules.mjs';
 // Preserve the original evidence for reproducible October comparisons.
 export const archivedSkillGuideCatalogue = evidence;
-export const skillGuideCatalogue = selectedDataset.id === 'duo-legacy' ? decemberGuide(evidence) : evidence;
+// Compact companions can share the legacy dataset ID while supplying only
+// entries and generated tasks. Only the reviewed guide has these struct IDs.
+export const skillGuideCatalogue = selectedDataset.id === 'duo-legacy'
+  && evidence.schemaVersion === 1 && evidence.version === '2026-10-08.v1'
+  ? decemberGuide(evidence) : evidence;
 
 function decemberGuide(base) {
   const levels = new Map();
