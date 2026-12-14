@@ -3059,7 +3059,20 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     };
     const bytes = serialize(payload);
     const cost = bytes.buffer.byteLength + 128 + 2 * (key.length + signature.length);
-    if (list.length >= 4) forgetClosureSeed(key, list[0].bytes);
+    if (list.length >= 4) {
+      // Keep the smallest-chunk-count baseline seed so repeated sibling unlock
+      // previews (each +1 chunk) never evict their shared subset baseline.
+      let evictIndex = 0, minChunks = Infinity;
+      for (let i = 0; i < list.length; i++) {
+        const total = list[i].unlocked.reduce((sum, chunks) => sum + chunks.length, 0);
+        if (total < minChunks) minChunks = total;
+      }
+      for (let i = 0; i < list.length; i++) {
+        const total = list[i].unlocked.reduce((sum, chunks) => sum + chunks.length, 0);
+        if (total > minChunks) { evictIndex = i; break; }
+      }
+      forgetClosureSeed(key, list[evictIndex].bytes);
+    }
     if (!closureSeeds.has(key) && closureSeeds.size >= 8) {
       const oldestKey = closureSeeds.keys().next().value;
       const oldestList = closureSeeds.get(oldestKey);
@@ -3559,6 +3572,70 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   const computeProfiledEligibility = PROFILE_ENABLED ? (...args) => profile.span('eligibility', () => computeEligibility(...args)) : computeEligibility;
   const howInputs = new WeakMap();
   const projectedState = state => ({ ...state, members: state.members.map(owner => projectMemberTaskFacts(state, owner, catalogue)) });
+  function seedClosureFromResult(state, memberId, result) {
+    if (!eligibilityBudget || eligibilityBudget.byteLimit === 0 || !recipeIds.size) return;
+    if (!state.members.every(owner => Array.isArray(owner.unlocked))) return;
+    const proc = result.processing;
+    if (!proc || Object.keys(proc.sourceExclusions ?? {}).length > 0) return;
+    const member = state.members.find(value => value.id === memberId);
+    if (!member) return;
+    const legacyMap = state.legacy?.maps?.[member.sourceMapId] ?? {};
+    const rules = resolveTaskRules(!hasGameplayMigration(state, member) ? legacyMap.rules : {}, state.taskRules, member.taskRules);
+    for (const { ruleId } of taskRuleDiagnostics(rules, { memberId })) {
+      if (Object.hasOwn(taskRuleCutoffDefaults, ruleId)) rules[ruleId] = taskRuleCutoffDefaults[ruleId];
+      else delete rules[ruleId];
+    }
+    rules.F2P = state.rules?.['content.f2p'] ?? true;
+    if (on(rules, 'Boosting', false) && processingBoostEntries?.length) {
+      const itemsByName = new Map(result.items.map(row => [row.name, row.sources]));
+      for (let i = 0; i < processingBoostEntries.length; i++) {
+        const [name, field] = processingBoostEntries[i];
+        if (field === 'items') {
+          const sources = itemsByName.get(name);
+          if (sources && !sources.some(s => s.processingMode !== 'multi' && s.kind !== 'task' && s.kind !== 'reward')) return;
+        } else if (Array.isArray(result.access?.[field]) && result.access[field].includes(name)) return;
+      }
+    }
+    const admitted = new Set((proc.eligibleTaskIds ?? []).filter(id => recipeIds.has(id)));
+    const multiAdmitted = new Set((proc.multiTaskIds ?? []).filter(id => recipeIds.has(id)));
+    if (admitted.size === 0 && multiAdmitted.size === 0) return;
+    const seedKey = eligibilityInputKey({ ...state, members: state.members.map(owner => ({ ...owner, unlocked: [] })) }, memberId, undefined, ownedCatalogueSemantics);
+    const unlocked = state.members.map(owner => [...new Set(owner.unlocked)]);
+    const signature = unlocked.map(list => list.join(',')).join('|');
+    if (closureSeeds.get(seedKey)?.some(entry => entry.signature === signature)) return;
+    const setWinners = new Map();
+    for (let i = 0; i < setTasks.length; i++) {
+      const task = setTasks[i], row = result.tasks[task.order];
+      if (!row || row.id !== task.id || !row.obligation) continue;
+      if (row.status !== 'available' && !row.blockers?.every(b => b.kind === 'outclassed')) continue;
+      const previous = setWinners.get(task.record.Set);
+      if (!previous || Number(task.record.Priority ?? Infinity) < Number(previous.record.Priority ?? Infinity)) setWinners.set(task.record.Set, task);
+    }
+    const winners = [...setWinners.entries()].map(([setName, task]) => `${setName}=${task.key}`).sort();
+    const skillSig = [];
+    const trainingInput = {};
+    for (const skill of Object.keys(skillCaps)) {
+      const training = result.training?.[skill];
+      if (!training) return;
+      trainingInput[skill] = { passiveLevel: training.passiveLevel, primary: training.primary, manualPrimary: training.manualPrimary === true };
+      if (processingSkills.has(skill) && skillCaps[skill]) skillSig.push(`${skill}:${training.passiveLevel}:${training.primary ? 1 : 0}`);
+    }
+    // Eligibility cache serialization drops non-enumerable closure metadata on
+    // result.processing; recompute those exact fields once when seeding.
+    const metaProc = proc.groupWinners !== undefined ? proc
+      : selectProcessingSources(result.tasks, result.items, trainingInput, rules, definitions, result.access);
+    if (Object.keys(metaProc.sourceExclusions ?? {}).length > 0) return;
+    const avail = [];
+    for (let i = 0; i < result.tasks.length; i++) {
+      const row = result.tasks[i];
+      if (row.status === 'available' && !row.personalCompleted && recipeIds.has(row.id)) {
+        avail.push(`${row.id}:${metaProc.effectiveLevels?.[row.id] ?? row.level}:${row.processingPrimary ? 1 : 0}`);
+      }
+    }
+    const invariant = [winners.join('|'), skillSig.join('|'), (metaProc.conditionalTaskIds ?? []).join(','),
+      (metaProc.groupMembers ?? []).join('|'), avail.join(',')].join('\n');
+    storeClosureSeed(seedKey, state, admitted, multiAdmitted, { setWinners, invariant, groupWinners: metaProc.groupWinners });
+  }
   function evaluate(state, memberId, options) {
     state = projectedState(state);
     const isBaseline = options?.[TRANSPORT_BASELINE] === true;
@@ -3567,7 +3644,13 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       : eligibilityCache.evaluate(state, memberId, options, () => computeProfiledEligibility(state, memberId, options));
     if (wasmSolverMode() === 'off' && Object.hasOwn(result.metrics, 'coldSolver')) delete result.metrics.coldSolver;
     // A play-only or transport-baseline result is never a How baseline.
-    if (result.metrics.processingFallbacks === 0 && !result.metrics.playOnly && !isBaseline) howInputs.set(result.processing, eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics));
+    if (result.metrics.processingFallbacks === 0 && !result.metrics.playOnly && !isBaseline) {
+      howInputs.set(result.processing, eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics));
+      if (result.metrics.eligibilityCacheHit === true && !incrementalUnlocks) {
+        prepareEvaluation();
+        seedClosureFromResult(state, memberId, result);
+      }
+    }
     return result;
   }
   function how(state, memberId, taskId, { limits, context, cancelled, baseline, budgetMs } = {}) {
