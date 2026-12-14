@@ -2839,6 +2839,33 @@ test('focused planning loading across a note save keeps its answer', async () =>
   assert.equal(h.run('planningResults.size'), 0, 'a gameplay save still drops it');
 });
 
+test('Retry recovers a broken cached chunk render and fetches fresh rows', async () => {
+  const h = harness({ realPlanning: true });
+  h.context.readyTasks = taskResult(7);
+  h.context.broken = { ...planningResult(), rows: [null] };
+  let requests = 0;
+  h.route(path => {
+    if (!path.startsWith('/api/chunk-planning?')) return taskResult(7);
+    requests++;
+    return requests === 1 ? h.context.broken : planningResult();
+  });
+  h.run(`result = readyTasks; member().unlocked = ['12341']; ensureForegroundSettled = async () => {};
+    viewCache.configure(['synthetic','actor1']);
+    viewCache.remember('planning', JSON.stringify(['actor1','12341']), 6, broken);
+    chunkTab = 'tasks'; showChunk('12341')`);
+  const section = h.all().find(node => node.tagName === 'DETAILS' && node.children[0]?.textContent === 'Possible Tasks');
+  section.open = true; await section.emit('toggle'); await flush();
+  assert.ok(h.find('button', 'Retry chunk tasks'));
+  assert.equal(requests, 0);
+  await h.click('Retry chunk tasks'); await flush();
+  assert.ok(h.find('button', 'Retry chunk tasks'));
+  assert.equal(requests, 1);
+  await h.click('Retry chunk tasks'); await flush();
+  assert.equal(requests, 2);
+  assert.ok(h.find('button', 'All 1'));
+  assert.ok(!h.find('button', 'Retry chunk tasks'));
+});
+
 test('Tasks and Clues include planning-only rows missing from the group sidebar', async () => {
   const h = harness({ realPlanning: true });
   const focused = planningResult();

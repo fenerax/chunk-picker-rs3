@@ -100,23 +100,23 @@ export function createChunkPlanning(context) {
         const interaction = context.beginPlanning?.(retry);
         const visible = () => section.open && section.isConnected !== false && current();
         const key = JSON.stringify([snapshot.memberId, snapshot.chunkId]), token = context.viewCache?.token();
-        const cached = context.viewCache?.peek('planning', key, snapshot.revision);
+        const cached = !retry && context.viewCache?.peek('planning', key, snapshot.revision);
         const hint = note(cached ? 'Updating… · Last known chunk tasks' : 'Loading tasks for this chunk…');
         hint.setAttribute('role', 'status'); hint.setAttribute('aria-live', 'polite');
         body.replaceChildren(hint);
         const compactIndex = result => ({ canonical: String, byLocation: new Map([[snapshot.chunkId, new Map(result.rows.map(row => [row.task.id, row]))]]), clueLocations: new Map([[snapshot.chunkId, result.clueLocations]]) });
-        if (cached) body.append(build(cached.value, compactIndex(cached.value), true));
         try {
-          const result = await (context.ensurePlanningResult ? context.ensurePlanningResult(snapshot.chunkId) : ensureResult());
+          if (cached) body.append(build(cached.value, compactIndex(cached.value), true));
+          const result = await (context.ensurePlanningResult ? context.ensurePlanningResult(snapshot.chunkId, { retry }) : ensureResult());
           if (!current() || section.isConnected === false || context.viewCache && !context.viewCache.current(token)) return;
           if (result.stateRevision != null && result.stateRevision !== snapshot.revision && !sameTasks(result.stateRevision)) throw new Error('Your task list changed. Reopen Chunk Info to refresh this location.');
           const index = result.format === 'chunk-planning-v1'
             ? compactIndex(result)
             : await indexForView(result, current);
           if (!current() || section.isConnected === false || context.viewCache && !context.viewCache.current(token)) return;
-          if (result.format === 'chunk-planning-v1') context.viewCache?.remember('planning', key, context.state().revision, result);
           if (!cached || category === 'challenges' && context.unlockable?.(snapshot.chunkId) || JSON.stringify(cached.value) !== JSON.stringify(result)) replaceView(body, () => body.replaceChildren(note('Tasks that use something in this chunk.'), build(result, index)));
           else hint.textContent = 'Tasks that use something in this chunk.';
+          if (result.format === 'chunk-planning-v1') context.viewCache?.remember('planning', key, context.state().revision, result);
           loaded = true;
           interaction?.paint(visible);
         } catch (error) {
@@ -160,13 +160,15 @@ export function createChunkPlanning(context) {
       const node = el('div', undefined, 'form-stack'), bar = el('div', undefined, 'task-filter-bar'), list = el('div'), chips = new Map();
       bar.setAttribute('role', 'group'); bar.setAttribute('aria-label', 'Which tasks to show');
       const show = (key, remember = true) => {
-        if (remember && key !== 'unlock') taskFilter = key;
+        if (key === 'unlock') list.replaceChildren(unlockList());
+        else {
+          const shown = rows.filter(filters.find(([id]) => id === key)[2]);
+          list.replaceChildren(shown.length ? paged(shown, row => taskView(row, result, index), 'tasks')
+            : note(key === 'highest' ? 'Nothing doable uses this chunk yet. Try Blocked or All.'
+              : key === 'map' ? `The map's tasks here all belong to ${partner}.` : 'No tasks in this view.'));
+          if (remember) taskFilter = key;
+        }
         for (const [chip, id] of chips) chip.setAttribute('aria-pressed', String(id === key));
-        if (key === 'unlock') { list.replaceChildren(unlockList()); return; }
-        const shown = rows.filter(filters.find(([id]) => id === key)[2]);
-        list.replaceChildren(shown.length ? paged(shown, row => taskView(row, result, index), 'tasks')
-          : note(key === 'highest' ? 'Nothing doable uses this chunk yet. Try Blocked or All.'
-            : key === 'map' ? `The map's tasks here all belong to ${partner}.` : 'No tasks in this view.'));
       };
       let unlockChip;
       for (const [key, label, test] of filters) { const chip = button(test ? `${label} ${rows.filter(test).length}` : label, () => show(key), `filter-chip${key === 'unlock' ? ' filter-chip-unlock' : ''}`); chips.set(chip, key); bar.append(chip); if (key === 'unlock') unlockChip = chip; }
