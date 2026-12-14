@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import re
 import runpy
+import subprocess
 
 from PIL import Image, ImageDraw, features, __version__ as pillow_version
 
@@ -24,12 +25,7 @@ def json_bytes(value):
 
 
 def grid(repo):
-    text = (repo / "app/data/surface-grid.mjs").read_text()
-    match = re.search(r"startId: (\d+), columns: (\d+), rows: (\d+), stride: (\d+)", text)
-    if not match:
-        raise ValueError("Cannot read canonical SURFACE_GRID")
-    start, columns, rows, stride = map(int, match.groups())
-    return start // stride, start % stride, columns, rows
+    return tuple(json.loads(subprocess.check_output(["node", repo / "scripts/terrain-surface.mjs", "--grid"])))
 
 
 def is_blank(image):
@@ -113,7 +109,8 @@ def encode(image, *, lossless=True, quality=80, method=4):
 def sample(root, manifest, bounds, output):
     candidates, _ = sources(manifest, bounds)
     samples = [("Lumbridge", 50, 50), ("Varrock", 51, 53), ("Falador", 46, 52),
-               ("coast", 49, 48), ("ocean", 64, 22), ("cache-edge", 71, 54), ("north", 46, 67)]
+               ("coast", 49, 48), ("ocean", 64, 22), ("cache-edge", 71, 54), ("north", 46, 67),
+               ("east-of-nardah", 54, 45), ("desert-east-coast", 54, 46)]
     output.mkdir(parents=True, exist_ok=False)
     sheet = Image.new("RGB", (6 * 256, len(samples) * 280), "#cccccc")
     labels = ImageDraw.Draw(sheet)

@@ -4,6 +4,12 @@ const policy = await datasetJSON("app/data/cache-component-policy.2026-10-07.v1.
 import { cacheEntryPolicies, cacheEntryKinds, cacheNonEntryPolicies } from './cache-entry-policy.mjs';
 import { surfaceLodestones } from './lodestones.mjs';
 const surfaceCorrections = await datasetJSON("app/data/cache-surface-corrections.2026-10-08.v1.json");
+// #430: both cache snapshots show a single water plane, no upper floor,
+// placed object or typed entry, and zero artwork at either resolution.
+// Limit this finding to the audited mask and otherwise unnamed full squares.
+// A water flag alone also occurs on valid shores and ship destinations.
+const reviewedOcean = new Set(surfaceCorrections.provenance?.walkabilitySha256 ===
+  'd553ed49ce12254d197e82abe673279f3bb1ede5eb34098cf0376e68bd67fdf6' ? ['10302', '10303', '10815'] : []);
 
 import { CACHE_SECTION_OFFSET } from './surface-grid.mjs';
 export { CACHE_SECTION_OFFSET } from './surface-grid.mjs';
@@ -33,6 +39,11 @@ export function applyCacheTopology(world, { lodestones = surfaceLodestones } = {
     if (!world.surface.has(base)) continue;
     coverage.set(base, status);
     if (invalidRegions.has(base)) { suppressedRegions.set(base, 'phantom-floor-without-surface'); continue; }
+    if (reviewedOcean.has(base) && world.chunks.get(base)?.terrainOnly && status === 'decoded'
+      && tiles === 4096 && parts.length === 1) {
+      suppressedRegions.set(base, 'reviewed-open-ocean');
+      continue;
+    }
     if (status !== 'decoded' || !parts.length) { fallback.add(base); continue; }
     const surfaceParts = parts.filter(([label]) => !nonWalkingComponents.has(`${base}:${label}`));
     if (!surfaceParts.length) { suppressedRegions.set(base, 'isolated-rendered-water-without-entry'); continue; }

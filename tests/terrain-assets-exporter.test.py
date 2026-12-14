@@ -15,6 +15,9 @@ sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("terrain_exporter", REPO / "scripts/build-terrain-assets.py")
 exporter = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(exporter)
+audit_spec = importlib.util.spec_from_file_location("terrain_coverage", REPO / "scripts/audit-terrain-coverage.py")
+coverage = importlib.util.module_from_spec(audit_spec)
+audit_spec.loader.exec_module(coverage)
 coarse_spec = importlib.util.spec_from_file_location("terrain_underlay", REPO / "scripts/build-terrain-underlay.py")
 underlay = importlib.util.module_from_spec(coarse_spec)
 coarse_spec.loader.exec_module(underlay)
@@ -33,6 +36,27 @@ class TerrainExporterTests(unittest.TestCase):
         image.save(file, "PNG")
         data = file.read_bytes()
         return {"x": 29, "y": 71, "path": relative, "bytes": len(data), "sha256": exporter.digest(data), "status": "rendered"}
+
+    def test_coverage_checks_native_and_correct_inverted_overview_cell_independently(self):
+        ocean = (96, 118, 154)
+        self.assertFalse(coverage.artwork(Image.new("RGBA", (10, 10), (200, 12, 5, 0)), ocean))
+        self.assertFalse(coverage.artwork(Image.new("RGBA", (10, 10), ocean + (255,)), ocean))
+        page = Image.new("RGBA", (256, 256), ocean + (255,))
+        page.putpixel((64, 128), (1, 2, 3, 255))
+        overview = self.source("overview.webp", page)
+        overview.update(x=6, y=6, regions=[{"x": 54, "y": y} for y in [45, 46]])
+        native = self.source("coast.webp", Image.new("RGBA", (256, 256), "black"))
+        native.update(x=54, y=46)
+        bundle = {"mapId": 28, "plane": 0, "tileSize": 256, "oceanColour": ocean, "pages": [overview],
+                  "tiles": [native], "provenance": {"grid": {"minRegionX": 29, "maxRegionY": 71}}}
+        walking = {"regions": [["13869", "decoded", 653], ["13870", "decoded", 1413]]}
+        result = coverage.audit(self.root, bundle, walking)
+        self.assertEqual(result["checked"], 2)
+        self.assertEqual([(r["chunk"], r["missingArtwork"]) for r in result["issues"]],
+                         [("13869", ["native"]), ("13870", ["overview"])])
+        (self.root / native["path"]).write_bytes(b"altered")
+        with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+            coverage.audit(self.root, bundle, walking)
 
     def test_near_empty_community_uses_certified_cache_and_preserves_black_cache_floors(self):
         community = self.source("terrain/28/2/0_29_71.png", Image.new("RGBA", (256, 256), "black"))

@@ -174,7 +174,7 @@ test('random-start excludes no-entry regions even when a caller supplies the old
 });
 
 test('audited phantom floors and isolated ocean components cannot create cache components or walking edges', () => {
-  assert.equal(world.cacheWalking.components.size, 6744);
+  assert.equal(world.cacheWalking.components.size, 6741);
   for (const base of surfaceCorrections.invalidRegionIds) {
     assert.ok(world.surface.has(base), 'the known region record survives for saved IDs');
     assert.equal(world.walkable.has(base), false);
@@ -237,7 +237,7 @@ function randomOffer(id) {
 
 test('members random-start enumerates every exposed outcome outside the reviewed bank subset', () => {
   const broad = originalStartCandidates(false), outcomes = new Set();
-  assert.equal(broad.length, 646);
+  assert.equal(broad.length, 643);
   // A grid finer than either pool exercises every real RNG interval. Do not
   // replace production admission with the expected candidate list.
   for (let i = 0; i < broad.length; i++) {
@@ -246,7 +246,7 @@ test('members random-start enumerates every exposed outcome outside the reviewed
     outcomes.add(changed.members[0].unlocked[0]);
   }
   assert.deepEqual([...outcomes].sort(), currentStartCandidates);
-  assert.equal(outcomes.size, 645);
+  assert.equal(outcomes.size, 642);
   const missing = [...outcomes].filter(id => startWorld.sectionTopology.get(id)?.has('0')
     && !startWorld.cacheWalking.legacyToComponents.has(`${id}-0`));
   assert.deepEqual(missing, certifiedStarts);

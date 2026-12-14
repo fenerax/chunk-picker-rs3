@@ -14,7 +14,7 @@ const stateFor = (unlocked, sectionOverrides = {}, rules = {}) => ({ rules,
 const pool = state => evaluateRollPool(world, state, 'player1').eligible;
 
 test('runtime walking edges are reciprocal cache component portals on orthogonal boundaries', () => {
-  assert.equal(world.cacheWalking.components.size, 6744);
+  assert.equal(world.cacheWalking.components.size, 6741);
   for (const [base, sections] of world.cacheWalking.topology) for (const [part, edges] of sections) {
     const to = `${base}-${part}`;
     for (const from of edges) {
@@ -24,6 +24,19 @@ test('runtime walking edges are reciprocal cache component portals on orthogonal
       }
     }
   }
+});
+
+test('open ocean cannot bridge the icebergs, while Nardah and the ship entry remain valid', () => {
+  for (const [sea, neighbor] of [['10302', '10046'], ['10303', '10047'], ['10815', '10814']]) {
+    assert.equal(world.cacheWalking.eligibility.get(sea).reason, 'reviewed-open-ocean');
+    assert.ok(world.chunks.has(sea), 'saved IDs must still resolve');
+    assert.ok(!world.walkable.has(sea) && !world.cacheWalking.fallback.has(sea));
+    assert.ok(!world.cacheWalking.components.has(sea + '-1000001'));
+    assert.ok(!pool(stateFor([neighbor], {}, { 'content.f2p': false })).some(row => row.id === sea));
+  }
+  assert.ok(pool(stateFor(['13613'], {}, { 'content.f2p': false })).some(row => row.id === '13869'));
+  assert.ok(world.cacheWalking.eligibility.get('13869').walking.some(edge => edge.neighbor.startsWith('13870-')));
+  assert.equal(world.cacheWalking.eligibility.get('14902').reason, 'known-typed-entry');
 });
 
 test('saved mainland and pier selectors map to opposite cache labels and never join coasts', () => {
