@@ -3114,6 +3114,29 @@ for (const groupView of [false, true]) test(`startup restores groupView=${groupV
   assert.equal(lists().length, groupView ? 2 : 1);
 });
 
+test('same-revision Group retry keeps the claimed startup partner request alive', async () => {
+  const { h, route } = startupHarness(), peer = deferred();
+  let failed = true;
+  h.route(path => {
+    if (path.startsWith('/api/tasks?') && !path.includes('memberId=actor1')) return peer.promise;
+    if (failed && path === '/api/tasks?memberId=actor1') return { ok: false, status: 400, value: { message: 'Synthetic failure' } };
+    return route(path);
+  });
+  await h.run('start()'); await flush();
+  const partners = () => h.calls.filter(call => call.requestPath.includes('peerFor=actor1'));
+  assert.ok(h.run('taskLoadError && duoLoading'));
+  assert.equal(partners().length, 1);
+  failed = false;
+  await h.run('loadTasks()');
+  assert.equal(h.run('result.stateRevision'), 7);
+  assert.equal(partners()[0].options.signal.aborted, false);
+  peer.resolve({ ...taskResult(7), memberId: h.run('state.members[1].id'), format: 'play-v1' });
+  await flush();
+  assert.equal(h.run('duoLoadError'), undefined);
+  assert.equal(h.run('duoResults().results().get(state.members[1].id)?.stateRevision'), 7);
+  assert.equal(partners().length, 1);
+});
+
 for (const change of ['unclaimed', 'member', 'revision', 'teardown']) test(`startup cancels ${change} partner prefetch without retrying it`, async () => {
   const { h, route } = startupHarness(), definitions = deferred(), peer = deferred();
   let pagehide;
@@ -3138,6 +3161,34 @@ for (const change of ['unclaimed', 'member', 'revision', 'teardown']) test(`star
   await flush();
   assert.equal(partners().length, 1);
   assert.equal(h.run('startupTaskPrefetch'), undefined);
+});
+
+test('startup refuses mixed datasets after a deploy during display, rule or world reads', async () => {
+  const assets = new Map([['display-definitions', '/api/definitions'], ['rule-definitions', '/api/rules'], ['display-world', '/api/display-world']]);
+  for (const [asset, api] of assets) for (const mode of ['stale', 'mismatch', 'legacy-mismatch', 'matching', 'legacy-matching']) {
+    const { h, route } = startupHarness();
+    h.run("dataset = { assetPrefix: '/v/0123456789abcdef', digest: 'current' }");
+    h.route(async path => {
+      if (path.startsWith('/v/')) {
+        const name = path.split('/').at(-1).split('.')[0];
+        if (name !== asset) return route(assets.get(name));
+        return { ok: false, status: 404, value: { code: mode === 'stale' ? 'ASSET_VERSION_CHANGED' : undefined } };
+      }
+      if (path === '/data/dataset-runtime.json') return { dataset: { digest: mode === 'legacy-matching' ? 'current' : 'new' } };
+      if (path === api && mode === 'matching') return { ...await route(path), datasetDigest: 'current' };
+      if (path === api && mode === 'mismatch') return { datasetDigest: 'new' };
+      return route(path);
+    });
+    if (mode === 'matching' || mode === 'legacy-matching') {
+      await h.run('start()'); await flush();
+      assert.equal(h.run('state.revision'), 7);
+      assert.equal(h.run('definitionsAreFull'), false);
+    } else {
+      await assert.rejects(h.run('start()'), { code: 'ASSET_VERSION_CHANGED' });
+      assert.equal(h.run('map'), undefined);
+      assert.equal(h.calls.some(call => call.path === api), mode !== 'stale');
+    }
+  }
 });
 
 test('panel definitions propagate asset changes and verify fallback digests before merging', async () => {

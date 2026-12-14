@@ -129,8 +129,19 @@ export function createScreenStartup(c) {
     // is already in HTTP disk cache; priming it alongside /api/state lets the
     // first /api/tasks read use compact play-v2 without delaying cold loads.
     if (/^[a-f0-9]{64}$/.test(pinnedCatalogue) && c.taskCatalogue && !c.taskCatalogue.ready()) void c.taskCatalogue.load();
-    const readVersionedOrApi = (preloaded, versionedPath, apiPath) => (preloaded ?? read(assetPrefix ? `${assetPrefix}${versionedPath}` : apiPath))
-      .catch(error => (assetPrefix && error?.status === 404 ? read(apiPath) : Promise.reject(error)));
+    const readVersionedOrApi = async (preloaded, versionedPath, apiPath) => {
+      if (!assetPrefix) return read(apiPath);
+      try { return await (preloaded ?? read(`${assetPrefix}${versionedPath}`)); }
+      catch (error) {
+        if (error?.status !== 404 || error.code === 'ASSET_VERSION_CHANGED') throw error;
+      }
+      const value = await read(apiPath);
+      const digest = value?.datasetDigest ?? (await read('/data/dataset-runtime.json'))?.dataset?.digest;
+      if (!c.dataset?.digest || digest !== c.dataset.digest) {
+        throw Object.assign(new Error('Game data changed. Reload the picker.'), { status: 404, code: 'ASSET_VERSION_CHANGED' });
+      }
+      return value;
+    };
     const terrainManifest = c.supportsFeature?.('mapMetadata') === false ? Promise.resolve(null) : loadTerrainManifest();
     const statePromise = preloadedState ?? read('/api/state');
     bindTaskViewPreferences(c.$);
@@ -170,7 +181,7 @@ export function createScreenStartup(c) {
     const pictureNotice = c.el('p', undefined, 'art-status'); pictureNotice.setAttribute('role', 'status');
     c.$('map-stage').append(pictureNotice);
     observeArtStatus(art => { pictureNotice.hidden = !art?.placeholderPictures; pictureNotice.textContent = 'Using placeholder pictures'; });
-    c.definitions = data; c.definitionsAreFull = Object.keys(data).some(key => key !== 'chunks'); c.world = hydrateDisplayWorld(displayWorld);
+    c.definitions = data; c.definitionsAreFull = Object.keys(data).some(key => key !== 'chunks' && key !== 'datasetDigest'); c.world = hydrateDisplayWorld(displayWorld);
     c.registry = createRuleRegistryFromDefinitions(rules.definitions);
     const configuredOwners = new Map(c.owners.map(owner => [owner.id, owner]));
     c.owners = loaded.state.members.map(({ id, name, sourceMapId }) => {

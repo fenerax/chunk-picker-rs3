@@ -347,8 +347,19 @@ export function createScreenLoading(c) {
     return request.promise.finally(() => { if (c.foregroundTaskLoad === request) c.foregroundTaskLoad = undefined; });
   }
 
+  function beginTaskLoad() {
+    // A claimed startup peer still listens to this signal after the selected
+    // request settles. Keep it alive across retries in the same Group scope.
+    const scope = c.duoEnabled() ? `${c.state.revision}:${c.memberId}:${c.sandbox.signature()}` : undefined;
+    if (scope && c.duoLoading?.scope === scope && !c.taskInFlight && c.taskController && !c.taskController.signal.aborted) {
+      return c.taskController;
+    }
+    c.taskController?.abort();
+    return c.taskController = new AbortController();
+  }
+
   async function runTaskLoad(projection = c.foregroundProjection()) {
-    c.taskController?.abort(); const controller = new AbortController(); c.taskController = controller;
+    const controller = beginTaskLoad();
     const request = ++c.taskRequest, requestedMember = c.memberId;
     c.taskInFlight = true; c.taskLoadError = undefined;
     const cached = c.viewCache?.peek('play', projection ?? 'personal', c.state.revision);
@@ -377,7 +388,7 @@ export function createScreenLoading(c) {
     if (c.result?.memberId === requestedMember && c.result.stateRevision === c.state.revision && (!c.result.projection || c.duoEnabled())) return c.result;
     clearTimeout(c.syncTimer); c.syncTimer = null;
     const request = { memberId: requestedMember, revision, projection: c.foregroundProjection() };
-    c.taskController?.abort(); const controller = new AbortController(); c.taskController = controller;
+    const controller = beginTaskLoad();
     const requestId = ++c.taskRequest;
     c.taskInFlight = true; c.taskLoadError = undefined;
     request.promise = (async () => {
