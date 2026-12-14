@@ -187,15 +187,16 @@ export function createScreenMap(c) {
     const focusedLayer = /^map-activity-(clues|slayer)-legend$/.test(globalThis.document?.activeElement?.id ?? '') ? document.activeElement.id : null;
     const item = (label, kind, color) => { const node = c.el('span', undefined, 'legend-item'); const swatch = c.el('i', undefined, `swatch swatch-${kind}`); if (color) swatch.style.setProperty('--swatch', color); swatch.setAttribute('aria-hidden', 'true'); node.append(swatch, label); return node; };
     const visible = c.$('group-view').checked ? c.map.members : c.map.members.filter(owner => owner.id === c.memberId);
+    const active = c.member(), hasOffer = !!active.pendingRoll?.length;
     const owners = c.$('group-view').checked && c.map.members.length > 1 ? c.map.members.filter(owner => owner.unlocked?.some(id => !c.map.members.every(other => other.unlocked?.includes(id)))).map(owner => item(shortMemberName(owner.name) === owner.name ? `${owner.name} only` : memberDisplay(c.el('span', `${owner.name} only`), [owner]), 'tab', owner.color)) : [];
     const disconnected = c.$('group-view').checked && Object.values(c.map.connections?.byChunk ?? {}).some(connection => connection.connected === false);
     c.$('map-legend').replaceChildren(
       ...(visible.some(owner => owner.unlocked?.length) ? [item('Unlocked', 'border', c.preferences().unlockedBorderColor || '#FF0000')] : []), ...owners,
       ...(disconnected ? [item(c.state.members.length === 2 ? 'Disconnected partner' : 'Disconnected group chunks', 'disconnected')] : []),
-      ...(c.pool?.eligible?.length ? [item(c.member().pendingRoll.length ? 'Other roll options' : `${c.member().name}’s roll options (numbered)`, 'pool')] : []),
+      ...(c.pool?.eligible?.length ? [item(hasOffer ? 'Other roll options' : `${active.name}’s roll options (numbered)`, 'pool')] : []),
       ...visible.filter(owner => owner.selected?.length).map(owner => item(`${owner.name}’s saved hand selections`, 'selected')),
-      c.el('span', c.member().pendingRoll.length ? 'Only the pending choices can be picked for this roll.'
-        : `Numbers show ${c.member().name}’s current roll options. Saved selections and ${c.state.members.length === 1 ? 'map overlays' : c.state.members.length === 2 ? 'partner overlays' : 'group overlays'} do not imply eligibility.`, 'status-detail'),
+      c.el('span', hasOffer ? 'Only the pending choices can be picked for this roll.'
+        : `Numbers show ${active.name}’s current roll options. Saved selections and ${c.state.members.length === 1 ? 'map overlays' : c.state.members.length === 2 ? 'partner overlays' : 'group overlays'} do not imply eligibility.`, 'status-detail'),
       ...(visible.some(owner => owner.pendingRoll?.length) ? [item('Roll choices', 'pending')] : []),
       item('Chunk info open', 'open'),
       chunkColourLegend(c, visible),

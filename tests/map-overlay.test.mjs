@@ -87,4 +87,12 @@ test('collapsible map legend describes only the active map layers and chunk stat
   assert.ok(!labels().includes('Estimated death chunk'));
   runInContext("document.getElementById('group-view').checked = false; renderLegend();", context);
   for (const label of ['Player only', 'Reed only', 'Roll choices', 'Disconnected partner']) assert.ok(!labels().includes(label), label);
+  runInContext("state.members[0].pendingRoll = ['5', '6']; renderLegend();", context);
+  assert.ok(labels().includes('Roll choices'));
+  assert.ok(labels().includes('Other roll options'));
+  assert.ok(!labels().includes('Player’s roll options (numbered)'));
+  runInContext('delete state.members[0].pendingRoll; renderLegend();', context);
+  assert.ok(labels().includes('Player’s roll options (numbered)'));
+  assert.ok(!labels().includes('Other roll options'));
+  assert.ok(!labels().includes('Roll choices'));
 });
