@@ -161,7 +161,11 @@ export function createScreenStartup(c) {
         c.startupTaskPrefetch = new Map();
         for (const taskPath of paths) {
           const controller = new AbortController();
-          const promise = c.api(taskPath, undefined, controller.signal);
+          const promise = c.api(taskPath, undefined, controller.signal, {
+            feedbackState: loaded.state,
+            feedbackMemberId: selected,
+            feedbackGroupView: group,
+          });
           promise.catch(() => {});
           c.startupTaskPrefetch.set(taskPath, { controller, promise });
         }

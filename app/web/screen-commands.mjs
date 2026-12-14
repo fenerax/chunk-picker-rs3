@@ -73,7 +73,13 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     if (!c.canWrite() && (body !== undefined || /^\/api\/(?:predict|death-estimates|chunk-planning|training-plan|teleports)(?:[/?]|$)/.test(path))) throw new Error('This link is view only.');
     if (c.sandbox.active && body !== undefined && path !== '/api/sandbox/evaluate'
       && !(path === '/api/pool-ranking-intent' && body.visible === false)) throw new Error('Exit Sandbox before saving changes. Nothing here is saved.');
-    const finishFeedback = feedback.begin(calculationLabel(path, body?.command, c.state, c.memberId, c.duoEnabled?.()));
+    const finishFeedback = feedback.begin(calculationLabel(
+      path,
+      body?.command,
+      commandOptions?.feedbackState ?? c.state,
+      commandOptions?.feedbackMemberId ?? c.memberId,
+      commandOptions?.feedbackGroupView ?? c.duoEnabled?.(),
+    ));
     try {
     const baseline = c.state;
     // Any of these routes can return authoritative state, including conflicts
