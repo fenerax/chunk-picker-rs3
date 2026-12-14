@@ -120,6 +120,35 @@ function diagnostic(list, code, details, precomputedKey) {
   if (!keys.has(key)) { keys.add(key); list.push({ code, ...details }); }
 }
 
+function buildWalkingRouteCandidates(reverse, travelWorld) {
+  const candidates = [];
+  const NUMERIC_LOC = /^\d+(?:-\d+)?$/;
+  const cacheWalk = isCacheWorld(travelWorld);
+  for (const [from, edges] of reverse) {
+    if (!NUMERIC_LOC.test(from)) continue;
+    const fromDash = from.indexOf('-'), fromBase = fromDash === -1 ? from : from.slice(0, fromDash);
+    const fromHasComp = !cacheWalk || componentLocations(travelWorld, from).length > 0;
+    if (!fromHasComp) continue;
+    for (let i = 0; i < edges.length; i++) {
+      const edge = edges[i];
+      if (edge.via !== 'connect' || !NUMERIC_LOC.test(edge.to)) continue;
+      if (cacheWalk) {
+        const toDash = edge.to.indexOf('-');
+        const base = toDash === -1 ? edge.to : edge.to.slice(0, toDash);
+        const part = toDash === -1 ? '0' : edge.to.slice(toDash + 1);
+        const kind = travelWorld.sectionRoutes?.get(`${base}-${part}`)?.get(from);
+        if (kind && kind !== 'walking') continue;
+        if (connectionAllowedWithoutTasks(edge.gate) && travelWorld.cacheWalking.topology.has(base)
+          && !travelWorld.cacheWalking.fallback.has(base)
+          && !travelWorld.cacheWalking.fallback.has(fromBase)) continue;
+        if (!componentLocations(travelWorld, edge.to).length) continue;
+      }
+      candidates.push({ from, to: edge.to, gate: edge.gate });
+    }
+  }
+  return candidates;
+}
+
 /** Compile stable location aliases and reverse dependencies once per dataset. */
 export function buildAccessIndex(definitions, { dataset, cacheWalking, cacheResources, resourceCatalogue, resourceSelectors,
   cacheArchaeology, archaeologyCatalogue, lodestones, transportRoutes, transportFactsByMember } = {}) {
@@ -315,32 +344,9 @@ export function buildAccessIndex(definitions, { dataset, cacheWalking, cacheReso
       bucket.push({ name, rawLocation, resolvedLocation, gate, order: telegrabOrder++ });
     }
   }
-  const walkingRouteCandidates = [];
-  const NUMERIC_LOC = /^\d+(?:-\d+)?$/;
-  const cacheWalk = isCacheWorld(travelWorld);
-  for (const [from, edges] of reverse) {
-    if (!NUMERIC_LOC.test(from)) continue;
-    const fromDash = from.indexOf('-'), fromBase = fromDash === -1 ? from : from.slice(0, fromDash);
-    const fromHasComp = !cacheWalk || componentLocations(travelWorld, from).length > 0;
-    if (!fromHasComp) continue;
-    for (let i = 0; i < edges.length; i++) {
-      const edge = edges[i];
-      if (edge.via !== 'connect' || !NUMERIC_LOC.test(edge.to)) continue;
-      if (cacheWalk) {
-        const toDash = edge.to.indexOf('-');
-        const base = toDash === -1 ? edge.to : edge.to.slice(0, toDash);
-        const part = toDash === -1 ? '0' : edge.to.slice(toDash + 1);
-        const kind = travelWorld.sectionRoutes?.get(`${base}-${part}`)?.get(from);
-        if (kind && kind !== 'walking') continue;
-        if (connectionAllowedWithoutTasks(edge.gate) && travelWorld.cacheWalking.topology.has(base)
-          && !travelWorld.cacheWalking.fallback.has(base)
-          && !travelWorld.cacheWalking.fallback.has(fromBase)) continue;
-        if (!componentLocations(travelWorld, edge.to).length) continue;
-      }
-      walkingRouteCandidates.push({ from, to: edge.to, gate: edge.gate });
-    }
-  }
-  return { definitions, nodes, aliases, reverse, topology, baseSections, connectors, resourceCompatibility, resourceCompatibilityTargets, retainedResourcesByLocation, taskUnlocksByLocation, telegrabByLocation, walkingRouteCandidates, invalidSourceGates, diagnostics, resolve, world: travelWorld, retained, retainedResourceWorld, resourceBoundaryAllowed, membersOnlyBases,
+  const walkingRouteCandidates = buildWalkingRouteCandidates(reverse, travelWorld);
+  const walkingRouteCache = { cacheWalking: travelWorld.cacheWalking, sectionRoutes: travelWorld.sectionRoutes, candidates: walkingRouteCandidates };
+  return { definitions, nodes, aliases, reverse, topology, baseSections, connectors, resourceCompatibility, resourceCompatibilityTargets, retainedResourcesByLocation, taskUnlocksByLocation, telegrabByLocation, walkingRouteCandidates, walkingRouteCache, invalidSourceGates, diagnostics, resolve, world: travelWorld, retained, retainedResourceWorld, resourceBoundaryAllowed, membersOnlyBases,
     retentionRoots: { world, sectionEntrances, mixedBases, diagnosticKeys: diagnosticKeys.get(diagnostics) } };
 }
 
@@ -566,7 +572,7 @@ export function calculateAccess(index, state, memberId, { validTasks = new Set()
     if (!nodes.has(id)) diagnostic(result.diagnostics, 'missing-location', { location: id });
     else add(id, { manual: true });
   }
-  const resourceCompatibilityTargets = cacheSurface ? index.resourceCompatibilityTargets : null;
+  const resourceCompatibilityTargets = cacheSurface ? (index.resourceCompatibilityTargets ?? new Set(index.resourceCompatibility.map(entry => entry.to))) : null;
   const mappingByLegacy = mappingIndex ? mappingIndex.map : null;
   if (territory) for (const id of territory.sections) {
     // Recompute uncertain resource selectors with provenance below. Carrying
@@ -921,7 +927,16 @@ function collectAccessResources(index, result, { validTasks, membershipChecks })
  * Named interiors are not promoted into broad underground surface transit. */
 export function walkingConnections(index, validTasks) {
   const routes = [];
-  const candidates = index.walkingRouteCandidates;
+  let cache = index.walkingRouteCache;
+  if (!cache || cache.cacheWalking !== index.world.cacheWalking || cache.sectionRoutes !== index.world.sectionRoutes) {
+    cache = {
+      cacheWalking: index.world.cacheWalking,
+      sectionRoutes: index.world.sectionRoutes,
+      candidates: buildWalkingRouteCandidates(index.reverse, index.world),
+    };
+    index.walkingRouteCache = cache;
+  }
+  const candidates = cache.candidates;
   for (let i = 0; i < candidates.length; i++) {
     const edge = candidates[i];
     if (connectionGate(edge.gate, validTasks, null, null)) routes.push([edge.from, edge.to]);
