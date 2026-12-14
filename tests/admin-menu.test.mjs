@@ -93,7 +93,7 @@ test('Invite links, Accounts, Account and OBS overlays retain their startup dial
     createAccountPanel: () => ({ setSession() {}, open: () => opened.push('Account') }),
     createAccountsPanel: () => ({ setSession() {}, open: async () => opened.push('Accounts') }),
     createOverlayPanel: () => ({ open: async () => opened.push('OBS overlays') }),
-    loadArtStatus: async () => {}, loadTerrainManifest: async () => {},
+    loadArtStatus: async () => {}, loadTerrainManifest: async () => {}, bindTaskViewPreferences() {},
   });
   await assert.rejects(c.start(), error => error === stop);
   $('invites-open').dispatchEvent(new Event('click')); $('accounts-open').dispatchEvent(new Event('click')); $('account-open').dispatchEvent(new Event('click')); $('overlays-open').dispatchEvent(new Event('click'));

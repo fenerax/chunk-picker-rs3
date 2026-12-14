@@ -23,7 +23,7 @@ export function createScreenMap(c) {
     else section.append(c.el('p', 'Adding to the roll pool keeps the chunk locked. Other roll rules still apply. By default, remaining hand-added chunks are removed after you unlock a rolled chunk; change this in Chunk Rules.', 'status-detail'));
     return section;
   }
-  function renderState() {
+  function renderState(options) {
     if (!c.member()) return;
     c.syncViewCache?.();
     c.originalSync.refresh();
@@ -84,7 +84,8 @@ export function createScreenMap(c) {
     if (c.chunkId && !c.$('chunk-info').hidden && (c.accessSections && c.accessSectionsMember !== c.memberId || c.sandbox.active && ['unlock', 'challenges', 'clues', 'tasks'].includes(c.chunkTab ?? c.defaultChunkTab()) || !c.$('chunk-content').contains(document.activeElement)) && c.chunkSignature(c.chunkId) !== c.shownChunkSignature) c.showChunk(c.chunkId);
     c.refreshChunkNotes();
     c.refreshChunkSummary();
-    c.renderTasks();
+    // Adoption may leave the list to the load that paints the reply's own list.
+    if (options?.deferTasks !== true || !c.deferredTaskRender) c.renderTasks();
     c.$('map-hint').textContent = c.defaultMapHint ? c.defaultMapHint() : (c.sandbox.active ? 'Sandbox: click chunks to lock or unlock · Right-click or Search for details' : 'Drag to pan · Scroll to zoom · Click for chunk info');
     c.areaCheck?.refreshRevision();
     c.sandbox.refreshChrome();

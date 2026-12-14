@@ -227,3 +227,24 @@ export const usageEvents = Object.freeze([
   Object.freeze({"id":"dom:phone-task-panel","label":"Task list","kind":"open"}),
 ]);
 export const usageById = new Map(usageEvents.map(event => [event.id, event]));
+
+// These are the only interaction names accepted by Live timings. Keys are
+// fixed operation families. Neither a member nor the target of a click is sent.
+export const interactionLabels = Object.freeze({
+  'client-ui-roll': 'Roll a chunk',
+  'client-ui-unlock': 'Unlock or edit a chunk',
+  'client-ui-check': 'Update a task',
+  'client-ui-undo': 'Undo',
+  'client-ui-rules': 'Change rules or travel',
+  'client-ui-save': 'Save another change',
+  'client-ui-preview': 'Unlock preview',
+  'client-ui-planning': 'Chunk tasks',
+  'client-ui-search': 'Open search',
+  'client-ui-results': 'Search results',
+  'client-ui-filter': 'Task filters',
+  'client-ui-settings': 'Open settings',
+  'client-ui-details': 'Open task details',
+  'client-ui-map': 'Map controls',
+  'client-ui-player': 'Switch player or group',
+  'client-ui-tools': 'Open a tool',
+});

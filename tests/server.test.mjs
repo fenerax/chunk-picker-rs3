@@ -1,6 +1,9 @@
 import { fixtureDataset } from './helpers/server-dataset.mjs';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
+import { Worker } from 'node:worker_threads';
+import { countMapTasks } from '../app/web/map-task-counts.mjs';
+import { requestAllowed } from '../scripts/ci/gallery-support.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -243,7 +246,7 @@ test('browser entry point and its module dependencies are served through exact a
   for (const route of ['/map.mjs', '/display-world.mjs', '/core/rule-registry.mjs', '/core/rules.mjs']) assert.ok(seen.has(route), `${route} must be reachable from the entry point or optional full-state tools.`);
   for (const route of ['/data/world.mjs', '/tasks/rates.mjs']) assert.equal((await api(route)).status, 200, `Optional full reference dependency ${route} remains served.`);
   assert.ok(seen.has('/tasks/migration.mjs'), 'The rules module migration dependency must be reachable.');
-  for (const route of ['/core/transport-access.mjs', '/core/automatic-transport.mjs', '/teleports.mjs', '/data/transport-routes.mjs', '/data/transport-routes.2026-10-09.v2.json']) assert.ok(seen.has(route), `${route} must be browser-loadable even when transport admission defaults off.`);
+  for (const route of ['/core/transport-access.mjs', '/core/automatic-transport.mjs', '/teleports.mjs', '/data/transport-routes.mjs', '/data/transport-jewellery.mjs', '/data/transport-routes.2026-10-09.v2.json']) assert.ok(seen.has(route), `${route} must be browser-loadable even when transport admission defaults off.`);
   assert.equal((await api('/teleports.css')).status, 200);
   assert.equal((await api('/data/transport-routes.2026-10-09.v1.json')).status, 404, 'Unselected historical component metadata is not served.');
   assert.equal((await api('/data/transport-routes.2026-10-08.v1.json')).status, 404, 'Unselected historical metadata is not served.');
@@ -256,7 +259,49 @@ test('browser entry point and its module dependencies are served through exact a
   assert.equal((await api('/tasks/engine.mjs')).status, 404);
   const shellHtml = await (await api('/')).text();
   const sheetLinks = [...shellHtml.matchAll(/<link\s+rel="stylesheet"\s+href="([^"]+)"/g)].map(match => match[1]);
-  assert.deepEqual(sheetLinks, ['/app.css'], 'Served shell bundles startup stylesheets into one request');
+  assert.equal(sheetLinks.length, 1, 'Served shell bundles startup stylesheets into one request');
+  assert.match(sheetLinks[0], /^\/v\/[a-f0-9]{16}\/app\.css$/, 'Served shell uses a content-versioned immutable stylesheet');
+  const versionPrefix = sheetLinks[0].slice(0, -'/app.css'.length);
+  const scriptLinks = [...shellHtml.matchAll(/<script\s+type="module"\s+src="([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(scriptLinks, [`${versionPrefix}/app.mjs`], 'Served shell loads the single versioned browser module bundle');
+  const preloadLinks = [...shellHtml.matchAll(/<link\s+rel="modulepreload"\s+href="([^"]+)"/g)].map(match => match[1]);
+  assert.equal(preloadLinks.length, 0, 'Bundled shell needs no per-module modulepreload waterfall');
+  const versionedBundle = await api(`${versionPrefix}/app.mjs`, undefined, { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(versionedBundle.status, 200);
+  assert.equal(versionedBundle.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  assert.equal(versionedBundle.headers.get('content-encoding'), 'gzip');
+  assert.equal((await fetch(`${origin}${versionPrefix}/app.mjs`)).status, 401, 'Versioned bundle requires authentication');
+  const versionedBundled = await api(sheetLinks[0], undefined, { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(versionedBundled.status, 200);
+  assert.equal(versionedBundled.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  const versionedCss = await versionedBundled.text();
+  assert.ok(versionedCss.includes(`url(${versionPrefix}/favicon.svg)`), 'Versioned stylesheet rewrites hashed web assets');
+  assert.ok(!versionedCss.includes(`${versionPrefix}/assets/`), 'Versioned stylesheet does not advertise unhashed /assets/ URLs as immutable');
+  assert.equal((await api(`${versionPrefix}/assets/fontawesome/fa-solid-900.woff2`)).status, 404, 'External /assets/ routes are not served under /v/<digest>/');
+  const versionedMain = await api(`${versionPrefix}/main.mjs`);
+  assert.equal(versionedMain.status, 200);
+  assert.equal(versionedMain.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  const versionedRuntime = await api(`${versionPrefix}/data/dataset-runtime.json`);
+  assert.equal(versionedRuntime.status, 200);
+  assert.equal(versionedRuntime.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  const panelPath = `${versionPrefix}/data/panel-definitions.json`;
+  const panel = await api(panelPath);
+  assert.equal(panel.status, 200);
+  assert.equal(panel.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  assert.ok(requestAllowed(origin + panelPath, 'GET', origin), 'the gallery frame permits the static payload');
+  assert.equal(requestAllowed(origin + '/api/definitions?view=panel-v1', 'GET', origin), false);
+  const payload = await panel.json();
+  assert.equal(payload.datasetDigest, fixtureDataset.digest);
+  assert.deepEqual(payload, await (await api('/api/definitions?view=panel-v1')).json());
+  for (const path of ['/v/0000000000000000/data/panel-definitions.json', '/api/definitions?digest=obsolete']) {
+    const stale = await api(path);
+    assert.equal(stale.status, 404);
+    assert.equal((await stale.json()).code, 'ASSET_VERSION_CHANGED');
+  }
+  const staleVersion = await api('/v/0000000000000000/main.mjs');
+  assert.equal(staleVersion.status, 404, 'Mismatched asset version digest is rejected');
+  assert.equal(staleVersion.headers.get('cache-control'), 'private, no-store');
+  assert.equal((await fetch(`${origin}${versionPrefix}/main.mjs`)).status, 401, 'Versioned modules require authentication');
   const bundled = await api('/app.css', undefined, { headers: { 'Accept-Encoding': 'gzip' } });
   assert.equal(bundled.status, 200);
   assert.match(bundled.headers.get('content-type'), /^text\/css/);
@@ -555,6 +600,116 @@ test('task catalogue is read-authenticated, ETag-revalidated and digest-checked,
   assert.deepEqual(strip(hydratePlayV2(v2, catalogue)), strip(v1));
   // play-v2 names only task lists; other routes keep their ordinary views.
   assert.equal((await (await api('/api/state?view=play-v2')).json()).format, undefined);
+});
+
+test('pending BiS and out-of-order saved lists share 32 MiB and evict optional buffers first', async t => {
+  const initialState = createGroupState(['a', 'b', 'c', 'd'].map(id => ({ id, name: `Player ${id}` })));
+  const MiB = 1024 * 1024;
+  function shared(value, size) {
+    const bytes = Buffer.from(JSON.stringify(value)), result = new SharedArrayBuffer(size ?? bytes.length);
+    const target = Buffer.from(result);
+    target.fill(32); bytes.copy(target, target.length - bytes.length);
+    return result;
+  }
+  let prepare;
+  const { api } = await fixture(t, { definitions: taskDefinitions, initialState, predictionPrewarm: false, taskWorkerOptions: {
+    workerFactory() {
+      const worker = new EventEmitter();
+      worker.postMessage = message => queueMicrotask(() => {
+        if (message.type !== 'evaluate') {
+          if (message.id) worker.emit('message', { id: message.id, result: {} });
+          return;
+        }
+        const { id, input, pickerId, memberId } = message;
+        prepare = (owner, size, fingerprint = input) => worker.emit('message', { type: 'bis-prepared', input: fingerprint,
+          pickerId, memberId: owner, revision: 0, bisJSON: shared({ format: 'bis-v1', tasks: [] }, size) });
+        worker.emit('message', { id, cancelled: false, playJSON: shared({ format: 'play-v1', tasks: [] }, MiB) });
+      });
+      worker.terminate = async () => worker.emit('exit', 0);
+      queueMicrotask(() => worker.emit('message', { type: 'ready', catalogue: [], supports: ['evaluate'] }));
+      return worker;
+    },
+  } });
+  const save = async id => {
+    const response = await api(`/api/tasks?memberId=${id}&view=play-v1`);
+    assert.equal(response.status, 200); await response.arrayBuffer();
+  };
+  const cache = async () => (await (await api('/api/diagnostics')).json()).viewerTaskCache;
+  await save('a');
+  prepare('b', 15 * MiB); prepare('c', 16 * MiB); prepare('d', MiB);
+  assert.equal((await cache()).playBytes, 32 * MiB, 'third pending buffer cannot displace a list');
+  await save('c');
+  assert.equal((await cache()).playBytes, 18 * MiB, 'c adopts its own buffer, pending b goes first');
+  prepare('b', MiB, 'superseded');
+  assert.equal((await cache()).playBytes, 18 * MiB);
+  await save('b'); prepare('b', 13 * MiB);
+  assert.equal((await cache()).playBytes, 32 * MiB, 'preparation after the list also respects the cap');
+  await save('d');
+  const retained = await cache();
+  assert.equal(retained.entries, 4);
+  assert.equal(retained.playBytes, 17 * MiB, 'the oldest retained BiS goes before any primary list');
+});
+
+test('a BiS evaluation retains map badges, spectator locations and plugin tasks here', async t => {
+  const initialState = createGroupState([{ id: 'player1', name: 'Player 1', unlocked: ['12341'] }]);
+  const views = [];
+  const { api, origin } = await fixture(t, { definitions: taskDefinitions, initialState, taskWorkerOptions: {
+    workerFactory(workerData) {
+      const worker = new Worker(new URL('../app/tasks/worker.mjs', import.meta.url), { workerData });
+      const send = worker.postMessage.bind(worker);
+      worker.postMessage = message => {
+        if (message.type === 'evaluate') views.push(message.resultView);
+        // Force an on-demand BiS evaluation even if the worker finishes its idle work first.
+        send(message.resultView === 'play-v1' ? { ...message, reportProgress: false } : message);
+      };
+      return worker;
+    },
+  } });
+  const created = await (await api('/api/invites', { label: 'Spectator', viewer: true })).json();
+  const joined = await fetch(created.link, { redirect: 'manual' });
+  const headers = { Cookie: joined.headers.get('set-cookie').split(';')[0] };
+  const { key } = await (await api('/api/game-plugin/keys', { memberId: 'player1', label: 'Synthetic map' })).json();
+  const plugin = { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Origin: origin };
+  const report = await fetch(origin + '/api/plugin/v1/report', { headers: plugin, method: 'POST',
+    body: JSON.stringify({ v: 1, seq: 1, sentAt: new Date().toISOString(), position: { x: 48, z: 53, floor: 0 } }) });
+  assert.equal(report.status, 200);
+  const playPath = '/api/tasks?memberId=player1&view=play-v1';
+  const play = await (await api(playPath)).json();
+  const counts = result => countMapTasks({ state: initialState, results: [result], registry: createRuleRegistry(), memberId: 'player1' });
+  assert.ok(counts(play).get('12341') > 0);
+  const bis = await (await api('/api/tasks?memberId=player1&view=bis-v1')).json();
+  assert.equal(bis.format, 'bis-v1'); assert.equal(bis.taskLocations, undefined);
+  assert.deepEqual(views, ['play-v1', 'bis-v1']);
+  const spectator = await (await fetch(origin + playPath, { headers })).json();
+  assert.deepEqual(spectator.taskLocations, play.taskLocations);
+  assert.deepEqual(counts(spectator), counts(play));
+  const tasks = await (await fetch(origin + '/api/plugin/v1/tasks', { headers: plugin })).json();
+  assert.equal(tasks.hereCount, counts(play).get('12341'));
+  assert.ok(tasks.here.some(row => play.taskLocations[row.id]?.includes('12341')));
+});
+
+test('bis-v1 task view serves compact BiS matching full view and upgrades cleanly to full details', async t => {
+  const initialState = createGroupState([{ id: 'player1', name: 'Player 1' }, { id: 'player2', name: 'Player 2' }]);
+  initialState.members[0].unlocked = ['12341'];
+  const { api, origin } = await fixture(t, { definitions: taskDefinitions, initialState });
+  const bis = await (await api('/api/tasks?memberId=player1&view=bis-v1')).json();
+  assert.equal(bis.format, 'bis-v1');
+  assert.equal(bis.memberId, 'player1');
+  assert.equal(bis.stateRevision, 0);
+  assert.ok(bis.currentBiS && typeof bis.currentBiS === 'object');
+  assert.equal(bis.activityInfo, undefined);
+  assert.ok(Array.isArray(bis.tasks));
+  const full = await (await api('/api/tasks?memberId=player1')).json();
+  assert.deepEqual(bis.currentBiS, full.currentBiS);
+  assert.ok(full.activityInfo && typeof full.activityInfo === 'object');
+  // View-only invitations can read the retained bis-v1 reply without waking a worker.
+  const created = await (await api('/api/invites', { label: 'Spectator', viewer: true })).json();
+  const joined = await fetch(created.link, { redirect: 'manual' });
+  assert.equal(joined.status, 303);
+  const viewerCookie = joined.headers.get('set-cookie').split(';')[0];
+  const viewerBis = await (await fetch(`${origin}/api/tasks?memberId=player1&view=bis-v1`, { headers: { Cookie: viewerCookie } })).json();
+  assert.equal(viewerBis.format, 'bis-v1');
+  assert.deepEqual(viewerBis.currentBiS, bis.currentBiS);
 });
 
 test('display preference saves reuse task facts at the new revision while personal completion invalidates them', async t => {

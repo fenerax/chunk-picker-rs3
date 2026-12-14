@@ -3,3 +3,8 @@
 .timings-page table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
 .timings-page th,.timings-page td{text-align:left;padding:var(--space-4);border-bottom:var(--border-thin) solid currentColor;white-space:nowrap}
 .timings-page input{width:7rem}.timings-page button{margin:var(--space-2)}
+.timings-page h2{margin-top:var(--space-7)}
+.timings-page h3,.timings-page details,.timings-page p{margin-block:var(--space-4)}
+.timings-page p{max-width:76ch;line-height:1.45}
+.timings-page summary{cursor:pointer;text-decoration:underline;text-underline-offset:.15em}
+.timings-page [id^="interactions-"] td:first-child,.timings-page [id^="interactions-"] th:first-child{position:sticky;left:0;background:var(--bg)}

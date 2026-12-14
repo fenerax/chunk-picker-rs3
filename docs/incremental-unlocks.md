@@ -118,3 +118,9 @@ This proves the tested results, not the latency target or complete dependency
 propagation through access and processing. Predicate validation still visits
 the existing task-check frontier. Further work must reduce the collectors and
 publication/projection work before this can replace the default calculation.
+
+The [December 12 A/B](perf/incremental-unlock-ab-2026-12.md) measured the
+flag on synthetic Members unlocks. The solver-enabled smoke test bypassed
+incremental reuse. With the solver off, incremental reused about 99.7% of
+checks but disabled the closure seed and took ten processing passes where
+the default took one or two. Concurrent tests limit the timing comparison.

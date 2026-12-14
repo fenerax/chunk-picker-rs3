@@ -477,6 +477,26 @@ Cold means browser cache and server process startup. OS file caches and Chrome's
 
 Optional `startupVariantMs` and `startupStateResponseMs` report saved-rule preparation and initial play-state response preparation, including Brotli/gzip encoding, before the server binds. Existing spawn-to-ready time includes this work. Readiness IPC carries numeric timings when the server exposes them; the existing authenticated post-suite diagnostics capture supplies a fallback. Older servers produce `null`/`—`. The separate preparation table identifies work completed during startup; calculation, navigation and network measurement boundaries remain unchanged.
 
+## Incremental unlock A/B
+
+```sh
+node scripts/perf/incremental-unlock-ab.mjs --out .local/perf/incremental-ab --rolls 8 --order AB --solver off
+```
+
+This compares the default calculation with `RS3_INCREMENTAL_UNLOCKS=1` on the
+synthetic 100-chunk Members BFS fixture, using the December 1 roll order. Each
+variant runs in a fresh child process with the production calculator worker.
+No server, store or save is involved. `--solver pack` (the default) publishes
+the cold-solver pack into a temporary warm store first; `--solver off` sets
+`RS3_WASM_SOLVER=0`. A preload records each evaluation's
+`unlockCalculation` path and reason, reused and calculated checks, solver use
+and processing passes. The runner rejects different fixtures, datasets or roll
+orders. It compares each later run's normalized `play-v1` hashes to the first
+default run and exits unsuccessfully on a mismatch. Timings end at the parsed
+calculator reply, before the browser displays tasks. Run it under
+the heavy-work lock. Results are in
+[incremental-unlock-ab-2026-12.md](../../docs/perf/incremental-unlock-ab-2026-12.md).
+
 ## Unlock calculation and CPU attribution
 
 ```powershell

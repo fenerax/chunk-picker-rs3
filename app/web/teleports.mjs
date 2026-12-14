@@ -2,6 +2,12 @@ import { browserUUID } from './save-address.mjs';
 import { amountInput, parseAmount } from './amount-input.mjs';
 
 const groups = [['lodestones', 'Lodestones'], ['spells', 'Spells'], ['items', 'Items'], ['transport', 'Transport']];
+export function partnerRouteReason(reason) {
+  if (reason === 'no route out') return 'No verified route there';
+  if (reason === 'no route back') return 'No verified way back to your chunks';
+  if (reason === 'no reachable section entry') return 'No verified entry to this part of the chunk';
+  return reason;
+}
 const overrideChoices = [{ value: 'auto', label: 'Automatic' }, { value: 'true', label: 'I can use it' }, { value: 'false', label: 'I can’t use it' }];
 const unresolvedEndpointReasons = new Set([
   'station coordinate needs exact decoded tile evidence',
@@ -63,17 +69,18 @@ if (globalThis.document?.head && !document.querySelector('link[data-teleports-st
 }
 
 /** Personal route review. No catalogue response mutates saved state. */
-export function openTeleportsDialog(ctx, { uuid = browserUUID } = {}) {
+export function openTeleportsDialog(ctx, { uuid = browserUUID, interaction } = {}) {
   const { el, input, field, select, button } = ctx;
   const advanced = () => ctx.advanced?.() ?? ctx.preferences?.()?.advanced === true;
   const destinationLabel = (name, id) => name ? `${ctx.plain?.(name) ?? name}${advanced() ? ` · Chunk ${id}` : ''}` : `Chunk ${id}`;
   const requestedMember = ctx.memberId();
   const owner = () => ctx.state().members.find(row => row.id === requestedMember);
+  const canEditFacts = () => ctx.canWriteTravelFacts?.(requestedMember) ?? ctx.canWriteMember?.(requestedMember) ?? ctx.canWrite?.() ?? true;
   if (!owner()) throw new Error('Select a player before opening Teleports.');
   const content = el('div', undefined, 'teleports-panel');
   const generation = ctx.openDialog(`${owner().name}’s Teleports`, content);
   const current = () => ctx.memberId() === requestedMember && ctx.dialogCurrent(generation);
-  let request = 0, controller, saving = false;
+  let request = 0, controller, saving = false, initialInteraction = interaction;
   const controls = [];
   const customStatuses = new Map();
   let feedback, catalogue;
@@ -105,6 +112,50 @@ export function openTeleportsDialog(ctx, { uuid = browserUUID } = {}) {
     });
     return { wrap, control };
   }
+  function jewelleryForm(rows, revision) {
+    const items = new Map(rows.filter(row => row.jewellery && !row.reasons?.includes('Members only.'))
+      .map(row => [row.jewellery.resource, row.jewellery]));
+    if (!items.size) return;
+    const editable = canEditFacts();
+    const details = el('details', undefined, 'teleports-custom teleports-jewellery');
+    const form = el('form', undefined, 'teleports-coins'), fields = new Map();
+    const help = el('p', 'Enter charges this player can use, including any from group storage. Two full Enlightened amulets give 10 charges. Trips check this number without spending it. Clear a field to remove your count. Repeatable supplies still count. Check Wilderness teleport limits in-game if you have PvP enabled.', 'teleports-help');
+    help.id = 'jewellery-charge-help';
+    details.append(el('summary', 'Jewellery charges'), help, form);
+    for (const [resource, { item, full }] of items) {
+      const box = input('text');
+      box.id = `jewellery-charges-${fields.size}`;
+      box.value = String(owner().transportFacts?.items?.[resource] ?? '');
+      box.placeholder = `${full} when full`;
+      amountInput(box, { min: 0, max: 1e12, whole: true });
+      box.setAttribute('aria-describedby', help.id);
+      box.disabled = !editable;
+      if (editable) remember(box);
+      const group = field(item, box);
+      group.children[0]?.setAttribute('for', box.id);
+      form.append(group);
+      fields.set(resource, box);
+    }
+    async function saveCharges() {
+      if (!editable || !current()) return;
+      const facts = structuredClone(owner().transportFacts ?? {});
+      facts.items ??= {};
+      for (const [resource, box] of fields) {
+        const value = box.value.trim(), amount = parseAmount(value);
+        if (!value) delete facts.items[resource];
+        else if (!Number.isSafeInteger(amount) || amount < 0 || amount > 1e12) {
+          report('Enter a whole number of charges between 0 and 1 trillion.');
+          box.focus?.();
+          return;
+        } else facts.items[resource] = amount;
+      }
+      if (!Object.keys(facts.items).length) delete facts.items;
+      await save({ type: 'set-transport-facts', memberId: requestedMember, facts }, revision);
+    }
+    if (editable) form.append(remember(button('Save charges', saveCharges)));
+    form.addEventListener('submit', event => { event.preventDefault(); void saveCharges(); });
+    catalogue.append(details);
+  }
   function routeRow(row, revision) {
     const wrap = el('article', undefined, 'teleports-route');
     const body = el('div', undefined, 'teleports-route-body');
@@ -116,6 +167,12 @@ export function openTeleportsDialog(ctx, { uuid = browserUUID } = {}) {
     const rawReasons = [row.reason, ...(row.reasons ?? [])].filter(Boolean);
     const reasons = routeReasons(row, 'above');
     body.append(el('p', reasons.join(' · ') || 'No availability details returned.', 'teleports-reason'));
+    if (row.group === 'lodestones' && row.override !== false && /^\d+$/.test(destination)
+      && row.unknown?.some(issue => issue.requirement === 'endpoint' && issue.detail === 'station coordinate needs exact decoded tile evidence')
+      && ctx.state().members.some(member => member.unlocked?.includes(destination))
+      && !rawReasons.includes('Members only.')) {
+      body.append(el('p', `The landing area is unverified. If you have used this lodestone and walked into the unlocked area, you can add it as a custom teleport to chunk ${destination} below. Activation alone does not confirm the walk.`, 'teleports-help'));
+    }
     if (rawReasons.includes('Members only.') && ctx.rulesDialog) {
       body.append(button('Review members rule', () => { if (current()) return ctx.rulesDialog({ ruleId: 'content.f2p', memberId: requestedMember }); }));
     }
@@ -147,15 +204,17 @@ export function openTeleportsDialog(ctx, { uuid = browserUUID } = {}) {
     wrap.append(body, field('Override', choice)); return wrap;
   }
   async function loadCatalogue() {
+    const op = initialInteraction; initialInteraction = undefined;
     const token = ++request, revision = ctx.state().revision;
     controller?.abort(); controller = new AbortController();
     catalogue.setAttribute('aria-busy', 'true');
     catalogue.replaceChildren(el('p', 'Checking which teleports you can use…', 'teleports-empty'));
     try {
       const value = await ctx.api(`/api/teleports?member=${encodeURIComponent(requestedMember)}`, undefined, controller.signal);
-      if (!current() || token !== request) return;
+      if (!current() || token !== request) { op?.finish('interrupted'); return; }
       if (!scopeValid(revision) || value.memberId !== requestedMember || value.stateRevision !== revision) {
         catalogue.replaceChildren(el('p', 'The saved map changed while checking teleports. Refresh to see the latest personal availability.', 'teleports-empty'));
+        op?.finish('interrupted');
         return;
       }
       const rows = value.rows ?? []; ctx.onTravelRoutes?.(rows); const usable = rows.filter(row => row.available).length;
@@ -167,6 +226,7 @@ export function openTeleportsDialog(ctx, { uuid = browserUUID } = {}) {
       const membersOnly = row => !row.available && (row.reasons ?? [row.reason]).includes('Members only.');
       const folded = rows.filter(membersOnly).length;
       catalogue.replaceChildren(el('p', `${usable} of ${rows.length - folded} routes usable${folded ? ` · ${folded} members-only folded away` : ''}${value.automatic ? '' : ' · Preview: automatic is off'}`, 'teleports-count'));
+      jewelleryForm(rows, revision);
       if (!rows.length) catalogue.append(el('p', 'No automatic routes were found for this player.', 'teleports-empty'));
       for (const [id, title] of groups) {
         const routes = rows.filter(row => row.group === id);
@@ -185,13 +245,15 @@ export function openTeleportsDialog(ctx, { uuid = browserUUID } = {}) {
         }
         catalogue.append(section);
       }
+      op?.paint(current);
     } catch (error) {
-      if (!current() || token !== request || error.name === 'AbortError') return;
+      if (!current() || token !== request || error.name === 'AbortError') { op?.finish('interrupted'); return; }
       catalogue.replaceChildren(el('p', `Could not check teleport availability. ${error.message || String(error)}`, 'teleports-error'), button('Retry availability', loadCatalogue));
+      op?.finish('failed');
     } finally { if (current() && token === request) catalogue.setAttribute('aria-busy', 'false'); }
   }
   async function render() {
-    if (!current()) return;
+    if (!current()) { initialInteraction?.finish('interrupted'); initialInteraction = undefined; return; }
     const personal = owner(), revision = ctx.state().revision;
     controls.length = 0;
     customStatuses.clear();
@@ -210,7 +272,7 @@ export function openTeleportsDialog(ctx, { uuid = browserUUID } = {}) {
     amountInput(coins, { min: 0, max: 1e12, whole: true });
     const coinsField = field('Coins on hand', coins);
     const coinsLabel = coinsField.children[0]; coinsLabel?.setAttribute('for', coins.id);
-    const canEditCoins = ctx.canWriteMember?.(requestedMember) ?? ctx.canWrite?.() ?? true;
+    const canEditCoins = canEditFacts();
     coins.disabled = !canEditCoins;
     if (canEditCoins) remember(coins);
     coins.setAttribute('aria-describedby', 'transport-coins-help');

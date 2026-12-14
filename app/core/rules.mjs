@@ -46,7 +46,7 @@ const explicitlySelected = reasons => reasons.some(reason => reason.ruleId === '
 const typedEntry = reason => reason.ruleId === TRANSPORT_ACCESS_RULE
   || reason.ruleId === 'roll.teleports' && (typeof reason.destinationSection === 'string' || reason.verifiedTeleportDestination === true);
 
-export function teleportRollCandidates({ value, world, state, member, settings, needsAutomaticTravel }) {
+export function teleportRollCandidates({ value, world, state, member, settings, needsAutomaticTravel, transportMemo }) {
   if (!value) return [];
   const owners = settings['roll.teleportScope'] === 'group' ? state.members : [member];
   const candidates = [];
@@ -54,7 +54,7 @@ export function teleportRollCandidates({ value, world, state, member, settings, 
     let routes;
     const routeOptions = {
       transportRoutes: world.transportRoutes, transportFactsByMember: world.transportFactsByMember,
-      sectionOverrides: effectiveSectionOverrides(state, owner) };
+      sectionOverrides: effectiveSectionOverrides(state, owner), transportMemo };
     let personal = (owner.teleports ?? []).length ? personalTeleportRows(world, state, owner.id, [], routeOptions) : [];
     if (settings['travel.automatic'] && personal.some(row => !row.available && owner.teleports.find(saved => saved.id === row.id)?.available)) {
       routes = evaluateTransportRoutes(world, state, owner.id, routeOptions);
@@ -85,15 +85,15 @@ const authoredRuleHooks = Object.freeze([
   { id: SKILL_GUIDE_CORRECTIONS_RULE, },
   { id: 'access.shared', },
   { id: 'travel.automatic', },
-  { id: TRANSPORT_ACCESS_RULE, candidates({ value, world, state, member, needsAutomaticTravel }) {
+  { id: TRANSPORT_ACCESS_RULE, candidates({ value, world, state, member, needsAutomaticTravel, transportMemo }) {
       if (!value) return [];
       if (state.rules?.['travel.automatic'] && needsAutomaticTravel?.(false) === false) return [];
       const claimed = new Set(member.unlocked ?? []), overrides = effectiveSectionOverrides(state, member);
       const initial = world.cacheWalking ? surfaceReachability(world, claimed, overrides, { f2p: state.rules?.['content.f2p'] !== false }) : findReachableSections(world, claimed, overrides);
       if (!world.cacheWalking) for (const base of claimed) if (world.sectionTopology.get(base)?.has('0')) initial.add(base);
-      const paths = transportReachabilityPaths(world, state, member.id, initial, { claimed, sectionOverrides: overrides, transportRoutes: world.transportRoutes, transportFactsByMember: world.transportFactsByMember });
-      const budget = transportBudget(state, member.id, world.transportFactsByMember, world);
-      const routes = evaluateTransportRoutes(world, state, member.id, { sectionOverrides: effectiveSectionOverrides(state, member), transportRoutes: world.transportRoutes, transportFactsByMember: world.transportFactsByMember });
+      const paths = transportReachabilityPaths(world, state, member.id, initial, { claimed, sectionOverrides: overrides, transportRoutes: world.transportRoutes, transportFactsByMember: world.transportFactsByMember, transportMemo });
+      const budget = transportBudget(state, member.id, world.transportFactsByMember, world, undefined, transportMemo);
+      const routes = evaluateTransportRoutes(world, state, member.id, { sectionOverrides: overrides, transportRoutes: world.transportRoutes, transportFactsByMember: world.transportFactsByMember, transportMemo });
       return routes.filter(route => route.available).flatMap(route => {
         const legs = route.global ? paths.size ? [{ to: route.to }] : [] : transportEdges([route]).filter(edge =>
           (paths.get(edge.from) ?? []).some(cost => affordableTransportCost(addTransportCosts(cost, edge.cost), budget)));
@@ -106,24 +106,28 @@ const authoredRuleHooks = Object.freeze([
     },
   },
   {
-    id: 'roll.adjacent', candidates({ value, world, accessible, settings, state, member }) {
+    id: 'roll.adjacent', candidates({ value, world, accessible, settings, state, member, transportMemo }) {
       if (!value || settings['roll.neighborMode'] === 'manual') return [];
       const candidates = [];
       const overrides = effectiveSectionOverrides(state, member);
       if (world.cacheWalking && settings['roll.neighborMode'] === 'accessible') {
-        const reached = new Set(reachableSections(world, state, member.id));
-        for (const [base, topology] of world.cacheWalking.topology) {
-          if (accessible.has(base)) continue;
+        const reached = new Set(reachableSections(world, state, member.id, undefined, transportMemo));
+        const neighborBases = new Set();
+        for (const base of accessible) for (const neighbor of world.neighbors.get(base) ?? []) if (!accessible.has(neighbor)) neighborBases.add(neighbor);
+        for (const base of neighborBases) {
+          const topology = world.cacheWalking.topology.get(base);
+          if (!topology) continue;
+          const neighbors = world.neighbors.get(base);
           for (const [section, edges] of topology) {
             if (componentBlocked(world, `${base}-${section}`, overrides)) continue;
-            for (const edge of edges) if (reached.has(edge) && world.neighbors.get(base)?.includes(edge.split('-')[0])) {
+            for (const edge of edges) if (reached.has(edge) && neighbors?.includes(edge.split('-')[0])) {
               candidates.push({ id: base, destinationSection: section, detail: `Verified walking connection from ${placeName(world, edge)} to ${placeName(world, `${base}-${section}`)}.` });
             }
           }
         }
         return candidates;
       }
-      const sections = settings['roll.neighborMode'] === 'accessible' ? new Set(reachableSections(world, state, member.id)) : null;
+      const sections = settings['roll.neighborMode'] === 'accessible' ? new Set(reachableSections(world, state, member.id, undefined, transportMemo)) : null;
       for (const base of [...accessible].sort(compare)) {
         for (const id of world.neighbors.get(base) ?? []) {
           if (sections) {
@@ -256,23 +260,58 @@ function findReachableSections(world, accessible, overrides) {
 }
 
 /** Sorted reachable nonzero sections; only unlocked bases and personal overrides contribute. */
-export function reachableSections(world, state, memberId, registry = defaultRegistry) {
+export function reachableSections(world, state, memberId, registry = defaultRegistry, transportMemo) {
+  let memoMap;
+  if (transportMemo) {
+    let byWorld = transportMemo.reachableSections;
+    if (!byWorld) transportMemo.reachableSections = byWorld = new WeakMap();
+    let byState = byWorld.get(world);
+    if (!byState) byWorld.set(world, byState = new WeakMap());
+    let byRegistry = byState.get(state);
+    if (!byRegistry) byState.set(state, byRegistry = new WeakMap());
+    memoMap = byRegistry.get(registry);
+    if (!memoMap) byRegistry.set(registry, memoMap = new Map());
+    const cached = memoMap.get(memberId);
+    if (cached) return cached;
+  }
   const { member, settings } = memberContext(state, memberId, registry);
   const accessible = new Set(member.unlocked ?? []);
+  const overrides = effectiveSectionOverrides(state, member);
+  let result;
   if (world.cacheWalking) {
-    const reached = expandTransportReachability(world, state, memberId, surfaceReachability(world, accessible, effectiveSectionOverrides(state, member), { f2p: settings['content.f2p'] }),
-      { claimed: accessible, sectionOverrides: effectiveSectionOverrides(state, member), transportRoutes: world.transportRoutes, transportFactsByMember: world.transportFactsByMember });
-    return [...new Set([...reached, ...projectLegacySections(world, reached)])].sort(compare);
+    const reached = expandTransportReachability(world, state, memberId, surfaceReachability(world, accessible, overrides, { f2p: settings['content.f2p'] }),
+      { claimed: accessible, sectionOverrides: overrides, transportRoutes: world.transportRoutes, transportFactsByMember: world.transportFactsByMember, transportMemo });
+    result = [...new Set([...reached, ...projectLegacySections(world, reached)])].sort(compare);
+  } else {
+    const initial = findReachableSections(world, accessible, overrides);
+    if (settings[TRANSPORT_ACCESS_RULE]) for (const base of accessible) if (world.sectionTopology.get(base)?.has('0')) initial.add(base);
+    result = [...expandTransportReachability(world, state, memberId, initial, { claimed: accessible, sectionOverrides: overrides, transportRoutes: world.transportRoutes, transportFactsByMember: world.transportFactsByMember, transportMemo })].sort(compare);
   }
-  const initial = findReachableSections(world, accessible, effectiveSectionOverrides(state, member));
-  if (settings[TRANSPORT_ACCESS_RULE]) for (const base of accessible) if (world.sectionTopology.get(base)?.has('0')) initial.add(base);
-  return [...expandTransportReachability(world, state, memberId, initial, { claimed: accessible, sectionOverrides: effectiveSectionOverrides(state, member), transportRoutes: world.transportRoutes, transportFactsByMember: world.transportFactsByMember })].sort(compare);
+  memoMap?.set(memberId, result);
+  return result;
 }
 
 /** Map/UI travel evidence; task access supplies its richer gated section sets. */
-export function partnerConnections(world, state, memberId, registry = defaultRegistry) {
-  return evaluatePartnerConnections(world, state, memberId, { sectionOverrides: effectiveSectionOverrides(state, memberContext(state, memberId, registry).member), sectionsByMember: Object.fromEntries(state.members.map(owner => [owner.id, reachableSections(world, state, owner.id, registry)])),
-    ...(state.rules?.[TRANSPORT_ACCESS_RULE] ? { personalTravelSeeds: reachableSections(world, { ...state, rules: { ...state.rules, [TRANSPORT_ACCESS_RULE]: false } }, memberId, registry) } : {}) });
+export function partnerConnections(world, state, memberId, registry = defaultRegistry, transportMemo) {
+  let memoMap;
+  if (transportMemo) {
+    let byWorld = transportMemo.partnerConnections;
+    if (!byWorld) transportMemo.partnerConnections = byWorld = new WeakMap();
+    let byState = byWorld.get(world);
+    if (!byState) byWorld.set(world, byState = new WeakMap());
+    let byRegistry = byState.get(state);
+    if (!byRegistry) byState.set(state, byRegistry = new WeakMap());
+    memoMap = byRegistry.get(registry);
+    if (!memoMap) byRegistry.set(registry, memoMap = new Map());
+    const cached = memoMap.get(memberId);
+    if (cached) return cached;
+  }
+  const memo = transportMemo ?? {};
+  const noTransportState = state.rules?.[TRANSPORT_ACCESS_RULE] ? { ...state, rules: { ...state.rules, [TRANSPORT_ACCESS_RULE]: false } } : null;
+  const result = evaluatePartnerConnections(world, state, memberId, { sectionOverrides: effectiveSectionOverrides(state, memberContext(state, memberId, registry).member), sectionsByMember: Object.fromEntries(state.members.map(owner => [owner.id, reachableSections(world, state, owner.id, registry, memo)])),
+    ...(noTransportState ? { personalTravelSeeds: reachableSections(world, noTransportState, memberId, registry, memo) } : {}), transportMemo: memo });
+  memoMap?.set(memberId, result);
+  return result;
 }
 
 // A frozen Map/Set still permits set/add. Proxy copied collections instead, with
@@ -381,7 +420,7 @@ export function checkedPrecomputedRollPool(token, world, state, memberId, regist
 }
 
 /** Evaluate roll candidates without changing unlocks, selections, or teleport availability. */
-export function evaluateRollPool(world, state, memberId, registry = defaultRegistry) {
+export function evaluateRollPool(world, state, memberId, registry = defaultRegistry, transportMemo) {
   if (!(world?.chunks instanceof Map) || !(world.neighbors instanceof Map) || !(world.walkable instanceof Set) || !(world.f2p instanceof Set)) {
     throw new TypeError('World needs chunks/neighbors Maps and walkable/f2p Sets.');
   }
@@ -417,6 +456,7 @@ export function evaluateRollPool(world, state, memberId, registry = defaultRegis
     }
     return blockers;
   };
+  const memo = transportMemo ?? {};
   // Built-in exclusions cannot reject an already eligible destination when
   // another inclusion reason is added. Skip redundant supply evaluation only
   // with this trusted registry; custom hooks can inspect every travel reason.
@@ -442,11 +482,11 @@ export function evaluateRollPool(world, state, memberId, registry = defaultRegis
     // superset can reject impossible catalogue endpoints before any supplies
     // are derived. Roll-only destination certificates stay in the raw path.
     return physicalTransportRoutes(world, state, member.id, { transportRoutes: catalogue,
-      transportFactsByMember: world.transportFactsByMember, sectionOverrides: effectiveSectionOverrides(state, member) })
+      transportFactsByMember: world.transportFactsByMember, sectionOverrides: effectiveSectionOverrides(state, member), transportMemo: memo })
       .some(route => route.available && (!unnecessary(route.to?.split('-')[0])
         || !route.global && route.bidirectional && !unnecessary(route.from?.split('-')[0])));
   } : undefined;
-  const trustedContext = { ...hookContext, needsAutomaticTravel };
+  const trustedContext = { ...hookContext, needsAutomaticTravel, transportMemo: memo };
   let customContext;
   const contextFor = definition => {
     if (trustedDefinitions.has(definition)) return trustedContext;

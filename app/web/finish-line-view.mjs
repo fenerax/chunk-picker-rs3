@@ -3,6 +3,7 @@ import { memberDisplay } from './screen-ui.mjs';
 import { buildFinishLineModel } from './finish-line-model.mjs';
 import { createFinishLineCopy } from './finish-line-copy.mjs';
 import { loadBiSMemberResult } from './bis-results.mjs';
+import { ensureIdentityDataset } from '../dataset-runtime.mjs';
 
 /** Shared checklist, with personal facts and a small explicit editing mode. */
 export function renderFinishLine(c, model, { edit = false, expanded = new Set(), save, addCustom, canTick = () => false, customDraft = '', onCustomDraft = () => {} } = {}) {
@@ -89,16 +90,15 @@ export function createFinishLineView(c) {
   let active, sequence = 0, loading;
   const current = run => active && run === sequence && c.dialogCurrent(active.generation);
   async function savedResults() {
-    await c.ensureFullDefinitions?.();
-    const results = new Map();
-    for (const member of c.state.members) {
-      try { results.set(member.id, await loadBiSMemberResult(c, member.id)); }
+    await Promise.all([(c.ensurePanelDefinitions ?? c.ensureFullDefinitions)?.(), c.dataset?.ensureIdentity ? c.dataset.ensureIdentity() : ensureIdentityDataset()]);
+    const entries = await Promise.all(c.state.members.map(async member => {
+      try { return [member.id, await loadBiSMemberResult(c, member.id)]; }
       catch (error) {
         if (error.code !== 'TASK_RESULTS_UNAVAILABLE') throw error;
-        results.set(member.id, { memberId: member.id, stateRevision: c.state.revision, tasks: [] });
+        return [member.id, { memberId: member.id, stateRevision: c.state.revision, tasks: [] }];
       }
-    }
-    return results;
+    }));
+    return new Map(entries);
   }
   function load(force = false) {
     if (!active || !c.dialogCurrent(active.generation)) return Promise.resolve();
@@ -159,10 +159,17 @@ export function createFinishLineView(c) {
       active.content.setAttribute('aria-busy', String(!!active.saving));
       if (active.saving) for (const node of active.content.querySelectorAll?.('input,button') ?? []) node.disabled = true;
       if (focusLabel) [...active.content.querySelectorAll?.('[aria-label]') ?? []].find(node => node.getAttribute('aria-label') === focusLabel)?.focus();
-    } catch {
+    } catch (error) {
       if (!current(run)) return;
       active.rendered = undefined;
-      active.content.replaceChildren(c.el('p', 'Finish line could not be loaded. Try again.', 'status-detail'), c.button('Refresh finish line', () => load(true)));
+      if (error?.code === 'ASSET_VERSION_CHANGED') {
+        active.content.replaceChildren(
+          c.el('p', 'A newer version of the picker is available. Refresh the page to view the finish line.', 'status-detail'),
+          c.button('Refresh picker', () => globalThis.location?.reload?.()),
+        );
+      } else {
+        active.content.replaceChildren(c.el('p', 'Finish line could not be loaded. Try again.', 'status-detail'), c.button('Refresh finish line', () => load(true)));
+      }
       active.content.setAttribute('aria-busy', 'false');
     }
     })();

@@ -88,6 +88,10 @@ test('gallery browser safety continues to block real Usage GET, POST and beacons
   context.fetch('/assets/example.png'); assert.equal(requests.length, 1);
   // Game data loads before any sample renders; it is read-only, so the preview may fetch it.
   context.fetch('/data/dataset-runtime.json'); context.fetch('/gallery-fixture-data.json?digest=x'); assert.equal(requests.length, 3);
+  const panel = '/v/0123456789abcdef/data/panel-definitions.json';
+  context.fetch(panel); assert.equal(requests.length, 4);
+  assert.throws(() => context.fetch(panel, { method: 'POST' }), /Not saved: gallery/);
+  assert.throws(() => context.fetch('/api/definitions?view=panel-v1'), /Not saved: gallery/);
   assert.throws(() => context.fetch('/data/dataset-runtime.json', { method: 'POST' }), /Not saved: gallery/);
   assert.throws(() => context.fetch('/api/dataset-input?key=x'), /Not saved: gallery/);
   assert.throws(() => context.fetch('/data/../api/state'), /Not saved: gallery/);

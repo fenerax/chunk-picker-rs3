@@ -204,7 +204,7 @@ export async function prewarmCalculation({ root, dataDir, warmDirectory, maxMemb
   const loaded = await bootstrap.loadDatasetInputs(dataset, { loadTaskMap: false });
   const definitions = pipeline.prepareServerDefinitions(JSON.parse(loaded.definitionBytes), dataset);
   const world = buildWorld(definitions, { dataset, reviewedOverlays: true });
-  const rollInput = rules.createRollPoolCache(world, rules.createRuleRegistry(), { inputKey: reuse.createTaskReuseFingerprint() }).input(state);
+  const rollInput = rules.createRollPoolCache(world, rules.createRuleRegistry(), { inputKey: reuse.createRollPoolTaskFingerprint() }).input(state);
   const bytes = Buffer.from(JSON.stringify(definitions)), shared = new SharedArrayBuffer(bytes.length); Buffer.from(shared).set(bytes);
   const data = { definitionBytes: shared, datasetSelection: dataset.workerSelection(), datasetDigest: dataset.digest,
     datasetOptions: { reviewedOverlays: true }, preparedDatasetStages: pipeline.preparedDefinitionStages(definitions),

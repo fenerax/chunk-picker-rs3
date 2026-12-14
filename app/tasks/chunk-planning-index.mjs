@@ -34,8 +34,12 @@ export function chunkPlanningIndexBytes(index, baseline) {
 
 /** Numeric section IDs share a surface base. Hyphenated interior names do not. */
 export function baseLocationId(location) {
-  const id = String(location);
-  return /^\d+-\d+$/.test(id) ? id.split('-')[0] : id;
+  const id = typeof location === 'string' ? location : String(location);
+  const dash = id.indexOf('-');
+  if (dash <= 0 || dash === id.length - 1) return id;
+  for (let i = 0; i < dash; i++) { const c = id.charCodeAt(i); if (c < 48 || c > 57) return id; }
+  for (let i = dash + 1; i < id.length; i++) { const c = id.charCodeAt(i); if (c < 48 || c > 57) return id; }
+  return id.slice(0, dash);
 }
 
 // Declarations depend on the definitions and on the world's chunk and area
@@ -188,14 +192,19 @@ const NO_CHECKPOINT = () => {};
 export function chunkPlanningTaskKeys(definitions, tasks, world) {
   const steps = declarationIndexSteps(definitions, world, NO_CHECKPOINT, true);
   let next; do { next = steps.next(); } while (!next.done);
-  const declarations = next.value, canonical = canonicalFor(declarations.aliases), locationKeys = new Map();
+  const declarations = next.value, canonical = canonicalFor(declarations.aliases);
+  const locationKeys = declarations.locationKeys ??= new Map();
   const keys = location => {
     const id = canonical(location);
-    if (!locationKeys.has(id)) locationKeys.set(id, [...new Set([id, baseLocationId(id), ...(declarations.reverseAliases.get(id) ?? [])])]);
-    return locationKeys.get(id);
+    let cached = locationKeys.get(id);
+    if (!cached) {
+      cached = [...new Set([id, baseLocationId(id), ...(declarations.reverseAliases.get(id) ?? [])])];
+      locationKeys.set(id, cached);
+    }
+    return cached;
   };
   const expand = (kind, token) => {
-    const clean = String(token).replace(/\*/g, '');
+    const clean = typeof token === 'string' && !token.includes('*') ? token : String(token).replace(/\*/g, '');
     return values(definitions.codeItems?.[`${kind}Plus`]?.[clean] ?? clean);
   };
   const byTask = new Map();
@@ -205,20 +214,38 @@ export function chunkPlanningTaskKeys(definitions, tasks, world) {
       const id = canonical(location);
       if (!declarations.locations.has(id)) return;
       if (!found) byTask.set(task.id, found = new Set());
-      for (const key of keys(id)) found.add(key);
+      const ks = keys(id);
+      for (let i = 0; i < ks.length; i++) found.add(ks[i]);
     };
     const record = task.record ?? {};
-    for (const token of values(record.Chunks)) for (const location of expand('chunks', token)) add(location);
-    for (const [field, kind, aliasKind] of NAMED_FIELDS) {
-      for (const token of values(record[field])) for (const name of expand(aliasKind, token)) for (const location of declarations.sources.get(`${kind}:${name}`) ?? []) {
-        if (Array.isArray(record.SourceLocations) && record.SourceLocations.some(selector => selector?.field === field && selector.name === name
-          && (!Array.isArray(selector.locations) || !selector.locations.some(candidate => candidate === location)))) continue;
-        add(location);
+    if (record.Chunks != null) for (const token of values(record.Chunks)) for (const location of expand('chunks', token)) add(location);
+    const sourceLocations = Array.isArray(record.SourceLocations) ? record.SourceLocations : null;
+    for (let fi = 0; fi < NAMED_FIELDS.length; fi++) {
+      const [field, kind, aliasKind] = NAMED_FIELDS[fi];
+      const raw = record[field];
+      if (raw == null) continue;
+      for (const token of values(raw)) for (const name of expand(aliasKind, token)) {
+        const locs = declarations.sources.get(`${kind}:${name}`);
+        if (!locs) continue;
+        for (const location of locs) {
+          if (sourceLocations && sourceLocations.some(selector => selector?.field === field && selector.name === name
+            && (!Array.isArray(selector.locations) || !selector.locations.includes(location)))) continue;
+          add(location);
+        }
       }
     }
-    for (const source of task.sources ?? []) {
-      for (const location of [source.location, ...values(source.locations)]) if (location) add(location);
-      if (source.kind === 'chunks' && source.name) add(source.name);
+    const taskSources = task.sources;
+    if (taskSources) {
+      for (let i = 0; i < taskSources.length; i++) {
+        const source = taskSources[i];
+        if (source.location) add(source.location);
+        const sLocs = source.locations;
+        if (sLocs != null) {
+          if (Array.isArray(sLocs)) { for (let j = 0; j < sLocs.length; j++) if (sLocs[j]) add(sLocs[j]); }
+          else add(sLocs);
+        }
+        if (source.kind === 'chunks' && source.name) add(source.name);
+      }
     }
   }
   return byTask;

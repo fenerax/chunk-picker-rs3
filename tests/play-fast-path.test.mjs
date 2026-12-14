@@ -142,11 +142,25 @@ test('the play fast path matches JS discovery on empty and personal saves and ne
     }
   }
 
-  // Cache separation: a play-only result is never stored or returned to a
-  // full caller; a full result already cached answers a later fast request.
+  // Cache separation: a play-only result is never returned to a full caller;
+  // a repeat play-fast-path call reuses its hot play-only proof (e.g. across
+  // challenge ticks), and a full result already cached answers later fast calls.
   const state = personal(catalogue, { size: 41 });
   const first = withSolver(true, () => wasm.evaluate(state, 'p1', { playFastPath: true }));
   assert.equal(first.metrics.playOnly, true);
+  assert.equal(first.metrics.eligibilityCacheHit, false);
+  const tickedState = { ...state, members: state.members.map(m => m.id === 'p1'
+    ? { ...m, taskStatus: { ...m.taskStatus, [catalogue[0].id]: { challengeCompleted: true } } } : m) };
+  const tickedFast = withSolver(true, () => wasm.evaluate(tickedState, 'p1', { playFastPath: true }));
+  assert.equal(tickedFast.metrics.playOnly, true);
+  assert.equal(tickedFast.metrics.eligibilityCacheHit, true, 'closure-neutral challenge tick reuses hot play-only eligibility');
+  const custom = { ...state, tasks: [...state.tasks, { id: 'custom:added', label: 'Added goal', category: 'Custom' }] };
+  const declined = withSolver(true, () => wasm.evaluate(custom, 'p1', { playFastPath: true }));
+  assert.equal(declined.metrics.playOnly, undefined, 'a warm play proof cannot bypass the custom task fallback');
+  assert.equal(counts(wasm).playDeclineReason, 'custom-tasks');
+  const undone = withSolver(true, () => wasm.evaluate(state, 'p1', { playFastPath: true }));
+  assert.equal(undone.metrics.playOnly, true);
+  assert.equal(undone.metrics.eligibilityCacheHit, true);
   const full = withSolver(true, () => wasm.evaluate(state, 'p1'));
   assert.equal(full.metrics.playOnly, undefined, 'a full caller never receives the play-only result');
   assert.equal(full.metrics.eligibilityCacheHit, false);
@@ -404,10 +418,10 @@ test('compact play-v1 replies match with the fast path; every full-baseline call
 
   const on = await startWorker(true);
   t.after(() => on.terminate());
-  const checkPlay = async (state, memberId, input, exp, pickerId = 'legacy-shared') => {
+  const checkPlay = async (state, memberId, input, exp, pickerId = 'legacy-shared', { expectCached = false } = {}) => {
     const before = (await solverState(on)).playAccepted ?? 0;
     const reply = await request(on, playMsg(state, memberId, input, pickerId));
-    assert.equal((await solverState(on)).playAccepted, before + 1, `${input} took the fast path`);
+    assert.equal((await solverState(on)).playAccepted, expectCached ? before : before + 1, `${input} ${expectCached ? 'reused hot play-only cache' : 'took the fast path'}`);
     const keys = Object.keys(reply).filter(key => /JSON$/.test(key)).sort();
     assert(keys.includes('playJSON') && keys.includes('duoJSON') && keys.includes('duoSidebarJSON'), input);
     for (const key of ['playJSON', 'duoJSON', 'duoSidebarJSON']) {
@@ -422,7 +436,7 @@ test('compact play-v1 replies match with the fast path; every full-baseline call
     for (const memberId of ['p1', 'p2']) {
       const exp = expectedPlay.get(`${label}-${memberId}`);
       await checkPlay(state, memberId, `${label}-${memberId}-0`, exp);
-      if (label === 'personal' && memberId === 'p1') await checkPlay(state, memberId, `${label}-${memberId}-1`, exp);
+      if (label === 'personal' && memberId === 'p1') await checkPlay(state, memberId, `${label}-${memberId}-1`, exp, 'legacy-shared', { expectCached: true });
     }
   }
   await request(on, { type: 'prepare-rules', state: { revision: followUpState.revision, rules: followUpState.rules }, revision: followUpState.revision });
@@ -432,7 +446,7 @@ test('compact play-v1 replies match with the fast path; every full-baseline call
     await checkPlay(followUpState, 'p1', input, followUpExpectedPlay, input);
     // Repeat play-v1 under the same key exercises the play-only marker path
     // (no full baseline retained), and why-task below still upgrades in place.
-    if (name === 'why') await checkPlay(followUpState, 'p1', input, followUpExpectedPlay, input);
+    if (name === 'why') await checkPlay(followUpState, 'p1', input, followUpExpectedPlay, input, { expectCached: true });
     const ask = message.type === 'why-task' || message.type === 'how-task' ? { ...message, chunkId: subjectId } : message;
     const acceptedBefore = name === 'predict' ? (await solverState(on)).playAccepted ?? 0 : undefined;
     const reply = await request(on, { pickerId: input, state: followUpState, memberId: 'p1', input, ...ask });

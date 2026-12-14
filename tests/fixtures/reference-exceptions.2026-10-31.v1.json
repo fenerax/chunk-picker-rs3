@@ -2266,21 +2266,6 @@
       "path": [
         "challenges",
         "Construction",
-        "Construct a ~|fancy jewellery box|~",
-        "Items"
-      ],
-      "token": "Enlightened amulet*",
-      "required": 1,
-      "unresolved": [
-        "Enlightened amulet"
-      ],
-      "reason": "Retained unresolved selector reviewed against the audited namespace; no confirmed equivalent in this correction batch. Acquisition/variant or name review remains open; keep fail-closed."
-    },
-    {
-      "kind": "task-selector",
-      "path": [
-        "challenges",
-        "Construction",
         "Construct a ~|figurehead (furniture)|~",
         "Items"
       ],

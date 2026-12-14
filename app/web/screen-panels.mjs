@@ -25,12 +25,15 @@ export function createScreenPanels(c) {
   c.panelContext = { ...c.panelContext, viewCache: c.viewCache, $: c.$, onTravelRoutes: rows => { c.travelRouteNames ??= new Map(); for (const row of rows) if (row.name) c.travelRouteNames.set(row.id, row.name); }, canWrite: c.canWrite, advanced: c.advanced, skillIcon, itemIcon, state: () => c.state, compatibleTaskRevision: revision => c.compatibleTaskRevision(revision), result: () => c.result, memberId: () => c.memberId, world: () => c.world, definitions: () => c.definitions, selectedChunkId: () => c.chunkId, isChunkOpen: () => !c.$('chunk-info').hidden,
     dialogGeneration: () => c.dialogGeneration, beginDialogRequest: c.beginDialogRequest, dialogCurrent: c.dialogCurrent, isDialogOpen: () => c.$('tool-dialog').open, closeDialog: c.closeDialog,
     questMapControls: options => c.questMap.controls(options),
+    beginPlanning: retry => c.perfHud?.interactions?.begin('planning', retry),
     openXpChoices: id => c.openXpChoices(id),
     centerOnChunk: id => c.map.centerOnChunk(id), preferences: c.preferences, el: c.el, button: c.button, input: c.input, select: c.select, field: c.field, details: c.details, list: c.list, openDialog: c.openDialog, command: c.command, api: c.api, applyRuneMetrics: c.applyRuneMetrics, showError: c.showError, plain: c.plain, showTask: c.showTask,
-    showChunk: id => { c.closeDialog(); c.map.centerOnChunk(id); c.showChunk(id); }, ensureResult: c.ensureFullResult, ensureMemberResult: id => loadBiSMemberResult(c, id), ensurePlanningResult: c.ensurePlanningResult, rulesDialog: c.rulesDialog, startingChunk: () => c.mapTools.startingChunk(), mapDisplay: c.mapDisplay.open,
+    showChunk: id => { c.closeDialog(); c.map.centerOnChunk(id); c.showChunk(id); }, ensureResult: c.ensureFullResult, ensureBiSResult: id => c.sandbox.active ? c.ensureFullResult() : loadBiSMemberResult(c, id), ensureMemberResult: id => loadBiSMemberResult(c, id), ensurePlanningResult: c.ensurePlanningResult, rulesDialog: c.rulesDialog, startingChunk: () => c.mapTools.startingChunk(), mapDisplay: c.mapDisplay.open,
     predictUnlock: c.predictUnlock, unlockable: id => c.canWrite() && !!c.world?.surface.has(String(id)) && !c.member().unlocked.includes(String(id)) };
 
   c.panelContext.canWriteMember = id => c.canWrite() && !c.sandbox.active && (!c.sessionMember || c.sessionMember === id);
+  c.panelContext.canWriteTravelFacts = id => c.canWrite() && !c.sandbox.active
+    && (c.sessionAdmin || c.sessionMember === id || c.panelContext.guest === true);
   c.panelContext.canRenameMember = id => c.canWrite() && !c.sandbox.active && c.sessionMember === id;
   c.panelContext.isSandbox = () => c.sandbox.active;
   c.panelContext.supportsFeature = c.supportsFeature;

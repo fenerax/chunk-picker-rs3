@@ -5,6 +5,7 @@ import { loadBiSMemberResult } from './bis-results.mjs';
 import { createInfoPanels } from './info-panels.mjs';
 import { loadIcons, skillIcon, itemIcon } from './icons.mjs';
 import { taskItemIcon } from './task-artwork.mjs';
+import { ensureIdentityDataset } from '../dataset-runtime.mjs';
 
 const value = number => number == null ? '—' : number.toLocaleString();
 const date = at => at ? new Date(at).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : '';
@@ -114,7 +115,7 @@ export function createProfileView(c) {
       // Spectators only read retained results. A newly created viewer link can
       // have a saved task list before full BiS details have been retained.
       if (error.code !== 'TASK_RESULTS_UNAVAILABLE') throw error;
-      await c.ensureFullDefinitions?.();
+      await (c.ensurePanelDefinitions ?? c.ensureFullDefinitions)?.();
       const revision = c.state.revision;
       return [c.result, c.normalPlayResults?.get(memberId), c.duoResultCache?.results().get(memberId)]
         .find(result => result?.memberId === memberId && result.stateRevision === revision)
@@ -139,7 +140,12 @@ export function createProfileView(c) {
       content.setAttribute('aria-busy', 'true');
       const refresh = message => content.replaceChildren(c.el('p', message, 'status-detail'), c.button('Refresh profile', load));
       try {
-        const [result, , rollStats] = await Promise.all([savedResult(memberId), (c.loadIcons ?? loadIcons)(), recordedDates(revision)]);
+        const [result, , rollStats] = await Promise.all([
+          savedResult(memberId),
+          (c.loadIcons ?? loadIcons)(),
+          recordedDates(revision),
+          c.dataset?.ensureIdentity ? c.dataset.ensureIdentity() : ensureIdentityDataset(),
+        ]);
         if (!current(request)) return;
         if (revision !== c.state.revision) { refresh('Your save changed. Refresh to see the latest profile.'); return; }
         const model = buildProfileModel(c.state, memberId, result, c.definitions, rollStats);
@@ -147,12 +153,21 @@ export function createProfileView(c) {
           if (!current(request)) return;
           if (c.state.revision !== revision) { refresh('Your save changed. Refresh to see the latest profile.'); return; }
           return createInfoPanels({ ...c.panelContext, memberId: () => memberId,
-            ensureResult: () => loadBiSMemberResult(c, memberId), canWrite: () => false, canWriteMember: () => false,
+            ensureBiSResult: () => loadBiSMemberResult(c, memberId),
+            ensureResult: () => c.ensureDuoDetails(memberId, true, false),
+            canWrite: () => false, canWriteMember: () => false,
             showTask: task => c.openDialog(task.label, c.el('p', c.plain(task.explanation ?? task.label))) }).currentBiS('Recorded obtained');
         } : undefined }));
-      } catch {
+      } catch (error) {
         if (!current(request)) return;
-        refresh(revision !== c.state.revision ? 'Your save changed. Refresh to see the latest profile.' : 'Profile could not be loaded. Try again.');
+        if (error?.code === 'ASSET_VERSION_CHANGED') {
+          content.replaceChildren(
+            c.el('p', 'A newer version of the picker is available. Refresh the page to view Profile.', 'status-detail'),
+            c.button('Refresh picker', () => globalThis.location?.reload?.()),
+          );
+        } else {
+          refresh(revision !== c.state.revision ? 'Your save changed. Refresh to see the latest profile.' : 'Profile could not be loaded. Try again.');
+        }
       } finally { if (current(request)) content.setAttribute('aria-busy', 'false'); }
     }
     chooser.addEventListener('change', load); await load();

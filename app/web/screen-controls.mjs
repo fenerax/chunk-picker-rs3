@@ -42,13 +42,26 @@ export function createScreenControls(c) {
     c.mapControlDiscovery = createMapControlDiscovery(c); c.mapControlDiscovery.mount();
     c.$('help-open')?.addEventListener('click', () => c.openDialog('Help', c.mapControls()));
     c.mapCapture?.mount();
-    c.$('member').addEventListener('change', () => { const nextMember = c.$('member').value; if (c.sandbox.active) { c.sandbox.exit(); c.notice('Sandbox closed. Start Sandbox again to try changes for this player.'); } c.memberId = nextMember; c.result = c.fullResult = undefined; c.taskRequest++; c.taskController?.abort(); c.closeDialog(); c.stickerPicker.close(); c.closeChunkMenu(); try { gameStorage().setItem('duo-member', c.memberId); } catch {} c.renderState(); c.map.centerOnUnlocked(); c.scheduleTasks(); });
+    c.$('member').addEventListener('change', () => {
+      const nextMember = c.$('member').value;
+      if (c.sandbox.active) { c.sandbox.exit(); c.notice('Sandbox closed. Start Sandbox again to try changes for this player.'); }
+      c.memberId = nextMember;
+      c.perfHud?.interactions?.begin('player')?.waitForTasks(c.state.revision);
+      c.result = c.fullResult = undefined; c.taskRequest++; c.taskController?.abort();
+      c.closeDialog(); c.stickerPicker.close(); c.closeChunkMenu();
+      try { gameStorage().setItem('duo-member', c.memberId); } catch {}
+      c.renderState(); c.map.centerOnUnlocked(); c.scheduleTasks();
+    });
     if (c.canWrite()) c.sandbox.mount();
     c.poolRanking?.mount();
     for (const id of c.dockPanels) c.dockObserver?.observe(c.$(id), { attributes: true, attributeFilter: ['hidden'] });
     // Appearance is a personal display preference, saved like the Settings theme.
     c.$('theme-switch')?.addEventListener('click', event => { const theme = event.target.closest?.('[data-theme-choice]')?.dataset.themeChoice; if (!theme || theme === document.documentElement.dataset.theme) return; if (!c.canWrite()) { c.setViewerPreference('theme', theme); return; } applyTheme(document.documentElement, theme, c.preferences().completedTaskColor); for (const value of ['dark', 'gray', 'light']) c.$(`theme-${value}`)?.setAttribute('aria-pressed', String(value === theme)); c.command({ type: 'set-preference', memberId: c.memberId, preferenceId: 'theme', value: theme }).catch(error => { c.preferenceSignature = undefined; c.applyPreferences(); c.showError(error); }); });
-    c.$('group-view').addEventListener('change', c.renderState); c.$('center-map').addEventListener('click', () => c.map.centerOnUnlocked()); c.$('membership-overlay').addEventListener('click', () => c.setMembershipOverlay(c.$('membership-overlay').getAttribute('aria-pressed') !== 'true')); c.setMembershipOverlay(c.storedOverlay() === 'membership'); c.$('zoom-in').addEventListener('click', () => c.map.zoomBy(1.3)); c.$('zoom-out').addEventListener('click', () => c.map.zoomBy(1 / 1.3)); c.$('chunk-close').addEventListener('click', () => { const focused = c.$('chunk-info').contains(document.activeElement); c.$('chunk-info').hidden = true; c.syncPredictionIntents(); if (focused) c.$('map-hover').focus(); });
+    c.$('group-view').addEventListener('change', () => {
+      c.perfHud?.interactions?.begin('player')?.waitForTasks(c.state.revision);
+      c.renderState();
+    });
+    c.$('center-map').addEventListener('click', () => c.map.centerOnUnlocked()); c.$('membership-overlay').addEventListener('click', () => c.setMembershipOverlay(c.$('membership-overlay').getAttribute('aria-pressed') !== 'true')); c.setMembershipOverlay(c.storedOverlay() === 'membership'); c.$('zoom-in').addEventListener('click', () => c.map.zoomBy(1.3)); c.$('zoom-out').addEventListener('click', () => c.map.zoomBy(1 / 1.3)); c.$('chunk-close').addEventListener('click', () => { const focused = c.$('chunk-info').contains(document.activeElement); c.$('chunk-info').hidden = true; c.syncPredictionIntents(); if (focused) c.$('map-hover').focus(); });
     c.$('pick').addEventListener('click', () => c.rollChunks(1)); c.$('roll-two').addEventListener('click', () => c.rollChunks(2)); c.$('undo').addEventListener('click', () => (c.duoCoordination ? c.duoCoordination.undo() : c.command({ type: 'undo' })).catch(c.showError)); c.$('choose-start')?.addEventListener('click', () => c.chooseStartDialog()); c.$('random-start').addEventListener('click', () => c.command({ type: 'random-start', memberId: c.memberId }).then(() => c.map.centerOnUnlocked()).catch(c.showError));;
     c.bindTaskSearch();
     for (const id of ['hide-completed', 'show-blocked', 'show-all']) c.$(id).addEventListener('change', c.renderTasks);

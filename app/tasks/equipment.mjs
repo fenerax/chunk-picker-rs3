@@ -1,6 +1,6 @@
 import { unknownDropContext, addUnknownDropWarnings } from './unknown-drop-warnings.mjs';
 import { decodeLegacyText, hasGameplayMigration, projectMemberTaskFacts } from './migration.mjs';
-import { equipmentTaskIdentity, selectEquipmentRecommendations, buildEquipmentCatalogue, equipmentMembersOnly, membersEquipmentRequirement } from './presentation.mjs';
+import { equipmentTaskIdentity, selectEquipmentRecommendations, buildEquipmentCatalogue, equipmentIdentityMap, equipmentMembersOnly, membersEquipmentRequirement } from './presentation.mjs';
 import { primaryEquipmentSource } from './rates.mjs';
 import { permanentTaskId } from './identity.mjs';
 import { isNonPermanentEquipment } from '../data/equipment-permanence.mjs';
@@ -185,8 +185,37 @@ export function equipmentPower(data, { offhand = false, augmentation = false } =
   return { damage, accuracy, bonus };
 }
 
-export function evaluateEquipment(result, state, memberId, definitions = {}, { reuse = true } = {}) {
+const ammoToolsIndexCache = new WeakMap();
+function getAmmoSelectorsByWeapon(ammoTools) {
+  if (!ammoTools || typeof ammoTools !== 'object') return null;
+  let cached = ammoToolsIndexCache.get(ammoTools);
+  if (!cached) {
+    cached = new Map();
+    for (const [rawSelector, weapons] of Object.entries(ammoTools)) {
+      const selector = rawSelector.includes('*') ? rawSelector.replace(/\*/g, '') : rawSelector;
+      for (const weapon of Object.keys(weapons ?? {})) {
+        let list = cached.get(weapon);
+        if (!list) { list = []; cached.set(weapon, list); }
+        list.push(selector);
+      }
+    }
+    ammoToolsIndexCache.set(ammoTools, cached);
+  }
+  return cached;
+}
+
+function uniqueThree(a, b, c) {
+  const out = [];
+  if (a) out.push(a);
+  if (b && b !== a) out.push(b);
+  if (c && c !== a && c !== b) out.push(c);
+  return out;
+}
+
+export function evaluateEquipment(result, state, memberId, definitions = {}, { reuse = true, compact = false } = {}) {
   const identityCatalogue = buildEquipmentCatalogue(definitions);
+  const identitiesByName = equipmentIdentityMap(definitions);
+  const identityOf = (name, data) => identitiesByName.get(name) ?? equipmentTaskIdentity(name, data);
   const facts = new Map(state.members.map(owner => [owner.id, projectMemberTaskFacts(state, owner, identityCatalogue)]));
   const member = facts.get(memberId);
   if (!member) throw new TypeError(`Unknown member: ${memberId}`);
@@ -198,13 +227,16 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
   const diagnostics = [], loadouts = [], recommendations = [], alternatives = {}, upgradePaths = [];
   const byName = new Map();
   const flags = (owner, field, identity) => owner.taskStatus?.[identity.id]?.[field];
+  const oldLegacyBacklog = migrated ? null : decoded(decoded(legacy.backlog).BiS);
   const backlogged = (name, data) => {
-    const identity = equipmentTaskIdentity(name, data);
+    const identity = identityOf(name, data);
     const authored = flags(member, 'backlogged', identity);
     if (authored !== undefined || migrated) return !!authored;
-    const old = decoded(decoded(legacy.backlog).BiS);
-    return Object.hasOwn(old, identity.rawLabel) || Object.hasOwn(old, identity.rawLabel.replace(/#/g, '/'));
+    return Object.hasOwn(oldLegacyBacklog, identity.rawLabel) || Object.hasOwn(oldLegacyBacklog, identity.rawLabel.replace(/#/g, '/'));
   };
+  const augmentation = result.access?.areas?.includes('Invention Guild');
+  const allowNonPermanent = enabled(rules, 'Non-permanent BiS');
+  const consumablePrimaryBiS = enabled(rules, 'Consumable Primary BiS', false);
   for (const row of result.equipment ?? []) {
     const data = equipmentDefinitions[row.name];
     if (!data) { diagnostics.push({ kind: 'missing-equipment-definition', item: row.name }); continue; }
@@ -212,26 +244,28 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
       diagnostics.push({ kind: 'f2p-members-equipment-excluded', item: row.name, detail: 'This equipment requires membership in free-to-play mode.' });
       continue;
     }
-    if (!enabled(rules, 'Non-permanent BiS') && isNonPermanentEquipment(row.name, data)) continue;
+    if (!allowNonPermanent && isNonPermanentEquipment(row.name, data)) continue;
     if (backlogged(row.name, data)) continue;
-    if (enabled(rules, 'Consumable Primary BiS', false) && data.is_consumable && !row.sources?.some(source => primaryEquipmentSource(source, rules))) continue;
+    if (consumablePrimaryBiS && data.is_consumable && !row.sources?.some(source => primaryEquipmentSource(source, rules))) continue;
     byName.set(row.name, { ...row, slot: data.slot ?? row.slot, data,
-      power: equipmentPower(data, { offhand: data.slot === 'off-hand weapon', augmentation: result.access?.areas?.includes('Invention Guild') }) });
+      power: equipmentPower(data, { offhand: data.slot === 'off-hand weapon', augmentation }) });
   }
   const ownRows = [...byName.values()].filter(row => row.obligation !== false);
   const ordinary = selectEquipmentRecommendations({ ...result, equipment: ownRows }, { ...rules, ...(!enabled(rules, 'BIS') ? { 'Show Best in Slot Tasks': false } : {}) }, definitions);
   // Coupled rows are handled below, so the ordinary helper's corresponding
   // unsupported diagnostics no longer apply to this combined result.
-  diagnostics.push(...ordinary.diagnostics.filter(value => !/Coupled weapon/.test(value.detail ?? '')));
+  if (!compact) diagnostics.push(...ordinary.diagnostics.filter(value => !/Coupled weapon/.test(value.detail ?? '')));
   const tasks = new Map(ordinary.catalogue.map(task => [task.id, { ...task, equipmentGoals: [...task.equipmentGoals], record: { ...task.record } }]));
   const selected = new Set(ordinary.tasks.map(task => task.id));
   Object.assign(alternatives, ordinary.alternatives);
   recommendations.push(...ordinary.recommendations);
   const eligibleCount = ownRows.length;
   const recordedIds = new Set(member.completedTasks ?? []);
-  const recordedEquipmentNames = new Set([...byName].filter(([name, row]) => recordedIds.has(equipmentTaskIdentity(name, row.data).id) || member.obtainedEquipment?.includes(name)).map(([name]) => name));
-  const recordedItem = name => recordedEquipmentNames.has(name);
+  const obtainedSet = member.obtainedEquipment?.length ? new Set(member.obtainedEquipment) : null;
+  const recordedEquipmentNames = compact ? null : new Set([...byName].filter(([name, row]) => recordedIds.has(identityOf(name, row.data).id) || obtainedSet?.has(name)).map(([name]) => name));
+  const recordedItem = name => recordedEquipmentNames ? recordedEquipmentNames.has(name) : false;
   const addLoadoutPaths = (style, candidates, comparison) => {
+    if (compact) return;
     for (const mode of unique(candidates.map(row => row.mode))) {
       const values = candidates.filter(row => row.mode === mode);
       const recorded = values.find(row => row.items.every(recordedItem));
@@ -251,11 +285,24 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
   if (enabled(rules, 'Show Best in Slot Prayer Tasks') && enabled(rules, 'BIS Prayer')) styles.push('Prayer');
   const classOf = style => ['Stab', 'Slash', 'Crush'].includes(style) ? 'melee' : style.toLowerCase();
   const matches = (row, style) => (style === 'Prayer' || ['none', 'hybrid', 'all', classOf(style)].includes(row.data.class)) && (!['Stab', 'Slash', 'Crush'].includes(style) || !weaponSlots.has(row.slot) || row.data.style === style.toLowerCase());
+  const ammoSelectorsByWeapon = getAmmoSelectorsByWeapon(definitions.codeItems?.ammoTools);
+  const itemsPlus = definitions.codeItems?.itemsPlus;
   const ammoFor = row => {
-    const selectors = Object.entries(definitions.codeItems?.ammoTools ?? {}).filter(([, weapons]) => Object.hasOwn(weapons, row.name)).map(([selector]) => selector.replace(/\*/g, ''));
-    if (selectors.includes('No ammo')) return { required: false, names: [] };
-    const names = unique(selectors.flatMap(selector => definitions.codeItems?.itemsPlus?.[selector] ?? [selector])).filter(name => byName.has(name));
-    return { required: selectors.length > 0, names };
+    const selectors = ammoSelectorsByWeapon?.get(row.name);
+    if (!selectors?.length) return { required: false, names: [], nameSet: null };
+    if (selectors.includes('No ammo')) return { required: false, names: [], nameSet: null };
+    const nameSet = new Set();
+    for (let i = 0; i < selectors.length; i++) {
+      const sel = selectors[i];
+      const expanded = itemsPlus?.[sel];
+      if (expanded) {
+        for (let j = 0; j < expanded.length; j++) if (byName.has(expanded[j])) nameSet.add(expanded[j]);
+      } else if (byName.has(sel)) {
+        nameSet.add(sel);
+      }
+    }
+    const names = [...nameSet].sort((a, b) => byName.get(b).power.damage - byName.get(a).power.damage || a.localeCompare(b));
+    return { required: true, names, nameSet };
   };
   // Compatible ammunition depends only on the weapon name and the fixed
   // eligible rows, so each style reuses the first lookup.
@@ -268,16 +315,20 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
   const usable = (row, style) => {
     if (style !== 'Prayer' && (row.power.damage <= 0 || row.slot !== 'off-hand weapon' && row.power.accuracy <= 0)) return false;
     if (row.ammunition.required && !row.ammunition.names.length) {
-      diagnostics.push({ kind: 'unavailable-ammunition', item: row.name, detail: 'No compatible ammunition you can use is obtainable from reachable sources.' });
+      if (!compact) diagnostics.push({ kind: 'unavailable-ammunition', item: row.name, detail: 'No compatible ammunition you can use is obtainable from reachable sources.' });
       return false;
     }
     return true;
   };
-  const ammoOptions = weapons => {
-    const needing = weapons.filter(row => row.ammunition.required);
-    if (!needing.length) return [null];
-    return needing[0].ammunition.names.filter(name => needing.every(row => row.ammunition.names.includes(name)))
-      .sort((a, b) => byName.get(b).power.damage - byName.get(a).power.damage || a.localeCompare(b));
+  const singleAmmoOptions = row => row.ammunition.required ? row.ammunition.names : [null];
+  const pairAmmoOptions = (a, b) => {
+    if (!a.ammunition.required) return b.ammunition.required ? b.ammunition.names : [null];
+    if (!b.ammunition.required) return a.ammunition.names;
+    const other = b.ammunition.nameSet;
+    const out = [];
+    const listA = a.ammunition.names;
+    for (let i = 0; i < listA.length; i++) if (other.has(listA[i])) out.push(listA[i]);
+    return out;
   };
   const cappedDamage = (row, ammo) => row.ammunition.required ? Math.min(row.power.damage, byName.get(ammo).power.damage) : row.power.damage;
   const describe = (style, mode, main, secondary, ammo) => {
@@ -292,7 +343,7 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
       score: style === 'Prayer' ? number(main.data.prayer) + number(secondary?.data.prayer) : 0.85 * (accuracy + shieldAccuracy) + damage + bonus,
       components: { accuracy, shieldAccuracy, damage, bonus },
       defence: { armour: number(secondary?.data.armour), lifePoints: number(secondary?.data.lp) },
-      items: unique([main.name, secondary?.name, ammo].filter(Boolean)) };
+      items: uniqueThree(main.name, secondary?.name, ammo) };
   };
   const addTask = (name, goal, chosen) => {
     const row = byName.get(name);
@@ -300,7 +351,7 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
     // A loadout can need ammunition or a defensive companion that supplies no
     // Prayer bonus. That component is not itself a Prayer obtain duty.
     if (goal.startsWith('Prayer ') && number(row.data.prayer) <= 0) return null;
-    const identity = equipmentTaskIdentity(name, row.data);
+    const identity = identityOf(name, row.data);
     let task = tasks.get(identity.id);
     if (!task) {
       const requirements = Object.entries(row.data.requirements ?? {}).map(([skill, level]) => ({ skill, level,
@@ -315,10 +366,24 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
         wiki: `https://runescape.wiki/w/${encodeURIComponent(name.replace(/#/g, '/'))}` };
       tasks.set(task.id, task);
     }
-    task.equipmentGoals = unique([...task.equipmentGoals, goal]);
+    if (!task.equipmentGoals.includes(goal)) task.equipmentGoals.push(goal);
     task.record.Label = task.equipmentGoals.join(' / ');
     if (chosen) selected.add(task.id);
     return task.id;
+  };
+  const topWithin = (items, scoreFn) => {
+    if (items.length <= 1) return items;
+    let max = -Infinity;
+    const scores = new Array(items.length);
+    for (let i = 0; i < items.length; i++) {
+      const s = scoreFn(items[i]);
+      scores[i] = s;
+      if (s > max) max = s;
+    }
+    const cutoff = max - 2 * epsilon;
+    const kept = [];
+    for (let i = 0; i < items.length; i++) if (scores[i] >= cutoff) kept.push(items[i]);
+    return kept;
   };
   if (enabled(rules, 'Show Best in Slot Tasks') && enabled(rules, 'BIS')) for (const style of styles) {
     const weapons = ownRows.filter(row => weaponSlots.has(row.slot) && matches(row, style) && (style !== 'Prayer' || number(row.data.prayer) > 0)).map(prepare).filter(row => usable(row, style));
@@ -327,11 +392,77 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
     const twohands = weapons.filter(row => row.slot === '2h weapon');
     const shields = ownRows.filter(row => row.slot === 'off-hand' && matches(row, style) && (style !== 'Prayer' || number(row.data.prayer) > 0));
     const candidates = [];
-    for (const main of twohands) for (const ammo of ammoOptions([main])) candidates.push(describe(style, 'two-handed', main, null, ammo));
-    for (const main of mains) {
-      for (const ammo of ammoOptions([main])) candidates.push(describe(style, 'one-handed', main, null, ammo));
-      for (const offhand of offhands) for (const ammo of ammoOptions([main, offhand])) candidates.push(describe(style, 'dual-wield', main, offhand, ammo));
-      for (const shield of shields) for (const ammo of ammoOptions([main])) candidates.push(describe(style, 'shield', main, shield, ammo));
+    for (const main of twohands) for (const ammo of singleAmmoOptions(main)) candidates.push(describe(style, 'two-handed', main, null, ammo));
+    if (compact) {
+      for (const main of mains) for (const ammo of singleAmmoOptions(main)) candidates.push(describe(style, 'one-handed', main, null, ammo));
+      const isPrayer = style === 'Prayer';
+      const mainScore = (m, ammo) => isPrayer ? number(m.data.prayer) : 0.85 * m.power.accuracy + (2 / 3) * cappedDamage(m, ammo) + (2 / 3) * m.power.bonus;
+      const offScore = (o, ammo) => isPrayer ? number(o.data.prayer) : (1 / 3) * cappedDamage(o, ammo) + (1 / 3) * o.power.bonus;
+      const shieldScore = s => isPrayer ? number(s.data.prayer) : 0.85 * s.power.accuracy;
+      const noAmmoMains = [], mainsByAmmo = new Map();
+      for (let i = 0; i < mains.length; i++) {
+        const m = mains[i];
+        if (!m.ammunition.required) noAmmoMains.push(m);
+        else for (const a of m.ammunition.names) {
+          let list = mainsByAmmo.get(a);
+          if (!list) { list = []; mainsByAmmo.set(a, list); }
+          list.push(m);
+        }
+      }
+      if (offhands.length) {
+        const noAmmoOffs = [], offsByAmmo = new Map();
+        for (let i = 0; i < offhands.length; i++) {
+          const o = offhands[i];
+          if (!o.ammunition.required) noAmmoOffs.push(o);
+          else for (const a of o.ammunition.names) {
+            let list = offsByAmmo.get(a);
+            if (!list) { list = []; offsByAmmo.set(a, list); }
+            list.push(o);
+          }
+        }
+        if (noAmmoMains.length && noAmmoOffs.length) {
+          const tM = topWithin(noAmmoMains, m => mainScore(m, null));
+          const tO = topWithin(noAmmoOffs, o => offScore(o, null));
+          for (const m of tM) for (const o of tO) candidates.push(describe(style, 'dual-wield', m, o, null));
+        }
+        const allAmmos = new Set([...mainsByAmmo.keys(), ...offsByAmmo.keys()]);
+        for (const ammo of allAmmos) {
+          const mA = mainsByAmmo.get(ammo), oA = offsByAmmo.get(ammo);
+          if (mA?.length && oA?.length) {
+            const tM = topWithin(mA, m => mainScore(m, ammo));
+            const tO = topWithin(oA, o => offScore(o, ammo));
+            for (const m of tM) for (const o of tO) candidates.push(describe(style, 'dual-wield', m, o, ammo));
+          }
+          if (mA?.length && noAmmoOffs.length) {
+            const tM = topWithin(mA, m => mainScore(m, ammo));
+            const tO = topWithin(noAmmoOffs, o => offScore(o, ammo));
+            for (const m of tM) for (const o of tO) candidates.push(describe(style, 'dual-wield', m, o, ammo));
+          }
+          if (noAmmoMains.length && oA?.length) {
+            const tM = topWithin(noAmmoMains, m => mainScore(m, ammo));
+            const tO = topWithin(oA, o => offScore(o, ammo));
+            for (const m of tM) for (const o of tO) candidates.push(describe(style, 'dual-wield', m, o, ammo));
+          }
+        }
+      }
+      if (shields.length) {
+        const topShields = topWithin(shields, shieldScore);
+        if (noAmmoMains.length) {
+          const tM = topWithin(noAmmoMains, m => mainScore(m, null));
+          for (const m of tM) for (const s of topShields) candidates.push(describe(style, 'shield', m, s, null));
+        }
+        for (const [ammo, mA] of mainsByAmmo) {
+          const tM = topWithin(mA, m => mainScore(m, ammo));
+          for (const m of tM) for (const s of topShields) candidates.push(describe(style, 'shield', m, s, ammo));
+        }
+      }
+    } else {
+      for (const main of mains) {
+        const mainAmmo = singleAmmoOptions(main);
+        for (const ammo of mainAmmo) candidates.push(describe(style, 'one-handed', main, null, ammo));
+        for (const offhand of offhands) for (const ammo of pairAmmoOptions(main, offhand)) candidates.push(describe(style, 'dual-wield', main, offhand, ammo));
+        for (const shield of shields) for (const ammo of mainAmmo) candidates.push(describe(style, 'shield', main, shield, ammo));
+      }
     }
     // Exact ties go to the two-handed weapon: one item to get instead of two, and the original picker lands on the 2h for equal gravite tiers.
     const byItems = itemOrder();
@@ -359,33 +490,48 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
       const winnerIds = winner.items.map(name => addTask(name, `${style} BiS ${byName.get(name).slot}`, true)).filter(Boolean);
       for (const id of winnerIds) {
         const slot = byName.get(tasks.get(id).equipmentName).slot;
-        const peerIds = peers.flatMap(value => value.items).filter(name => byName.get(name).slot === slot).map(name => equipmentTaskIdentity(name, byName.get(name).data).id);
+        const peerIds = peers.flatMap(value => value.items).filter(name => byName.get(name).slot === slot).map(name => identityOf(name, byName.get(name).data).id);
         alternatives[id] = unique([...(alternatives[id] ?? []), ...peerIds.filter(value => !winnerIds.includes(value))]);
       }
-      summaries.push({ ...winner, taskIds: winnerIds, alternatives: peers.filter(value => value !== winner).map(value => ({ items: value.items, score: value.score })) });
-      for (const name of winner.items.filter(name => byName.get(name).obligation !== false && (style !== 'Prayer' || number(byName.get(name).data.prayer) > 0))) recommendations.push({ style, slot: byName.get(name).slot, equipment: byName.get(name), score: [winner.score], loadoutMode: winner.mode,
-        alternatives: unique(peers.flatMap(value => value.items).filter(other => other !== name && byName.get(other).slot === byName.get(name).slot)) });
+      if (!compact) {
+        summaries.push({ ...winner, taskIds: winnerIds, alternatives: peers.filter(value => value !== winner).map(value => ({ items: value.items, score: value.score })) });
+        for (const name of winner.items.filter(name => byName.get(name).obligation !== false && (style !== 'Prayer' || number(byName.get(name).data.prayer) > 0))) recommendations.push({ style, slot: byName.get(name).slot, equipment: byName.get(name), score: [winner.score], loadoutMode: winner.mode,
+          alternatives: unique(peers.flatMap(value => value.items).filter(other => other !== name && byName.get(other).slot === byName.get(name).slot)) });
+      }
     }
-    loadouts.push({ style, best: summaries[0], selected: summaries, tradeoffs: candidates.filter(value => !modes.has(value.mode)).filter((value, index, entries) => entries.findIndex(peer => peer.mode === value.mode) === index).map(value => ({ ...value, scoreDifference: best.score - value.score })) });
+    if (!compact) loadouts.push({ style, best: summaries[0], selected: summaries, tradeoffs: candidates.filter(value => !modes.has(value.mode)).filter((value, index, entries) => entries.findIndex(peer => peer.mode === value.mode) === index).map(value => ({ ...value, scoreDifference: best.score - value.score })) });
   }
-  const specialist = { ...declarativeSpecialists(result, rules, definitions, reuse), tank: { enabled: enabled(rules, 'Show Best in Slot Defensive Tasks', false), recommendations: [], loadouts: [] }, weight: { enabled: enabled(rules, 'Show Best in Slot Weight Tasks', false), recommendations: [], coverage: {} }, upgradePaths };
+  const specialist = compact
+    ? { skilling: { enabled: false, sets: [], unranked: [] }, relics: { enabled: false, tasks: [] }, misc: { tasks: [] },
+        tank: { enabled: enabled(rules, 'Show Best in Slot Defensive Tasks', false), recommendations: [], loadouts: [] },
+        weight: { enabled: enabled(rules, 'Show Best in Slot Weight Tasks', false), recommendations: [], coverage: {} }, upgradePaths }
+    : { ...declarativeSpecialists(result, rules, definitions, reuse), tank: { enabled: enabled(rules, 'Show Best in Slot Defensive Tasks', false), recommendations: [], loadouts: [] }, weight: { enabled: enabled(rules, 'Show Best in Slot Weight Tasks', false), recommendations: [], coverage: {} }, upgradePaths };
   const addSlotComparison = (style, rows, score, comparison, target) => {
     const groups = new Map();
     for (const row of rows) { const group = groups.get(row.slot) ?? []; group.push({ row, score: score(row) }); groups.set(row.slot, group); }
     for (const [slot, values] of groups) {
       values.sort((a, b) => compareScores(a.score, b.score) || a.row.name.localeCompare(b.row.name));
       const best = values[0], peers = values.filter(value => compareScores(value.score, best.score) === 0);
-      const recommendation = { style, slot, equipment: best.row, score: best.score, alternatives: peers.slice(1).map(value => value.row.name), comparison };
-      target.push(recommendation);
-      if (!recommendations.some(value => value.style === style && value.slot === slot)) recommendations.push(recommendation);
+      if (!compact) {
+        const recommendation = { style, slot, equipment: best.row, score: best.score, alternatives: peers.slice(1).map(value => value.row.name), comparison };
+        target.push(recommendation);
+        if (!recommendations.some(value => value.style === style && value.slot === slot)) recommendations.push(recommendation);
+      }
       const chosenId = addTask(best.row.name, `${style} BiS ${slot}`, true);
       for (const peer of peers.slice(1)) { const id = addTask(peer.row.name, `${style} BiS ${slot}`, false); if (chosenId && id) alternatives[chosenId] = unique([...(alternatives[chosenId] ?? []), id]); }
+      if (compact) {
+        for (let i = values.length - 1; i >= 0; i--) {
+          const row = values[i].row;
+          if (!tasks.has(identityOf(row.name, row.data).id)) addTask(row.name, `${style} upgrade candidate ${slot}`, false);
+        }
+        continue;
+      }
       const groupsByScore = [];
       for (const value of values.slice().reverse()) {
         const previous = groupsByScore.at(-1);
         if (previous && compareScores(previous.score, value.score) === 0) previous.items.push(value.row.name);
         else groupsByScore.push({ score: value.score, items: [value.row.name] });
-        if (!tasks.has(equipmentTaskIdentity(value.row.name, value.row.data).id)) addTask(value.row.name, `${style} upgrade candidate ${slot}`, false);
+        if (!tasks.has(identityOf(value.row.name, value.row.data).id)) addTask(value.row.name, `${style} upgrade candidate ${slot}`, false);
       }
       const recorded = values.find(value => recordedItem(value.row.name));
       const steps = groupsByScore.filter(value => !recorded || compareScores(value.score, recorded.score) <= 0);
@@ -441,45 +587,55 @@ export function evaluateEquipment(result, state, memberId, definitions = {}, { r
         const taskIds = winner.items.map(name => addTask(name, `${style} Tank BiS ${byName.get(name).slot}`, true)).filter(Boolean);
         for (const name of winner.items) {
           const slot = byName.get(name).slot, otherNames = unique(peers.flatMap(row => row.items).filter(other => other !== name && byName.get(other).slot === slot));
-          const id = equipmentTaskIdentity(name, byName.get(name).data).id;
-          alternatives[id] = unique([...(alternatives[id] ?? []), ...otherNames.map(other => equipmentTaskIdentity(other, byName.get(other).data).id)]);
-          const rec = { style: `${style} Tank`, slot, equipment: byName.get(name), score: [winner.score], loadoutMode: winner.mode, alternatives: otherNames, comparison: 'Coupled hand defence compares total armour + life points, as in the reference picker.' };
-          specialist.tank.recommendations.push(rec); recommendations.push(rec);
+          const id = identityOf(name, byName.get(name).data).id;
+          alternatives[id] = unique([...(alternatives[id] ?? []), ...otherNames.map(other => identityOf(other, byName.get(other).data).id)]);
+          if (!compact) {
+            const rec = { style: `${style} Tank`, slot, equipment: byName.get(name), score: [winner.score], loadoutMode: winner.mode, alternatives: otherNames, comparison: 'Coupled hand defence compares total armour + life points, as in the reference picker.' };
+            specialist.tank.recommendations.push(rec); recommendations.push(rec);
+          }
         }
         return { ...winner, taskIds, alternatives: peers.filter(row => row !== winner).map(row => ({ items: row.items, score: row.score })) };
       });
-      const loadout = { style: `${style} Tank`, best: selectedLoadouts[0], selected: selectedLoadouts, tradeoffs: candidates.filter(row => !winners.some(winner => winner.mode === row.mode)).filter((row, index, rows) => rows.findIndex(other => other.mode === row.mode) === index).map(row => ({ ...row, scoreDifference: best.score - row.score })) };
-      specialist.tank.loadouts.push(loadout); loadouts.push(loadout);
+      if (!compact) {
+        const loadout = { style: `${style} Tank`, best: selectedLoadouts[0], selected: selectedLoadouts, tradeoffs: candidates.filter(row => !winners.some(winner => winner.mode === row.mode)).filter((row, index, rows) => rows.findIndex(other => other.mode === row.mode) === index).map(row => ({ ...row, scoreDifference: best.score - row.score })) };
+        specialist.tank.loadouts.push(loadout); loadouts.push(loadout);
+      }
     }
   }
-  const weightRows = ownRows.filter(row => Object.hasOwn(row.data, 'weight') && Number.isFinite(Number(row.data.weight)));
-  specialist.weight.coverage = { declaredWeightRecords: Object.values(equipmentDefinitions).filter(data => Object.hasOwn(data, 'weight') && Number.isFinite(Number(data.weight))).length,
-    eligibleWeightRecords: weightRows.length, supported: weightRows.length > 0,
-    explanation: weightRows.length ? 'The lightest item with a recorded weight wins in each ordinary equipment slot. Weapon and off-hand combinations need a separate compatible equipment set.' : 'No obtainable, usable item has a recorded weight. The picker cannot compare weight using names, tiers or armour alone.' };
-  if (enabled(rules, 'Show Best in Slot Weight Tasks', false) && enabled(rules, 'Show Best in Slot Tasks') && enabled(rules, 'BIS')) {
-    if (!weightRows.length) diagnostics.push({ kind: 'missing-equipment-weight-metadata', detail: specialist.weight.coverage.explanation });
+  const weightEnabled = enabled(rules, 'Show Best in Slot Weight Tasks', false) && enabled(rules, 'Show Best in Slot Tasks') && enabled(rules, 'BIS');
+  const weightRows = (!compact || weightEnabled) ? ownRows.filter(row => Object.hasOwn(row.data, 'weight') && Number.isFinite(Number(row.data.weight))) : [];
+  if (!compact) {
+    specialist.weight.coverage = { declaredWeightRecords: Object.values(equipmentDefinitions).filter(data => Object.hasOwn(data, 'weight') && Number.isFinite(Number(data.weight))).length,
+      eligibleWeightRecords: weightRows.length, supported: weightRows.length > 0,
+      explanation: weightRows.length ? 'The lightest item with a recorded weight wins in each ordinary equipment slot. Weapon and off-hand combinations need a separate compatible equipment set.' : 'No obtainable, usable item has a recorded weight. The picker cannot compare weight using names, tiers or armour alone.' };
+  }
+  if (weightEnabled) {
+    if (!weightRows.length) { if (!compact) diagnostics.push({ kind: 'missing-equipment-weight-metadata', detail: specialist.weight.coverage.explanation }); }
     else addSlotComparison('Weight Reducing', weightRows.filter(row => !weaponSlots.has(row.slot) && !['ammo', 'off-hand'].includes(row.slot)), row => [-Number(row.data.weight)], 'Lower declared equipment weight wins.', specialist.weight.recommendations);
   }
-  specialist.coverage = { limitations: ['Tank scores compare recorded defence. Weapon and off-hand choices are compared together; other slots use armour, then life points.', 'Weight comparisons need recorded weights. Weapon and off-hand combinations are not ranked by weight.', 'Skilling tools use recorded equipment sets and priorities. Convenience upgrades and relic goals have no shared score.', 'The picker does not simulate combat equipment set effects.'] };
+  if (!compact) specialist.coverage = { limitations: ['Tank scores compare recorded defence. Weapon and off-hand choices are compared together; other slots use armour, then life points.', 'Weight comparisons need recorded weights. Weapon and off-hand combinations are not ranked by weight.', 'Skilling tools use recorded equipment sets and priorities. Convenience upgrades and relic goals have no shared score.', 'The picker does not simulate combat equipment set effects.'] };
   const scope = state.rules?.['tasks.completion'] ?? 'any';
   const owners = scope === 'personal' ? [member] : state.members;
+  const completedByOwner = new Map(owners.map(owner => [owner.id, new Set(facts.get(owner.id).completedTasks ?? [])]));
   for (const task of tasks.values()) {
     const data = equipmentDefinitions[task.equipmentName] ?? {};
     task.record.ItemsDetails ??= [task.equipmentName];
-    task.equipRequirements ??= Object.entries(data.requirements ?? {}).map(([skill, level]) => ({ skill, level,
-      derivedLevel: result.training?.[skill]?.level ?? null, primaryTraining: !!result.training?.[skill]?.primary }));
-    for (const { skill, level } of task.equipRequirements) {
-      const training = result.training?.[skill];
-      if (level > (training?.passiveLevel ?? 1) && training?.viaPartners?.length) task.explanation += ` ${skill} training available via ${training.viaPartners.join(' and ')}'s connected chunks.`;
+    if (!compact) {
+      task.equipRequirements ??= Object.entries(data.requirements ?? {}).map(([skill, level]) => ({ skill, level,
+        derivedLevel: result.training?.[skill]?.level ?? null, primaryTraining: !!result.training?.[skill]?.primary }));
+      for (const { skill, level } of task.equipRequirements) {
+        const training = result.training?.[skill];
+        if (level > (training?.passiveLevel ?? 1) && training?.viaPartners?.length) task.explanation += ` ${skill} training available via ${training.viaPartners.join(' and ')}'s connected chunks.`;
+      }
+      task.maintenance ??= data.charges ? { charges: number(data.charges) } : null;
     }
-    task.maintenance ??= data.charges ? { charges: number(data.charges) } : null;
-    task.personalCompleted = !!member.completedTasks?.includes(task.id);
-    const complete = owner => facts.get(owner.id).completedTasks?.includes(task.id) || facts.get(owner.id).taskStatus?.[task.id]?.challengeCompleted;
+    task.personalCompleted = recordedIds.has(task.id);
+    const complete = owner => completedByOwner.get(owner.id).has(task.id) || facts.get(owner.id).taskStatus?.[task.id]?.challengeCompleted;
     task.challengeSatisfied = scope === 'all' ? owners.every(complete) : owners.some(complete);
   }
   // Unknown-drop warnings only extend explanations, which the play view omits.
-  if (!result.metrics?.playOnly && tasks.size) addUnknownDropWarnings([...tasks.values()], unknownDropContext(result, definitions, undefined, rules), rules);
-  const uniqueDiagnostics = [...new Map(diagnostics.map(value => [JSON.stringify(value), value])).values()];
+  if (!result.metrics?.playOnly && !compact && tasks.size) addUnknownDropWarnings([...tasks.values()], unknownDropContext(result, definitions, undefined, rules), rules);
+  const uniqueDiagnostics = compact ? [] : [...new Map(diagnostics.map(value => [JSON.stringify(value), value])).values()];
   return { tasks: [...tasks.values()].filter(task => selected.has(task.id)), catalogue: [...tasks.values()], loadouts, recommendations, alternatives, specialist, diagnostics: uniqueDiagnostics,
     coverage: { eligibleEquipment: eligibleCount, generatedTasks: selected.size, weaponStyles: loadouts.map(value => value.style), limitations: [
       'Picker scores compare equipment; they are not target-specific DPS or combat simulations.',

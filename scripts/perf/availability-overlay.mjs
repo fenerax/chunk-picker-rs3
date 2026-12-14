@@ -8,6 +8,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { availabilityEntryPattern, instrumentAvailabilityEntry } from './availability-entry.mjs';
 const root = path.resolve(process.argv[2] ?? '.');
 const load = file => import(pathToFileURL(path.join(root, file)));
 const [{ createServer }, { createGroupState }, { SURFACE_GRID }] = await Promise.all([
@@ -54,8 +55,9 @@ try {
     const requests = [];
     page.on('request', request => { if (/pool-ranking|\/api\/predict/.test(request.url())) requests.push({ url: new URL(request.url()).pathname, method: request.method() }); });
     // Expose only this synthetic page's existing screen for canvas timings.
-    await page.route('**/main.mjs', async route => {
-      const response = await route.fetch(); await route.fulfill({ response, body: await response.text() + '\nglobalThis.__availabilityPerfScreen = screen;\n' });
+    await page.route(availabilityEntryPattern, async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, body: instrumentAvailabilityEntry(await response.text()) });
     });
     await page.goto(app.inviteUrl);
     await page.waitForFunction(() => globalThis.__availabilityPerfScreen?.state && globalThis.__availabilityPerfScreen.map?.model);

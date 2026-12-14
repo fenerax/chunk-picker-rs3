@@ -16,12 +16,13 @@ export function createScreenTaskDialogs(c) {
   const noteDrafts = new Map();
   c.questMap = createQuestMap(c);
   function showTask(task, detailed = false, review = {}) {
+    const detailOp = c.perfHud?.interactions?.claimDetails?.();
     const ownerId = review.memberId ?? c.memberId;
     let duoEntry = review.duoEntry;
     if (duoEntry && duoEntry.tasksByMember?.[ownerId]?.id !== task.id) duoEntry = undefined;
     review = { ...review, memberId: ownerId, duoEntry };
     const owner = c.state.members.find(value => value.id === ownerId);
-    if (!owner) throw new Error('This player is no longer in the group. Refresh Tasks.');
+    if (!owner) { detailOp?.finish('failed'); throw new Error('This player is no longer in the group. Refresh Tasks.'); }
     const cachedFull = ownerId === c.memberId ? c.fullResult : c.duoDetails.get(`${c.state.revision}:${ownerId}`);
     const loadedFull = cachedFull?.stateRevision === c.state.revision && cachedFull.memberId === ownerId ? cachedFull : undefined;
     const ownerResult = review.result ?? (ownerId === c.memberId ? c.result ?? (c.shownResult?.memberId === ownerId ? c.shownResult : undefined) ?? (c.duoEnabled() ? c.duoResults().results().get(ownerId) : undefined) : c.duoResults().results().get(ownerId));
@@ -182,14 +183,23 @@ export function createScreenTaskDialogs(c) {
       const requestedMember = c.memberId, revision = c.state.revision;
       // Defer until the dialog generation exists. Review loaders retain their owner.
       Promise.resolve().then(() => review.loadResult ? review.loadResult() : c.ensureDuoDetails(ownerId, true, !!duoEntry)).then(value => {
-        if (requestedMember !== c.memberId || revision !== c.state.revision || !c.dialogCurrent(generation)) return;
+        if (requestedMember !== c.memberId || revision !== c.state.revision || !c.dialogCurrent(generation)) {
+          detailOp?.finish('interrupted');
+          return;
+        }
         if (value.memberId !== dialogMemberId || value.stateRevision !== revision) throw new Error('The saved task details changed. Open the task again.');
         const fullTask = value.tasks.find(row => row.id === task.id);
-        if (!fullTask) { showRemoved(); return; }
+        if (!fullTask) { showRemoved(); detailOp?.paint(() => c.dialogCurrent(generation)); return; }
         fillDetails(fullTask, value);
-      }).catch(error => { if (c.dialogCurrent(generation)) bottomSlot.replaceChildren(c.el('p', error.message || String(error), 'error')); });
+        detailOp?.paint(() => c.dialogCurrent(generation));
+      }).catch(error => {
+        const current = c.dialogCurrent(generation);
+        if (current) bottomSlot.replaceChildren(c.el('p', error.message || String(error), 'error'));
+        detailOp?.finish(current ? 'failed' : 'interrupted');
+      });
     }
     generation = c.openDialog(task.label, stack);
+    if (removed || !progressive) detailOp?.paint(() => c.dialogCurrent(generation));
     return Promise.resolve();
   }
 

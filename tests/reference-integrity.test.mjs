@@ -7,6 +7,8 @@ import { prepareTaskDefinitions, createDefinitionPipeline } from '../app/dataset
 import { applyDefinitionOverlays } from '../app/data/definition-overlays.mjs';
 import { buildAccessIndex, calculateAccess, collectBaseItemSources } from '../app/tasks/access.mjs';
 import { createTaskEngine } from '../app/tasks/engine.mjs';
+import { configureAutomaticTransport } from '../app/core/automatic-transport.mjs';
+import { evaluateTransportRoutes } from '../app/core/transport-access.mjs';
 import { permanentTaskId } from '../app/tasks/identity.mjs';
 import { bossGates } from '../app/data/boss-gates.mjs';
 import { closedBossMonsters, evaluateBossGates } from '../app/tasks/boss-gates.mjs';
@@ -152,6 +154,49 @@ const hardDuties = Object.keys(prepared.challenges.Diary[hardParent].Tasks).filt
 const diaryOptions = { cacheWalking: false, cacheResources: false, cacheArchaeology: false, cacheShops: false,
   metadataCorrections: false, equipmentCorrections: false, retainedTaskCorrections: false,
   retainedUnsupportedCorrections: false, divinationTraining: false, skillGuideTasks: false, skillGuideMilestones: false };
+
+test('mining can supply an Enlightened amulet through geodes without granting one for clay or a missing reagent', () => {
+  const select = (category, labels) => Object.fromEntries(labels.map(label => [label, prepared.challenges[category][label]]));
+  const challenges = {
+    Mining: select('Mining', ['Mine a ~|copper rock|~', 'Mine a ~|clay rock|~', 'Mine a ~|banite rock|~']),
+    Nonskill: select('Nonskill', ['Loot a sedimentary geode*', 'Loot an igneous geode*']),
+    Crafting: select('Crafting', ['Cut a ~|red topaz|~', 'Craft a ~|topaz amulet (unstrung)|~', 'String a ~|topaz amulet|~']),
+    Magic: select('Magic', ['Cast ~|Lvl-3 Enchant|~ on a topaz amulet']),
+  };
+  function supplies(rock, silver = true) {
+    const Spawn = { Chisel: 1, 'Amulet mould': 1, 'Ball of wool': 1, 'Fire rune': 1, 'Cosmic rune': 1 };
+    if (silver) Spawn['Silver bar'] = 1;
+    const chunks = { '12591': { Object: { [rock]: 1, Furnace: 1 }, Spawn }, '12590': {} };
+    const definitions = { chunks, challenges, skillItems: prepared.skillItems, codeItems: prepared.codeItems,
+      sections: { '12591': raw.sections['12591'], '12590': raw.sections['12590'] },
+      walkableChunks: ['12591', '12590'], walkableChunksF2P: [] };
+    const state = { members: [{ id: 'a', unlocked: ['12591', '12590'], passiveLevels: { Mining: 99, Crafting: 99, Magic: 99 } }],
+      rules: { 'content.f2p': false } };
+    const engine = createTaskEngine(definitions, { ...diaryOptions, cacheWalking: true });
+    const result = engine.evaluate(state, 'a');
+    // Use the real catalogue and collision map, with the reduced recipe
+    // fixture as the transport-disabled source calculation.
+    const world = { ...index.world };
+    configureAutomaticTransport(world, { definitions, engine });
+    const travel = { ...state, rules: { ...state.rules, 'travel.automatic': true, 'access.transport': true,
+      'roll.consumableTeleports': true } };
+    const camp = evaluateTransportRoutes(world, travel, 'a').find(row => row.id === 'item--enlightened-amulet-desert-bandit-camp-entrance');
+    assert.equal(camp.available, silver && rock !== 'Clay rock', `${rock}: ${camp.reasons.join(', ')}`);
+    return new Map(result.items.map(row => [row.name, row.sources]));
+  }
+  for (const [rock, ore, geode, rate] of [['Copper rock', 'Copper ore', 'Sedimentary geode', '15/200'],
+    ['Banite rock', 'Banite ore', 'Igneous geode', '7/100']]) {
+    const items = supplies(rock);
+    assert.ok(items.has(ore));
+    assert.equal(items.get(geode)[0].unknownRate, true, 'no guaranteed geode or invented mining rate');
+    assert.equal(items.get('Uncut red topaz')[0].rate, rate);
+    assert.ok(items.has('Enlightened amulet'));
+    assert.equal(items.has('Englightened amulet'), false);
+  }
+  assert.equal(supplies('Clay rock').has('Uncut red topaz'), false);
+  assert.equal(supplies('Copper rock', false).has('Enlightened amulet'), false);
+});
+
 function hardFixture() {
   const parent = structuredClone(prepared.challenges.Diary[hardParent]);
   const Diary = { [hardParent]: { ...parent, Chunks: ['100'] } };

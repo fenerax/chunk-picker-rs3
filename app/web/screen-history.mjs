@@ -5,12 +5,13 @@ const PAGE_SIZE = 150;
 // History owns its request lifecycle; loading another page keeps the filters and focus.
 export function createScreenHistory(c) {
   function historyDialog() {
-    return openHistory();
+    return openHistory(undefined, c.perfHud?.interactions?.claimTool?.('dom:history-open'));
   }
 
   function renderHistory(history) { return openHistory(history); }
 
-  function openHistory(localHistory) {
+  function openHistory(localHistory, interaction) {
+    let initialInteraction = interaction;
     const revision = c.state.revision, requestedMember = c.memberId, lookups = c.historyLookups();
     const content = c.el('div', undefined, 'history-panel'), actions = c.el('div', undefined, 'history-actions');
     const filters = c.el('div', undefined, 'history-filters'), search = c.input('search');
@@ -93,8 +94,9 @@ export function createScreenHistory(c) {
     }
 
     async function load(append = false) {
-      if (!current() || (append && pending)) return;
-      if (!sameSave()) { changedSave(); return; }
+      const op = initialInteraction; initialInteraction = undefined;
+      if (!current() || (append && pending)) { op?.finish('interrupted'); return; }
+      if (!sameSave()) { changedSave(); op?.finish('interrupted'); return; }
       clearTimeout(timer);
       const request = ++requestId, before = append ? nextBefore : null;
       const moveFocus = append && footer.contains?.(globalThis.document?.activeElement);
@@ -105,15 +107,17 @@ export function createScreenHistory(c) {
       footer.replaceChildren();
       try {
         const value = localHistory ? localPage(before, query) : await c.api(`/api/history?limit=${PAGE_SIZE}&stateRevision=${revision}${before === null ? '' : `&before=${before}`}${query.player ? `&player=${encodeURIComponent(query.player)}` : ''}${query.type ? `&type=${encodeURIComponent(query.type)}` : ''}${query.q ? `&q=${encodeURIComponent(query.q)}` : ''}`);
-        if (!current() || request !== requestId) return;
-        if (!sameSave() || value.stateRevision !== revision) { changedSave(); return; }
+        if (!current() || request !== requestId) { op?.finish('interrupted'); return; }
+        if (!sameSave() || value.stateRevision !== revision) { changedSave(); op?.finish('interrupted'); return; }
         finish(value, append, moveFocus);
+        op?.paint(current);
       } catch (error) {
-        if (!current() || request !== requestId) return;
-        if (!sameSave() || error.code === 'REVISION_CONFLICT' || error.status === 409) { changedSave(); return; }
+        if (!current() || request !== requestId) { op?.finish('interrupted'); return; }
+        if (!sameSave() || error.code === 'REVISION_CONFLICT' || error.status === 409) { changedSave(); op?.finish('interrupted'); return; }
         status.textContent = 'History could not be loaded. Try again.';
         const retry = c.button(append ? 'Retry older changes' : 'Retry History', () => load(append));
         footer.replaceChildren(retry); if (moveFocus) retry.focus();
+        op?.finish('failed');
       } finally {
         if (current() && request === requestId) { pending = false; rows.removeAttribute('aria-busy'); }
       }

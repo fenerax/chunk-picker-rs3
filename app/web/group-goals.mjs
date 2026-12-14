@@ -144,7 +144,11 @@ export function createGroupGoals(c) {
       if (kind === 'task') candidates = tasks().map(task => ({ kind, id: task.id, label: plain(task.label), category: plain(task.category) }));
       else {
         editor.matches.append(c.el('p', 'Loading picker items…', 'group-goal-note'));
-        const [result, identities] = await Promise.all([c.ensureFullResult(false), import('../tasks/identity.mjs')]);
+        const [result, identities] = await Promise.all([
+          c.ensureFullResult(false),
+          import('../tasks/identity.mjs'),
+          c.dataset?.ensureIdentity ? c.dataset.ensureIdentity() : import('../dataset-runtime.mjs').then(mod => mod.ensureIdentityDataset?.()),
+        ]);
         if (!current()) return;
         candidates = (result.items ?? []).map(item => ({ kind, id: identities.entityId('item', item.name, item), label: plain(item.name) }))
           .filter(item => item.id.startsWith('rs3:entity:'));
@@ -163,7 +167,17 @@ export function createGroupGoals(c) {
       if (!matches.length) editor.matches.append(c.el('p', 'No picker matches. Try another name.', 'group-goal-note'));
       else if (matches.length > 8) editor.matches.append(c.el('p', 'First 8 matches. Keep typing to narrow the list.', 'group-goal-note'));
     } catch (error) {
-      if (current()) { editor.matches.replaceChildren(c.el('p', 'Could not load links. Type again to retry.', 'group-goal-note')); c.showError(error); }
+      if (current()) {
+        if (error?.code === 'ASSET_VERSION_CHANGED') {
+          editor.matches.replaceChildren(
+            c.el('p', 'A newer version of the picker is available. Refresh the page to search item links.', 'group-goal-note'),
+            c.button('Refresh picker', () => globalThis.location?.reload?.()),
+          );
+        } else {
+          editor.matches.replaceChildren(c.el('p', 'Could not load links. Type again to retry.', 'group-goal-note'));
+          c.showError(error);
+        }
+      }
     }
   }
 

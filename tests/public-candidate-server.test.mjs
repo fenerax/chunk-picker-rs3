@@ -136,7 +136,8 @@ test('public F2P game persists commands, protects viewer access and serves its m
     } else if (/\.mjs(?:\?|$)/.test(route)) {
       for (const match of source.matchAll(/(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["']([^"']+)["']/g)) {
         // These literal imports belong only to the runtime's Node branch.
-        if (route === '/dataset-runtime.mjs' && ['./datasets.mjs', './dataset-inputs.mjs'].includes(match[1])) continue;
+        if (route.endsWith('/dataset-runtime.mjs') && (['./datasets.mjs', './dataset-inputs.mjs'].includes(match[1])
+          || /^\/v\/[a-f0-9]{16}\/(?:datasets|dataset-inputs)\.mjs$/.test(match[1]))) continue;
         enqueue(match[1], route);
       }
       for (const match of source.matchAll(/new URL\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url\s*\)/g)) enqueue(match[1], route);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { buildWorld } from '../app/data/world.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { evaluateTransportRoutes, transportReachabilityPaths } from '../app/core/transport-access.mjs';
-import { personalTeleportRows, ONE_WAY_REASON } from '../app/core/teleport-returns.mjs';
+import { personalTeleportRows, requireTeleportReturns, ONE_WAY_REASON } from '../app/core/teleport-returns.mjs';
 import { evaluateRollPool, createRuleRegistry, teleportRollCandidates, builtInRules } from '../app/core/rules.mjs';
 import { configureAutomaticTransport } from '../app/core/automatic-transport.mjs';
 import { createTaskEngine } from '../app/tasks/engine.mjs';
@@ -78,6 +78,26 @@ test('an activated owned home enables the other activated stones; disabling it c
   assert.ok(f.pool().includes(lumbridge)); assert.ok(f.pool().includes(burthorpe));
   f.state.members[0].teleportOverrides = { [`stone-${island}`]: false };
   assert.ok(f.rows().every(row => !row.available));
+});
+
+test('a proven free escape avoids rebuilding the travel graph for each candidate landing', () => {
+  const { world, state, catalogue } = fixture();
+  const original = world.sectionTopology[Symbol.iterator];
+  let traversals = 0;
+  world.sectionTopology[Symbol.iterator] = function () { traversals++; return original.call(this); };
+  const leg = (to, cost = {}) => ({ id: to, to, kind: 'teleport', global: true, available: true, cost, unmet: [], unknown: [] });
+  const check = rows => requireTeleportReturns(world, state, 'explorer', rows, {
+    transportRoutes: catalogue, lodestones: [], returnProofCache: false, transportBudgetOverride: { 'items:charge': 1 },
+  });
+  const closed = { ...leg(foot), available: false, jewellery: { resource: 'charge' } };
+  assert.equal(check([closed])[0].available, false);
+  assert.equal(traversals, 0, 'no proof graph for disabled jewellery');
+  const routes = [leg(burthorpe), leg(foot, { 'items:charge': 1 }), leg(island)];
+  assert.deepEqual(check(routes).map(row => row.available), [true, true, true]);
+  assert.equal(traversals, 1, 'the claimed graph proves the free escape even when home is listed last');
+  routes[2].cost = { 'items:charge': 1 };
+  assert.equal(check(routes)[1].available, false, 'a paid return cannot reuse the outbound charge');
+  assert.equal(check(routes.slice(0, 2))[0].available, false, 'the escape must exist');
 });
 
 test('an activated lodestone reachable on foot supplies a way home without owning its landing', () => {
@@ -255,6 +275,44 @@ test('exact component partner journeys retain the foot-reachable home return in 
   const oneWay = evaluatePartnerConnections(f.world, f.state, 'explorer', { transportRoutes: f.catalogue, lodestones: [] });
   assert.equal(oneWay.byChunk[lumbridge].connected, false, 'An outward-only walk cannot supply the way home');
   assert.ok(!oneWay.bases.includes(foot));
+});
+
+test('partner outside-home anchor return survives focused transportNoop and respects empty lodestones', () => {
+  const f = fixture(), component = base => `${base}-1000001`;
+  const ids = [island, lumbridge, burthorpe, foot];
+  f.world.cacheWalking = { provenance: { mapId: 28 }, fallback: new Set(), mapping: [],
+    components: new Map(ids.map(base => [component(base), { free: true }])),
+    topology: new Map(ids.map(base => [base, new Map([['1000001', base === island ? [component(foot)] : base === foot ? [component(island)] : []]])])),
+    legacyToComponents: new Map(ids.map(base => [`${base}-0`, [component(base)]])),
+    componentToLegacy: new Map(ids.map(base => [component(base), [`${base}-0`]])),
+    tileComponents: new Map(f.catalogue.stations.map(row => [`28:0:${row.x}:${row.y}`, component(row.chunkId)])) };
+  // Focused player reaches partner via a personal teleport (so focused typed
+  // reachability is a no-op), while an unmet ferry makes partner lower/upper
+  // bounds diverge so full partner evaluation must prove the outside-home return.
+  f.state.members[0].teleports = [{ id: 'personal-hop', label: 'Personal hop', destination: lumbridge, available: true, consumable: false }];
+  f.catalogue.routes = [
+    stone(foot, 'default'),
+    { id: 'ferry-back', name: 'Locked ferry', kind: 'ferry', from: lumbridge, to: island, bidirectional: false,
+      f2p: true, members: false, consumable: false, requirements: requirements({ quests: ['Unfinished Quest'] }) },
+  ];
+  configureAutomaticTransport(f.world, { engine: { evaluate: (input, memberId) => ({ items: [], training: {}, access: {
+    components: input.members.find(row => row.id === memberId).unlocked.map(component), bases: [], sections: [] } }) } });
+  const uncached = evaluatePartnerConnections(f.world, f.state, 'explorer', { transportRoutes: f.catalogue, lodestones: [] });
+  const memoized = evaluatePartnerConnections(f.world, f.state, 'explorer', { transportRoutes: f.catalogue, lodestones: [], transportMemo: {} });
+  assert.equal(uncached.byChunk[lumbridge].connected, true, 'Outside-home anchor proves return even when outer focused reachability is a no-op');
+  assert.deepEqual(memoized, uncached, 'Memoized partner connections match uncached evaluation');
+  // Custom empty lodestones must not borrow default surface lodestones from an outer proof.
+  f.world.cacheWalking.topology.get(island).set('1000001', []);
+  f.state.members[0].unlocked = [lumbridge];
+  f.state.members[1].unlocked = [burthorpe];
+  f.state.members[0].teleports = [{ id: 'personal-hop', label: 'Personal hop', destination: burthorpe, available: true, consumable: false }];
+  f.catalogue.routes = [
+    stone(foot, 'default'),
+    { id: 'ferry-back', name: 'Locked ferry', kind: 'ferry', from: burthorpe, to: lumbridge, bidirectional: false,
+      f2p: true, members: false, consumable: false, requirements: requirements({ quests: ['Unfinished Quest'] }) },
+  ];
+  const noStones = evaluatePartnerConnections(f.world, f.state, 'explorer', { transportRoutes: f.catalogue, lodestones: [], transportMemo: {} });
+  assert.equal(noStones.byChunk[burthorpe].connected, false, 'Empty custom lodestones must not admit a default surface lodestone return');
 });
 
 test('return decisions survive unrelated commands and invalidate on journey input mutations', () => {

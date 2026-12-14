@@ -24,10 +24,14 @@ export function createScreenContext() {
     deathChunks: undefined,
     definitions: undefined,
     definitionsAreFull: undefined,
+    definitionsHavePanels: undefined,
+    panelDefinitionsRequest: undefined,
     dialogGeneration: undefined,
     dockObserver: undefined,
     dockPanels: undefined,
     duoCoordination: undefined,
+    bisResultRequests: undefined,
+    bisResults: undefined,
     duoDetailRequests: undefined,
     duoDetails: undefined,
     duoHovers: undefined,
@@ -49,6 +53,7 @@ export function createScreenContext() {
     openFeedback: undefined,
     pendingGameplayAttempt: undefined,
     earlyTaskLoad: undefined,
+    startupTaskPrefetch: undefined,
     inlineTaskLoad: undefined,
     gameplayAttemptSequence: 0,
     latestEventRevision: 0,
@@ -115,6 +120,7 @@ export function createScreenContext() {
     taskPins: undefined,
     taskRenderDone: undefined,
     taskRenderGeneration: undefined,
+    deferredTaskRender: false,
     taskRequest: undefined,
     updates: undefined,
     world: undefined,
@@ -147,6 +153,8 @@ export function createScreenContext() {
   c.pendingChunkChanges = [];
   c.lastDuoResults = [];
   c.duoRowsReady = false;
+  c.bisResults = new Map();
+  c.bisResultRequests = new Map();
   c.duoDetails = new Map();
   c.duoDetailRequests = new Map();
   c.duoHovers = new Map();

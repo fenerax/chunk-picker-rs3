@@ -19,6 +19,8 @@ import { prepareGameStorage, datasetFeature, unavailableDatasetFeature, preserve
 import { datasetCatalogueKey, datasetLocalMetadataBytes } from './dataset-catalogues.mjs';
 import { serveGallery } from './gallery-route.mjs';
 import { extractBundledStylesheets, rewriteHtmlStylesheets } from './stylesheet-bundle.mjs';
+import { computeBrowserAssetManifest, rewriteVersionedCss, rewriteVersionedHtml, rewriteVersionedModule } from './browser-assets.mjs';
+import { buildBrowserModuleBundle } from './module-bundle.mjs';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,7 +29,7 @@ import { createGunzip } from 'node:zlib';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { isImportRoute, readBackupRequest, sendPreparedBackup } from './backup-transfer.mjs';
-import { createTaskReuseFingerprint } from './tasks/unlock-reuse.mjs';
+import { createTaskReuseFingerprint, createRollPoolTaskFingerprint } from './tasks/unlock-reuse.mjs';
 import { deferredTaskInput } from './tasks/deferred-input.mjs';
 import { createPoolRanking } from './tasks/pool-ranking.mjs';
 import { openStore } from './storage/store.mjs';
@@ -66,7 +68,7 @@ import { getInteriorArea } from './core/interior-maps.mjs';
 import { chunkSectionsPayload } from './core/chunk-sections.mjs';
 import { projectDisplayWorld } from './display-world.mjs';
 import { projectMapLayerData } from './map-layer-data.mjs';
-import { projectPlayState, projectPlayResult, PLAY_VIEW } from './play-view.mjs';
+import { projectPlayState, projectPlayResult, projectBiSResult, PLAY_VIEW, BIS_VIEW } from './play-view.mjs';
 import { PLAY_V2_VIEW, isPlayTaskView } from './play-v2.mjs';
 import { PLAY_V2_FIELDS, PLAY_V2_DIGEST, isCatalogueDigest } from './play-v2-fields.mjs';
 import { pinnedOwnedMigrationInputs } from './owned-preparation.mjs';
@@ -124,13 +126,152 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   const originalPasteEnabled = process.env.RS3_ORIGINAL_IMPORT_PASTE === '1';
   const originalMapCodeEnabled = process.env.RS3_ORIGINAL_IMPORT_MAP_CODE === '1';
   const originalSyncIntegration = pickerId === 'legacy' ? configuredOriginalSync : null;
-  const browserDataset = pickerId === 'legacy' || !sharedBrowserDataset ? sharedBrowserDataset : {
-    ...sharedBrowserDataset,
-    capabilities: { ...sharedBrowserDataset.capabilities,
-      features: { ...sharedBrowserDataset.capabilities.features, originalSync: false } },
-    // The browser learns its roster from authenticated state, not operator data.
-    gameDefaults: { members: [], masterLabel: 'Administrator' },
-  };
+  const isLegacyPicker = pickerId === 'legacy';
+  const PRIVATE_IMMUTABLE = 'private, max-age=31536000, immutable';
+  const DEFERRED_IDENTITY_KEYS = new Set([
+    'app/data/identity-registry.mjs#authoredTasks',
+    'app/data/identity-registry.mjs#authoredEntities',
+    'app/data/identity-registry.mjs#authoredGoals',
+    'app/data/identity-registry.mjs#authoredSources',
+  ]);
+  const sharedStatic = runtime._sharedStatic ??= (() => {
+    const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+    const neutralDataset = sharedBrowserDataset ? {
+      ...sharedBrowserDataset,
+      capabilities: { ...sharedBrowserDataset.capabilities,
+        features: { ...sharedBrowserDataset.capabilities.features, originalSync: false } },
+      // The browser learns its roster from authenticated state, not operator data.
+      gameDefaults: { members: [], masterLabel: 'Administrator' },
+    } : null;
+    const legacyDiffers = Boolean(sharedBrowserDataset && (
+      sharedBrowserDataset.capabilities?.features?.originalSync === true
+      || JSON.stringify(sharedBrowserDataset.gameDefaults ?? null) !== JSON.stringify(neutralDataset.gameDefaults)
+    ));
+    let displayDefsDigest, panelDefsDigest, displayWorldDigest, ruleDefsDigest, coreDigest, identityDigest, cachedAssets;
+    const panelDefinitionsPayload = () => ({
+      datasetDigest: dataset.digest,
+      equipment: parsedDefinitions.equipment ?? {},
+      challenges: {
+        ...(parsedDefinitions.challenges?.Quest ? { Quest: parsedDefinitions.challenges.Quest } : {}),
+        ...(parsedDefinitions.challenges?.Diary ? { Diary: parsedDefinitions.challenges.Diary } : {}),
+        ...(parsedDefinitions.challenges?.Extra ? { Extra: parsedDefinitions.challenges.Extra } : {}),
+      },
+    });
+    const ensurePanelDefs = () => {
+      const make = () => Buffer.from(JSON.stringify(panelDefinitionsPayload()));
+      if (!panelDefsDigest) {
+        const bytes = make();
+        panelDefsDigest = sha256(bytes);
+        runtime.staticCache.set(`panel-definitions:${panelDefsDigest}:immutable`,
+          createRepresentation(bytes, { cacheControl: PRIVATE_IMMUTABLE }));
+      }
+      return runtime.staticCache.get(`panel-definitions:${panelDefsDigest}:immutable`)
+        ?? runtime.staticCache.set(`panel-definitions:${panelDefsDigest}:immutable`,
+          createRepresentation(make(), { cacheControl: PRIVATE_IMMUTABLE }));
+    };
+    const ensureDisplayDefs = () => {
+      const make = () => Buffer.from(JSON.stringify({ chunks: parsedDefinitions.chunks }));
+      if (!displayDefsDigest) {
+        const bytes = make();
+        displayDefsDigest = sha256(bytes);
+        runtime.staticCache.set(`display-definitions:${displayDefsDigest}:immutable`,
+          createRepresentation(bytes, { cacheControl: PRIVATE_IMMUTABLE }));
+      }
+      return runtime.staticCache.get(`display-definitions:${displayDefsDigest}:immutable`)
+        ?? runtime.staticCache.set(`display-definitions:${displayDefsDigest}:immutable`,
+          createRepresentation(make(), { cacheControl: PRIVATE_IMMUTABLE }));
+    };
+    const ensureDisplayWorld = () => {
+      const make = () => Buffer.from(JSON.stringify(projectDisplayWorld(indexedWorld)));
+      if (!displayWorldDigest) {
+        const bytes = make();
+        displayWorldDigest = sha256(bytes);
+        runtime.staticCache.set(`display-world:${displayWorldDigest}:immutable`,
+          createRepresentation(bytes, { cacheControl: PRIVATE_IMMUTABLE }));
+      }
+      return runtime.staticCache.get(`display-world:${displayWorldDigest}:immutable`)
+        ?? runtime.staticCache.set(`display-world:${displayWorldDigest}:immutable`,
+          createRepresentation(make(), { cacheControl: PRIVATE_IMMUTABLE }));
+    };
+    const ensureRuleDefs = () => {
+      const make = () => Buffer.from(JSON.stringify({
+        definitions: ruleRegistry.definitions.map(({ candidates, exclude, ...metadata }) => metadata),
+      }));
+      if (!ruleDefsDigest) {
+        const bytes = make();
+        ruleDefsDigest = sha256(bytes);
+        runtime.staticCache.set(`rule-definitions:${ruleDefsDigest}:immutable`,
+          createRepresentation(bytes, { cacheControl: PRIVATE_IMMUTABLE }));
+      }
+      return runtime.staticCache.get(`rule-definitions:${ruleDefsDigest}:immutable`)
+        ?? runtime.staticCache.set(`rule-definitions:${ruleDefsDigest}:immutable`,
+          createRepresentation(make(), { cacheControl: PRIVATE_IMMUTABLE }));
+    };
+    const ensureNeutralCore = () => {
+      const make = () => Buffer.from(JSON.stringify({
+        ...neutralDataset,
+        values: Object.fromEntries(Object.entries(neutralDataset?.values ?? {}).filter(([key]) => !DEFERRED_IDENTITY_KEYS.has(key))),
+      }));
+      if (!coreDigest) {
+        const bytes = make();
+        coreDigest = sha256(bytes);
+        runtime.staticCache.set(`dataset-runtime-core:${coreDigest}:immutable`,
+          createRepresentation(bytes, { cacheControl: PRIVATE_IMMUTABLE }));
+      }
+      return runtime.staticCache.get(`dataset-runtime-core:${coreDigest}:immutable`)
+        ?? runtime.staticCache.set(`dataset-runtime-core:${coreDigest}:immutable`,
+          createRepresentation(make(), { cacheControl: PRIVATE_IMMUTABLE }));
+    };
+    const ensureIdentity = () => {
+      const make = () => Buffer.from(JSON.stringify({
+        values: Object.fromEntries(Object.entries(neutralDataset?.values ?? {}).filter(([key]) => DEFERRED_IDENTITY_KEYS.has(key))),
+      }));
+      if (!identityDigest) {
+        const bytes = make();
+        identityDigest = sha256(bytes);
+        runtime.staticCache.set(`dataset-runtime-identity:${identityDigest}:immutable`,
+          createRepresentation(bytes, { cacheControl: PRIVATE_IMMUTABLE }));
+      }
+      return runtime.staticCache.get(`dataset-runtime-identity:${identityDigest}:immutable`)
+        ?? runtime.staticCache.set(`dataset-runtime-identity:${identityDigest}:immutable`,
+          createRepresentation(make(), { cacheControl: PRIVATE_IMMUTABLE }));
+    };
+    const ensureDatasetFull = ({ legacy = false, guest = false, versioned = false } = {}) => {
+      // Versioned immutable runtime payloads are always neutral so legacy
+      // roster/source-map defaults never persist in a 1-year browser cache.
+      const useLegacy = legacy && !versioned;
+      const cacheKey = `dataset-runtime:${useLegacy ? 'legacy' : 'neutral'}:${dataset.digest}:${guest}:${versioned}`;
+      return runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(
+        Buffer.from(JSON.stringify(useLegacy ? sharedBrowserDataset : neutralDataset)),
+        { cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE },
+      ));
+    };
+    const ensureRuntimeMeta = legacy => {
+      const target = legacy ? sharedBrowserDataset : neutralDataset;
+      const cacheKey = `dataset-runtime-meta:${legacy ? 'legacy' : 'owned'}:${dataset.digest}`;
+      return runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(
+        Buffer.from(JSON.stringify({ capabilities: target?.capabilities, gameDefaults: target?.gameDefaults })),
+        { cacheControl: PRIVATE_REVALIDATE },
+      ));
+    };
+    const getBrowserAssets = () => {
+      if (cachedAssets) return cachedAssets;
+      ensureDisplayDefs();
+      ensurePanelDefs();
+      ensureDisplayWorld();
+      ensureRuleDefs();
+      ensureNeutralCore();
+      ensureIdentity();
+      const addonSeed = privateAddon?.features.originalSync ? (privateAddon.addonSha256 ?? 'original-sync') : '';
+      cachedAssets = computeBrowserAssetManifest({
+        root: ROOT, webRoot, datasetDigest: dataset.digest,
+        extraSeed: `${coreDigest}\0${identityDigest}\0${displayDefsDigest}\0${panelDefsDigest}\0${displayWorldDigest}\0${ruleDefsDigest}\0${addonSeed}`,
+      });
+      return cachedAssets;
+    };
+    return { legacyDiffers, ensureDisplayDefs, ensurePanelDefs, panelDefinitionsPayload, ensureDisplayWorld, ensureRuleDefs, ensureNeutralCore,
+      ensureIdentity, ensureDatasetFull, ensureRuntimeMeta, getBrowserAssets };
+  })();
   const admitStream = pickerLimits ? (key, response) => pickerLimits.stream({ accountId: key }, pickerId, response) : legacyAdmitStream;
   const taskWorker = sharedTaskWorker?.forPicker?.(pickerId) ?? sharedTaskWorker;
   let lastPickerActivity = -Infinity, writableStreams = 0;
@@ -169,7 +310,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   const evaluatedTasks = (...args) => trackJob(() => evaluatedTasksWork(...args));
   const rememberTaskResult = (...args) => trackJob(() => rememberTaskResultWork(...args));
   const ownedCatalogueSemantics = ownedFormat2 !== false;
-  let rollPoolCache = createRollPoolCache(indexedWorld, ruleRegistry, { inputKey: createTaskReuseFingerprint({ ownedCatalogueSemantics }) });
+  let rollPoolCache = createRollPoolCache(indexedWorld, ruleRegistry, { inputKey: createRollPoolTaskFingerprint({ ownedCatalogueSemantics }) });
   async function evaluatedRollPoolWork(state, memberId, draft, timing = {}) {
     const cached = draft === undefined && rollPoolCache.get(state, memberId);
     if (cached?.partnerConnections !== undefined) { timing.source = 'cache'; noteTiming(timing); return cached; }
@@ -355,7 +496,9 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   // the browser loaded, and play-v1 otherwise, in the same response.
   const viewFor = request => {
     const url = new URL(request.url, 'http://localhost'), view = url.searchParams.get('view');
-    return view === PLAY_VIEW || (view === PLAY_V2_VIEW && url.pathname === '/api/tasks') ? PLAY_VIEW : undefined;
+    if (view === PLAY_VIEW || (view === PLAY_V2_VIEW && url.pathname === '/api/tasks')) return PLAY_VIEW;
+    if (view === BIS_VIEW && url.pathname === '/api/tasks') return BIS_VIEW;
+    return undefined;
   };
   // The catalogue digest a play-v2 GET names: '' when it names none, undefined
   // for any other request.
@@ -545,9 +688,11 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   // Preserve completed bytes while calculators sleep. Viewers only read these;
   // they never touch scheduler admission, cache LRU, prewarming or worker timers.
   const savedTaskResults = new Map();
+  const pendingBiSPrepared = new Map();
   function clearSavedTaskResults() {
     for (const entry of savedTaskResults.values()) forgetSavedWhyChain(entry);
     savedTaskResults.clear();
+    pendingBiSPrepared.clear();
   }
   const retainedFullBytes = row => row.fullGzip?.length ?? 0;
   const taskFingerprint = () => calculationState().input;
@@ -583,9 +728,10 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     return Object.keys(twins).length ? { ...twins, [PLAY_V2_DIGEST]: evaluation[PLAY_V2_DIGEST] } : {};
   }
   const SAVED_TASK_BYTES = 32 * 1024 * 1024;
-  const retainedRowBytes = row => [...new Set(['playJSON', 'duoJSON', 'duoSidebarJSON', 'duoInspectionJSON', ...Object.values(PLAY_V2_FIELDS)]
+  const retainedRowBytes = row => [...new Set(['playJSON', 'bisJSON', 'duoJSON', 'duoSidebarJSON', 'duoInspectionJSON', ...Object.values(PLAY_V2_FIELDS)]
     .map(key => row[key]).filter(Boolean))].reduce((sum, bytes) => sum + bytes.length, 0);
-  const retainedTotalBytes = () => [...savedTaskResults.values()].reduce((sum, row) => sum + row.bytes, 0);
+  const retainedTotalBytes = () => [...savedTaskResults.values()].reduce((sum, row) => sum + row.bytes, 0)
+    + [...pendingBiSPrepared.values()].reduce((sum, row) => sum + row.bisJSON.length, 0);
   // Compact twins are optional: they go before inspection bytes, before a list
   // is refused, and before another player's play-v1 list is evicted.
   function dropRetainedPlayV2(row) {
@@ -608,12 +754,16 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     if (input !== savedTaskFingerprint || closed) return;
     revision = store.getInfo().revision;
     const previous = savedTaskResults.get(memberId);
+    const pendingBiS = pendingBiSPrepared.get(memberId);
+    const preparedBiS = pendingBiS?.input === input ? pendingBiS.bisJSON : undefined;
+    pendingBiSPrepared.delete(memberId);
     const entry = { ...(previous?.revision === revision ? previous : {}), revision, memberId,
       ...(fullGzip ? { fullGzip, fullBytes: resultJSON.length,
         fullBodyRevision,
         fullResponseBytes: resultJSON.length - 1 + savedTaskSuffix(fullBodyRevision, memberId).length,
         fullETag: `"${createHash('sha256').update(fullGzip).digest('hex')}"` } : {}),
       ...(playJSON ? { playJSON } : {}),
+      ...(evaluation.bisJSON || preparedBiS ? { bisJSON: evaluation.bisJSON ?? preparedBiS } : {}),
       ...(evaluation.duoJSON ? { duoJSON: evaluation.duoJSON } : {}),
       ...(evaluation.duoSidebarJSON ? { duoSidebarJSON: evaluation.duoSidebarJSON } : {}),
       ...retainedPlayV2(evaluation) };
@@ -623,16 +773,28 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     if (previous) forgetSavedWhyChain(previous);
     savedTaskResults.delete(memberId);
     if (entry.bytes > SAVED_TASK_BYTES) dropRetainedPlayV2(entry);
+    if (entry.bytes > SAVED_TASK_BYTES && entry.bisJSON) {
+      entry.bytes -= entry.bisJSON.length; delete entry.bisJSON;
+    }
     if (entry.bytes > SAVED_TASK_BYTES && entry.duoInspectionJSON) {
       entry.bytes -= entry.duoInspectionJSON.length; delete entry.duoInspectionJSON;
     }
     if (entry.bytes > SAVED_TASK_BYTES) return;
     savedTaskResults.set(memberId, entry);
     gamePlugin?.rememberTasks(memberId, entry.playJSON);
+    // Speculative buffers go before any projection of a saved list.
+    for (const id of pendingBiSPrepared.keys()) {
+      if (retainedTotalBytes() <= SAVED_TASK_BYTES) break;
+      pendingBiSPrepared.delete(id);
+    }
     // Oldest first; the new entry is last.
     for (const row of savedTaskResults.values()) {
       if (retainedTotalBytes() <= SAVED_TASK_BYTES) break;
       dropRetainedPlayV2(row);
+    }
+    for (const row of savedTaskResults.values()) {
+      if (retainedTotalBytes() <= SAVED_TASK_BYTES) break;
+      if (row.bisJSON) { row.bytes -= row.bisJSON.length; delete row.bisJSON; }
     }
     for (const row of savedTaskResults.values()) {
       if (retainedTotalBytes() <= SAVED_TASK_BYTES) break;
@@ -665,6 +827,11 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     // A full result is compressed once. Display-only revisions reuse its exact
     // evidence; the viewer applies this authoritative current revision header.
     response.setHeader('X-RS3-State-Revision', String(revision));
+    if (entry?.revision === revision && view === BIS_VIEW && entry.bisJSON) {
+      const suffix = JSON.stringify({ stateRevision: revision, memberId, cache: { hit: true, savedResult: true, worker: false } });
+      await jsonBytes(request, response, 200, Buffer.concat([entry.bisJSON.subarray(0, entry.bisJSON.length - 1), Buffer.from(`,${suffix.slice(1)}`)]));
+      return;
+    }
     if (entry?.revision === revision && view !== PLAY_VIEW && entry.fullGzip) {
       // Only retained gzip and streamed identity are available here. A br-only
       // client can get 406 rather than forcing a fresh large encoding.
@@ -901,6 +1068,21 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     poolRanking.remember(input, memberId, chunkId, result);
     if (poolRanking.interestedMembers().size) schedulePredictions();
   });
+  const unsubscribeBiSPrepared = taskWorker?.subscribeBiSPrepared?.(({ input, memberId, bisJSON }) => {
+    if (closed || input !== savedTaskFingerprint || !Buffer.isBuffer(bisJSON)) return;
+    const revision = store.getInfo().revision;
+    const entry = savedTaskResults.get(memberId);
+    if (!entry || entry.revision !== revision) {
+      if (!pendingBiSPrepared.has(memberId) && retainedTotalBytes() + bisJSON.length <= SAVED_TASK_BYTES) {
+        pendingBiSPrepared.set(memberId, { input, bisJSON });
+      }
+      return;
+    }
+    if (entry.bisJSON) return;
+    if (retainedTotalBytes() + bisJSON.length > SAVED_TASK_BYTES) return;
+    entry.bisJSON = bisJSON;
+    entry.bytes = retainedRowBytes(entry);
+  });
   async function evaluatedTasksWork(state, memberId, type = 'evaluate', chunkId, signal, chunkIds = [], resultView = 'full', stateInput, evaluationLane = 'foreground', duoSidebarProjection = false, retainFull = false, afterRemembered, playV2Deadline) {
     const side = type === 'chunk-planning' || type === 'death-estimates' || type === 'evaluate' && resultView === 'full' && nativeForegroundState && requiredTaskMembers.size > 0;
     // Share the task-input boundary with unlock predictions. Pool selections,
@@ -1127,17 +1309,20 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     if (!taskResultsUnchanged) {
       if (taskWorker) (taskWorker.setRevision ?? taskWorker.supersede).call(taskWorker, revision, gameplay);
       awaitForeground(revision);
-      // Refresh the active play view from the durable revision while the store
-      // independently rebuilds travel/pools. Existing scheduler keys coalesce
-      // the following HTTP reads; sleeping foreground workers are not woken.
+      // Refresh the active play view from the durable revision after the
+      // command reply's fast roll-pool has been queued on the foreground lane.
       if (ownershipChanged && nativeForegroundState && refreshMemberId && taskWorker?.getHealth().resident) {
-        const captured = calculationState(), group = requiredTaskMembers.size > 1;
-        for (const memberId of requiredTaskMembers) {
-          if (!knownTaskMembers.has(memberId)) continue;
-          void evaluatedTasks(captured.metadata, memberId, 'evaluate', undefined, undefined, [], PLAY_VIEW,
-            captured.stateInput, memberId === refreshMemberId ? 'foreground' : 'duo',
-            group && memberId === refreshMemberId).catch(() => {});
-        }
+        const targetRevision = revision, membersToRefresh = [...requiredTaskMembers], activeMember = refreshMemberId;
+        setImmediate(() => {
+          if (closed || store.getInfo().revision !== targetRevision || !taskWorker?.getHealth().resident) return;
+          const captured = calculationState(), group = membersToRefresh.length > 1;
+          for (const memberId of membersToRefresh) {
+            if (!knownTaskMembers.has(memberId)) continue;
+            void evaluatedTasks(captured.metadata, memberId, 'evaluate', undefined, undefined, [], PLAY_VIEW,
+              captured.stateInput, memberId === activeMember ? 'foreground' : 'duo',
+              group && memberId === activeMember).catch(() => {});
+          }
+        });
       }
     } else {
       if (foregroundCompletedRevision >= revision - 1) {
@@ -1473,7 +1658,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             await sendState(request, response, view, info); return;
           }
           if (route === '/api/dataset-status') { await json(request, response, 200, dataset.status()); return; }
-          if (route === '/api/dataset-runtime') { await sendCached(request, response, cachedValue(`dataset-runtime:${dataset.digest}`, () => browserDataset)); return; }
+          if (route === '/api/dataset-runtime') { await sendRepresentation(request, response, sharedStatic.ensureDatasetFull({ legacy: isLegacyPicker }), { conditional: true }); return; }
           if (route === '/api/dataset-input') {
             if (new URL(request.url, 'http://localhost').searchParams.get('digest') !== dataset.digest) throw httpError(409, 'Game data changed. Reload the picker.');
             const key = new URL(request.url, 'http://localhost').searchParams.get('key');
@@ -1543,13 +1728,17 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
               idleGc: idleMemory.diagnostics(),
               viewerTaskCache: { entries: savedTaskResults.size,
                 parsedEvidence: savedWhyEvidence.stats(),
-                playBytes: [...savedTaskResults.values()].reduce((sum, row) => sum + row.bytes, 0),
+                playBytes: retainedTotalBytes(),
                 fullCompressedBytes: [...savedTaskResults.values()].reduce((sum, row) => sum + retainedFullBytes(row), 0) },
               responseCache: { entries: responseCache.size, bytes: responseCache.bytes }, staticCache: { entries: runtime.staticCache.size, bytes: runtime.staticCache.bytes } }); return;
           }
           if (route === '/api/definitions') {
-            const view = new URL(request.url, 'http://localhost').searchParams.get('view');
+            const params = new URL(request.url, 'http://localhost').searchParams, view = params.get('view');
+            if (params.has('digest') && params.get('digest') !== dataset.digest) {
+              throw Object.assign(httpError(404, 'Game data changed. Reload the picker.'), { code: 'ASSET_VERSION_CHANGED' });
+            }
             if (view === 'map-layers-v1') { await sendCached(request, response, cachedValue('map-layer-definitions', () => projectMapLayerData(parsedDefinitions))); return; }
+            if (view === 'panel-v1') { await sendCached(request, response, cachedValue('panel-definitions', () => sharedStatic.panelDefinitionsPayload())); return; }
             const display = view === 'display-v1';
             await sendCached(request, response, display ? cachedValue('display-definitions', () => ({ chunks: parsedDefinitions.chunks })) : runtime.definitionCache); return;
           }
@@ -1601,11 +1790,23 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
           }
           if (route === '/api/house-storage-catalogue') { await json(request, response, 200, houseStorageCatalogue); return; }
           if (route === '/api/task-catalogue') {
-            // Immutable static task text for play-v2 task lists, revalidated by ETag.
-            const requestedDigest = new URL(request.url, 'http://localhost').searchParams.get('digest');
+            // Static task text for play-v2 task lists: immutable when requested
+            // by its exact published catalogue digest, revalidated otherwise.
+            const params = new URL(request.url, 'http://localhost').searchParams;
+            const requestedDigest = params.get('digest');
             if (requestedDigest !== null && requestedDigest !== dataset.digest) throw httpError(409, 'Game data changed. Reload the picker.');
             const catalogue = await awaitTaskCatalogue();
             if (!catalogue) throw httpError(503, 'Task data is unavailable for this save.');
+            const requestedCatalogue = params.get('catalogue');
+            const publishedDigest = taskWorker?.taskCatalogue?.catalogueDigest;
+            if (requestedCatalogue && publishedDigest && requestedCatalogue === publishedDigest) {
+              const cacheKey = `task-catalogue-immutable:${publishedDigest}`;
+              const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(catalogue.bytes, {
+                identityETag: `"${publishedDigest}"`,
+                cacheControl: PRIVATE_IMMUTABLE,
+              }));
+              await sendRepresentation(request, response, rep, { conditional: true }); return;
+            }
             await sendCached(request, response, catalogue); return;
           }
           if (route === '/api/teleports') {
@@ -1742,8 +1943,14 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
             const chunkId = query.get('chunkId');
             const type = route === '/api/predict' ? 'predict' : route === '/api/death-estimates' ? 'death-estimates' : route === '/api/chunk-planning' ? 'chunk-planning' : 'evaluate';
             const savedTasks = savedTaskResults.get(memberId), revision = store.getInfo().revision;
+            const requestedView = viewFor(request);
+            if (route === '/api/tasks' && requestedView === BIS_VIEW && savedTasks?.revision === revision && savedTasks.bisJSON) {
+              await readSavedTasks(request, response); return;
+            }
             if (route === '/api/tasks' && taskWorker.getHealth().status === 'sleeping' && savedTasks?.revision === revision
-              && (viewFor(request) === PLAY_VIEW ? savedTasks.playJSON : savedTasks.fullGzip && savedTasks.fullBodyRevision === revision)) {
+              && (requestedView === PLAY_VIEW ? savedTasks.playJSON
+                : requestedView === BIS_VIEW ? (savedTasks.bisJSON || savedTasks.fullGzip && savedTasks.fullBodyRevision === revision)
+                : savedTasks.fullGzip && savedTasks.fullBodyRevision === revision)) {
               await readSavedTasks(request, response); return;
             }
             if (route === '/api/tasks' && query.get('projection') === DUO_INSPECTION_VIEW
@@ -1797,7 +2004,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
               if (response.writableFinished) scheduleClaimCleanup();
               else if (!response.destroyed) response.once('finish', scheduleClaimCleanup);
             } : undefined;
-            try { evaluation = await evaluatedTasks(state, memberId, type, chunkId, controller.signal, chunkIds, type === 'evaluate' && viewFor(request) === PLAY_VIEW ? PLAY_VIEW : 'full', serialized ? captured.stateInput : undefined, evaluationLane, duoSidebarProjection, type === 'evaluate' && viewFor(request) !== PLAY_VIEW, afterRemembered); }
+            const taskView = type === 'evaluate' && (requestedView === PLAY_VIEW || requestedView === BIS_VIEW) ? requestedView : 'full';
+            try { evaluation = await evaluatedTasks(state, memberId, type, chunkId, controller.signal, chunkIds, taskView, serialized ? captured.stateInput : undefined, evaluationLane, duoSidebarProjection, type === 'evaluate' && taskView === 'full', afterRemembered); }
             finally { request.off('aborted', disconnected); response.off('close', disconnected); }
             if (response.destroyed) return;
             if (duoInspectionProjection) {
@@ -1835,12 +2043,12 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
               }
             }
             if (selectedKey) await loadPlayBytes(evaluation, [selectedKey]);
-            const bytes = type === 'evaluate' ? viewFor(request) === PLAY_VIEW ? selectedKey && evaluation[selectedKey] : evaluation.resultJSON : undefined;
+            const bytes = type === 'evaluate' ? (requestedView === PLAY_VIEW ? selectedKey && evaluation[selectedKey] : requestedView === BIS_VIEW ? evaluation.bisJSON : evaluation.resultJSON) : undefined;
             if (bytes) {
               await jsonBytes(request, response, 200, Buffer.concat([bytes.subarray(0, bytes.length - 1), Buffer.from(`,${suffix.slice(1)}`)])); return;
             }
             // Only a direct worker client lacks bytes; a play-v2 request gets play-v1.
-            const result = type === 'evaluate' && viewFor(request) === PLAY_VIEW ? projectPlayResult(evaluation.result) : evaluation.result;
+            const result = type === 'evaluate' ? (requestedView === PLAY_VIEW ? projectPlayResult(evaluation.result) : requestedView === BIS_VIEW ? projectBiSResult(evaluation.result) : evaluation.result) : evaluation.result;
             await json(request, response, 200, { ...result, stateRevision: state.revision, memberId,
               ...(type === 'death-estimates' ? { candidateIds: chunkIds } : {}),
               cache: { ...evaluation.result.cache, hit: evaluation.hit, evaluationMs: evaluation.evaluationMs, timingMs: evaluation.timingMs, requestMs: performance.now() - started, worker: true } }); return;
@@ -2317,7 +2525,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         return;
       }
       await json(request, response, status, { message: status === 500 ? 'The save could not be completed. Your previous save remains available.' : error.code === 'ENOENT' ? 'Not found.' : redactInviteTokens(error.message),
-        ...(['TASK_RESULTS_UNAVAILABLE', 'TASK_DETAILS_UNAVAILABLE', 'TASK_WHY_UNAVAILABLE', 'SAVED_WHY_BUSY', 'STORAGE_BUDGET_EXCEEDED', 'DUPLICATE_CHARACTER_NAME'].includes(error.code) || error.code === 'PICKER_UPDATING' || /^(?:REQUEST_|ACTION_SESSION_)/.test(error.code ?? '') ? { code: error.code } : {}),
+        ...(['TASK_RESULTS_UNAVAILABLE', 'TASK_DETAILS_UNAVAILABLE', 'TASK_WHY_UNAVAILABLE', 'SAVED_WHY_BUSY', 'STORAGE_BUDGET_EXCEEDED', 'DUPLICATE_CHARACTER_NAME', 'ASSET_VERSION_CHANGED'].includes(error.code) || error.code === 'PICKER_UPDATING' || /^(?:REQUEST_|ACTION_SESSION_)/.test(error.code ?? '') ? { code: error.code } : {}),
         ...(error.code === 'ACTION_SESSION_RETIRED' && error.safeToRetry === true ? { safeToRetry: true } : {}),
         ...(error.code === 'REVISION_CONFLICT' ? await viewEnvelope(error.importConflict ? store.getState() : error.state, viewFor(request)) : {}),
         ...(error.code === 'REVISION_CONFLICT' && error.claimOnlyChanges === true ? { claimOnlyChanges: true } : {}),
@@ -2350,10 +2558,21 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     } finally { lease?.finish(); }
   };
   let activationPending;
+  const getBrowserAssets = sharedStatic.getBrowserAssets;
   async function serveStatic(request, response, route, { guest = false } = {}) {
       if (request.method !== 'GET' && request.method !== 'HEAD') throw httpError(405, 'Method not allowed.');
       if (guest && route === '/art-status.json') {
         await json(request, response, 200, await art.status()); return;
+      }
+      let versioned = false, versionPrefix = '';
+      if (!guest && route.startsWith('/v/')) {
+        const match = /^\/v\/([a-f0-9]{16})(\/.+)$/.exec(route);
+        const assets = getBrowserAssets();
+        if (!match || match[2].startsWith('/assets/')) throw httpError(404, 'Not found.');
+        if (match[1] !== assets.version) throw Object.assign(httpError(404, 'A newer version of the picker is available. Reload the page.'), { code: 'ASSET_VERSION_CHANGED' });
+        versioned = true;
+        versionPrefix = assets.prefix;
+        route = match[2];
       }
       let file;
       let iconFile;
@@ -2379,14 +2598,29 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
           const sheetFile = await containedFile(webRoot, href.slice(1));
           return { href, file: sheetFile, meta: await stat(sheetFile) };
         }));
-        const key = `app-css:${guest}:${indexFile}:${indexMeta.size}:${indexMeta.mtimeMs}:${resolved.map(item => `${item.href}:${item.meta.size}:${item.meta.mtimeMs}:${item.meta.ctimeMs}`).join('|')}`;
+        const key = `app-css:${guest}:${versionPrefix}:${indexFile}:${indexMeta.size}:${indexMeta.mtimeMs}:${resolved.map(item => `${item.href}:${item.meta.size}:${item.meta.mtimeMs}:${item.meta.ctimeMs}`).join('|')}`;
         let cached = runtime.staticCache.get(key);
         if (!cached) {
           let css = (await Promise.all(resolved.map(item => readFile(item.file, 'utf8')))).join('\n');
           if (guest) css = css.replace(/url\((['"]?)\/(?!\/)/g, 'url($1/guest/');
+          else if (versioned) css = rewriteVersionedCss(css, versionPrefix);
           cached = runtime.staticCache.set(key, createRepresentation(Buffer.from(css), {
             type: MIME['.css'],
-            cacheControl: guest ? PRIVATE_NO_STORE : PRIVATE_REVALIDATE,
+            cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
+            compress: true,
+          }));
+        }
+        await sendRepresentation(request, response, cached); return;
+      }
+      if (route === '/app.mjs' && !guest) {
+        const prefix = versioned ? versionPrefix : '';
+        const key = `app-mjs:${prefix}:${getBrowserAssets().version}`;
+        let cached = runtime.staticCache.get(key);
+        if (!cached) {
+          const { source } = buildBrowserModuleBundle({ root: ROOT, webRoot, entryRoute: '/main.mjs', prefix });
+          cached = runtime.staticCache.set(key, createRepresentation(Buffer.from(source), {
+            type: MIME['.mjs'],
+            cacheControl: versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
             compress: true,
           }));
         }
@@ -2416,14 +2650,40 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else if (['/training/mining-rates.mjs', '/training/mining-rules.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'training'), route.slice('/training/'.length));
       else if (['/dataset-runtime.mjs', '/startup-read.mjs', '/play-v2-hydrate.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app'), route.slice(1));
       else if (route === '/data/dataset-runtime.json') {
-        await sendCached(request, response, cachedValue(`dataset-runtime:${dataset.digest}`, () => browserDataset)); return;
+        await sendRepresentation(request, response, sharedStatic.ensureDatasetFull({ legacy: isLegacyPicker, guest, versioned }), { conditional: !guest }); return;
+      }
+      else if (!versioned && !guest && route === '/data/dataset-runtime-meta.json') {
+        await sendRepresentation(request, response, sharedStatic.ensureRuntimeMeta(isLegacyPicker), { conditional: true }); return;
+      }
+      else if (versioned && route === '/data/dataset-runtime-core.json') {
+        await sendRepresentation(request, response, sharedStatic.ensureNeutralCore(), { conditional: true }); return;
+      }
+      else if (versioned && route === '/data/dataset-runtime-identity.json') {
+        await sendRepresentation(request, response, sharedStatic.ensureIdentity(), { conditional: true }); return;
+      }
+      else if (versioned && route === '/data/display-definitions.json') {
+        await sendRepresentation(request, response, sharedStatic.ensureDisplayDefs(), { conditional: true }); return;
+      }
+      else if (versioned && route === '/data/panel-definitions.json') {
+        await sendRepresentation(request, response, sharedStatic.ensurePanelDefs(), { conditional: true }); return;
+      }
+      else if (versioned && route === '/data/display-world.json') {
+        await sendRepresentation(request, response, sharedStatic.ensureDisplayWorld(), { conditional: true }); return;
+      }
+      else if (versioned && route === '/data/rule-definitions.json') {
+        await sendRepresentation(request, response, sharedStatic.ensureRuleDefs(), { conditional: true }); return;
       }
       else if (route.startsWith('/data/') && route.endsWith('.json')) {
         const requestedDigest = new URL(request.url, 'http://localhost').searchParams.get('digest');
         if (requestedDigest && requestedDigest !== dataset.digest) throw httpError(409, 'Game data changed. Reload the picker.');
         const key = datasetCatalogueKey(route, dataset);
         if (!key) throw httpError(404, 'Not found.');
-        await sendCached(request, response, createRepresentation(dataset.bytes(key))); return;
+        const immutableData = !guest && (versioned || requestedDigest === dataset.digest);
+        const cacheKey = `dataset-json:${dataset.digest}:${key}:${guest}:${immutableData}`;
+        const rep = runtime.staticCache.get(cacheKey) ?? runtime.staticCache.set(cacheKey, createRepresentation(dataset.bytes(key), {
+          cacheControl: guest ? PRIVATE_NO_STORE : immutableData ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
+        }));
+        await sendRepresentation(request, response, rep, { conditional: !guest }); return;
       }
       else if (['/training/woodcutting-rates.mjs', '/training/woodcutting-rules.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'training'), route.slice('/training/'.length));
       else if (['/pool-ranking.mjs', '/map-availability.mjs'].includes(route)) file = await containedFile(webRoot, route.slice(1));
@@ -2473,8 +2733,16 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else if (['/setup-guide.mjs', '/setup-guide.css', '/perf-hud.mjs', '/perf-hud.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (route === '/core/setup-guide.mjs') file = await containedFile(path.join(ROOT, 'app', 'core'), 'setup-guide.mjs');
       else if (route === '/original-sync.mjs' && privateAddon?.features.originalSync) {
-        const bytes = await privateAddon.read('app/web/original-sync.mjs');
-        await sendCached(request, response, createRepresentation(bytes, { type: MIME['.mjs'] })); return;
+        const cacheKey = `original-sync:${privateAddon.addonSha256 ?? ''}:${guest}:${versionPrefix}`;
+        let cached = runtime.staticCache.get(cacheKey);
+        if (!cached) {
+          let bytes = await privateAddon.read('app/web/original-sync.mjs');
+          if (guest) bytes = Buffer.from(rewriteVersionedModule(bytes.toString('utf8'), route, '/guest'));
+          else if (versioned) bytes = Buffer.from(rewriteVersionedModule(bytes.toString('utf8'), route, versionPrefix));
+          cached = runtime.staticCache.set(cacheKey, createRepresentation(bytes, { type: MIME['.mjs'],
+            cacheControl: guest ? PRIVATE_NO_STORE : versioned ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE, compress: true }));
+        }
+        await sendRepresentation(request, response, cached, { conditional: !guest }); return;
       }
       else if (['/style.css', '/map-pin-groups.css', '/main.mjs', '/command-state.mjs', '/map.mjs', '/map-tools.mjs', '/map-pins.mjs', '/map-info.mjs', '/map-terrain.mjs', '/map-pin-renderer.mjs', '/chunk-planning.mjs', '/death-chunks.mjs', '/death-settings.mjs', '/info-panels.mjs', '/settings-panel.mjs', '/runemetrics.mjs', '/original-sync.mjs', '/invites.mjs', '/favicon.svg'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/style.css', '/map-pin-groups.css', '/main.mjs', '/command-state.mjs', '/map.mjs', '/map-tools.mjs', '/map-pins.mjs', '/map-terrain.mjs', '/map-pin-renderer.mjs', '/chunk-planning.mjs', '/death-chunks.mjs', '/death-settings.mjs', '/info-panels.mjs', '/settings-panel.mjs', '/runemetrics.mjs', '/original-sync.mjs', '/icons.mjs', '/interior-view.mjs', '/chunk-sections.mjs', '/sticker-picker.mjs', '/history-text.mjs', '/feedback.mjs', '/updates.mjs', '/task-icon-painter.mjs', '/favicon.svg'].includes(route)) file = await containedFile(webRoot, route.slice(1));
@@ -2483,7 +2751,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else if (['/tasks/migration.mjs', '/tasks/rates.mjs', '/tasks/identity.mjs', '/tasks/identity-dictionary.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'tasks'), route.slice('/tasks/'.length));
       else if (['/task-icons.mjs', '/tasks/task-icons.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'tasks'), 'task-icons.mjs');
       else if (route === '/data/skill-guide-rules.mjs') file = await containedFile(path.join(ROOT, 'app', 'data'), 'skill-guide-rules.mjs');
-      else if (['/data/world.mjs', '/data/cache-resources.mjs', '/data/cache-topology.mjs', '/data/cache-entry-policy.mjs', '/data/transport-routes.mjs', '/data/settings.mjs', '/data/lodestones.mjs', '/data/map-corrections.mjs', '/data/map-pins.mjs', '/data/map-pin-categories.mjs', '/data/identity-registry.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'data'), route.slice('/data/'.length));
+      else if (['/data/world.mjs', '/data/cache-resources.mjs', '/data/cache-topology.mjs', '/data/cache-entry-policy.mjs', '/data/transport-routes.mjs', '/data/transport-jewellery.mjs', '/data/settings.mjs', '/data/lodestones.mjs', '/data/map-corrections.mjs', '/data/map-pins.mjs', '/data/map-pin-categories.mjs', '/data/identity-registry.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'data'), route.slice('/data/'.length));
       else if (['/assets/map/manifest.json', '/assets/map/pins.normalized.json', '/assets/map/pins.cache-2026-10-08-05932552f7af-v1.json', '/assets/map/manifest.cache-2026-10-08-05932552f7af-v1.json'].includes(route)) {
         const bytes = await datasetLocalMetadataBytes(route, dataset);
         if (!bytes) { if (route.endsWith('/manifest.json')) { await json(request, response, 200, { available: false }); return; } throw httpError(404, 'Not found.'); }
@@ -2528,26 +2796,32 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else throw httpError(404, 'Not found.');
       const metadata = await stat(file);
       const expected = iconFile ?? interiorFile ?? terrainFile ?? art.pack.expected(file);
-      const key = `${file}:${metadata.size}:${metadata.mtimeMs}:${metadata.ctimeMs}:${expected?.sha256 ?? ''}:${guest}`;
+      const runtimeScope = !guest && route === '/' && isLegacyPicker && sharedStatic.legacyDiffers ? 'legacy' : '';
+      const taskCatalogueDigest = !guest && route === '/' ? (taskWorker?.taskCatalogue?.catalogueDigest ?? '') : '';
+      const key = `${file}:${metadata.size}:${metadata.mtimeMs}:${metadata.ctimeMs}:${expected?.sha256 ?? ''}:${guest}:${versionPrefix}:${route === '/' ? `${getBrowserAssets().version}:${runtimeScope}:${taskCatalogueDigest}` : ''}`;
       let cached = runtime.staticCache.get(key);
       if (!cached) {
         let bytes = await readFile(file);
         if (expected && (bytes.length !== expected.bytes || createHash('sha256').update(bytes).digest('hex') !== expected.sha256)) throw httpError(404, `${iconFile ? 'Icon' : terrainFile ? 'Terrain asset' : 'Interior tile'} does not match its manifest.`);
         const extension = path.extname(file).toLowerCase();
-        if (route === '/' && extension === '.html') bytes = Buffer.from(rewriteHtmlStylesheets(bytes.toString('utf8'), '/app.css'));
-        // Preserve the member module graph inside the guest namespace, including
-        // web modules whose ../ imports normally resolve at the site root.
+        if (route === '/' && extension === '.html') {
+          bytes = Buffer.from(guest ? rewriteHtmlStylesheets(bytes.toString('utf8'), '/app.css') : rewriteVersionedHtml(bytes.toString('utf8'), { ...getBrowserAssets(), runtimeScope, taskCatalogueDigest }));
+        }
+        // Preserve the member module graph inside the guest or versioned namespace,
+        // including web modules whose ../ imports normally resolve at the site root.
         if (guest && extension === '.mjs') bytes = Buffer.from(bytes.toString('utf8').replace(
           /((?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'])(\.[^"']+)(["'])/g,
           (_, before, specifier, after) => `${before}/guest${new URL(specifier, `http://localhost${route}`).pathname}${after}`));
+        else if (versioned && extension === '.mjs') bytes = Buffer.from(rewriteVersionedModule(bytes.toString('utf8'), route, versionPrefix));
         if (guest && extension === '.css') bytes = Buffer.from(bytes.toString('utf8').replace(/url\((['"]?)\/(?!\/)/g, 'url($1/guest/'));
+        else if (versioned && extension === '.css') bytes = Buffer.from(rewriteVersionedCss(bytes.toString('utf8'), versionPrefix));
         // Optional panels insert stylesheets after startup as well.
         if (guest && extension === '.mjs') bytes = Buffer.from(bytes.toString('utf8').replace(/(["'])\/(?!guest\/)([a-zA-Z0-9./_-]+\.css)\1/g, '$1/guest/$2$1'));
         // Dates and v1 names are revalidated. Only paths carrying a content
         // digest can advertise immutable bytes across application updates.
-        const immutable = route.startsWith('/assets/') && /[.-][a-f0-9]{12,}(?:[./-]|$)/i.test(route);
+        const immutable = versioned || route.startsWith('/assets/') && /[.-][a-f0-9]{12,}(?:[./-]|$)/i.test(route);
         cached = runtime.staticCache.set(key, createRepresentation(bytes, { type: MIME[extension] ?? 'application/octet-stream',
-          cacheControl: guest ? PRIVATE_NO_STORE : immutable ? 'private, max-age=31536000, immutable' : PRIVATE_REVALIDATE,
+          cacheControl: guest ? PRIVATE_NO_STORE : immutable ? PRIVATE_IMMUTABLE : PRIVATE_REVALIDATE,
           compress: ['.html', '.css', '.mjs', '.json', '.svg'].includes(extension) }));
       }
       await sendRepresentation(request, response, cached);
@@ -2779,7 +3053,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         await readinessPrepared; readinessPrepared = undefined;
         closeTiming('closePreparationMs', phaseStarted); phaseStarted = performance.now();
         startupWarmup = undefined;
-        unsubscribe(); unsubscribeWorker?.(); unsubscribeResidency?.(); unsubscribePredictions?.(); unsubscribePrepared?.();
+        unsubscribe(); unsubscribeWorker?.(); unsubscribeResidency?.(); unsubscribePredictions?.(); unsubscribePrepared?.(); unsubscribeBiSPrepared?.();
         await overlays.close();
         await Promise.all([signInFlow.close(), accounts.close(), invites.close(), closeOwnedFeedback(), usage.close(), gamePlugin.close()]);
         closeTiming('closeSidecarsMs', phaseStarted); phaseStarted = performance.now();

@@ -8,7 +8,7 @@ const profile = PROFILE_ENABLED ? await import('../profile-spans.mjs') : undefin
 import { unknownDropContext, addUnknownDropWarnings } from './unknown-drop-warnings.mjs';
 import { EARLY_TRAVEL_UNLOCKS_RULE, travelRewardKind, usefulTravelRecord, furnitureWorkbenches, nexusDestinationClauses, unlockLabel } from '../data/travel-reward-gates.mjs';
 import { createHowCapture } from './how-proof.mjs';
-import { eligibilityInputKey } from './eligibility-cache.mjs';
+import { eligibilityInputKey, hasCustomTasks } from './eligibility-cache.mjs';
 import { serialize, deserialize } from 'node:v8';
 import { createDependencyMemo } from './dependency-memo.mjs';
 import { retainedDataBytes } from './retained-data.mjs';
@@ -544,8 +544,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     }
   }
 
-  let evaluationPrepared = false, processingTasks, recipeIds, processingBoostFields,
-    processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, playUnsupportedTasks, playSpecialistTasks, playSourceLocationObjects;
+  let evaluationPrepared = false, processingTasks, recipeIds, processingBoostFields, processingBoostEntries,
+    processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, setTasks, tasksById, equipmentEntries, rangedAmmoEntries, boneItemsList, slayerMonsterLevels, maxSlayerMonsterLevel, hasNonFiniteSlayerMonster, unsupportedTasks, playUnsupportedTasks, playSpecialistTasks, playSourceLocationObjects;
   function includeCapabilityTask(task, tasks, onAdd) {
     if (!task || tasks.has(task)) return;
     tasks.add(task);
@@ -615,6 +615,8 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       task.invalidDependencies = task.dependencies.filter(dependency => dependency.alias ? !dependency.alternatives : !byKey.has(keyOf(dependency.category, dependency.clean.split('--')[0])));
       task.invalidCompletedDependencies = task.completedDependencies.filter(id => !byId.has(id));
       task.invalidCompletedDependencies.push(...task.personalAlternatives.filter(clause => clause.completedTask && !byId.has(clause.completedTask)).map(clause => clause.completedTask));
+      task.nonPresentationRuleTags = task.tags.filter(tag => !PRESENTATION_RULES.has(tag) && !MAYBE_PRIMARY.has(tag));
+      task.insidePohPrimaryAbove1 = task.level > 1 && task.tags.includes('InsidePOH Primary');
     }
     unsupportedTasks = new Set(compiled.filter(task => task.unknown.length || task.record.Categories || task.record.OutputVar
       || task.invalidRequirements.length || task.invalidDependencies.length || task.invalidCompletedDependencies.length
@@ -629,8 +631,12 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     // Set iteration visits added entries, propagating unsupported prerequisites
     // through the whole completion graph without admitting cycles as evidence.
     for (const target of unsupportedTasks) for (const task of completionDependents.get(target.id) ?? []) unsupportedTasks.add(task);
-    for (const task of compiled) task.unsupportedCompletedDependencies = task.completedDependencies
-      .map(id => byId.get(id)).filter(target => target && unsupportedTasks.has(target));
+    for (const task of compiled) {
+      task.unsupportedCompletedDependencies = task.completedDependencies
+        .map(id => byId.get(id)).filter(target => target && unsupportedTasks.has(target));
+      task.staticHardBlocked = Boolean(task.unknown.length || task.manualChecks.length || task.record.Categories || task.record.OutputVar
+        || task.invalidRequirements.length || task.invalidDependencies.length || task.invalidCompletedDependencies.length || task.unsupportedCompletedDependencies.length);
+    }
     // Play fast path (evaluatePass): rows whose explanation can name an
     // unsupported blocker, apart from capped skills, which depend on the state.
     playUnsupportedTasks = new Set(compiled.filter(task => unsupportedTasks.has(task) || task.unsupportedCompletedDependencies.length
@@ -668,6 +674,41 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     capabilitySeeds = new Set();
     primarySkillTasks = compiled.filter(task => task.record.Primary && skillCaps[task.category]);
     pointTasks = compiled.filter(task => ['QuestPoints', 'Kudos', 'CombatScore', 'XpReward'].some(field => task.record[field] !== undefined));
+    setTasks = compiled.filter(task => task.category === 'Extra' && task.record.Set);
+    tasksById = new Map();
+    for (const task of compiled) {
+      let bucket = tasksById.get(task.id);
+      if (!bucket) { bucket = []; tasksById.set(task.id, bucket); }
+      bucket.push(task);
+    }
+    equipmentEntries = Object.entries(definitions.equipment ?? {}).map(([name, record]) => ({
+      name, record, reqEntries: Object.entries(record.requirements ?? {}),
+      slot: record.slot, cls: record.class, tier: Number(record.tier ?? 0), armour: Number(record.armour ?? 0),
+      prayer: Number(record.prayer ?? 0), damage: Number(record.ability_damage ?? 0), accuracy: Number(record.accuracy ?? 0),
+      members: record.members === true,
+    }));
+    rangedAmmoEntries = Object.entries(code.ammoTools ?? {}).map(([ammo, weapons]) => ({
+      noAmmo: ammo === 'No ammo',
+      ammoItems: ammo === 'No ammo' ? null : (code.itemsPlus?.[ammo] ?? [ammo]),
+      weapons: Object.keys(weapons ?? {}).map(weapon => [weapon, code.rangedItems?.[weapon] ?? definitions.equipment?.[weapon]?.requirements?.Ranged ?? 1]),
+    }));
+    boneItemsList = array(code.boneItems);
+    slayerMonsterLevels = new Map();
+    maxSlayerMonsterLevel = 0;
+    hasNonFiniteSlayerMonster = false;
+    for (const [monster, raw] of Object.entries(definitions.slayerMonsters ?? {})) {
+      const required = Number(raw);
+      slayerMonsterLevels.set(monster, required);
+      if (!Number.isFinite(required)) hasNonFiniteSlayerMonster = true;
+      else if (required > maxSlayerMonsterLevel) maxSlayerMonsterLevel = required;
+    }
+    processingBoostEntries = [];
+    for (const skill of processingSkills) {
+      for (const source of Object.keys(code.boostItems?.[skill] ?? {})) {
+        const [name, field = 'items'] = source.split('~');
+        processingBoostEntries.push([name, field]);
+      }
+    }
     for (const task of capabilityTasks) includeCapabilityTask(task, capabilitySeeds);
     for (const task of processingRowsForDiscovery) for (const dependency of task.dependencies) {
       for (const name of dependency.alternatives ?? [dependency.clean]) {
@@ -709,9 +750,12 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       return opened;
     };
     const restrictGatedBosses = access => {
+      let mutated = false;
       for (const [monster, gate] of gatedBosses) if (access.monsters.delete(monster)) {
+        mutated = true;
         access.diagnostics.push({ code: 'boss-gated', kind: 'Monster', source: monster, gate: gate.id, detail: gate.reason });
       }
+      return mutated;
     };
     const rules = resolveTaskRules(!hasGameplayMigration(state, member) ? legacyMap.rules : {}, state.taskRules, member.taskRules);
     const ruleDiagnostics = taskRuleDiagnostics(rules, { memberId });
@@ -735,13 +779,31 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     // These gates cannot change during the capability closure. The ordinary
     // pass only tests whether any blocker exists; final explanation still
     // evaluates every guard in its original order, including dynamic access.
-    const staticBlocked = replay.staticBlocked ??= new Set(compiled.filter(task => task.unknown.length || task.manualChecks.length || task.record.Categories || task.record.OutputVar
-      || task.invalidRequirements.length || task.invalidDependencies.length || task.invalidCompletedDependencies.length || task.unsupportedCompletedDependencies.length || f2p && task.record['Not F2P']
-      || f2p && task.membershipBlockers.length
-      || task.record['Not Skiller'] && on(rules, 'Skiller', false)
-      || task.tags.some(tag => !PRESENTATION_RULES.has(tag) && !MAYBE_PRIMARY.has(tag) && !on(rules, tag))
-      || task.level > 1 && task.tags.includes('InsidePOH Primary') && !on(rules, 'InsidePOH', true)
-      || member.taskStatus?.[task.id]?.backlogged));
+    const staticBlocked = replay.staticBlocked ??= (() => {
+      const blockedSet = new Set();
+      const skillerOn = on(rules, 'Skiller', false);
+      const insidePohOff = !on(rules, 'InsidePOH', true);
+      const taskStatus = member.taskStatus;
+      const ruleOffCache = new Map();
+      for (let i = 0; i < compiled.length; i++) {
+        const task = compiled[i];
+        if (task.staticHardBlocked || (f2p && (task.record['Not F2P'] || task.membershipBlockers.length))
+          || (skillerOn && task.record['Not Skiller'])
+          || (insidePohOff && task.insidePohPrimaryAbove1)
+          || taskStatus?.[task.id]?.backlogged) {
+          blockedSet.add(task);
+          continue;
+        }
+        const tags = task.nonPresentationRuleTags;
+        for (let j = 0; j < tags.length; j++) {
+          const tag = tags[j];
+          let off = ruleOffCache.get(tag);
+          if (off === undefined) { off = !on(rules, tag); ruleOffCache.set(tag, off); }
+          if (off) { blockedSet.add(task); break; }
+        }
+      }
+      return blockedSet;
+    })();
     // Rules are fixed throughout this evaluation. Compile both rate cutoffs
     // once so source checks reduce to a single floating-point comparison.
     const rareCutoff = replay.rareCutoff ??= compileRateCutoff(rules, 'rare');
@@ -780,15 +842,20 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       }
     };
     const restrictSlayerMonsters = (access, level, getBoost = () => 0) => {
-      for (const monster of access.monsters) if (Object.hasOwn(definitions.slayerMonsters ?? {}, monster)) {
-        const required = Number(definitions.slayerMonsters[monster]);
+      if (!slayerMonsterLevels.size || (!hasNonFiniteSlayerMonster && level >= maxSlayerMonsterLevel)) return false;
+      let mutated = false;
+      for (const monster of access.monsters) {
+        const required = slayerMonsterLevels.get(monster);
+        if (required === undefined) continue;
         const amount = getBoost(monster), reachableBoost = Number.isFinite(amount) ? Math.max(0, amount) : 0;
         const boostedLevel = Math.min(unlockedSlayerCap, level + reachableBoost);
         if (!Number.isFinite(required) || required > boostedLevel) {
+          mutated = true;
           access.monsters.delete(monster);
           access.diagnostics.push({ code: 'slayer-level-required', kind: 'Monster', source: monster, requiredLevel: required, reachableLevel: level, reachableBoost, boostedLevel });
         }
       }
+      return mutated;
     };
     const recordedCompleted = new Set(member.completedTasks ?? []);
     // Keep the saved checkmark visible, but a checkmark cannot supply a recipe,
@@ -796,11 +863,27 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const valid = watched('valid', new Set()), validRows = [], completed = recordedCompleted;
     let validRowsDirty = false;
     const completedTask = task => completed.has(task.id) && !unsupportedTasks.has(task);
-    const supportedPersonalCompletions = new Set([...recordedCompleted].filter(id => byId.has(id) && completedTask(byId.get(id))));
-    const personallyCompletedQuests = compiled.filter(task => task.category === 'Quest' && completedTask(task)
-      && task.record.QuestPoints !== undefined && (!member.questProgress?.[task.id]
-        || progressBelongsToMember(member.questProgress[task.id], member)))
-      .flatMap(task => [task.record.BaseQuest, plainLabel(task.rawLabel).replace(/ Complete the quest$/, '')].filter(Boolean));
+    const completedCompiledTasks = [];
+    if (recordedCompleted.size) {
+      for (const id of recordedCompleted) {
+        const bucket = tasksById.get(id);
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) if (!unsupportedTasks.has(bucket[i])) completedCompiledTasks.push(bucket[i]);
+      }
+      if (completedCompiledTasks.length > 1) completedCompiledTasks.sort((a, b) => a.order - b.order);
+    }
+    const supportedPersonalCompletions = new Set();
+    for (const id of recordedCompleted) { const t = byId.get(id); if (t && !unsupportedTasks.has(t)) supportedPersonalCompletions.add(id); }
+    const personallyCompletedQuests = [];
+    for (let i = 0; i < completedCompiledTasks.length; i++) {
+      const task = completedCompiledTasks[i];
+      if (task.category === 'Quest' && task.record.QuestPoints !== undefined
+        && (!member.questProgress?.[task.id] || progressBelongsToMember(member.questProgress[task.id], member))) {
+        if (task.record.BaseQuest) personallyCompletedQuests.push(task.record.BaseQuest);
+        const stripped = plainLabel(task.rawLabel).replace(/ Complete the quest$/, '');
+        if (stripped) personallyCompletedQuests.push(stripped);
+      }
+    }
     const proof = howRequest ? createHowCapture({ state, memberId, definitions, byKey, completedTask, limits: howRequest.limits, deadline: howRequest.deadline }) : null;
     const useWatchers = !proof && !memo && !replay.fastPlay && !replay.seedValid && uniqueTaskKeys;
     const activeMask = useWatchers ? new Uint32Array((compiled.length + 31) >>> 5) : null;
@@ -937,7 +1020,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     // Personal completion above can seed capabilities. Challenge satisfaction
     // is neutral in the retained proof and applied only by the final overlay.
     const challengeSatisfied = () => false;
-    for (const task of compiled) if (completedTask(task)) { valid.add(task.key); validRows.push(task); }
+    for (let i = 0; i < completedCompiledTasks.length; i++) { const task = completedCompiledTasks[i]; valid.add(task.key); validRows.push(task); }
     // Play fast path (computeEligibility): the closure solver's converged task
     // validity replaces discovery. Only the catalogue prefix compiled into the
     // pack is seeded; the passes below then publish sources without scanning.
@@ -953,21 +1036,30 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (seededBaseline && (staticBlocked.has(task) || processingTasks.has(task) && !admitted.has(task.id))) return { fastPlayDeclined: 'seed-scope' };
       valid.add(task.key); validRows.push(task); validRowsDirty = true;
     }
-    if (proof) for (const task of compiled) if (completedTask(task)) proof.task(task);
+    if (proof) for (let i = 0; i < completedCompiledTasks.length; i++) proof.task(completedCompiledTasks[i]);
     const discoveryRows = uniqueTaskKeys && discoveryTasks
       ? processingRowsForDiscovery.filter(task => !staticBlocked.has(task) || completedTask(task))
       : processingRowsForDiscovery;
     const checkableTasks = [], multiRows = [];
     let blockedCheckCount = 0;
-    for (const task of compiled) {
-      if (multiAdmitted.has(task.id)) multiRows.push(task);
-      if (!uniqueTaskKeys || !staticBlocked.has(task)) {
-        checkableTasks.push(task);
-        if (useWatchers && isTaskEligible(task)) setActive(task.order);
-      } else if (!discoveryTasks && !valid.has(task.key) && (!processingTasks.has(task) || admitted.has(task.id))) blockedCheckCount++;
+    if (seedStatus) {
+      if (multiAdmitted.size) {
+        for (let i = 0; i < compiled.length; i++) {
+          const task = compiled[i];
+          if (multiAdmitted.has(task.id)) multiRows.push(task);
+        }
+      }
+    } else {
+      for (const task of compiled) {
+        if (multiAdmitted.has(task.id)) multiRows.push(task);
+        if (!uniqueTaskKeys || !staticBlocked.has(task)) {
+          checkableTasks.push(task);
+          if (useWatchers && isTaskEligible(task)) setActive(task.order);
+        } else if (!discoveryTasks && !valid.has(task.key) && (!processingTasks.has(task) || admitted.has(task.id))) blockedCheckCount++;
+      }
     }
     const shared = state.rules?.['access.shared'] !== false && state.members.some(owner => owner.id !== memberId && owner.unlocked?.length);
-    let ownAccess, connections, connectionKey, access;
+    let ownAccess, connections, connectionKey, retainedConnections, retainedConnectionKey, access;
     const ownItems = new Set(), ownTaskKeys = new Set();
     const travelSections = access => [...(accessIndex.world.cacheWalking ? access.components : access.sections)].sort();
     let cachedAccess, accessTaskReads, accessTaskOrder;
@@ -1058,10 +1150,17 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       const walkingRoutes = walkingConnections(accessIndex, accessValidTasks);
       const personalTravelSeeds = state.rules?.['access.transport'] === true ? travelSections(memoAccess(accessIndex,
         { ...state, rules: { ...state.rules, 'access.transport': false } }, memberId, { collectSources: false })) : undefined;
-      const key = JSON.stringify([travelSections(ownAccess), sectionsByMember, walkingRoutes]);
+      const ownTravel = travelSections(ownAccess);
+      const key = JSON.stringify([ownTravel, sectionsByMember, walkingRoutes, personalTravelSeeds]);
       if (key !== connectionKey) {
         connectionKey = key;
-        connections = evaluatePartnerConnections(accessIndex.world, state, memberId, { sectionsByMember: { ...sectionsByMember, [memberId]: travelSections(ownAccess) }, sectionOverrides: effectiveSectionOverrides(state, member), walkingRoutes, lodestones, personalTravelSeeds, transportMemo: replay.transportMemo });
+        const connCache = (replay.partnerConnections ??= new Map());
+        const cacheKey = `main\0${key}`;
+        connections = connCache.get(cacheKey);
+        if (!connections) {
+          connections = evaluatePartnerConnections(accessIndex.world, state, memberId, { sectionsByMember: { ...sectionsByMember, [memberId]: ownTravel }, sectionOverrides: effectiveSectionOverrides(state, member), walkingRoutes, lodestones, personalTravelSeeds, transportMemo: replay.transportMemo });
+          connCache.set(cacheKey, connections);
+        }
       }
       const bases = new Set([...ownAccess.bases, ...connections.bases]);
       const sections = new Set([...ownAccess.sections, ...connections.sections]);
@@ -1071,9 +1170,20 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         const retainedSections = Object.fromEntries(state.members.map(owner => [owner.id,
           [...(owner.id === memberId ? retainedOwn : memoAccess(accessIndex.retained, state, owner.id,
             { collectSources: false })).sections]]));
-        const retainedConnections = evaluatePartnerConnections(accessIndex.retainedResourceWorld, state, memberId,
-          { sectionsByMember: retainedSections, sectionOverrides: effectiveSectionOverrides(state, member),
-            walkingRoutes: walkingConnections(accessIndex.retained, accessValidTasks).filter(([from, to]) => accessIndex.resourceBoundaryAllowed(from, to)), lodestones, transportMemo: replay.transportMemo });
+        const retainedWalking = walkingConnections(accessIndex.retained, accessValidTasks).filter(([from, to]) => accessIndex.resourceBoundaryAllowed(from, to));
+        const retainedKey = JSON.stringify([retainedSections, retainedWalking]);
+        if (retainedKey !== retainedConnectionKey) {
+          retainedConnectionKey = retainedKey;
+          const connCache = (replay.partnerConnections ??= new Map());
+          const cacheKey = `retained\0${retainedKey}`;
+          retainedConnections = connCache.get(cacheKey);
+          if (!retainedConnections) {
+            retainedConnections = evaluatePartnerConnections(accessIndex.retainedResourceWorld, state, memberId,
+              { sectionsByMember: retainedSections, sectionOverrides: effectiveSectionOverrides(state, member),
+                walkingRoutes: retainedWalking, lodestones, transportMemo: replay.transportMemo });
+            connCache.set(cacheKey, retainedConnections);
+          }
+        }
         retainedTerritory = { bases: new Set([...retainedOwn.bases, ...retainedConnections.bases]),
           sections: new Set([...retainedOwn.sections, ...retainedConnections.sections]), transportNoop: retainedConnections.transportNoop === true };
       }
@@ -1081,36 +1191,60 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         : memoAccess(accessIndex, state, memberId, { territory: { bases, sections, transportNoop: connections.transportNoop === true }, retainedTerritory });
     }
     refreshAccess();
-    restrictGatedBosses(access);
+    let completedMaxSlayer = 1;
+    for (let i = 0; i < completedCompiledTasks.length; i++) if (completedCompiledTasks[i].category === 'Slayer' && completedCompiledTasks[i].level > completedMaxSlayer) completedMaxSlayer = completedCompiledTasks[i].level;
+    const initialSlayerLevel = Math.min(caps.Slayer, Math.max(1, Number(playerControls.passiveLevels.Slayer ?? 1), observedProgress.Slayer?.level ?? 1, Number(playerControls.slayerLock?.level ?? 1), completedMaxSlayer));
+    let accessRestrictedBossSig = '';
+    const bossRestrictionSig = () => {
+      if (!gatedBosses.size) return '';
+      let sig = '';
+      for (const monster of gatedBosses.keys()) sig += `${monster}\0`;
+      return sig;
+    };
+    const restrictedInitialBosses = restrictGatedBosses(access);
     if (access !== ownAccess) restrictGatedBosses(ownAccess);
     releaseForTargets(access);
     if (playerControls.primaryOverrides.Slayer === true) releaseSlayerLock({ kind: 'manual-primary' });
-    const initialSlayerLevel = Math.min(caps.Slayer, Math.max(1, Number(playerControls.passiveLevels.Slayer ?? 1), observedProgress.Slayer?.level ?? 1, Number(playerControls.slayerLock?.level ?? 1), ...compiled.filter(task => task.category === 'Slayer' && completedTask(task)).map(task => task.level)));
-    restrictSlayerMonsters(access, initialSlayerLevel);
+    const restrictedInitialSlayer = restrictSlayerMonsters(access, initialSlayerLevel);
+    accessRestrictedBossSig = restrictedInitialBosses ? bossRestrictionSig() : '';
     const producedObjects = new Map();
     let previousBaseEntry, previousBaseOwn, previousBaseOwnObjects, previousBaseAlias, previousBase, baseUnchanged;
+    let previousBaseAccessRef, previousBaseBossSig, previousBaseSlayerMutated, previousBaseSlayerKey, previousBaseProducedKey;
     // Replays often visit the same resource view. Track the task gates read by
     // collection separately from access gates, and clone mutable source records
     // before ownership/primary annotations can touch a cached resource result.
     // Captured source admissions are idempotent within one proof. Keep its
     // memo private: a later proof must capture its own evidence from scratch.
     const baseMemo = proof ? new Map() : replay.base;
-    function collectSources() {
-      const view = baseItemSourceView(access, definitions);
-      const entries = baseMemo.get(view) ?? [];
-      let entry = entries.find(sameTaskReads);
-      if (!entry) {
-        const reads = new Map();
-        const tasks = { has(key) { const present = observeCapabilityTask(key); reads.set(key, present); return present; } };
-        entry = { reads, value: collectBaseItemSources(definitions, access, { validTasks: tasks, rules,
-          expansionCache: replay.expansions, entityCache: replay.entitySources, membershipChecks: replay.membership, proof, collectDiagnostics: !fastPlay }) };
-        replay.baseCollections++;
-        entries.push(entry); baseMemo.set(view, entries);
+    function collectSources(slayerMutated = restrictedInitialSlayer, slayerKey = restrictedInitialSlayer ? `${initialSlayerLevel}:${unlockedSlayerCap}` : 'none', bossSig = accessRestrictedBossSig, producedKey = '') {
+      let entry;
+      if (!proof && previousBaseEntry && cachedAccess.shared === previousBaseAccessRef
+        && bossSig === previousBaseBossSig && producedKey === previousBaseProducedKey
+        && ((!slayerMutated && !previousBaseSlayerMutated) || (slayerKey !== null && slayerKey === previousBaseSlayerKey))
+        && sameTaskReads(previousBaseEntry)) {
+        entry = previousBaseEntry;
+      } else {
+        const view = baseItemSourceView(access, definitions);
+        const entries = baseMemo.get(view) ?? [];
+        entry = entries.find(sameTaskReads);
+        if (!entry) {
+          const reads = new Map();
+          const tasks = { has(key) { const present = observeCapabilityTask(key); reads.set(key, present); return present; } };
+          entry = { reads, value: collectBaseItemSources(definitions, access, { validTasks: tasks, rules,
+            expansionCache: replay.expansions, entityCache: replay.entitySources, membershipChecks: replay.membership, proof, collectDiagnostics: !fastPlay }) };
+          replay.baseCollections++;
+          entries.push(entry); baseMemo.set(view, entries);
+        }
       }
       for (const key of entry.reads.keys()) observeCapabilityTask(key);
       const ownObjects = producedObjects.size ? JSON.stringify([...producedObjects.keys()].map(name => [name,
         [...(ownAccess.locations.get(`Object:${name}`) ?? [])]])) : '';
       const alias = access === ownAccess;
+      previousBaseAccessRef = cachedAccess.shared;
+      previousBaseBossSig = bossSig;
+      previousBaseSlayerMutated = slayerMutated;
+      previousBaseSlayerKey = slayerKey;
+      previousBaseProducedKey = producedKey;
       if (entry === previousBaseEntry && cachedAccess.own === previousBaseOwn && ownObjects === previousBaseOwnObjects
         && alias === previousBaseAlias) {
         baseUnchanged = true;
@@ -1146,11 +1280,12 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
           const raw = ownLocations.get(`${baseSourceKinds[kind]}:${entity}`);
           if (!raw) entry = null;
           else if (raw instanceof Set) entry = raw;
-          else if (Array.isArray(raw)) entry = raw.length <= 4 ? raw : new Set(raw);
+          else if (Array.isArray(raw)) entry = raw.length === 1 ? raw[0] : raw.length <= 4 ? raw : new Set(raw);
           else entry = new Set(raw);
           cache.set(entity, entry);
         }
         if (entry === null) return false;
+        if (typeof entry === 'string') return entry === location;
         return Array.isArray(entry) ? entry.includes(location) : entry.has(location);
       };
       for (const [name, list] of base.sources) {
@@ -1226,18 +1361,24 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     // A lock explicitly declares the reached Slayer level as well as restricting
     // further assignment training. It is personal evidence, not a group ceiling.
     passive.Slayer = Math.max(passive.Slayer, Math.min(Number(playerControls.slayerLock?.level ?? 1), caps.Slayer));
-    for (const task of compiled) if (completedTask(task) && caps[task.category]) passive[task.category] = Math.max(passive[task.category], Math.min(task.level, caps[task.category]));
+    for (let i = 0; i < completedCompiledTasks.length; i++) { const task = completedCompiledTasks[i]; if (caps[task.category]) passive[task.category] = Math.max(passive[task.category], Math.min(task.level, caps[task.category])); }
     passive.Combat = Math.max(passive.Combat, combatLevelFromSkills(passive, { f2p }));
     const levels = watched('levels', { ...passive }), trained = new Set(), ownTraining = new Set(), trainingVia = new Map();
     const refreshSlayerLevel = () => {
       const prev = levels.Slayer;
-      passive.Slayer = Math.min(caps.Slayer, Math.max(passive.Slayer, Number(playerControls.passiveLevels.Slayer ?? 1), observedProgress.Slayer?.level ?? 1, Number(playerControls.slayerLock?.level ?? 1), ...compiled.filter(task => task.category === 'Slayer' && completedTask(task)).map(task => task.level)));
+      passive.Slayer = Math.min(caps.Slayer, Math.max(passive.Slayer, Number(playerControls.passiveLevels.Slayer ?? 1), observedProgress.Slayer?.level ?? 1, Number(playerControls.slayerLock?.level ?? 1), completedMaxSlayer));
       levels.Slayer = trained.has('Slayer') ? caps.Slayer : passive.Slayer;
       if (levels.Slayer > prev) wakeList(skillWatchers, 'Slayer');
     };
     let points = { QuestPointsNeeded: 0, KudosNeeded: 0, CombatScoreNeeded: 0, TotalLevelNeeded: 0, TotalVirtualLevelNeeded: 0 };
     const counters = { passes: 0, checks: 0, dependencyChecks: 0, accessPasses: 0 };
     const outputCache = replay.outputCache ??= new Map();
+    const parsedRates = replay.parsedRates ??= new Map();
+    const parseOutputRate = raw => {
+      let value = parsedRates.get(raw);
+      if (value === undefined && !parsedRates.has(raw)) { value = parseDropRate(raw); parsedRates.set(raw, value); }
+      return value;
+    };
     const sourceList = item => sources.get(item) ?? [];
     const ordinaryItem = (name, own = false) => sourceList(name).some(source => source.processingMode !== 'multi' && (!own || ownSource(source)));
     // Crafted gear counts here: one player's ore and another's smithing make it.
@@ -1249,12 +1390,12 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const wieldCraftedEnabled = on(rules, 'Wield Crafted Items', false);
     const multiStepEnabled = on(rules, 'Multi Step Processing', false);
     const sourcePrimary = source => {
-      const type = sourceType(source);
+      const type = typeof source === 'string' ? source : source.kind ?? source.type ?? '';
       if (type === 'drop') return passesRateCutoff(source.probability, rules, 'primary');
       if (type === 'shop') return true;
       if (type === 'spawn') return primarySpawnsEnabled;
       if (source.category === 'Farming' && !farmingPrimaryEnabled) return false;
-      if (Object.hasOwn(source, 'probability')) return source.primary === true && passesRateCutoff(source.probability, rules, 'primary');
+      if (source.probability !== undefined || Object.hasOwn(source, 'probability')) return source.primary === true && passesRateCutoff(source.probability, rules, 'primary');
       return source.primary === true;
     };
     const matchesItemSources = (list, record, category, itemName, evidence, ownOnly = false, excludeMulti = false) => {
@@ -1367,8 +1508,15 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       const list = candidates.filter(qualifies).map(producer => ({ kind: producer.kind, name: producer.task.rawLabel, category: producer.task.category }));
       return matchesItemSources(list, task?.record, task?.category, name);
     }
-    const availableLocation = name => /^\d+-\d+$/.test(name) ? access.sections.has(name) : access.bases.has(name) || access.areas.has(name);
-    function ownLocation(name) { return /^\d+-\d+$/.test(name) ? ownAccess.sections.has(name) : ownAccess.areas.has(name) || ownAccess.bases.has(name) && (!accessIndex.baseSections.has(name) || accessIndex.baseSections.get(name).some(id => ownAccess.sections.has(id))); }
+    function isNumericSection(name) {
+      const dash = name.indexOf('-');
+      if (dash <= 0 || dash === name.length - 1) return false;
+      for (let i = 0; i < dash; i++) { const c = name.charCodeAt(i); if (c < 48 || c > 57) return false; }
+      for (let i = dash + 1; i < name.length; i++) { const c = name.charCodeAt(i); if (c < 48 || c > 57) return false; }
+      return true;
+    }
+    const availableLocation = name => isNumericSection(name) ? access.sections.has(name) : access.bases.has(name) || access.areas.has(name);
+    function ownLocation(name) { return isNumericSection(name) ? ownAccess.sections.has(name) : ownAccess.areas.has(name) || ownAccess.bases.has(name) && (!accessIndex.baseSections.has(name) || accessIndex.baseSections.get(name).some(id => ownAccess.sections.has(id))); }
     function ownRequirement(requirement, task, visiting = new Set(), defining = true) {
       const has = name => requirement.field === 'Chunks' ? ownLocation(name) : requirement.field === 'Items' ? defining ? ownItemOrigin(name, task, visiting) : hasItem(name, task?.record, task?.category, true)
         : requirement.field === 'Mix' ? ownAccess.npcs.has(name) || ownAccess.monsters.has(name)
@@ -1728,11 +1876,12 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (list.length <= 4) return true;
       const scans = (sourceScans.get(name) ?? 0) + 1;
       sourceScans.set(name, scans);
-      return scans <= 16;
+      return scans <= 4;
     };
     function addSource(name, source, ownOverride, precomputedKey, cloneOnInsert = false) {
       let list = sources.get(name);
-      if (!list) list = [];
+      const isNewList = !list;
+      if (isNewList) list = [];
       const sName = sourceName(source), sType = sourceType(source);
       let index = sourceIndexes.get(name);
       let existing, key, slot;
@@ -1771,25 +1920,26 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       const own = ownOverride !== undefined ? ownOverride : source.own;
       if (!existing) {
         const record = cloneOnInsert ? { ...source, own } : source;
-        list.push(record); memo?.invalidate(list); sources.set(name, list);
+        list.push(record); memo?.invalidate(list);
+        if (isNewList) sources.set(name, list);
         if (index) {
           if (key !== undefined) baseSourceKeys.set(record, key);
           if (slot === undefined) index.set(key, record);
           else if (Array.isArray(slot)) slot.push(record);
           else index.set(key, [slot, record]);
         }
-        obligationCache.clear();
+        if (!fastStatus) obligationCache.clear();
         wakeList(itemWatchers, name);
         return true;
       }
-      if (own === true && existing.own !== true) { existing.own = true; memo?.invalidate(list); ownItems.add(name); obligationCache.clear(); wakeList(itemWatchers, name); return true; }
-      if (source.primary === true && existing.primary !== true) { existing.primary = true; memo?.invalidate(list); obligationCache.clear(); wakeList(itemWatchers, name); return true; }
+      if (own === true && existing.own !== true) { existing.own = true; memo?.invalidate(list); ownItems.add(name); if (!fastStatus) obligationCache.clear(); wakeList(itemWatchers, name); return true; }
+      if (source.primary === true && existing.primary !== true) { existing.primary = true; memo?.invalidate(list); if (!fastStatus) obligationCache.clear(); wakeList(itemWatchers, name); return true; }
       return false;
     }
     function primaryEligible(task, forSelection = false) {
+      if (!task.record.Primary) return false;
       if (unsupportedTasks.has(task)) return false;
       if (!forSelection && processingTasks.has(task) && !admitted.has(task.id) && !completedTask(task)) return false;
-      if (!task.record.Primary) return task.record.Primary;
       if (task.hasSecondaryPrimaryTag && !on(rules, 'Secondary Primary', false)) return false;
       const maybeTags = task.maybePrimaryTags;
       for (let i = 0; i < maybeTags.length; i++) {
@@ -1810,10 +1960,30 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       }
       return task.record.Primary;
     }
+    const literalOutputCache = replay.literalOutputCache ??= new Map();
     function outputItems(task, output, path = [], probability = 1, ratesPath = [], quantity = '1') {
+      if (!path.length) {
+        const table = definitions.skillItems?.[task.category]?.[output] ?? code.dropTables?.[output];
+        if (!table) {
+          if (typeof output !== 'string') return [];
+          let literal = literalOutputCache.get(output);
+          if (!literal) { literal = [{ name: output }]; literalOutputCache.set(output, literal); }
+          return literal;
+        }
+        const cacheKey = keyOf(task.category, output);
+        if (outputCache.has(cacheKey)) return outputCache.get(cacheKey);
+        const result = [];
+        for (const [item, rates] of Object.entries(table)) {
+          const rows = typeof rates === 'string' ? [[rates.split('@')[1] ?? '1', rates.split('@')[0]]] : Object.entries(rates ?? {});
+          for (const [childQuantity, rate] of rows) {
+            const amount = /^\d+$/.test(quantity) && /^\d+$/.test(childQuantity) ? String(Number(quantity) * Number(childQuantity)) : `${quantity} × ${childQuantity}`;
+            result.push(...outputItems(task, item, [output], composeDropRates(probability, parseOutputRate(rate)), [String(rate ?? '')], amount));
+          }
+        }
+        outputCache.set(cacheKey, result);
+        return result;
+      }
       if (path.includes(output)) return [];
-      const cacheKey = keyOf(task.category, output);
-      if (!path.length && outputCache.has(cacheKey)) return outputCache.get(cacheKey);
       const table = definitions.skillItems?.[task.category]?.[output] ?? code.dropTables?.[output];
       if (!table) {
         if (typeof output !== 'string' || ratesPath.length && !on(rules, 'Rare Drop', true) && !passesRateCutoff(probability, rules)) return [];
@@ -1825,10 +1995,9 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         const rows = typeof rates === 'string' ? [[rates.split('@')[1] ?? '1', rates.split('@')[0]]] : Object.entries(rates ?? {});
         for (const [childQuantity, rate] of rows) {
           const amount = /^\d+$/.test(quantity) && /^\d+$/.test(childQuantity) ? String(Number(quantity) * Number(childQuantity)) : `${quantity} × ${childQuantity}`;
-          result.push(...outputItems(task, item, [...path, output], composeDropRates(probability, parseDropRate(rate)), [...ratesPath, String(rate ?? '')], amount));
+          result.push(...outputItems(task, item, [...path, output], composeDropRates(probability, parseOutputRate(rate)), [...ratesPath, String(rate ?? '')], amount));
         }
       }
-      if (!path.length) outputCache.set(cacheKey, result);
       return result;
     }
     let publicationReads;
@@ -1878,7 +2047,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         if (settled && !multi) settledNormal[task.order] = 1;
         publicationReads = undefined;
       };
-      if (own && !ownTaskKeys.has(task.key)) { ownTaskKeys.add(task.key); obligationCache.clear(); changed = true; }
+      if (!fastStatus && own && !ownTaskKeys.has(task.key)) { ownTaskKeys.add(task.key); obligationCache.clear(); changed = true; }
       for (const output of array(task.record.Output)) for (const { name, ...evidence } of outputItems(task, output)) if (outputGate(name, task, 'task', evidence)) {
         if (!items.has(name)) { items.add(name); changed = true; }
         if (own && !ownItems.has(name)) { ownItems.add(name); changed = true; }
@@ -1959,23 +2128,49 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
           trainingVia.set(skill, new Set([...(trainingVia.get(skill) ?? []), ...names]));
         }
       };
-      for (const [skill, active] of Object.entries(playerControls.primaryOverrides)) if (active === true && caps[skill]) seed(skill);
-      if (access.monsters.size) for (const skill of MONSTER_TRAINING) seed(skill, ownAccess.monsters.size > 0, undefined, { kind: 'monster' });
-      if (access.monsters.size && Object.keys(code.ammoTools ?? {}).some(ammo => (ammo === 'No ammo' || (code.itemsPlus?.[ammo] ?? [ammo]).some(item => ordinaryItem(item))) && Object.keys(code.ammoTools[ammo]).some(weapon => ordinaryItem(weapon) && (code.rangedItems?.[weapon] ?? definitions.equipment?.[weapon]?.requirements?.Ranged ?? 1) <= passive.Ranged))) seed('Ranged', ownAccess.monsters.size > 0 && Object.keys(code.ammoTools ?? {}).some(ammo => (ammo === 'No ammo' || (code.itemsPlus?.[ammo] ?? [ammo]).some(item => ordinaryItem(item, true))) && Object.keys(code.ammoTools[ammo]).some(weapon => ordinaryItem(weapon, true) && (code.rangedItems?.[weapon] ?? definitions.equipment?.[weapon]?.requirements?.Ranged ?? 1) <= passive.Ranged)), undefined, { kind: 'ranged' });
-      if (array(code.boneItems).some(item => ordinaryItem(item))) seed('Prayer', array(code.boneItems).some(item => ordinaryItem(item, true)), undefined, { kind: 'prayer' });
-      for (const task of primarySkillTasks) if (valid.has(task.key) && caps[task.category]) {
+      for (const [skill, active] of Object.entries(playerControls.primaryOverrides)) if (active === true && caps[skill] && !ownTraining.has(skill)) seed(skill);
+      if (access.monsters.size) {
+        const ownMonster = ownAccess.monsters.size > 0;
+        for (const skill of MONSTER_TRAINING) if (!ownTraining.has(skill)) seed(skill, ownMonster, undefined, { kind: 'monster' });
+        if (!ownTraining.has('Ranged')) {
+          const hasRanged = own => rangedAmmoEntries.some(entry =>
+            (entry.noAmmo || entry.ammoItems.some(item => ordinaryItem(item, own)))
+            && entry.weapons.some(([weapon, req]) => req <= passive.Ranged && ordinaryItem(weapon, own)));
+          if (trained.has('Ranged') ? (ownMonster && hasRanged(true)) : hasRanged(false)) {
+            seed('Ranged', ownMonster && hasRanged(true), undefined, { kind: 'ranged' });
+          }
+        }
+      }
+      if (!ownTraining.has('Prayer')) {
+        if (trained.has('Prayer')) {
+          if (boneItemsList.some(item => ordinaryItem(item, true))) seed('Prayer', true, undefined, { kind: 'prayer' });
+        } else if (boneItemsList.some(item => ordinaryItem(item))) {
+          seed('Prayer', boneItemsList.some(item => ordinaryItem(item, true)), undefined, { kind: 'prayer' });
+        }
+      }
+      const smithingAllowed = on(rules, 'Smithing by Smelting', false) || access.objects.has('Anvil') || access.objects.has('Rusted anvil');
+      for (let i = 0; i < primarySkillTasks.length; i++) {
+        const task = primarySkillTasks[i];
+        if (!valid.has(task.key) || !caps[task.category]) continue;
+        const needSlayerRelease = effectiveSlayerLock && task.category === 'Slayer';
+        if (ownTraining.has(task.category) && !needSlayerRelease) continue;
         if (f2p && (task.record['Not F2P'] || membershipByTask.get(task).length)) continue;
-        const primary = primaryEligible(task);
-        const smithing = task.category !== 'Smithing' || on(rules, 'Smithing by Smelting', false) || access.objects.has('Anvil') || access.objects.has('Rusted anvil');
-        if (primary && smithing && (task.level <= passive[task.category] || task.level <= passive[task.category] + boost(task.category, task))) {
-          if (task.category === 'Slayer' && !/Receive a slayer assignment from |Reaper assignment/i.test(task.rawLabel) && releaseSlayerLock({ kind: 'primary-method', taskId: task.id })) {
+        if (task.category === 'Smithing' && !smithingAllowed) continue;
+        if (!primaryEligible(task)) continue;
+        if (task.level <= passive[task.category] || task.level <= passive[task.category] + boost(task.category, task)) {
+          if (needSlayerRelease && !/Receive a slayer assignment from |Reaper assignment/i.test(task.rawLabel) && releaseSlayerLock({ kind: 'primary-method', taskId: task.id })) {
             changed = true;
             refreshSlayerLevel();
           }
-          seed(task.category, obligation(task) && task.itemRequirements.every(requirement => ownRequirement(requirement, task, new Set(), false)), task);
+          if (!ownTraining.has(task.category)) {
+            seed(task.category, obligation(task) && task.itemRequirements.every(requirement => ownRequirement(requirement, task, new Set(), false)), task);
+          }
         }
       }
-      if ([...MONSTER_TRAINING, 'Ranged', 'Magic', 'Necromancy'].some(skill => trained.has(skill))) seed('Combat', [...MONSTER_TRAINING, 'Ranged', 'Magic', 'Necromancy'].some(skill => ownTraining.has(skill)), undefined, { kind: 'combat', skills: [...MONSTER_TRAINING, 'Ranged', 'Magic', 'Necromancy'] });
+      if (!ownTraining.has('Combat')) {
+        const combatSkills = [...MONSTER_TRAINING, 'Ranged', 'Magic', 'Necromancy'];
+        if (combatSkills.some(skill => trained.has(skill))) seed('Combat', combatSkills.some(skill => ownTraining.has(skill)), undefined, { kind: 'combat', skills: combatSkills });
+      }
       return changed;
     }
     function updatePoints() {
@@ -2001,7 +2196,17 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       }
       return changed;
     }
-    const serializeAccess = value => ({ bases: [...value.bases], sections: [...value.sections], components: [...value.components], compatibilitySections: [...value.compatibilitySections], areas: [...value.areas], blockedAreas: [...value.blockedAreas], objects: [...value.objects], npcs: [...value.npcs], monsters: [...value.monsters], shops: [...value.shops], spawns: Object.fromEntries(value.spawns), questSteps: Object.fromEntries(value.questSteps), clues: Object.fromEntries(value.clues), locations: Object.fromEntries(value.locations), diagnostics: value.diagnostics, possibleAreas: [...value.possibleAreas], entranceSources: Object.fromEntries(value.entranceSources), backloggedSources: structuredClone(value.backloggedSources) });
+    const cloneBackloggedSources = map => {
+      if (!map || typeof map !== 'object') return map;
+      const out = {};
+      for (const kind in map) {
+        if (!Object.hasOwn(map, kind)) continue;
+        const bucket = map[kind];
+        out[kind] = bucket && typeof bucket === 'object' ? { ...bucket } : bucket;
+      }
+      return out;
+    };
+    const serializeAccess = value => ({ bases: [...value.bases], sections: [...value.sections], components: [...value.components], compatibilitySections: [...value.compatibilitySections], areas: [...value.areas], blockedAreas: [...value.blockedAreas], objects: [...value.objects], npcs: [...value.npcs], monsters: [...value.monsters], shops: [...value.shops], spawns: Object.fromEntries(value.spawns), questSteps: Object.fromEntries(value.questSteps), clues: Object.fromEntries(value.clues), locations: Object.fromEntries(value.locations), diagnostics: value.diagnostics, possibleAreas: [...value.possibleAreas], entranceSources: Object.fromEntries(value.entranceSources), backloggedSources: cloneBackloggedSources(value.backloggedSources) });
     const processingAccess = () => {
       if (!on(rules, 'Boosting', false) || !processingBoostFields.length) return emptyProcessingAccess;
       // Preserve the full serializer's behavior for custom non-array fields.
@@ -2023,19 +2228,23 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         obligationCache.clear();
         refreshAccess(producedObjects.size > 0); counters.accessPasses++;
         if (refreshBossGates(gateItem)) changed = true;
-        restrictGatedBosses(access);
+        const bossMutated = restrictGatedBosses(access);
         if (access !== ownAccess) restrictGatedBosses(ownAccess);
         const priorLock = effectiveSlayerLock;
         releaseForTargets(access);
         if (priorLock && !effectiveSlayerLock) { changed = true; refreshSlayerLevel(); }
-        restrictSlayerMonsters(access, levels.Slayer, monster => boost('Slayer', { record: {}, rawLabel: `Kill X ~|${monster}|~` }));
-        if (access !== ownAccess) restrictSlayerMonsters(ownAccess, levels.Slayer, monster => boost('Slayer', { record: {}, rawLabel: `Kill X ~|${monster}|~` }));
+        const slayerBoost = boostingEnabled ? (monster => boost('Slayer', { record: {}, rawLabel: `Kill X ~|${monster}|~` })) : undefined;
+        const slayerMutated = restrictSlayerMonsters(access, levels.Slayer, slayerBoost);
+        if (access !== ownAccess) restrictSlayerMonsters(ownAccess, levels.Slayer, slayerBoost);
+        let producedKey = '';
         for (const [name, source] of producedObjects) {
           access.objects.add(name); access.locations.set(`Object:${name}`, new Set(source.locations));
+          if (definitions.objectItems?.[name]) producedKey += `${name}:${source.locations.join(',')}\0`;
           if (source.own) { ownAccess.objects.add(name); ownAccess.locations.set(`Object:${name}`, new Set(source.locations.filter(ownLocation))); }
         }
         syncSpatialWatchers();
-        base = collectSources();
+        const slayerKey = !slayerMutated ? 'none' : boostingEnabled ? null : `${levels.Slayer}:${unlockedSlayerCap}`;
+        base = collectSources(slayerMutated, slayerKey, bossMutated ? bossRestrictionSig() : '', producedKey);
         if (!baseUnchanged) {
           const baseOwnership = computeBaseOwnership();
           const baseFlags = baseOwnership?.flags ?? null;
@@ -2087,7 +2296,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         changed = updateSkills() || changed;
         changed = updatePoints() || changed;
         if (uniqueTaskKeys && validRowsDirty) { validRows.sort((a, b) => a.order - b.order); validRowsDirty = false; }
-        for (const task of uniqueTaskKeys ? validRows : compiled) if (!settledNormal[task.order] && (uniqueTaskKeys || valid.has(task.key)) && (task.hasOutputs || !ownTaskKeys.has(task.key))) changed = materialize(task) || changed;
+        for (const task of uniqueTaskKeys ? validRows : compiled) if (!settledNormal[task.order] && (uniqueTaskKeys || valid.has(task.key)) && (task.hasOutputs || (!fastStatus && !ownTaskKeys.has(task.key)))) changed = materialize(task) || changed;
         counters.checks += blockedCheckCount;
         if (seedStatus) {
           // Seeded validity: no discovery scan.
@@ -2126,43 +2335,27 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       }
       updatePoints();
       setWinners = new Map();
-      for (const task of compiled) if (task.category === 'Extra' && task.record.Set && valid.has(task.key) && obligation(task)) {
+      for (let i = 0; i < setTasks.length; i++) {
+        const task = setTasks[i];
+        if (!valid.has(task.key) || !obligation(task)) continue;
         const previous = setWinners.get(task.record.Set);
         if (!previous || Number(task.record.Priority ?? Infinity) < Number(previous.record.Priority ?? Infinity)) setWinners.set(task.record.Set, task);
       }
       const hasSeededProcessingBoost = () => {
         if (!boostingEnabled) return false;
-        for (const skill of processingSkills) {
-          for (const source of Object.keys(code.boostItems?.[skill] ?? {})) {
-            const [name, field = 'items'] = source.split('~');
-            if (field === 'items') {
-              if (items.has(name) && !sourceList(name).some(s => s.processingMode !== 'multi' && s.kind !== 'task' && s.kind !== 'reward')) return true;
-            } else if (access[field]?.has(name)) {
-              return true;
-            }
+        for (let i = 0; i < processingBoostEntries.length; i++) {
+          const [name, field] = processingBoostEntries[i];
+          if (field === 'items') {
+            if (items.has(name) && !sourceList(name).some(s => s.processingMode !== 'multi' && s.kind !== 'task' && s.kind !== 'reward')) return true;
+          } else if (access[field]?.has(name)) {
+            return true;
           }
         }
         return false;
       };
       const buildClosureInvariant = (candidateRows, proc) => {
         if (Object.keys(proc.sourceExclusions).length > 0 || hasSeededProcessingBoost()) return null;
-        const parts = [];
-        const winners = [...setWinners.entries()].map(([setName, task]) => `${setName}=${task.key}`).sort();
-        parts.push(winners.join('|'));
-        const skillSig = [];
-        for (const skill of processingSkills) if (skillCaps[skill]) skillSig.push(`${skill}:${passive[skill]}:${trained.has(skill) ? 1 : 0}`);
-        parts.push(skillSig.join('|'));
-        parts.push((proc.conditionalTaskIds ?? []).join(','));
-        parts.push((proc.groupMembers ?? []).join('|'));
-        const avail = [];
-        for (let i = 0; i < candidateRows.length; i++) {
-          const row = candidateRows[i];
-          if (row.status === 'available' && !row.personalCompleted && recipeIds.has(row.id)) {
-            avail.push(`${row.id}:${proc.effectiveLevels[row.id] ?? row.level}:${row.processingPrimary ? 1 : 0}`);
-          }
-        }
-        parts.push(avail.join(','));
-        return parts.join('\n');
+        return closureInvariantFor(candidateRows, proc, setWinners, skill => passive[skill], skill => trained.has(skill));
       };
       if (projectOnly) {
         if (expectedClosure) {
@@ -2295,10 +2488,16 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       smithingPrimary = on(rules, 'Smithing by Smelting', false) || access.objects.has('Anvil') || access.objects.has('Rusted anvil');
     // How consumes only the subject's status after the complete capability
     // replay. Other rows' display/source projections cannot change its proof.
-    const nonOwnItems = new Set();
-    for (const [name, list] of sources) {
-      for (let i = 0; i < list.length; i++) if (list[i].own !== true) { nonOwnItems.add(name); break; }
-    }
+    let nonOwnItems;
+    const getNonOwnItems = () => {
+      if (!nonOwnItems) {
+        nonOwnItems = new Set();
+        for (const [name, list] of sources) {
+          for (let i = 0; i < list.length; i++) if (list[i].own !== true) { nonOwnItems.add(name); break; }
+        }
+      }
+      return nonOwnItems;
+    };
     const emptyFilters = [];
     const singleFilterCache = new Map();
     const canonicalFilter = reason => {
@@ -2360,29 +2559,53 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       }
       return singleItemProjected !== null ? singleItemProjected : taskSources;
     };
+    // Final-closure fingerprint retained with a closure seed. A later warm start
+    // is accepted only when its speculative pass reproduces this fingerprint.
+    const closureInvariantOf = rows => {
+      if (Object.keys(processing.sourceExclusions).length > 0) return null;
+      if (boostingEnabled) {
+        for (const skill of processingSkills) {
+          for (const source of Object.keys(code.boostItems?.[skill] ?? {})) {
+            const [name, field = 'items'] = source.split('~');
+            if (field === 'items') {
+              if (items.has(name) && !sourceList(name).some(s => s.processingMode !== 'multi' && s.kind !== 'task' && s.kind !== 'reward')) return null;
+            } else if (access[field]?.has(name)) {
+              return null;
+            }
+          }
+        }
+      }
+      return closureInvariantFor(rows, processing, setWinners, skill => passive[skill], skill => trained.has(skill));
+    };
     if (transportBaseline && !proof) {
       if (projectionFast) { obligationCache.release(); ownRootProofs.clear(); }
-      const serializedAccess = serializeAccess(access);
+      const baselineAccess = serializeAccess(access);
       const itemsList = [...items].sort().map(name => ({ name, sources: sourceList(name) }));
-      const processingRows = [];
-      for (const task of compiled) {
-        const blocked = valid.has(task.key) ? membershipByTask.get(task).length > 0 || f2p && task.record['Not F2P']
-          : check(task).length > 0;
+      const processingRows = new Array(compiled.length);
+      for (let i = 0; i < compiled.length; i++) {
+        const task = compiled[i];
+        const isValid = valid.has(task.key);
+        const blocked = isValid ? (membershipByTask.get(task).length > 0 || f2p && task.record['Not F2P'])
+          : (staticBlocked.has(task) && !task.manualChecks.length ? true : check(task, false, true).length > 0);
         // Seeded validity must be closed: discovery would admit any in-scope
         // invalid row that passes check in the converged state.
         if (seededBaseline && !blocked && isTaskEligible(task)) return { fastPlayDeclined: 'seed-incomplete' };
-        const winner = setWinners.get(task.record.Set);
-        const unavailable = blocked || task.category === 'Extra' && winner && winner.key !== task.key && valid.has(task.key);
-        processingRows.push({ id: task.id, category: task.category, rawLabel: task.rawLabel, level: task.level, record: task.record,
-          personalCompleted: recordedCompleted.has(task.id), processingPrimary: !!primaryEligible(task, true), status: unavailable ? 'blocked' : 'available' });
+        const winner = task.record.Set ? setWinners.get(task.record.Set) : undefined;
+        const unavailable = blocked || task.category === 'Extra' && winner && winner.key !== task.key && isValid;
+        const personalDone = recordedCompleted.has(task.id);
+        processingRows[i] = { id: task.id, category: task.category, rawLabel: task.rawLabel, level: task.level, record: task.record,
+          personalCompleted: personalDone, processingPrimary: (!unavailable || personalDone) && !!task.record.Primary && !!primaryEligible(task, true), status: unavailable ? 'blocked' : 'available' };
       }
       if (replay) replay.baselineSkills = { levels, passive, trained };
       processing = selectProcessingSources(processingRows, itemsList,
         Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, { passiveLevel: passive[skill], primary: trained.has(skill),
-          manualPrimary: playerControls.primaryOverrides[skill] === true }])), rules, definitions, serializedAccess, ordinaryProcessingInput);
+          manualPrimary: playerControls.primaryOverrides[skill] === true }])), rules, definitions, processingAccess(), ordinaryProcessingInput);
       const needed = new Set(), queue = [];
       const enqueue = id => { if (id && !needed.has(id) && byId.has(id)) { needed.add(id); queue.push(byId.get(id)); } };
-      for (const item of itemsList) for (const source of item.sources) if (source.kind === 'task') enqueue(source.taskId);
+      for (let i = 0; i < itemsList.length; i++) {
+        const srcs = itemsList[i].sources;
+        for (let j = 0; j < srcs.length; j++) if (srcs[j].kind === 'task') enqueue(srcs[j].taskId);
+      }
       const producerRows = [];
       for (let i = 0; i < queue.length; i++) {
         const task = queue[i];
@@ -2392,13 +2615,16 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       }
       const baselineResult = {
         tasks: producerRows,
-        access: serializedAccess,
+        access: baselineAccess,
         items: itemsList,
         training: Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, { level: levels[skill] }])),
         diagnostics: [],
         metrics: { ...counters, elapsedMs: performance.now() - started },
       };
       Object.defineProperty(baselineResult, 'processing', { value: processing });
+      // Transport baselines warm-start from their own closure seeds (a key
+      // namespace separate from ordinary evaluations), with the same proof.
+      resultClosureMeta.set(baselineResult, { setWinners, invariant: closureInvariantOf(processingRows), groupWinners: processing.groupWinners });
       return baselineResult;
     }
     const proofSubject = howRequest?.closure && compiled.find(task => task.id === howRequest.taskId);
@@ -2486,7 +2712,6 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (isValid && f2p && record['Not F2P']) blockers.push(canonicalBlocker('membership', 'This activity requires membership.'));
       const winner = record.Set ? setWinners.get(record.Set) : undefined;
       if (isValid && task.category === 'Extra' && winner && winner.key !== task.key) blockers.push(canonicalBlocker('outclassed', `${winner.label} is the preferred reachable task in ${record.Set}.`));
-      const rowSources = projectTaskSources(task);
       const isProcessing = processingTasks.has(task);
       const sourceEligible = !isProcessing || admitted.has(task.id) || completedTask(task);
       const excludedRecipe = !sourceEligible && !blockers.length;
@@ -2496,6 +2721,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         status = 'blocked';
         for (let i = 0; i < blockers.length; i++) if (blockers[i].kind === 'unsupported') { status = 'unsupported'; break; }
       }
+      const rowSources = projectTaskSources(task);
       const row = fastRow(task, true, excludedRecipe, (blockers.length > 0 || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary),
         status, blockers, rowSources, false, emptyFilters);
       if (task.questDependencyTaskIds) row.dependencyTaskIds = task.questDependencyTaskIds.slice();
@@ -2539,7 +2765,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       const excludedRecipe = !sourceEligible && status === 'available';
       const procPrimary = !!primaryEligible(task, true);
       const row = fastRow(task, own, excludedRecipe, (status !== 'available' || sourceEligible) && procPrimary && (task.category !== 'Smithing' || smithingPrimary),
-        status, blockers ?? fastEmptyList, isValid ? projectTaskSources(task) : fastEmptyList, true, hiddenReasons);
+        status, blockers ?? fastEmptyList, fastEmptyList, true, hiddenReasons);
       if (localPolicyRejected) row.sourcePolicyRejections = [{ local: true }];
       if (task.questDependencyTaskIds) row.dependencyTaskIds = task.questDependencyTaskIds.slice();
       if (isProcessing) Object.defineProperty(row, 'processingPrimary', { value: procPrimary });
@@ -2594,10 +2820,11 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       if (hasPartnerTraining) for (const [skill, level] of task.presentationNeeds) if (level > passive[skill] && trained.has(skill) && !ownTraining.has(skill)) {
         (partnerTraining ??= []).push(`${skill} training available via ${[...(trainingVia.get(skill) ?? [])].join(' and ')}'s connected chunks.`);
       }
-      if (nonOwnItems.size && task.itemRequirements.length) for (const requirement of task.itemRequirements) {
+      const nonOwnSet = task.itemRequirements.length ? getNonOwnItems() : null;
+      if (nonOwnSet?.size && task.itemRequirements.length) for (const requirement of task.itemRequirements) {
         const names = requirement.alternatives ?? [requirement.clean];
         let maybeNonOwn = false;
-        for (let i = 0; i < names.length; i++) if (nonOwnItems.has(names[i])) { maybeNonOwn = true; break; }
+        for (let i = 0; i < names.length; i++) if (nonOwnSet.has(names[i])) { maybeNonOwn = true; break; }
         if (!maybeNonOwn) continue;
         if (!ownRequirement(requirement, task, undefined, false) && requirementAvailable(requirement, task)) {
           (partnerSupplies ??= []).push(`${requirement.displayLabel} comes from ${sharedOwner} connected chunks.`);
@@ -2656,24 +2883,52 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const equipment = [];
     const houseStorage = evaluateHouseStorage({ rules, f2p, rows, items, sourceList, access, ownAccess, levels, caps, member, completed, challengeSatisfied, rosterSize: state.members.length });
     rows.push(...houseStorage.tasks);
-    for (const [name, record] of Object.entries(definitions.equipment ?? {})) if (items.has(name) && !itemMembershipBlocker(name, f2p, definitions) && (!f2p || record.members !== true) && sourceList(name).some(source => source.processingMode !== 'multi' && (on(rules, 'Wield Crafted Items', false) || !(sourceType(source) === 'task' && PROCESSING.has(source.category)))) && Object.entries(record.requirements ?? {}).every(([skill, level]) => (levels[skill] ?? 1) >= level && (!f2p || level <= f2pCap(skill)))) equipment.push({ name, obligation: sourceList(name).some(source => source.processingMode !== 'multi' && ownSource(source) && (on(rules, 'Wield Crafted Items', false) || !(sourceType(source) === 'task' && PROCESSING.has(source.category)))), slot: record.slot, class: record.class, tier: Number(record.tier ?? 0), armour: Number(record.armour ?? 0), prayer: Number(record.prayer ?? 0), damage: Number(record.ability_damage ?? 0), accuracy: Number(record.accuracy ?? 0), sources: sourceList(name) });
+    for (let i = 0; i < equipmentEntries.length; i++) {
+      const entry = equipmentEntries[i];
+      const name = entry.name;
+      if (!items.has(name) || (f2p && (entry.members || itemMembershipBlocker(name, f2p, definitions)))) continue;
+      const itemSources = sourceList(name);
+      let hasAllowed = false, hasOwnAllowed = false;
+      for (let j = 0; j < itemSources.length; j++) {
+        const source = itemSources[j];
+        if (source.processingMode === 'multi') continue;
+        if (!wieldCraftedEnabled && sourceType(source) === 'task' && PROCESSING.has(source.category)) continue;
+        hasAllowed = true;
+        if (source.own === true) { hasOwnAllowed = true; break; }
+      }
+      if (!hasAllowed) continue;
+      const reqs = entry.reqEntries;
+      let reqOk = true;
+      for (let j = 0; j < reqs.length; j++) {
+        const [skill, level] = reqs[j];
+        if ((levels[skill] ?? 1) < level || (f2p && level > f2pCap(skill))) { reqOk = false; break; }
+      }
+      if (!reqOk) continue;
+      equipment.push({ name, obligation: hasOwnAllowed, slot: entry.slot, class: entry.cls, tier: entry.tier, armour: entry.armour, prayer: entry.prayer, damage: entry.damage, accuracy: entry.accuracy, sources: itemSources });
+    }
     equipment.sort((a, b) => b.tier - a.tier || b.armour - a.armour || b.damage - a.damage || a.name.localeCompare(b.name));
     const diagnostics = [...compileDiagnostics, ...ruleDiagnostics, ...(access.diagnostics ?? []), ...(base.diagnostics ?? []), ...membershipDiagnostics];
     for (const rule of UNSUPPORTED_RULES) if (on(rules, rule, false)) diagnostics.push({ kind: 'unsupported-rule', rule, detail: `${rule} has no exact implementation.` });
-    const unsupported = rows.filter(row => row.status === 'unsupported').length;
+    let unsupported = 0, availableCount = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const st = rows[i].status;
+      if (st === 'unsupported') unsupported++;
+      else if (st === 'available' && rows[i].obligation) availableCount++;
+    }
     const ownItemOrigins = ownItemQueries.filter(name => ownItemOrigin(name, null, new Set()));
     // The remaining builders make no obligation queries. Drop scratch before
     // serialization and warning-graph construction rather than awaiting GC.
     if (projectionFast) { obligationCache.release(); ownRootProofs.clear(); }
     const serializedAccess = serializeAccess(access);
-    processing = selectProcessingSources(rows, [...items].map(name => ({ name, sources: sourceList(name) })),
+    const sortedItemRows = [...items].sort().map(name => ({ name, sources: sourceList(name) }));
+    processing = selectProcessingSources(rows, sortedItemRows,
       Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, { passiveLevel: passive[skill], primary: trained.has(skill),
         manualPrimary: playerControls.primaryOverrides[skill] === true }])), rules, definitions, serializedAccess, ordinaryProcessingInput);
     for (const row of rows) if (row.sourceEligible === false && processing.sourceExclusions[row.id]) {
       row.sourceExclusion = processing.sourceExclusions[row.id];
       row.explanation = row.explanation.replace('You can make this recipe, but your processing rules exclude its products from available supplies and training.', row.sourceExclusion.detail);
     }
-    const result = { tasks: rows, houseStorage: { ...houseStorage, tasks: undefined }, playerControls, effectiveSlayerLock, slayerLockRelease, bossGates, access: serializedAccess, obligationAccess: serializeAccess(ownAccess), ownItems: [...ownItems].sort(), ownItemOrigins, partnerConnections: connections ?? { regions: [], byChunk: {} }, items: [...items].sort().map(name => ({ name, sources: sourceList(name) })), equipment, training: Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, { level: levels[skill], cap: caps[skill], primary: trained.has(skill), passiveLevel: passive[skill], viaPartners: ownTraining.has(skill) ? [] : [...(trainingVia.get(skill) ?? [])], primaryOverride: playerControls.primaryOverrides[skill] ?? null, manualPrimary: playerControls.primaryOverrides[skill] === true, passiveOverride: playerControls.passiveLevels[skill] ?? null, maxOverride: playerControls.maxLevels[skill] ?? null, observedLevel: observedProgress[skill]?.level ?? null, observedXp: observedProgress[skill]?.xp ?? null, observedSource: observedProgress[skill]?.source ?? null, observedFetchedAt: observedProgress[skill]?.fetchedAt ?? null, observedRunescapeName: observedProgress[skill]?.runescapeName ?? null, observedCapabilityLevel: observedProgress[skill] ? Math.min(observedProgress[skill].level, caps[skill]) : null }])), points, metrics: { ...counters, elapsedMs: performance.now() - started, catalogueCount: compiled.length, availableCount: rows.filter(row => row.status === 'available' && row.obligation).length, unsupportedCount: unsupported }, diagnostics, coverage: { declaredTasks: compiled.length, supportedTasks: compiled.length - unsupported, unsupportedTasks: unsupported, supportedFields: [...KNOWN].filter(field => !['Categories', 'OutputVar'].includes(field)), unsupportedFields: ['Categories', 'OutputVar'], unsupportedRules: UNSUPPORTED_RULES, limitations: ['Some original highest-level task links and Best in Slot comparisons are still incomplete.', 'Some optional XP choices and special item sources are still incomplete. Tasks with unsupported requirements or unidentified sources are excluded.'] } };
+    const result = { tasks: rows, houseStorage: { ...houseStorage, tasks: undefined }, playerControls, effectiveSlayerLock, slayerLockRelease, bossGates, access: serializedAccess, obligationAccess: serializeAccess(ownAccess), ownItems: [...ownItems].sort(), ownItemOrigins, partnerConnections: connections ?? { regions: [], byChunk: {} }, items: sortedItemRows, equipment, training: Object.fromEntries(Object.keys(skillCaps).map(skill => [skill, { level: levels[skill], cap: caps[skill], primary: trained.has(skill), passiveLevel: passive[skill], viaPartners: ownTraining.has(skill) ? [] : [...(trainingVia.get(skill) ?? [])], primaryOverride: playerControls.primaryOverrides[skill] ?? null, manualPrimary: playerControls.primaryOverrides[skill] === true, passiveOverride: playerControls.passiveLevels[skill] ?? null, maxOverride: playerControls.maxLevels[skill] ?? null, observedLevel: observedProgress[skill]?.level ?? null, observedXp: observedProgress[skill]?.xp ?? null, observedSource: observedProgress[skill]?.source ?? null, observedFetchedAt: observedProgress[skill]?.fetchedAt ?? null, observedRunescapeName: observedProgress[skill]?.runescapeName ?? null, observedCapabilityLevel: observedProgress[skill] ? Math.min(observedProgress[skill].level, caps[skill]) : null }])), points, metrics: { ...counters, elapsedMs: performance.now() - started, catalogueCount: compiled.length, availableCount, unsupportedCount: unsupported }, diagnostics, coverage: { declaredTasks: compiled.length, supportedTasks: compiled.length - unsupported, unsupportedTasks: unsupported, supportedFields: [...KNOWN].filter(field => !['Categories', 'OutputVar'].includes(field)), unsupportedFields: ['Categories', 'OutputVar'], unsupportedRules: UNSUPPORTED_RULES, limitations: ['Some original highest-level task links and Best in Slot comparisons are still incomplete.', 'Some optional XP choices and special item sources are still incomplete. Tasks with unsupported requirements or unidentified sources are excluded.'] } };
     // Unknown-drop warnings only extend explanations, which the play view omits.
     if (!fastPlay) addUnknownDropWarnings(rows, unknownDropContext(result, definitions, (source, row, name) => matchesSingleItemSource(source, row.record, row.category, name), rules, { itemPolicy: warningItemPolicy }), rules);
     if (proof) Object.defineProperty(result, 'howProof', { value: proof.finish(howRequest.taskId, result, howRequest.context) });
@@ -2684,37 +2939,26 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       processingBaseCollections: { value: replay.baseCollections }, processingFinalizations: { value: replay.finalizations },
       processingIncrementalPasses: { value: replay.incrementalPasses }, processingFallbacks: { value: replay.fullDiscovery ? 1 : 0 },
       processingRawAccessEvaluations: { value: replay.rawAccessEvaluations } });
-    const closureInvariant = (() => {
-      if (Object.keys(processing.sourceExclusions).length > 0) return null;
-      if (boostingEnabled) {
-        for (const skill of processingSkills) {
-          for (const source of Object.keys(code.boostItems?.[skill] ?? {})) {
-            const [name, field = 'items'] = source.split('~');
-            if (field === 'items') {
-              if (items.has(name) && !sourceList(name).some(s => s.processingMode !== 'multi' && s.kind !== 'task' && s.kind !== 'reward')) return null;
-            } else if (access[field]?.has(name)) {
-              return null;
-            }
-          }
-        }
-      }
-      const winners = [...setWinners.entries()].map(([setName, task]) => `${setName}=${task.key}`).sort();
-      const skillSig = [];
-      for (const skill of processingSkills) if (skillCaps[skill]) skillSig.push(`${skill}:${passive[skill]}:${trained.has(skill) ? 1 : 0}`);
-      const avail = [];
-      for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        if (row.status === 'available' && !row.personalCompleted && recipeIds.has(row.id)) {
-          avail.push(`${row.id}:${processing.effectiveLevels[row.id] ?? row.level}:${row.processingPrimary ? 1 : 0}`);
-        }
-      }
-      return [winners.join('|'), skillSig.join('|'), (processing.conditionalTaskIds ?? []).join(','),
-        (processing.groupMembers ?? []).join('|'), avail.join(',')].join('\n');
-    })();
+    const closureInvariant = closureInvariantOf(rows);
     resultClosureMeta.set(result, { setWinners, invariant: closureInvariant, groupWinners: processing.groupWinners });
     return result;
   }
   const resultClosureMeta = new WeakMap();
+  function closureInvariantFor(rows, processing, setWinners, passiveLevel, primary) {
+    const winners = [...setWinners].map(([setName, task]) => `${setName}=${task.key}`).sort();
+    const skillSig = [];
+    for (const skill of processingSkills) if (skillCaps[skill]) {
+      skillSig.push(`${skill}:${passiveLevel(skill)}:${primary(skill) ? 1 : 0}`);
+    }
+    const avail = [];
+    for (const row of rows) {
+      if (row.status === 'available' && !row.personalCompleted && recipeIds.has(row.id)) {
+        avail.push(`${row.id}:${processing.effectiveLevels[row.id] ?? row.level}:${row.processingPrimary ? 1 : 0}`);
+      }
+    }
+    return [winners.join('|'), skillSig.join('|'), processing.conditionalTaskIds.join(','),
+      processing.groupMembers.join('|'), avail.join(',')].join('\n');
+  }
   const dependencyBases = new Map();
   function forgetDependencyBase(key) {
     const bytes = dependencyBases.get(key);
@@ -2787,7 +3031,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     eligibilityBudget.touch(best.bytes);
     return deserialize(best.bytes);
   }
-  function storeClosureSeed(key, state, admitted, multiAdmitted, meta) {
+  function storeClosureSeed(key, state, admitted, multiAdmitted, meta, { opportunistic = false } = {}) {
     if (!eligibilityBudget || eligibilityBudget.byteLimit === 0 || !meta?.invariant || (admitted.size === 0 && multiAdmitted.size === 0)) return;
     const unlocked = state.members.map(owner => [...new Set(owner.unlocked)]);
     const signature = unlocked.map(list => list.join(',')).join('|');
@@ -2803,13 +3047,29 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     };
     const bytes = serialize(payload);
     const cost = bytes.buffer.byteLength + 128 + 2 * (key.length + signature.length);
-    if (list.length >= 4) forgetClosureSeed(key, list[0].bytes);
+    if (list.length >= 4) {
+      // Keep the smallest-chunk-count baseline seed so repeated sibling unlock
+      // previews (each +1 chunk) never evict their shared subset baseline.
+      let evictIndex = 0, minChunks = Infinity;
+      for (let i = 0; i < list.length; i++) {
+        const total = list[i].unlocked.reduce((sum, chunks) => sum + chunks.length, 0);
+        if (total < minChunks) minChunks = total;
+      }
+      for (let i = 0; i < list.length; i++) {
+        const total = list[i].unlocked.reduce((sum, chunks) => sum + chunks.length, 0);
+        if (total > minChunks) { evictIndex = i; break; }
+      }
+      forgetClosureSeed(key, list[evictIndex].bytes);
+    }
     if (!closureSeeds.has(key) && closureSeeds.size >= 8) {
       const oldestKey = closureSeeds.keys().next().value;
       const oldestList = closureSeeds.get(oldestKey);
       if (oldestList) for (const item of [...oldestList]) forgetClosureSeed(oldestKey, item.bytes);
     }
-    if (!eligibilityBudget.admit(bytes, () => forgetClosureSeed(key, bytes), { cost })) return;
+    const forget = () => forgetClosureSeed(key, bytes);
+    const retained = opportunistic ? eligibilityBudget.admitWithoutEviction(bytes, forget, { cost })
+      : eligibilityBudget.admit(bytes, forget, { cost });
+    if (!retained) return;
     const target = closureSeeds.get(key) ?? [];
     target.push({ bytes, unlocked, signature });
     closureSeeds.set(key, target);
@@ -2969,7 +3229,6 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     }
     return { obligationMismatches };
   }
-  const customTaskId = id => typeof id === 'string' && (id.startsWith('custom:') || id.startsWith('rs3:task:custom:'));
   // Play fast path (evaluate option playFastPath): the solver's converged
   // validity, obligation and availability seed one projection pass that keeps
   // only the play view's fields (evaluatePass fastPlay). Nothing proves the
@@ -2979,7 +3238,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const decline = reason => { coldSolverCounts.playDeclined++; coldSolverCounts.playDeclineReason = reason; return null; };
     if (!uniqueTaskKeys || proposal.duplicateTaskIds) return decline('duplicate-ids');
     if (proposal.status.length !== compiled.length || proposal.taskIds.some((id, t) => compiled[t].id !== id)) return decline('catalogue');
-    if (state.tasks?.some(task => customTaskId(task?.id))) return decline('custom-tasks');
+    if (hasCustomTasks(state)) return decline('custom-tasks');
     const replay = { dependencyMemo: undefined, access: [], rawAccess: new Map(), transportMemo: {}, surfaceEligibility: new WeakMap(), spatialFailures: new WeakMap(), base: new Map(), baseOwnership: new WeakMap(), expansions: new Map(), entitySources: new Map(), accessEvaluations: 0, rawAccessEvaluations: 0, baseCollections: 0,
       incrementalPasses: 0, finalizations: 0, membership, fastPlay: { status: proposal.status } };
     const result = evaluatePass(state, memberId, options, proposal.admitted, proposal.multiAdmitted, replay, true).next().value;
@@ -3085,8 +3344,13 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
         new Set(closure.multiTaskIds.filter(id => recipeIds.has(id))), replay, true).next().value;
     }
     let admitted = new Set(), multiAdmitted = new Set(), result;
-    const canSeedClosure = !options?.howRequest && !options?.[TRANSPORT_BASELINE] && options?.reuseEligibility !== false && !dependencyMemo && ownershipShape && recipeIds.size > 0 && eligibilityBudget?.byteLimit > 0;
-    const seedKey = canSeedClosure ? eligibilityInputKey({ ...state, members: state.members.map(owner => ({ ...owner, unlocked: [] })) }, memberId, undefined, ownedCatalogueSemantics) : undefined;
+    // deriveAutomaticTransport evaluates its transport-off baseline again after
+    // every roll (its content key includes ownership). That fixpoint is the
+    // same monotone closure, so it reuses the verified warm start below; its
+    // seeds live under their own key prefix and never seed an ordinary result.
+    const transportBaseline = options?.[TRANSPORT_BASELINE] === true;
+    const canSeedClosure = !options?.howRequest && (transportBaseline || options?.reuseEligibility !== false) && !dependencyMemo && ownershipShape && recipeIds.size > 0 && eligibilityBudget?.byteLimit > 0;
+    const seedKey = canSeedClosure ? (transportBaseline ? 'transport-baseline\u0000' : '') + eligibilityInputKey({ ...state, members: state.members.map(owner => ({ ...owner, unlocked: [] })) }, memberId, undefined, ownedCatalogueSemantics) : undefined;
     const seen = new Map();
     let evaluation, processing, retainedClosure = false;
     const proposal = proposeClosure(state, memberId, options);
@@ -3126,7 +3390,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       };
       const seedDecline = !uniqueTaskKeys || proposal.duplicateTaskIds ? 'duplicate-ids'
         : proposal.status.length !== compiled.length || proposal.taskIds.some((id, t) => compiled[t].id !== id) ? 'catalogue'
-          : state.tasks?.some(task => customTaskId(task?.id)) ? 'custom-tasks' : null;
+          : hasCustomTasks(state) ? 'custom-tasks' : null;
       let declined = seedDecline;
       if (!declined) {
         const seededReplay = baselineReplay({ seedValid: proposal.status });
@@ -3298,6 +3562,54 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   const computeProfiledEligibility = PROFILE_ENABLED ? (...args) => profile.span('eligibility', () => computeEligibility(...args)) : computeEligibility;
   const howInputs = new WeakMap();
   const projectedState = state => ({ ...state, members: state.members.map(owner => projectMemberTaskFacts(state, owner, catalogue)) });
+  function seedClosureFromResult(state, memberId, result) {
+    if (!eligibilityBudget || eligibilityBudget.byteLimit === 0 || !recipeIds.size) return;
+    if (!state.members.every(owner => Array.isArray(owner.unlocked))) return;
+    const proc = result.processing;
+    // Older proofs omit the selector's hidden metadata. Never approximate it
+    // from item presence alone: ordinary supplies obey per-recipe restrictions.
+    if (!proc || proc.groupWinners === undefined || Object.keys(proc.sourceExclusions ?? {}).length > 0) return;
+    const seedKey = eligibilityInputKey({ ...state, members: state.members.map(owner => ({ ...owner, unlocked: [] })) }, memberId, undefined, ownedCatalogueSemantics);
+    const seeds = closureSeeds.get(seedKey);
+    if (seeds) {
+      const signature = state.members.map(owner => [...new Set(owner.unlocked)].join(',')).join('|');
+      if (seeds.length >= 4 || seeds.some(entry => entry.signature === signature)) return;
+    } else if (closureSeeds.size >= 8) return;
+    if (!eligibilityBudget.canAdmitWithoutEviction(128 + 2 * seedKey.length)) return;
+    const member = state.members.find(value => value.id === memberId);
+    if (!member) return;
+    const legacyMap = state.legacy?.maps?.[member.sourceMapId] ?? {};
+    const rules = resolveTaskRules(!hasGameplayMigration(state, member) ? legacyMap.rules : {}, state.taskRules, member.taskRules);
+    for (const { ruleId } of taskRuleDiagnostics(rules, { memberId })) {
+      if (Object.hasOwn(taskRuleCutoffDefaults, ruleId)) rules[ruleId] = taskRuleCutoffDefaults[ruleId];
+      else delete rules[ruleId];
+    }
+    rules.F2P = state.rules?.['content.f2p'] ?? true;
+    if (on(rules, 'Boosting', false) && processingBoostEntries?.length) {
+      const itemsByName = new Map(result.items.map(row => [row.name, row.sources]));
+      for (let i = 0; i < processingBoostEntries.length; i++) {
+        const [name, field] = processingBoostEntries[i];
+        if (field === 'items') {
+          const sources = itemsByName.get(name);
+          if (sources && !sources.some(s => s.processingMode !== 'multi' && s.kind !== 'task' && s.kind !== 'reward')) return;
+        } else if (Array.isArray(result.access?.[field]) && result.access[field].includes(name)) return;
+      }
+    }
+    const admitted = new Set((proc.eligibleTaskIds ?? []).filter(id => recipeIds.has(id)));
+    const multiAdmitted = new Set((proc.multiTaskIds ?? []).filter(id => recipeIds.has(id)));
+    if (admitted.size === 0 && multiAdmitted.size === 0) return;
+    const setWinners = new Map();
+    for (let i = 0; i < setTasks.length; i++) {
+      const task = setTasks[i], row = result.tasks[task.order];
+      if (!row || row.id !== task.id || !row.obligation) continue;
+      if (row.status !== 'available' && !row.blockers?.every(b => b.kind === 'outclassed')) continue;
+      const previous = setWinners.get(task.record.Set);
+      if (!previous || Number(task.record.Priority ?? Infinity) < Number(previous.record.Priority ?? Infinity)) setWinners.set(task.record.Set, task);
+    }
+    const invariant = closureInvariantFor(result.tasks, proc, setWinners,
+      skill => result.training[skill].passiveLevel, skill => result.training[skill].primary);
+    storeClosureSeed(seedKey, state, admitted, multiAdmitted, { setWinners, invariant, groupWinners: proc.groupWinners }, { opportunistic: true });
+  }
   function evaluate(state, memberId, options) {
     state = projectedState(state);
     const isBaseline = options?.[TRANSPORT_BASELINE] === true;
@@ -3306,7 +3618,13 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       : eligibilityCache.evaluate(state, memberId, options, () => computeProfiledEligibility(state, memberId, options));
     if (wasmSolverMode() === 'off' && Object.hasOwn(result.metrics, 'coldSolver')) delete result.metrics.coldSolver;
     // A play-only or transport-baseline result is never a How baseline.
-    if (result.metrics.processingFallbacks === 0 && !result.metrics.playOnly && !isBaseline) howInputs.set(result.processing, eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics));
+    if (result.metrics.processingFallbacks === 0 && !result.metrics.playOnly && !isBaseline) {
+      howInputs.set(result.processing, eligibilityInputKey(state, memberId, undefined, ownedCatalogueSemantics));
+      if (result.metrics.eligibilityCacheHit === true && !incrementalUnlocks) {
+        prepareEvaluation();
+        seedClosureFromResult(state, memberId, result);
+      }
+    }
     return result;
   }
   function how(state, memberId, taskId, { limits, context, cancelled, baseline, budgetMs } = {}) {
@@ -3339,7 +3657,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     retentionRoots: () => [definitions, accessBranches, accessIndex, entrances, compiled, byKey, byId, compileDiagnostics,
       usefulGates, nexusDestinations, slayerGates, slayerEntranceTasks, catalogue, processingSetFields, emptyProcessingAccess,
       outputGates, producers, declaredOutputRoots, processingTasks, recipeIds, processingBoostFields,
-      processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, unsupportedTasks, playUnsupportedTasks, playSpecialistTasks, playSourceLocationObjects, accessRetentionRoots(definitions),
+      processingRowsForDiscovery, capabilitySeeds, primarySkillTasks, pointTasks, setTasks, tasksById, equipmentEntries, rangedAmmoEntries, boneItemsList, slayerMonsterLevels, processingBoostEntries, unsupportedTasks, playUnsupportedTasks, playSpecialistTasks, playSourceLocationObjects, accessRetentionRoots(definitions),
       ...(coldSolver ? coldSolver.retentionRoots() : [])],
     release() { pendingDependencyBases.length = 0; eligibilityCache.clear(); clearClosureSeeds(); for (const key of dependencyBases.keys()) forgetDependencyBase(key); releaseAccessRetention(definitions); releaseColdSolver('released'); },
     eligibilityProofKey: (state, memberId, options) => eligibilityInputKey(projectedState(state), memberId, options, ownedCatalogueSemantics),

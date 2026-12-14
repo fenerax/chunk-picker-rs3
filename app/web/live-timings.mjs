@@ -9,13 +9,52 @@ function table(headers, rows) {
 async function request(url, options) {
   const response = await fetch(url, options); if (!response.ok) throw new Error(`Request failed (${response.status}).`); return response.json();
 }
+function renderInteractions(period, rows) {
+  const section = document.createElement('section'), heading = document.createElement('h3');
+  heading.textContent = period === '24h' ? 'Last 24 hours' : 'Last 7 days';
+  section.append(heading);
+  const actions = rows.filter(row => row.interaction && row.count);
+  // Rank by affected attempts first. Repeats can overlap any outcome.
+  const problems = row => row.failed + row.overTarget + row.aborted;
+  actions.sort((a, b) => problems(b) - problems(a) || b.repeated - a.repeated || b.count - a.count);
+  const note = document.createElement('p');
+  if (!actions.length) {
+    note.textContent = 'No action reports yet. Players can turn reporting off in Settings.';
+    section.append(note);
+    return section;
+  }
+  const total = field => actions.reduce((sum, row) => sum + row[field], 0);
+  const completed = total('completed');
+  note.textContent = `${completed - total('overTarget')} of ${completed} completed actions took 500 ms or less. ${total('failed')} failed and ${total('aborted')} were interrupted.`;
+  const searches = actions.find(row => row.action === 'client-ui-results');
+  if (searches?.completed) note.textContent += ` ${searches.empty} of ${searches.completed} searches returned no matches.`;
+  const wrap = document.createElement('div');
+  wrap.className = 'table-wrap'; wrap.tabIndex = 0;
+  wrap.setAttribute('role', 'region'); wrap.setAttribute('aria-label', 'Player actions · ' + heading.textContent);
+  const metric = value => Math.round(value).toLocaleString() + ' ms';
+  const report = table(['Action', 'Attempts', 'Over 500 ms', 'Failed', 'Interrupted', 'Retries / repeats', 'Median', '90th percentile', 'Slowest'],
+    actions.map(row => [row.interaction, row.count,
+      row.completed ? `${row.overTarget} / ${row.completed} (${Math.round(100 * row.overTarget / row.completed)}%)` : '—',
+      row.failed, row.aborted, row.repeated, ...[row.p50, row.p90, row.max].map(value => row.completed ? metric(value) : '—')]));
+  wrap.append(report);
+  section.append(note, wrap);
+  return section;
+}
 async function refresh() {
   try {
     const data = await request('/api/admin/live-timings'); $('windows').replaceChildren(); $('client-windows')?.replaceChildren();
     $('status').textContent = `${data.enabled ? 'Recording' : 'Disabled'} · ${data.writeFailures} persistence errors · Updated ${new Date().toLocaleTimeString()}`;
     for (const [window, rows] of Object.entries(data.windows)) {
       const serverRows = rows.filter(row => !row.action.startsWith('client-'));
-      const clientRows = rows.filter(row => row.action.startsWith('client-'));
+      const clientRows = rows.filter(row => row.action.startsWith('client-') && !row.interaction);
+      const panel = $(`interactions-${window}`);
+      if (panel) {
+        const previous = panel.querySelector('.table-wrap');
+        const next = renderInteractions(window, rows);
+        panel.replaceChildren(next);
+        const wrap = next.querySelector('.table-wrap');
+        if (wrap && previous) wrap.scrollLeft = previous.scrollLeft;
+      }
       const title = document.createElement('h2'); title.textContent = window;
       const wrap = document.createElement('div'); wrap.className = 'table-wrap';
       wrap.append(table(['Action', 'Count', 'p50', 'p90', 'p99', 'Max', 'Cache hits', 'Coalesced', 'Calculator starts', 'WASM', 'Failed', 'Stage means'], serverRows.map(row => [row.action, row.count, ms(row.p50), ms(row.p90), ms(row.p99), ms(row.max), `${(row.cacheHitShare * 100).toFixed(1)}%`, row.coalesced, row.calculatorStarted, row.coldSolverHit ?? 0, row.failed, Object.entries(row.stages).map(([name, s]) => `${name}: ${ms(s.totalMs / (s.count || 1))}`).join('; ')])));

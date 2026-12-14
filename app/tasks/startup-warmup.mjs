@@ -4,10 +4,10 @@ export function createStartupWarmup({ worker, snapshot, busy, clock = { setTimeo
   const phases = ['tasks', 'preview'];
   let timer, closed = false, phase = 0, input, rounds = 0;
   const progress = { status: 'pending', phase: phases[0], queued: 0 };
-  function schedule() {
+  function schedule(wait = delayMs) {
     if (closed || phase >= phases.length) return;
     clock.clearTimeout(timer);
-    timer = clock.setTimeout(tick, delayMs); timer.unref?.();
+    timer = clock.setTimeout(tick, wait); timer.unref?.();
   }
   function tick() {
     if (closed) return;
@@ -34,10 +34,16 @@ export function createStartupWarmup({ worker, snapshot, busy, clock = { setTimeo
       if (admitted.queued) {
         progress.status = 'running'; progress.phase = phases[phase];
         if (++rounds > 8) { progress.status = 'unavailable'; return; }
+        // One early check for a fast task batch. A busy queue, a retry or
+        // renewed foreground activity still waits the usual quiet interval.
+        if (!prediction && rounds === 1) return schedule(Math.min(delayMs, 125));
       } else {
         phase++; rounds = 0;
         progress.phase = phases[phase] ?? 'complete';
         progress.status = phase === phases.length ? 'ready' : 'pending';
+        // We already observed a quiet second and found the full lists cached.
+        // Yield to incoming events, then check all guards again before preview.
+        if (!prediction) return schedule(Math.min(delayMs, 25));
       }
     } catch { progress.status = 'unavailable'; return; }
     schedule();

@@ -17,7 +17,7 @@ function displayCommand(type) {
 export function createScreenCommands(c, { commandClient: providedClient } = {}) {
   const transportRead = createRequestReader({ fetch: (...args) => c.panelContext?.pickerSession ? c.panelContext?.pickerSession.fetch(...args) : fetch(...args) });
   // Guest transports serve no catalogue; their task lists stay play-v1.
-  c.taskCatalogue = createTaskCatalogue({ read: transportRead, digest: () => c.dataset?.digest, enabled: () => !c.panelContext?.guest });
+  c.taskCatalogue = createTaskCatalogue({ read: transportRead, digest: () => c.dataset?.digest, assetPrefix: () => c.dataset?.assetPrefix || '', enabled: () => !c.panelContext?.guest });
   const readRequest = playV2RequestReader(transportRead, () => c.taskCatalogue);
   let durableCommands, recoveredForm, connectionNoticeShown = false;
   const showSaveRetry = createSaveRecovery(c, {
@@ -73,7 +73,13 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     if (!c.canWrite() && (body !== undefined || /^\/api\/(?:predict|death-estimates|chunk-planning|training-plan|teleports)(?:[/?]|$)/.test(path))) throw new Error('This link is view only.');
     if (c.sandbox.active && body !== undefined && path !== '/api/sandbox/evaluate'
       && !(path === '/api/pool-ranking-intent' && body.visible === false)) throw new Error('Exit Sandbox before saving changes. Nothing here is saved.');
-    const finishFeedback = feedback.begin(calculationLabel(path, body?.command, c.state, c.memberId, c.duoEnabled?.()));
+    const finishFeedback = feedback.begin(calculationLabel(
+      path,
+      body?.command,
+      commandOptions?.feedbackState ?? c.state,
+      commandOptions?.feedbackMemberId ?? c.memberId,
+      commandOptions?.feedbackGroupView ?? c.duoEnabled?.(),
+    ));
     try {
     const baseline = c.state;
     // Any of these routes can return authoritative state, including conflicts
@@ -167,10 +173,10 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
   }
   function hasPendingCommand() { try { return Boolean(commandClient().pending()); } catch { return true; } }
   function pendingCommandPaused() { try { return commandClient().paused(); } catch { return false; } }
-
   function command(payload, reviewedRevision, reviewedNote, reviewCurrent, chunkPreview, onRecovered) {
     if (!c.canWrite()) return Promise.reject(new Error('This link is view only.'));
     if (c.sandbox.active) return c.sandbox.command(payload);
+    const interaction = c.perfHud?.interactions?.command(payload.type);
     const finishQueued = typeof c.panelContext !== 'undefined' ? c.panelContext?.pickerSession?.queueCommand() : undefined;
     c.lastSaveControl = document.activeElement;
     const queued = { type: payload.type }; queuedCommands.push(queued);
@@ -249,9 +255,11 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
       }
       if (check) removeCheck(check);
       if (typeof c.offerInlineTasks === 'function') c.offerInlineTasks(inlineTasks, response);
+      interaction?.waitForTasks(response.state.revision);
       c.adopt(response.state, response.pools, reuse);
       c.saved(checks.length ? 'Saving…' : 'Saved', false, c.state.revision, { confirmed: true }); return response;
     }).finally(() => { const at = queuedCommands.indexOf(queued); if (at !== -1) queuedCommands.splice(at, 1); finishQueued?.(); }).catch(error => {
+      interaction?.finish(error.name === 'AbortError' || error.reviewAbandoned ? 'interrupted' : 'failed');
       if (typeof c.panelContext !== 'undefined' && c.panelContext?.pickerSession?.stopped) throw error;
       if (check) { removeCheck(check); c.renderTasks(); }
       if (chunkPreview) {
@@ -336,7 +344,7 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     }
     if (previousRevision === undefined) c.panelContext?.account?.refreshMenu?.();
     c.taskFactsCache = undefined; c.statePools = pools ?? {};
-    c.duoLoadError = undefined; c.duoDetails.clear();
+    c.duoLoadError = undefined; c.duoDetails.clear(); c.bisResults?.clear();
     for (const value of reusedDuo) c.duoResultCache.remember({ ...value, stateRevision: next.revision });
     if (!c.compatibleTaskRevision(previousRevision)) c.planningResults.clear();
     if (!c.state.members.some(item => item.id === c.memberId)) c.memberId = c.state.members[0]?.id;
@@ -351,12 +359,16 @@ export function createScreenCommands(c, { commandClient: providedClient } = {}) 
     if (c.result?.stateRevision !== c.state.revision) { if (c.result?.memberId === c.memberId) c.shownResult = c.result; c.result = undefined; }
     if (reuseResult && c.fullResult?.stateRevision === previousRevision) c.fullResult = { ...c.fullResult, stateRevision: next.revision };
     if (c.fullResult?.stateRevision !== c.state.revision || c.fullResult?.memberId !== c.memberId) c.fullResult = undefined;
-    c.renderState();
+    // When the reply already contains the next list, skip rebuilding the old
+    // rows between the optimistic update and the confirmed render.
+    const loadTasks = schedule && (!reuseResult || reuseResult.memberId !== c.memberId);
+    c.deferredTaskRender = loadTasks && c.inlineTasksReady() && !c.hasProvisionalTasks();
+    c.renderState({ deferTasks: c.deferredTaskRender });
     c.duoCoordination?.changed();
     c.completedView.refresh();
     c.journal?.refresh();
     c.perfMark('state-adopted', { revision: c.state.revision, memberId: c.memberId });
-    if (schedule && (!reuseResult || reuseResult.memberId !== c.memberId)) c.scheduleTasks();
+    if (loadTasks) c.scheduleTasks();
   }
 
   Object.assign(c, { api, readRequest, command, taskDisplayState, removeChunkPreview, toggleChunk, previewChunkCommand, applyRuneMetrics, adopt, recoverPendingCommand, hasPendingCommand, pendingCommandPaused });

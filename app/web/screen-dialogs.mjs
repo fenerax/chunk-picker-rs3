@@ -106,8 +106,14 @@ export function createScreenDialogs(c) {
   function rulesDialog(options) { return c.sandbox.active ? openSandboxRules(c.panelContext) : c.rulesPanel.open(options); }
 
   function teleportsDialog() {
-    if (c.supportsFeature?.('rsCatalogues') === false) return;
-    return openTeleportsDialog(c.panelContext, { uuid: c.browserUUID }).ready;
+    const toolOp = c.perfHud?.interactions?.claimTool?.('dom:teleports-open');
+    if (c.supportsFeature?.('rsCatalogues') === false) { toolOp?.finish('interrupted'); return; }
+    try {
+      return openTeleportsDialog(c.panelContext, { uuid: c.browserUUID, interaction: toolOp }).ready;
+    } catch (error) {
+      toolOp?.finish('failed');
+      throw error;
+    }
   }
 
   function historyLookups() {

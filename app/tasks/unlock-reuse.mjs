@@ -28,7 +28,7 @@ function inflater(buffer, finalByte, flushed) {
  * each call. Roll bookkeeping is not consumed by task/access calculation;
  * actual unlocked chunks, personal progress, rules and overrides all remain.
  * Preferences follow storage's display-only gameplay-fingerprint boundary. */
-export function createTaskReuseFingerprint({ ownedCatalogueSemantics = false } = {}) {
+function createStateReuseFingerprint({ ownedCatalogueSemantics = false, ignoreNonBacklogTaskStatus = false } = {}) {
   const staticDigests = new WeakMap();
   const fieldDigest = (value, serialized) => {
     if (!staticDigests.has(value) && hasResidentIdentities({ identityRegistry: value })) {
@@ -38,6 +38,16 @@ export function createTaskReuseFingerprint({ ownedCatalogueSemantics = false } =
     if (!staticDigests.has(value)) staticDigests.set(value, serialized === undefined ? digest(value) : createHash('sha256').update(serialized).digest('hex'));
     return staticDigests.get(value);
   };
+  const projectMember = ({ selected, pendingRoll, blacklisted, preferences, journal, notes, chunkColours, chunkColourNames, ...member }) => {
+    if (!ignoreNonBacklogTaskStatus) return member;
+    // Built-in roll pools and automatic travel only read explicit backlogs from
+    // taskStatus (app/core/travel-inputs.mjs). Challenge ticks, favorites, notes
+    // and backlog reasons cannot change roll eligibility or partner connections.
+    const backlogs = Object.entries(member.taskStatus ?? {})
+      .filter(([, status]) => Object.hasOwn(status, 'backlogged'))
+      .map(([id, status]) => [id, status.backlogged]);
+    return { ...member, taskStatus: backlogs };
+  };
   const fingerprint = state => {
     const fields = [];
     if (ownedCatalogueSemantics && hasResidentIdentities(state) && state.provenance?.ownedCatalogue) fields.push(['ownedCatalogue', digest(state.provenance.ownedCatalogue)]);
@@ -45,7 +55,7 @@ export function createTaskReuseFingerprint({ ownedCatalogueSemantics = false } =
       if (['revision', 'history', 'provenance', 'taskClaims', 'progressSnapshots', 'finishLine', 'groupGoals', 'ruleReviews'].includes(key)) continue;
       let value = state[key];
       // Chunk notes are text for people; no task or access rule reads them.
-      if (key === 'members') value = value.map(({ selected, pendingRoll, blacklisted, preferences, journal, notes, chunkColours, chunkColourNames, ...member }) => member);
+      if (key === 'members') value = value.map(projectMember);
       const reusable = staticFields.has(key) && value && typeof value === 'object';
       fields.push([key, reusable ? fieldDigest(value) : digest(value)]);
     }
@@ -59,6 +69,14 @@ export function createTaskReuseFingerprint({ ownedCatalogueSemantics = false } =
       staticDigests.set(state[key], digests[key]);
   };
   return fingerprint;
+}
+
+export function createTaskReuseFingerprint({ ownedCatalogueSemantics = false } = {}) {
+  return createStateReuseFingerprint({ ownedCatalogueSemantics, ignoreNonBacklogTaskStatus: false });
+}
+
+export function createRollPoolTaskFingerprint({ ownedCatalogueSemantics = false } = {}) {
+  return createStateReuseFingerprint({ ownedCatalogueSemantics, ignoreNonBacklogTaskStatus: true });
 }
 
 /** Mutable/direct callers receive a fresh calculation every time. */

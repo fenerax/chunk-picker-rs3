@@ -1,4 +1,5 @@
 import { buildChunkPlanningIndex } from '../tasks/chunk-planning-index.mjs';
+import { partnerRouteReason } from './teleports.mjs';
 
 // Navigation over the current calculation. Known methods and locations are
 // evidence to inspect, never a predicted next chunk or a training recommendation.
@@ -79,7 +80,7 @@ export function renderTaskBlockerGuidance(c, task, result, { memberId, openTask 
     body.append(c.el('p', `Disconnected ${duo ? 'partner' : 'group'} chunks may provide more training or supplies once connected. The calculation does not identify which connection would meet this task’s requirement.`, 'field-help'));
     for (const region of guidance.connections) {
       const id = region.bases?.[0];
-      body.append(c.el('p', `${region.ownerName}: ${region.reason}`, 'status-detail'));
+      body.append(c.el('p', `${region.ownerName}: ${partnerRouteReason(region.reason)}`, 'status-detail'));
       if (id) body.append(c.button(`View disconnected chunk: ${c.plain(c.world.chunks.get(id)?.name ?? id)}`, () => {
         // Connection facts belong to the task owner, including in Group view.
         switchToOwner();

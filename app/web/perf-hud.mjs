@@ -1,6 +1,119 @@
+import { interactionLabels } from './usage-catalogue.mjs';
+
 export const PERF_HUD_STORAGE_KEY = 'rs3-perf-hud';
 const MAX_EVENTS = 12;
 const MAX_PENDING = 32;
+
+const controls = new Map([
+  ['dom:settings-open', 'settings'], ['tasks:row-name', 'details'],
+  ['dom:history-open', 'tools'], ['dom:rules-open', 'tools'], ['dom:teleports-open', 'tools'],
+  ['dom:center-map', 'map'], ['dom:zoom-in', 'map'], ['dom:zoom-out', 'map'],
+  ...['task-filters-toggle', 'task-doable', 'task-pinned', 'task-sort', 'task-filters-clear',
+    'task-hide-partner-claims', 'task-only-my-claims', 'show-blocked', 'show-all', 'hide-completed']
+    .map(id => ['dom:' + id, 'filter']),
+  ['tasks:skill-choice', 'filter'],
+]);
+const commandFamilies = new Map([
+  ['roll', 'roll'], ['random-start', 'roll'], ['undo', 'undo'],
+  ...['pick-for-me', 'unlock-selection', 'unlock-both', 'set-chunk'].map(type => [type, 'unlock']),
+  ...['set-task-status', 'clear-backlog'].map(type => [type, 'check']),
+  ...['set-rule', 'set-rule-review', 'set-task-rule', 'set-teleport', 'set-teleport-override',
+    'set-transport-facts'].map(type => [type, 'rules']),
+]);
+
+const asyncTools = new Set(['dom:teleports-open', 'dom:history-open']);
+
+// Only the fixed family and numeric/boolean measurements leave this closure.
+// A render must still belong to the requested view when the browser paints.
+export function createInteractionTracker(c, send, {
+  now = () => performance.now(), frame = callback => requestAnimationFrame(callback),
+} = {}) {
+  const active = new Set();
+  let lastPress = new WeakMap();
+  let pendingDetail, pendingTool;
+  const allowed = () => c.usage?.enabled && c.state && !c.sessionReadOnly && c.canWrite?.() !== false
+    && !c.sandbox?.active && !c.panelContext?.pickerSession?.stopped
+    && !globalThis.__rs3BenchReadOnly && !globalThis.__rs3PerfSilent;
+  const group = () => !!c.duoEnabled?.();
+  function begin(family, repeated = false, start = now()) {
+    const action = 'client-ui-' + family;
+    if (!Object.hasOwn(interactionLabels, action) || !allowed() || globalThis.document?.hidden) return;
+    const member = c.memberId, duo = group();
+    const current = () => member === c.memberId && duo === group() && op.revision === c.state?.revision;
+    const op = {
+      finish(outcome) {
+        if (!active.delete(op)) return;
+        clearTimeout(timer);
+        if (allowed()) send({ action, durationMs: Math.min(300000, Math.max(0, now() - start)), outcome, repeated });
+      },
+      paint(valid = () => true, empty = false) {
+        if (!active.has(op) || op.painting) return;
+        op.painting = true;
+        frame(() => frame(() => {
+          if (active.has(op)) op.finish(!globalThis.document?.hidden && valid() ? empty ? 'empty' : 'shown' : 'interrupted');
+        }));
+      },
+      waitForTasks(revision) {
+        op.revision = revision;
+        if (member !== c.memberId || duo !== group() || revision < c.state?.revision) op.finish('interrupted');
+      },
+      tasks(failed, valid) {
+        if (op.revision === undefined) return;
+        if (!current() || (valid && !valid())) op.finish('interrupted');
+        else if (failed) op.finish('failed');
+        else op.paint(valid ? () => current() && valid() : current);
+      },
+    };
+    if (active.size >= MAX_PENDING) active.values().next().value.finish('interrupted');
+    const timer = setTimeout(() => op.finish('interrupted'), 300000);
+    timer.unref?.();
+    active.add(op);
+    return op;
+  }
+  return {
+    begin,
+    command(type) { return begin(commandFamilies.get(type) ?? 'save'); },
+    control(id, element) {
+      const family = controls.get(id);
+      if (!family || !allowed() || globalThis.document?.hidden) return;
+      // Repeated zoom steps and filter toggles are normal. Only compare presses
+      // of the very same opening button, never adjacent tasks or button text.
+      const repeatable = element && family !== 'map' && family !== 'filter';
+      const time = now(), previous = repeatable ? lastPress.get(element) : undefined;
+      if (repeatable) lastPress.set(element, time);
+      const op = begin(family, previous !== undefined && time - previous <= 1500);
+      if (family === 'details') {
+        if (pendingDetail && pendingDetail !== op) pendingDetail.finish('interrupted');
+        pendingDetail = op;
+        return op;
+      }
+      if (asyncTools.has(id)) {
+        if (pendingTool && pendingTool.op !== op) pendingTool.op.finish('interrupted');
+        pendingTool = op ? { id, op } : undefined;
+        return op;
+      }
+      if (family === 'tools' && pendingTool) {
+        pendingTool.op.finish('interrupted');
+        pendingTool = undefined;
+      }
+      op?.paint();
+      return op;
+    },
+    claimDetails() {
+      const op = pendingDetail;
+      pendingDetail = undefined;
+      return op ?? begin('details');
+    },
+    claimTool(id) {
+      if (pendingTool?.id !== id) return undefined;
+      const { op } = pendingTool;
+      pendingTool = undefined;
+      return op;
+    },
+    tasks(failed = false, valid) { for (const op of active) op.tasks(failed, valid); },
+    interrupt() { pendingDetail = undefined; pendingTool = undefined; for (const op of active) op.finish('interrupted'); lastPress = new WeakMap(); },
+  };
+}
 
 export function parseServerTiming(header) {
   if (typeof header !== 'string' || !header.trim()) return null;
@@ -146,10 +259,24 @@ export function createScreenPerfHud(c) {
   let rafId = 0, lastFrame = 0, frameSamples = [];
   let sending = false;
   const sentLoad = new Set();
+  const interactions = createInteractionTracker(c, sample => {
+    if (pending.length < MAX_PENDING) pending.push(sample);
+    if (pending.length >= 24 && !globalThis.document.hidden) void flush();
+  });
+  function discardInteractions() {
+    interactions.interrupt();
+    for (let index = pending.length - 1; index >= 0; index--) {
+      if (Object.hasOwn(interactionLabels, pending[index].action)) pending.splice(index, 1);
+    }
+  }
 
   function enqueue(action, durationMs, { cached = false, stages = {} } = {}) {
     if (globalThis.__rs3BenchReadOnly || globalThis.__rs3PerfSilent === true || !Number.isFinite(durationMs) || durationMs < 0) return;
-    if (pending.length >= MAX_PENDING) pending.shift();
+    if (pending.length >= MAX_PENDING) {
+      const lowPriority = pending.findIndex(item => item.action === 'client-long-task' || item.outcome);
+      if (lowPriority < 0) return;
+      pending.splice(lowPriority, 1);
+    }
     pending.push({
       action,
       durationMs: Math.round(durationMs * 10) / 10,
@@ -165,7 +292,11 @@ export function createScreenPerfHud(c) {
   }
 
   async function flush(onHide = false) {
-    if (globalThis.__rs3BenchReadOnly || c.sessionReadOnly || c.canWrite?.() === false || !pending.length || (!onHide && sending) || !c.state) return;
+    if (globalThis.__rs3BenchReadOnly || globalThis.__rs3PerfSilent || c.panelContext?.pickerSession?.stopped
+      || c.sessionReadOnly || c.canWrite?.() === false || !pending.length || (!onHide && sending) || !c.state) return;
+    c.usage?.refreshPreference?.();
+    if (!c.usage?.enabled) discardInteractions();
+    if (!pending.length) return;
     const samples = pending.splice(0, MAX_PENDING);
     const body = JSON.stringify({ samples });
     const useScoped = Boolean(c.panelContext?.pickerSession?.enabled);
@@ -399,6 +530,7 @@ export function createScreenPerfHud(c) {
   globalThis.setInterval(() => { void flush(false); }, 30000);
   globalThis.document.addEventListener('visibilitychange', () => {
     if (globalThis.document.visibilityState === 'hidden') {
+      interactions.interrupt();
       if (load.lcpMs !== null && !sentLoad.has('lcp')) {
         refreshResources();
         sentLoad.add('lcp');
@@ -425,6 +557,6 @@ export function createScreenPerfHud(c) {
   });
   if (open) setOpen(true);
 
-  c.perfHud = { setOpen, isOpen: () => open, snapshot, flush };
+  c.perfHud = { setOpen, isOpen: () => open, snapshot, flush, interactions, discardInteractions };
   return c.perfHud;
 }

@@ -21,7 +21,7 @@ function manualClock() {
   };
 }
 
-function fixture(t, overrides = {}) {
+function fixture(t, overrides = {}, delayMs = 10) {
   const clock = manualClock(), calls = [];
   const metadata = { revision: 1, members: [{ id: 'actor1' }, { id: 'reed' }] };
   const control = {
@@ -42,11 +42,45 @@ function fixture(t, overrides = {}) {
     evaluate() { assert.fail('Startup preparation must not admit foreground evaluation.'); },
     restartUnhealthy() { assert.fail('Startup preparation must not wake or restart workers.'); },
   };
-  const warmup = createStartupWarmup({ worker, clock, delayMs: 10, busy: () => control.busy,
+  const warmup = createStartupWarmup({ worker, clock, delayMs, busy: () => control.busy,
     snapshot: () => { control.snapshotCalls++; return control.captured; } });
   t.after(() => warmup.close());
   return { clock, calls, control, warmup, metadata };
 }
+
+test('a quiet startup advances from cached or quickly prepared lists to preview without extra seconds', t => {
+  for (const cached of [true, false]) {
+    let ready = cached;
+    const f = fixture(t, { admit: () => ({ queued: ready ? 0 : 2 }) }, 1000);
+    f.clock.tick(999);
+    assert.equal(f.calls.length, 0);
+    f.clock.tick(1);
+    assert.equal(f.calls[0].options.prediction, false);
+    ready = true;
+    f.clock.tick(150);
+    assert.equal(f.calls.at(-1).options.prediction, true);
+    assert.equal(f.warmup.diagnostics().status, 'ready');
+    assert.equal(f.clock.pending, 0);
+  }
+});
+
+test('an intervening foreground request defers preview and a long task batch returns to normal cadence', t => {
+  const f = fixture(t, { admit: () => ({ queued: 2 }) }, 1000);
+  f.clock.tick(1000);
+  f.control.diagnostic.prewarm.active = 1;
+  f.clock.tick(1100);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.control.snapshotCalls, 2);
+  f.control.diagnostic.prewarm.active = 0;
+  f.control.admit = () => ({ queued: 0 });
+  f.clock.tick(25);
+  f.control.busy = true;
+  f.clock.tick(25);
+  assert.equal(f.calls.length, 2);
+  f.control.busy = false;
+  f.clock.tick(1000);
+  assert.equal(f.calls.at(-1).options.prediction, true);
+});
 
 test('startup preparation finishes full tasks before admitting play predictions', t => {
   const f = fixture(t);

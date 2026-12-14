@@ -17,6 +17,70 @@ function entryCost(n = 0, label = 'alpha') {
   return cache.bytes;
 }
 
+test('hot play proofs isolate nested evidence and preserve aliases and hidden processing facts', () => {
+  const cache = createEligibilityCache(), options = { playFastPath: true };
+  const compute = () => {
+    const result = proof(1, 'original', 1), row = result.tasks[0];
+    row.sources = [{ locations: ['10001'] }];
+    row.blockers = [{ detail: 'original' }];
+    result.diagnostics = [{ row }];
+    Object.defineProperty(row, 'processingPrimary', { value: true });
+    Object.defineProperty(result.metrics, 'playOnly', { value: true });
+    Object.defineProperty(result.metrics, 'coldSolver', { value: { passes: [1] } });
+    Object.defineProperty(result, 'processing', { value: { eligibleTaskIds: ['task'] } });
+    return result;
+  };
+  for (const hit of [false, true, true]) {
+    const value = call(cache, 1, compute, options), row = value.tasks[0];
+    assert.equal(value.metrics.eligibilityCacheHit, hit);
+    assert.equal(value.diagnostics[0].row, row);
+    assert.equal(row.record.label, 'original');
+    assert.deepEqual(row.sources[0].locations, ['10001']);
+    assert.equal(row.blockers[0].detail, 'original');
+    assert.deepEqual(value.processing.eligibleTaskIds, ['task']);
+    assert.deepEqual(value.metrics.coldSolver.passes, [1]);
+    assert.equal(row.processingPrimary, true);
+    assert.equal(Object.getOwnPropertyDescriptor(row, 'processingPrimary').enumerable, false);
+    assert.equal(Object.getOwnPropertyDescriptor(value, 'processing').enumerable, false);
+    row.record.label = 'edited'; row.blockers[0].detail = 'edited'; row.sources[0].locations.pop();
+    value.processing.eligibleTaskIds.pop(); value.metrics.coldSolver.passes.push(2);
+  }
+});
+
+test('hot play checks custom task admission, undo, relock, shared partners, sections and rules', () => {
+  const cache = createEligibilityCache(), input = state(1);
+  input.members.push({ ...state(2).members[0], id: 'partner' });
+  const read = () => cache.evaluate(input, 'same', { playFastPath: true }, () => {
+    const result = proof(1, input.tasks[0]?.id ?? 'ordinary', 1);
+    if (!input.tasks.length) Object.defineProperty(result.metrics, 'playOnly', { value: true });
+    return result;
+  });
+  assert.equal(read().metrics.eligibilityCacheHit, false);
+  for (const id of ['custom:goal', 'rs3:task:custom:goal']) {
+    assert.equal(read().metrics.eligibilityCacheHit, true);
+    input.tasks.push({ id, category: 'Custom', label: 'Goal' });
+    const fallback = read();
+    assert.equal(fallback.metrics.playOnly, undefined);
+    assert.equal(fallback.tasks[0].record.label, id);
+    input.tasks.pop(); input.revision++;
+    assert.equal(read().metrics.playOnly, true, 'undo restores the original proof');
+  }
+  input.members[1].taskStatus.task = { challengeCompleted: true };
+  assert.equal(read().tasks[0].challengeSatisfied, true);
+  delete input.members[1].taskStatus.task;
+  assert.equal(read().tasks[0].challengeSatisfied, false);
+  for (const change of [
+    () => input.members[0].unlocked.pop(),
+    () => input.members[1].unlocked.push('10003'),
+    () => { input.members[0].sectionOverrides = { '10001-1': true }; },
+    () => { input.rules['access.shared'] = false; },
+  ]) {
+    change();
+    assert.equal(read().metrics.eligibilityCacheHit, false);
+    assert.equal(read().metrics.eligibilityCacheHit, true);
+  }
+});
+
 test('content keys retain 32 distinct states with colliding member IDs and revisions', () => {
   const cache = createEligibilityCache({ limit: 64, byteLimit: 1024 * 1024 });
   const expected = [];

@@ -32,6 +32,7 @@ function launch({ remembered = null, session = { admin: false, memberId: 'reed' 
     backupStatus: { start() {} },
     streamSafe: { sessionReady() {}, refreshFromStorage() {} }, feedbackPanel: { setSession() {}, start() {}, pause() {}, stop() {} },
     feedbackSessionReady: false,
+    dataset: undefined, taskCatalogue: undefined, bindTaskViewPreferences() {}, savedTaskPath: undefined, startupTaskPrefetch: undefined,
     state: undefined, memberId: undefined, viewSession: undefined, viewCache: undefined, syncViewCache: undefined, paintStartupView: async () => {}, sessionAdmin: false, sessionMember: null, sessionReadOnly:false, viewerPreferences:{}, document:{documentElement:{dataset:{}}},
     definitions: undefined, definitionsAreFull: false, world: undefined, registry: undefined,
     owners: members.map(owner => ({ ...owner })),

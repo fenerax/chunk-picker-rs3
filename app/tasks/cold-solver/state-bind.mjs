@@ -87,7 +87,9 @@ const plainObject = value => value !== null && typeof value === 'object' && !Arr
 // out of scope, so a new reader cannot be bypassed silently.
 const ALWAYS_CHUNKINFO = ['manualMonsters', 'manualEquipment', 'manualPrimary', 'passiveSkill', 'maxSkill', 'slayerLocked', 'assignedXpRewards'];
 const UNMIGRATED_CHUNKINFO = [['manualSections'], ['manualAreas', 'areaOverrides'], ['backloggedSources', 'sourceBacklogs']];
-const PRESENTATION_CHUNKINFO = ['checkedAllTasks', 'checkedChallenges', 'completedChallenges', 'backlog', 'favoriteTasks', 'altChallenges', 'manualTasks'];
+const PRESENTATION_CHUNKINFO = ['checkedAllTasks', 'checkedChallenges', 'completedChallenges', 'backlog', 'favoriteTasks', 'altChallenges', 'manualTasks',
+  // Original-picker UI caches/inputs never read by the task engine or closure.
+  'activeTasks', 'possibleAreas', 'prevValueLevelInput'];
 const CHUNKINFO_KEYS = new Set([...ALWAYS_CHUNKINFO, ...UNMIGRATED_CHUNKINFO.map(([field]) => field), ...PRESENTATION_CHUNKINFO]);
 // The map branches the original-picker import keeps (core/state.mjs
 // GAMEPLAY_KEYS). rules, chunkinfo and manualPrimary are checked below; the
@@ -550,37 +552,79 @@ function controlValues(state, members, personal) {
   };
 }
 
+const baseIndexCache = new WeakMap();
+function baseIndexFor(bases) {
+  let index = baseIndexCache.get(bases);
+  if (!index) {
+    index = new Map();
+    for (let i = 0; i < bases.length; i++) index.set(bases[i], i);
+    baseIndexCache.set(bases, index);
+  }
+  return index;
+}
+
 export function bindState(pack, names, state, memberId, personalBinder) {
   const D = pack.dim, NB = names.bases.length;
   const { rules, f2p } = resolveRules(state, memberId);
   const personal = personalBinder.bind(state, memberId, f2p);
-  const members = slotMembers(state, memberId), claims = members.map(member => new Set(member.unlocked ?? []));
+  const members = slotMembers(state, memberId);
+  const baseIndex = baseIndexFor(names.bases);
+  const claimMask = new Uint8Array(members.length * NB);
+  for (let m = 0; m < members.length; m++) {
+    const unlocked = members[m].unlocked;
+    if (!unlocked) continue;
+    const baseOffset = m * NB;
+    for (let i = 0; i < unlocked.length; i++) {
+      const b = baseIndex.get(unlocked[i]);
+      if (b !== undefined) claimMask[baseOffset + b] = 1;
+    }
+  }
   const shared = state.rules?.['access.shared'] !== false && state.members.some(owner => owner.id !== memberId && owner.unlocked?.length);
   const rare = compileRateCutoff(rules, 'rare'), primary = compileRateCutoff(rules, 'primary');
   const ruleValues = names.rules.map(([name, fallback]) => fallback === null ? taskRuleEnabled(rules, name) : taskRuleEnabled(rules, name, fallback));
   const rawValues = names.rawRules.map(([name, value, negate]) => (rules[name] === value) !== negate);
   const transport = state.rules?.['access.transport'] === true, automatic = transport && state.rules?.['travel.automatic'] === true;
   const controlOf = controlValues(state, members, personal);
+  const controlCache = new Int8Array(names.controls.length).fill(-1);
+  const rareCache = new Int8Array(names.probs.length).fill(-1);
+  const primCache = new Int8Array(names.probs.length).fill(-1);
   const litTrue = new Uint8Array(D.lits);
+  const litKind = pack.litKind, litArg = pack.litArg;
+  const modeMask = f2p ? 1 : 2;
+  const transportLits = automatic ? [] : null;
   for (let k = 0; k < D.lits; k++) {
-    const arg = pack.litArg[k];
+    const arg = litArg[k];
     let v;
-    switch (pack.litKind[k]) {
-      case LK.CLAIM: { const m = Math.floor(arg / NB); v = m < claims.length && claims[m].has(names.bases[arg - m * NB]); break; }
+    switch (litKind[k]) {
+      case LK.CLAIM: v = arg < claimMask.length && claimMask[arg] === 1; break;
       case LK.SHARED: v = arg === 0 ? shared : !shared; break;
       case LK.RULE: v = ruleValues[arg]; break;
       case LK.NOT_RULE: v = !ruleValues[arg]; break;
       case LK.RAWRULE: v = rawValues[arg]; break;
-      case LK.MODE: v = (arg & (f2p ? 1 : 2)) !== 0; break;
-      case LK.RARE_CUT: v = rare(names.probs[arg] ?? NaN); break;
-      case LK.PRIM_CUT: v = primary(names.probs[arg] ?? NaN); break;
+      case LK.MODE: v = (arg & modeMask) !== 0; break;
+      case LK.RARE_CUT: {
+        let c = rareCache[arg];
+        if (c === -1) c = rareCache[arg] = rare(names.probs[arg] ?? NaN) ? 1 : 0;
+        v = c === 1; break;
+      }
+      case LK.PRIM_CUT: {
+        let c = primCache[arg];
+        if (c === -1) c = primCache[arg] = primary(names.probs[arg] ?? NaN) ? 1 : 0;
+        v = c === 1; break;
+      }
       case LK.ADMITTED: case LK.MULTI_ADMITTED: v = false; break;
-      case LK.TRANSPORT: v = arg === 0 ? !transport : transport; break;
+      case LK.TRANSPORT:
+        if (transportLits) transportLits.push(k);
+        v = arg === 0 ? !transport : transport; break;
       case LK.COMPLETED: v = personal.completed[arg] === 1; break;
       case LK.PERSONAL: v = personal.personal[arg] === 1; break;
       case LK.RECORDED: v = personal.recorded[arg] === 1; break;
-      case LK.CONTROL: v = controlOf(names.controls[arg]); break;
-      default: throw new Error(`bindState: literal kind ${pack.litKind[k]} is not a raw-state literal`);
+      case LK.CONTROL: {
+        let c = controlCache[arg];
+        if (c === -1) c = controlCache[arg] = controlOf(names.controls[arg]) ? 1 : 0;
+        v = c === 1; break;
+      }
+      default: throw new Error(`bindState: literal kind ${litKind[k]} is not a raw-state literal`);
     }
     litTrue[k] = v ? 1 : 0;
   }
@@ -588,11 +632,14 @@ export function bindState(pack, names, state, memberId, personalBinder) {
   const align = n => (n + 7) & ~7;
   const S = personal.passive.length, litAt = (HEADER_INTS + S) * 4;
   const core = litAt + D.lits + D.items;
+  const highestLevel = processingEnabled(rules, 'Highest Level') ? 1 : 0;
+  const multiStep = processingEnabled(rules, 'Multi Step Processing') ? 1 : 0;
+  const farmingPrimary = processingEnabled(rules, 'Farming Primary') ? 1 : 0;
   let payload = null;
   if (transport) {
     const atoms = names.transportAtoms, A = atoms.length, M = members.length;
     const R = automatic ? personal.completed.length : 0;
-    const facts = new Float64Array(M * A).fill(NaN), owned = new Uint8Array(M * NB), reward = new Uint8Array(M * R), baseIndex = new Map(names.bases.map((b, i) => [b, i]));
+    const facts = new Float64Array(M * A).fill(NaN), owned = claimMask, reward = new Uint8Array(M * R);
     members.forEach((member, m) => {
       const merged = automatic ? automaticSeedFacts(state, member) : personalFacts(state, member);
       if (automatic) reward.set(personalBinder.rewardMask(member), m * R);
@@ -601,10 +648,24 @@ export function bindState(pack, names, state, memberId, personalBinder) {
         const x = merged[TRANSPORT_FIELDS[field]]?.[key];
         if (x !== undefined) facts[m * A + a] = x === true ? 1 : x === false ? 0 : x;
       });
-      for (const base of member.unlocked ?? []) { const b = baseIndex.get(base); if (b !== undefined) owned[m * NB + b] = 1; }
     });
-    const baselines = automatic ? members.map(member => bindState(pack, names,
-      { ...state, rules: { ...state.rules, 'travel.automatic': false, 'access.transport': false } }, member.id, personalBinder)) : [];
+    const baselineState = automatic ? { ...state, rules: { ...state.rules, 'travel.automatic': false, 'access.transport': false } } : null;
+    const baselines = automatic ? members.map(member => {
+      if (member.id === memberId) {
+        // The focused member's transport-off baseline differs only on LK.TRANSPORT literals.
+        const baseBlob = new ArrayBuffer(core + 8);
+        new Int32Array(baseBlob, 0, HEADER_INTS).set([f2p ? 1 : 0, highestLevel, multiStep, farmingPrimary, 0, D.lits, D.items, 0, S, ...personal.lock]);
+        new Int32Array(baseBlob, HEADER_INTS * 4, S).set(personal.passive);
+        const baseBytes = new Uint8Array(baseBlob);
+        baseBytes.set(litTrue, litAt);
+        for (let i = 0; i < transportLits.length; i++) {
+          const k = transportLits[i];
+          baseBytes[litAt + k] = litArg[k] === 0 ? 1 : 0;
+        }
+        return baseBytes;
+      }
+      return bindState(pack, names, baselineState, member.id, personalBinder);
+    }) : [];
     const mode = 1 | (automatic ? 2 : 0) | (state.rules?.['content.f2p'] !== false ? 4 : 0) | (state.rules?.['roll.consumableTeleports'] === true ? 8 : 0)
       | (state.rules?.['access.shared'] !== false ? 16 : 0) | (shared ? 32 : 0);
     const head = 24, factsAt = head, ownedAt = factsAt + facts.byteLength, rewardAt = ownedAt + owned.byteLength;
@@ -618,8 +679,8 @@ export function bindState(pack, names, state, memberId, personalBinder) {
     baselines.forEach((b, k) => { new Int32Array(payload.buffer, at[k], 1)[0] = b.length; payload.set(b, at[k] + 8); });
   }
   const blob = new ArrayBuffer(payload ? align(core) + payload.length : core + 8);
-  new Int32Array(blob, 0, HEADER_INTS).set([f2p ? 1 : 0, processingEnabled(rules, 'Highest Level') ? 1 : 0, processingEnabled(rules, 'Multi Step Processing') ? 1 : 0,
-    processingEnabled(rules, 'Farming Primary') ? 1 : 0, 0, D.lits, D.items, payload ? align(core) : 0, S, ...personal.lock]);
+  new Int32Array(blob, 0, HEADER_INTS).set([f2p ? 1 : 0, highestLevel, multiStep,
+    farmingPrimary, 0, D.lits, D.items, payload ? align(core) : 0, S, ...personal.lock]);
   new Int32Array(blob, HEADER_INTS * 4, S).set(personal.passive);
   const bytes = new Uint8Array(blob);
   bytes.set(litTrue, litAt);

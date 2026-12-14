@@ -138,6 +138,53 @@ test('each personal override saves true, false, or null and refreshes from the s
   assert.deepEqual(h.ui.commands.map(row => row.revision), [7, 8, 9]);
 });
 
+test('personal jewellery charges cover every destination once and preserve other travel facts', async () => {
+  const h = harness();
+  const jewellery = { item: 'Enlightened amulet', resource: 'Enlightened amulet', full: 5 };
+  h.routes.push(route('camp', 'items', { jewellery }), route('swamp', 'items', { jewellery }));
+  const otherFacts = { currencies: { coins: 235 }, items: { 'Law rune': 1 }, confirmations: { other: true } };
+  h.state.members[0].transportFacts = structuredClone(otherFacts);
+  await h.open().ready;
+  assert.equal(h.walk().filter(node => node.textContent === jewellery.item).length, 1);
+  assert.match(h.text(), /group storage/);
+  const count = () => h.inputFor(jewellery.item);
+  count().value = '1.5';
+  await h.click('Save charges');
+  assert.equal(h.ui.commands.length, 0);
+  count().value = '35';
+  await h.click('Save charges');
+  assert.equal(count().value, '35');
+  assert.equal(h.ui.commands[0].command.memberId, 'a');
+  assert.equal(h.state.members[1].transportFacts, undefined);
+  assert.deepEqual(h.state.members[0].transportFacts, { ...otherFacts, items: { 'Law rune': 1, 'Enlightened amulet': 35 } });
+  count().value = '';
+  await h.click('Save charges');
+  assert.deepEqual(h.state.members[0].transportFacts, otherFacts);
+});
+
+test('an unlinked player can view supplies but cannot submit travel facts', async () => {
+  const h = harness();
+  h.ctx.canWriteMember = () => true;
+  h.ctx.canWriteTravelFacts = () => false;
+  h.routes.push(route('camp', 'items', { jewellery: { item: 'Enlightened amulet', resource: 'Enlightened amulet', full: 5 } }));
+  await h.open().ready;
+  assert.equal(h.inputFor('Enlightened amulet').disabled, true);
+  assert.equal(h.inputFor('Coins on hand').disabled, true);
+  assert.equal(h.find('button', 'Save charges'), undefined);
+  assert.equal(h.find('button', 'Save coins'), undefined);
+  assert.equal(h.ui.commands.length, 0);
+});
+
+test('unverified lodestone landings in owned territory explain the personal fallback', async () => {
+  const h = harness();
+  h.state.members[1].unlocked = ['12086'];
+  Object.assign(h.routes[0], { destination: '12086', rollOnly: true,
+    unknown: [{ requirement: 'endpoint', detail: 'station coordinate needs exact decoded tile evidence' }] });
+  await h.open().ready;
+  assert.match(h.text(), /custom teleport to chunk 12086/);
+  assert.equal(h.ui.commands.length, 0);
+});
+
 test('custom teleports retain availability, consumable, removal and trimmed add controls', async () => {
   const h = harness(); await h.open().ready;
   await h.changeCheck('Usable by this player', false);

@@ -17,6 +17,8 @@ The first users are Player 1 and Player 2. Public multi-user use remains the des
 
 ## Required outcomes
 
+- Aim for every noticeable interaction to show its usable result within 500 ms. For gameplay changes, measure through the correct task list for the saved revision. Track slow completions, failures and interruptions separately. A busy indicator or a stale result does not meet the target.
+
 - Match map navigation, chunk states, rolling, task views, search, quest/achievement tracking, equipment/BiS views, drops, notes, filters, history, sandbox and settings wherever practical. Track each feature against the reference rather than treating a matching screenshot as completion.
 - Preserve both existing maps, ownership, saved candidate pools, house rules, notes, backlogs, and task checks during migration. Show a preview and retain the original records when a mapping is unresolved.
 - Support individual maps and a combined group view. Shared access, task completion, and supplies are separate policies.

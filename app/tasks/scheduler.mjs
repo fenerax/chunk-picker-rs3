@@ -98,7 +98,7 @@ function cachedPlayValue(value) {
   const descriptors = Object.getOwnPropertyDescriptors(value);
   delete descriptors.hit;
   delete descriptors.coalesced; delete descriptors.calculatorStarted; delete descriptors.queueMs; delete descriptors.wakeMs; delete descriptors.coalesceMs;
-  delete descriptors.resultJSON; delete descriptors.result;
+  delete descriptors.resultJSON; delete descriptors.bisJSON; delete descriptors.result;
   const playJSON = value.playJSON;
   return Object.defineProperties({ get result() { return JSON.parse(playJSON.toString('utf8')); } }, descriptors);
 }
@@ -115,12 +115,13 @@ function workerEvaluation(message, entry) {
   }
   if (!(message.playJSON instanceof SharedArrayBuffer)) return observed({ result: message.result, ...metadata });
   const resultJSON = message.resultJSON instanceof SharedArrayBuffer ? Buffer.from(message.resultJSON) : undefined;
+  const bisJSON = message.bisJSON instanceof SharedArrayBuffer ? Buffer.from(message.bisJSON) : undefined;
   const playJSON = Buffer.from(message.playJSON);
   const duoJSON = message.duoJSON instanceof SharedArrayBuffer ? Buffer.from(message.duoJSON) : undefined;
   const duoSidebarJSON = message.duoSidebarJSON instanceof SharedArrayBuffer ? Buffer.from(message.duoSidebarJSON) : undefined;
-  return observed({ ...(resultJSON ? { resultJSON } : {}), ...(duoJSON ? { duoJSON } : {}), ...(duoSidebarJSON ? { duoSidebarJSON } : {}), playJSON,
+  return observed({ ...(resultJSON ? { resultJSON } : {}), ...(bisJSON ? { bisJSON } : {}), ...(duoJSON ? { duoJSON } : {}), ...(duoSidebarJSON ? { duoSidebarJSON } : {}), playJSON,
     ...playV2Buffers(message), cancelled: !!message.cancelled, ...metadata,
-    get result() { return JSON.parse((resultJSON ?? playJSON).toString('utf8')); } });
+    get result() { return JSON.parse((resultJSON ?? bisJSON ?? playJSON).toString('utf8')); } });
 }
 /** Digest-tagged compact play-v2 twins from a worker message or reuse value.
  * Views of one shared buffer stay one Buffer, so they are retained once. */
@@ -140,7 +141,7 @@ export function playV2Buffers(source) {
 export function playEvaluationBytes(value) {
   const seen = new Set();
   let bytes = 0;
-  for (const key of ['resultJSON', 'playJSON', 'duoJSON', 'duoSidebarJSON', ...Object.values(PLAY_V2_FIELDS)]) {
+  for (const key of ['resultJSON', 'bisJSON', 'playJSON', 'duoJSON', 'duoSidebarJSON', ...Object.values(PLAY_V2_FIELDS)]) {
     const buffer = value[key];
     if (!buffer || seen.has(buffer)) continue;
     seen.add(buffer); bytes += buffer.length;
@@ -241,6 +242,16 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
     taskCatalogue = Object.freeze({ datasetDigest: message.datasetDigest, catalogueDigest: message.catalogueDigest, bytes: Buffer.from(new Uint8Array(message.bytes)) });
     for (const done of [...taskCatalogueWaiters]) done();
   };
+  const bisPreparedListeners = new Set();
+  options.onBiSPrepared = message => {
+    if (closed || !(message.bisJSON instanceof SharedArrayBuffer) || !message.bisJSON.byteLength
+      || typeof message.memberId !== 'string' || typeof message.input !== 'string') return;
+    const event = { pickerId: message.pickerId ?? 'legacy-shared', memberId: message.memberId,
+      revision: message.revision, input: message.input, bisJSON: Buffer.from(new Uint8Array(message.bisJSON)) };
+    for (const listener of bisPreparedListeners) {
+      try { listener(event); } catch { /* Background BiS cache updates never interrupt worker relays. */ }
+    }
+  };
   if (maxCalculators !== undefined) {
     positive(maxCalculators, 'maxCalculators');
     // RSS accounting and emergency retirement need an owned process. Thread
@@ -252,7 +263,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
         ? scheduledWorkerInput(group === 'foreground' || options.workerPreparation.persistent ? options.workerPreparation.input() : options.workerData, includeCatalogue) : options.workerData,
       sessions, clock: options.idleClock, memoryUsage: options.calculatorMemoryUsage,
       onWorker: options.onWorker, onCalculatorLifecycle: options.onCalculatorLifecycle, onCalculatorTransition: options.onCalculatorTransition,
-      onReady: native ? message => options.workerPreparation.accept(message) : undefined, onTaskCatalogue: options.onTaskCatalogue,
+      onReady: native ? message => options.workerPreparation.accept(message) : undefined, onTaskCatalogue: options.onTaskCatalogue, onBiSPrepared: options.onBiSPrepared,
       idleMs: options.idleMs ?? Number(process.env.RS3_WORKER_IDLE_MS ?? 600000), startupDeadlineMs: options.startupDeadlineMs });
   }
   // When a calculator pool enforces count and RSS limits, admit background
@@ -391,6 +402,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
       };
       facade.subscribePrepared = listener => scheduler.subscribePrepared(event => { if (!abandoned && event.pickerId === pickerId) listener(event); });
       facade.subscribePredictions = listener => scheduler.subscribePredictions(event => { if (!abandoned && event.pickerId === pickerId) listener(event); });
+      facade.subscribeBiSPrepared = listener => scheduler.subscribeBiSPrepared(event => { if (!abandoned && event.pickerId === pickerId) listener(event); });
       facade.canPrewarmTasks = (usePrediction = false) => !abandoned && scheduler.canPrewarmTasks(usePrediction, pickerId);
       facade.notePredictionUse = () => { if (!abandoned) scheduler.notePredictionUse(); };
       facade.resumePrewarm = () => { if (!abandoned) scheduler.resumePrewarm(); };
@@ -438,6 +450,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
     subscribeResidency(listener) { residencyListeners.add(listener); return () => residencyListeners.delete(listener); },
     subscribePrepared(listener) { preparationListeners.add(listener); return () => preparationListeners.delete(listener); },
     subscribePredictions(listener) { predictionListeners.add(listener); return () => predictionListeners.delete(listener); },
+    subscribeBiSPrepared(listener) { bisPreparedListeners.add(listener); return () => bisPreparedListeners.delete(listener); },
     peekPrediction(state, memberId, chunkId, input, pickerId = 'legacy-shared') {
       pickerId = pickerJobId(pickerId);
       const picker = pickerState(pickerId);
@@ -481,7 +494,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
       if (signal?.aborted) return Promise.reject(Object.assign(new Error('Requester disconnected.'), { name: 'AbortError' }));
       if (stateInput && !validStateInput(state, input, stateInput, type)) return Promise.reject(new TypeError('Invalid serialized task state input.'));
       if (!['foreground', 'duo', 'side'].includes(evaluationLane) || evaluationLane === 'duo' && (type !== 'evaluate' || resultView !== 'play-v1')
-        || evaluationLane === 'side' && !(type === 'chunk-planning' || type === 'evaluate' && resultView === 'full')) return Promise.reject(new TypeError('Invalid task evaluation lane.'));
+        || evaluationLane === 'side' && !(type === 'chunk-planning' || type === 'evaluate' && (resultView === 'full' || resultView === 'bis-v1'))) return Promise.reject(new TypeError('Invalid task evaluation lane.'));
       if (typeof duoSidebarProjection !== 'boolean' || duoSidebarProjection && (type !== 'evaluate' || resultView !== 'play-v1' || evaluationLane !== 'foreground')) return Promise.reject(new TypeError('Invalid duo sidebar projection.'));
       if (evaluationLane === 'foreground' && !['predict', 'chunk-planning', 'sandbox', 'area-check', 'death-estimates'].includes(type)) foreground.preemptResidentPlanning();
       if (type !== 'roll-pool') scheduler.supersede(state.revision, input, memberId, pickerId);
@@ -655,7 +668,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
       const picker = pickerState(pickerId);
       if (closed || picker.closed || state.revision < picker.latestRevision
         || options.calculatorPool?.canPrewarm(pickerId) === false) return { queued: 0 };
-      if (!['full', 'play-v1'].includes(resultView)) throw new TypeError('Unknown task result view.');
+      if (!['full', 'play-v1', 'bis-v1'].includes(resultView)) throw new TypeError('Unknown task result view.');
       if (!Array.isArray(memberIds) || memberIds.some(id => !state.members?.some(member => member.id === id))) throw new TypeError('Choose known players to prepare tasks.');
       if (stateInput && !validStateInput(state, input, stateInput, 'evaluate')) throw new TypeError('Invalid serialized task state input.');
       if (!memberIds.length || usePrediction && !prediction && !foreground.canPrewarm()) return { queued: 0 };
@@ -704,7 +717,7 @@ export async function createTaskScheduler({ maxDeathQueue = 128, deathDeadlineMs
     close(timeoutMs = 10000) {
       if (!closePromise) {
         closed = true; options.workerPreparation.cancelPublication?.();
-        sessions?.clear(); listeners.clear(); residencyListeners.clear(); predictionListeners.clear(); preparationListeners.clear(); clearUnlockResults();
+        sessions?.clear(); listeners.clear(); residencyListeners.clear(); predictionListeners.clear(); preparationListeners.clear(); bisPreparedListeners.clear(); clearUnlockResults();
         closePromise = Promise.all([foreground.close(timeoutMs), death?.close(timeoutMs), prediction?.close(timeoutMs), duo?.close(timeoutMs),
           options.calculatorPool?.close(timeoutMs)]).finally(() => options.workerPreparation.clear());
       }
@@ -735,7 +748,7 @@ export const PREDICT_CANCELLED_GRACE_MS = 4000;
 export const EVALUATE_CANCELLED_GRACE_MS = 3000;
 
 /** One worker, bounded snapshots, and a bounded lifetime restart budget. */
-async function createWorkerLane({ workerData, workerPreparation, workerFactory = nativeWorker, includeReadyCatalogue = true, onCreated, onEvaluation, onSleep, onEligibilitySeedRequest, onTaskCatalogue,
+async function createWorkerLane({ workerData, workerPreparation, workerFactory = nativeWorker, includeReadyCatalogue = true, onCreated, onEvaluation, onSleep, onEligibilitySeedRequest, onTaskCatalogue, onBiSPrepared,
   maxQueue = 128, waitDeadlineMs = 240000, maxQueuedInputBytes = 64 * 1024 * 1024, coalesceQueued = true,
   deadlineMs = 30000, firstCalculationDeadlineMs = Math.max(120000, deadlineMs), startupDeadlineMs = 30000, maxRestarts = 3, backoffMs = 250, maxBackoffMs = 5000, cacheLimit = 8,
   cacheByteLimit = 128 * 1024 * 1024, maxPrewarmQueue = 256, strictRevision = false, shareSnapshots = false, duoResults = false,
@@ -1435,6 +1448,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       if (message.type === 'bookkeeping-state') { if (ownGeneration === generation && !closed) workerBookkeepingPending = !!message.pending; return; }
       if (message.type === 'bookkeeping-flushed') { if (ownGeneration === generation && !closed) workerBookkeepingPending = false; return; }
       if (message.type === 'task-catalogue') { if (ownGeneration === generation && !closed) onTaskCatalogue?.(message); return; }
+      if (message.type === 'bis-prepared') { if (ownGeneration === generation && !closed) onBiSPrepared?.(message); return; }
       const final = !['ready', 'progress', 'prediction-prepared'].includes(message.type);
       if (ownGeneration !== generation || closed || !active || message.id !== active.id) {
         releaseEligibilityChunk(message);
@@ -1749,7 +1763,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
       const originalKey = key;
       key = pickerKey(pickerId, key);
       if (type === 'evaluate') {
-        if (!['full', 'play-v1'].includes(resultView)) return Promise.reject(new TypeError('Unknown task result view.'));
+        if (!['full', 'play-v1', 'bis-v1'].includes(resultView)) return Promise.reject(new TypeError('Unknown task result view.'));
         key = JSON.stringify([resultView, key]);
       }
       if (closed || closedPickers.has(pickerId) || status === 'restart-required') return Promise.reject(unavailable(closed ? 'The task server is closing.' : 'Task engine needs a server restart. Saves remain available.'));

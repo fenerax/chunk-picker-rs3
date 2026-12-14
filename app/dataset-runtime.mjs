@@ -13,29 +13,124 @@ export let selectedDataset = await (async () => {
     encode = encodeDatasetValue;
     return resolveDataset(workerData?.datasetSelection ?? {});
   }
-  // About 3 MB of game data: revalidate so an unchanged copy costs a 304, not a download on every load.
-  const payload = await readStartupJSON('/data/dataset-runtime.json').catch(error => { showStartupError(error); throw error; });
-  const decode = value => {
-    if (value?.$datasetType === 'Undefined') return undefined;
-    if (value?.$datasetType === 'Set') return new Set(value.entries.map(decode));
-    if (value?.$datasetType === 'Map') return new Map(value.entries.map(([key, row]) => [decode(key), decode(row)]));
-    if (Array.isArray(value)) return value.map(decode);
-    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, row]) => [key, decode(row)]));
+  // Versioned module URLs (/v/<16-hex>/...) carry a content digest covering the
+  // dataset, so their neutral core and identity JSONs can be served from disk
+  // cache. Legacy roster/capability metadata stays in a revalidated endpoint so
+  // it never enters a 1-year immutable browser cache.
+  const DEFERRED_IDENTITY_KEYS = [
+    'app/data/identity-registry.mjs#authoredTasks',
+    'app/data/identity-registry.mjs#authoredEntities',
+    'app/data/identity-registry.mjs#authoredGoals',
+    'app/data/identity-registry.mjs#authoredSources',
+  ];
+  const versionPrefix = /^\/v\/[a-f0-9]{16}(?=\/)/.exec(new URL(import.meta.url).pathname)?.[0] ?? '';
+  const needsLegacyMeta = Boolean(versionPrefix)
+    && globalThis.document?.querySelector?.('meta[name="rs3-runtime-scope"]')?.getAttribute?.('content') === 'legacy';
+  const [payload, runtimeMeta] = await Promise.all([
+    readStartupJSON(versionPrefix ? `${versionPrefix}/data/dataset-runtime-core.json` : '/data/dataset-runtime.json',
+      versionPrefix ? { cache: 'default' } : undefined),
+    needsLegacyMeta ? readStartupJSON('/data/dataset-runtime-meta.json', { cache: 'no-cache' }) : Promise.resolve(null),
+  ]).catch(error => { showStartupError(error); throw error; });
+  if (runtimeMeta) {
+    if (runtimeMeta.capabilities) payload.capabilities = runtimeMeta.capabilities;
+    if (runtimeMeta.gameDefaults) payload.gameDefaults = runtimeMeta.gameDefaults;
+  }
+  function decode(value) {
+    if (value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        const item = value[i];
+        if (item !== null && typeof item === 'object') value[i] = decode(item);
+      }
+      return value;
+    }
+    const tag = value.$datasetType;
+    if (tag === 'Undefined') return undefined;
+    if (tag === 'Set') {
+      const entries = value.entries, out = new Set();
+      for (let i = 0; i < entries.length; i++) out.add(decode(entries[i]));
+      return out;
+    }
+    if (tag === 'Map') {
+      const entries = value.entries, out = new Map();
+      for (let i = 0; i < entries.length; i++) out.set(decode(entries[i][0]), decode(entries[i][1]));
+      return out;
+    }
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
+      const row = value[key];
+      if (row !== null && typeof row === 'object') value[key] = decode(row);
+    }
     return value;
-  };
-  const values = decode(payload.values), cache = new Map();
+  }
+  async function fetchBoundedJSON(url, cacheMode) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 30000) : null;
+    try {
+      const response = await fetch(url, { credentials: 'same-origin', cache: cacheMode, ...(controller ? { signal: controller.signal } : {}) });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        const error = new Error(data?.message || `HTTP ${response.status}`);
+        error.status = response.status;
+        if (data?.code) error.code = data.code;
+        throw error;
+      }
+      return data;
+    } finally { if (timer !== null) clearTimeout(timer); }
+  }
+  const rawValues = payload.values, decodedValues = new Map(), cache = new Map();
+  let identityLoaded = !versionPrefix || DEFERRED_IDENTITY_KEYS.every(key => Object.hasOwn(rawValues, key));
+  let identityLoading;
+  function ensureIdentity() {
+    if (identityLoaded) return Promise.resolve();
+    if (!identityLoading) {
+      identityLoading = (async () => {
+        let extra;
+        try {
+          extra = await fetchBoundedJSON(`${versionPrefix}/data/dataset-runtime-identity.json`, 'default');
+        } catch (error) {
+          // After a code-only deploy changes the version prefix, fall back once
+          // to the unversioned runtime payload when the dataset digest matches.
+          if (error?.status !== 404) throw error;
+          const fallback = await fetchBoundedJSON('/data/dataset-runtime.json', 'no-cache').catch(() => null);
+          if (!fallback || fallback.dataset?.digest !== payload.dataset?.digest) {
+            throw Object.assign(new Error('A newer version of the picker is available. Refresh the page.'), {
+              status: 404, code: 'ASSET_VERSION_CHANGED',
+            });
+          }
+          extra = fallback;
+        }
+        const values = extra?.values;
+        if (!values || typeof values !== 'object' || !DEFERRED_IDENTITY_KEYS.every(key => Object.hasOwn(values, key))) {
+          throw new Error('Identity catalogue payload is incomplete.');
+        }
+        for (const key of DEFERRED_IDENTITY_KEYS) rawValues[key] = values[key];
+        identityLoaded = true;
+      })().catch(error => { identityLoading = undefined; throw error; });
+    }
+    return identityLoading;
+  }
   return Object.freeze({ ...payload.dataset, capabilities: payload.capabilities,
     gameDefaults: payload.gameDefaults, definitionOverlays: payload.definitionOverlays ?? [],
+    ...(versionPrefix ? { assetPrefix: versionPrefix } : {}),
     status: () => payload.dataset,
+    ensureIdentity,
     value(key) {
-      if (!Object.hasOwn(values, key)) throw new Error('Game data does not contain the requested catalogue.');
-      return values[key];
+      if (decodedValues.has(key)) return decodedValues.get(key);
+      if (!Object.hasOwn(rawValues, key)) throw new Error('Game data does not contain the requested catalogue.');
+      const decoded = decode(rawValues[key]);
+      decodedValues.set(key, decoded);
+      delete rawValues[key];
+      return decoded;
     },
     json(key) {
-      const route = key.startsWith('app/data/') ? `/data/${key.slice('app/data/'.length)}`
+      const route = key.startsWith('app/data/') ? `${versionPrefix}/data/${key.slice('app/data/'.length)}`
         : key === 'app/web/gallery-fixture-data.json' ? '/gallery-fixture-data.json'
           : `/api/dataset-input?key=${encodeURIComponent(key)}`;
-      if (!cache.has(key)) cache.set(key, readStartupJSON(`${route}${route.includes('?') ? '&' : '?'}digest=${payload.dataset.digest}`)
+      const immutable = Boolean(versionPrefix) && key.startsWith('app/data/');
+      if (!cache.has(key)) cache.set(key, readStartupJSON(
+        `${route}${route.includes('?') ? '&' : '?'}digest=${payload.dataset.digest}`,
+        immutable ? { cache: 'default' } : undefined)
         .catch(error => { cache.delete(key); showStartupError(error); throw error; }));
       return cache.get(key);
     },
@@ -61,11 +156,13 @@ if (node && process.env.RS3_TEST_DATASET_RECEIPT) {
 }
 
 export const datasetJSON = key => selectedDataset.json(key);
+export const ensureIdentityDataset = () => selectedDataset.ensureIdentity ? selectedDataset.ensureIdentity() : Promise.resolve();
 function freeze(value) {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
     if (value instanceof Map) for (const row of value.values()) freeze(row);
     else if (value instanceof Set) for (const row of value) freeze(row);
-    else for (const row of Object.values(value)) freeze(row);
+    else if (Array.isArray(value)) for (let i = 0; i < value.length; i++) freeze(value[i]);
+    else for (const key in value) if (Object.hasOwn(value, key)) freeze(value[key]);
     Object.freeze(value);
   }
   return value;

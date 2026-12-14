@@ -53,9 +53,10 @@ test('migrated legacy envelopes are in scope; consulted unmigrated or unknown le
     migratedMembers: members.map(memberId => ({ memberId, sourceMapId: `synthetic-map-${memberId === 'p1' ? 'a' : 'b'}` })),
     journalMigratedMembers: [], imported: {}, unresolved: [], taskStatusProvenance: [], warnings: [] });
   const presentation = { chunks: { 12850: 'unlocked' }, chunkOrder: ['12850'], settings: { theme: 'synthetic' }, chunkNotes: 'synthetic' };
-  // Task checks, backlogs, pins, alternatives and forced tasks: presentation, collection rows and migration only.
+  // Task checks, backlogs, pins, alternatives, forced tasks and unused OG UI caches: never read by closure.
   const presentationChunkinfo = { checkedChallenges: { Mining: { x: true } }, backlog: { Extra: { y: true } }, favoriteTasks: { Mining: { x: true } },
-    altChallenges: { Mining: { g: 'x' } }, manualTasks: { Mining: { x: true } } };
+    altChallenges: { Mining: { g: 'x' } }, manualTasks: { Mining: { x: true } },
+    activeTasks: { Mining: { x: true } }, possibleAreas: { 'Synthetic area': true }, prevValueLevelInput: 1 };
   const inScope = {
     'no legacy': () => {},
     'presentation-only unmigrated maps': state => { state.legacy = { maps: { 'synthetic-map-a': { ...presentation, rules: {} }, 'synthetic-map-b': presentation } }; },

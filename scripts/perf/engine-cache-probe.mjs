@@ -74,7 +74,7 @@ if (!isMainThread) {
     '/tasks/serialized-snapshot-cache.mjs': [],
     '/tasks/engine.mjs': ['variants'],
     '/tasks/eligibility-cache.mjs': ['entries'],
-    '/tasks/obligation-cache.mjs': ['entries', 'masks'],
+    '/tasks/obligation-cache.mjs': ['entries', 'keyHashes'],
     '/tasks/access.mjs': ['itemCache', 'accessDetails', 'diagnosticKeys'],
     '/tasks/presentation.mjs': ['equipmentCatalogues'],
     '/tasks/boss-gates.mjs': ['gearCatalogues'],

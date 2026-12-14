@@ -77,6 +77,31 @@ test('Profile reuses cached results and dates across opens; player switch does n
   assert.ok(!h.calls.some(path => /command|runemetrics|evaluate/.test(path)));
 });
 
+test('Profile recorded gear loads the viewed member’s full task explanation only on demand', async () => {
+  const h = harness(), { c } = h, owner = c.state.members[1].id;
+  const compact = result(owner, { format: 'bis-v1', tasks: [{ id: 'obtain', label: 'Obtain gear' }] });
+  compact.currentBiS.owned.recordedObtained = [{ name: 'Gear', slot: 'head', taskId: 'obtain' }];
+  c.ensureBiSResult = async () => compact;
+  c.ensureDuoDetails = async (...args) => {
+    h.details.push(args);
+    return result(owner, { tasks: [{ ...compact.tasks[0], explanation: 'Found at the shop.' }] });
+  };
+  let panel;
+  c.panelContext = { ...context, state: () => c.state,
+    details: title => { const group = node('details'); group.append(node('summary', title)); return group; },
+    openDialog: (_title, ...children) => { panel = node('section'); panel.append(...children); } };
+  await h.view.open();
+  const chooser = all(h.content).find(value => value.tag === 'select');
+  chooser.value = owner; await chooser.listeners.change();
+  await h.find('Current BiS →').action();
+  const details = all(panel).find(value => value.tag === 'details' && value.children[0]?.textContent.startsWith('All items'));
+  details.open = true; details.listeners.toggle();
+  assert.deepEqual(h.details, []);
+  await all(panel).find(value => value.textContent === 'Open task').action();
+  assert.deepEqual(h.details, [[owner, true, false]]);
+  assert.equal(h.content.textContent, 'Found at the shop.');
+});
+
 test('delayed profile replies cannot replace a newer selection or a closed dialog', async () => {
   for (const reason of ['switched', 'closed', 'revision']) {
     const h = harness(); h.c.fullResult = null;

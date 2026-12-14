@@ -1,3 +1,14 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Live timings</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/admin/live-timings.css"><script type="module" src="/admin/live-timings.mjs"></script></head>
-<body class="timings-page"><main><a href="/">Back to picker</a><h1>Live timings</h1><p>Server and anonymous real-browser durations and counts only. Percentiles use 5% histogram buckets; windows include the current hour and the preceding 23 or 167 hours. Recent events are bounded to the latest 2,048 events.</p><button id="refresh">Refresh</button><p id="status" role="status" aria-live="polite"></p><div id="windows"></div><h2>Browser (real-user) timings</h2><div id="client-windows"></div><h2>Slowest 20 recent events (24 hours)</h2><div id="slowest" class="table-wrap"></div><h2>CPU profiles</h2><p>Capture the picker and its calculators. Profiles stop automatically. Retention: 12 files, 128 MiB total, 32 MiB per file.</p><label>Duration (seconds) <input id="seconds" type="number" value="180" min="1" max="600"></label> <button id="start">Start profile</button> <button id="stop">Stop profile</button><p id="profile-status"></p><ul id="profiles"></ul></main></body></html>
+<body class="timings-page"><main><a href="/">Back to picker</a><h1>Live timings</h1>
+<button id="refresh">Refresh</button><p id="status" role="status" aria-live="polite"></p>
+<h2>Player actions</h2>
+<p>Start with the actions at the top. They had the most slow, failed or interrupted attempts.</p>
+<details><summary>How to read these numbers</summary>
+<p>Times cover completed actions. Rolls, saves and player switches wait for current tasks. Previews, chunk tasks and searches wait for results. Map controls, filters and opening other windows measure the first paint.</p>
+<p>Repeats include pressing the same window or task button twice within 1.5 seconds and retrying a search, preview or chunk task list. Interruptions include leaving a view or hiding the tab. Both can be intentional. Ask testers what happened, especially when there are few attempts.</p>
+<p>Only hourly totals are stored for player actions. Other metrics retain up to 2,048 recent events. Percentiles use 5% histogram buckets. The reports include the current hour and the preceding 23 or 167 hours.</p>
+</details>
+<div id="interactions-24h"></div><div id="interactions-7d"></div>
+<h2>Server timings</h2>
+<div id="windows"></div><h2>Browser (real-user) timings</h2><div id="client-windows"></div><h2>Slowest 20 recent events (24 hours)</h2><div id="slowest" class="table-wrap"></div><h2>CPU profiles</h2><p>Capture the picker and its calculators. Profiles stop automatically. Retention: 12 files, 128 MiB total, 32 MiB per file.</p><label>Duration (seconds) <input id="seconds" type="number" value="180" min="1" max="600"></label> <button id="start">Start profile</button> <button id="stop">Stop profile</button><p id="profile-status"></p><ul id="profiles"></ul></main></body></html>

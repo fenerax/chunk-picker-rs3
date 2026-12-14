@@ -11,7 +11,7 @@ import { STATIC_STATE_FIELDS } from './static-state-transfer.mjs';
 // Compact play-v2 twins persist with their catalogue digest tag; HTTP serves
 // them only under a matching catalogue, so a stale stored twin is play-v1.
 const compactBuffers = Object.values(PLAY_V2_FIELDS);
-const buffers = ['resultJSON', 'playJSON', 'duoJSON', 'duoSidebarJSON', ...compactBuffers];
+const buffers = ['resultJSON', 'bisJSON', 'playJSON', 'duoJSON', 'duoSidebarJSON', ...compactBuffers];
 const reuseBuffers = ['playJSON', 'duoJSON', 'duoSidebarJSON', ...compactBuffers];
 function convert(value, names, restore, converted = new Map()) {
   const output = { ...value };

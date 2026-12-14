@@ -7,6 +7,7 @@ const observedPanels = ['chunk-info', 'map-display-panel', 'map-pins-panel', 'pe
 export function createScreenUsage(c, { storage: providedStorage, now = () => new Date() } = {}) {
   const storage = providedStorage ?? (() => { try { return gameStorage(); } catch { return undefined; } })();
   const counter = createUsageCounter({ storage, now,
+    onDisable: () => c.perfHud?.discardInteractions?.(),
     fetch: (...args) => c.panelContext?.pickerSession ? c.panelContext?.pickerSession.fetch(...args) : globalThis.fetch(...args),
     actor: () => c.state ? c.sessionReadOnly ? 'viewer' : c.sessionMember ?? c.state.members[0]?.id : undefined,
     width: () => globalThis.innerWidth ?? 1024,
@@ -21,7 +22,7 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
   }
   function settingsRow() {
     const row = c.el('div', undefined, 'rule-row settings-option'), text = c.el('div', undefined, 'field-copy');
-    text.append(c.el('strong', 'Count which windows I use'), c.el('p', 'Counts stay on this picker and are only seen by the administrator.', 'field-help'));
+    text.append(c.el('strong', 'Count which windows I use'), c.el('p', 'Only the administrator can see usage counts and combined action times, failures and repeated clicks. These stay on this picker. Switch off to stop sharing them.', 'field-help'));
     const input = c.input('checkbox'); input.id = 'usage-enabled'; input.setAttribute('role', 'switch');
     input.setAttribute('aria-label', 'Count which windows I use'); input.checked = counter.enabled;
     input.addEventListener('change', () => counter.setEnabled(input.checked)); row.append(text, input);
@@ -79,7 +80,7 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
         const privacy = c.button('Usage settings', openSettings);
         privacy.id = 'usage-settings-open'; c.$('more-tools')?.querySelector('.more-tools-menu')?.prepend(privacy);
       }
-      const listener = event => handleUsageControl(event, counter.count);
+      const listener = event => handleUsageControl(event, counter.count, c.perfHud?.interactions?.control);
       for (const name of ['click', 'change']) document.addEventListener(name, listener, true);
       document.addEventListener('toggle', event => {
         if (event.target?.open && ['recent-panel', 'backlog-details', 'completed-details'].includes(event.target.id)) counter.count(`dom:${event.target.id}`);

@@ -1801,6 +1801,27 @@ test('a newer SSE invalidates a fulfilled handoff before its continuation can re
   remote.resolve({ state: { ...f.next, revision: 9 }, pools: {} }); await newer; assert.equal(h.run('state.revision'), 9);
 });
 
+test('a matching inline save paints only the new list and a discarded one restores the interim view before a fetch', async () => {
+  for (const discard of [false, true]) {
+    const f = await sseWriteFixture(false, { inline: true }), { h } = f;
+    h.run('globalThis.paintedRevisions = []; { const render = renderTasks; renderTasks = () => { paintedRevisions.push(result?.stateRevision); render(); }; }');
+    f.acknowledgement.resolve({ state: f.next, pools: {}, tasks: f.selectedResult });
+    await f.saving;
+    assert.deepEqual([...h.context.paintedRevisions], []);
+    assert.equal(h.run('deferredTaskRender'), true);
+    if (discard) h.run('inlineTaskLoad = undefined');
+    const loading = f.load();
+    if (discard) {
+      await flush();
+      assert.deepEqual([...h.context.paintedRevisions], [undefined]);
+      f.selected.resolve(f.selectedResult);
+    }
+    await loading;
+    assert.equal(h.run('deferredTaskRender'), false);
+    assert.deepEqual([...h.context.paintedRevisions], discard ? [undefined, 8] : [8]);
+  }
+});
+
 test('a gameplay save adopts its inline Personal task list without any task request', async () => {
   const h = harness(), ack = deferred(); h.run('connectEvents()');
   const preference = h.snapshot(); preference.revision = 8;
@@ -3068,6 +3089,136 @@ function startupHarness() {
   return { h, route, indexedChunks: () => indexedChunks };
 }
 
+for (const groupView of [false, true]) test(`startup restores groupView=${groupView} before prefetch and claims each list once`, async () => {
+  const { h, route } = startupHarness(), definitions = deferred(), peer = deferred();
+  h.context.localStorage.setItem('rs3:task-view', JSON.stringify({ groupView }));
+  h.run("document.getElementById('group-view').checked = " + !groupView);
+  h.route(path => path === '/api/definitions' ? definitions.promise
+    : path === '/api/tasks?memberId=reed' ? peer.promise : route(path));
+  const starting = h.run('start()');
+  await flush();
+  const lists = () => h.calls.filter(call => call.path.startsWith('/api/tasks?'));
+  assert.equal(lists().length, groupView ? 2 : 1);
+  assert.equal(lists()[0].requestPath.includes('projection=duo-sidebar-v1'), groupView);
+  const partner = lists()[1];
+  if (groupView) assert.match(partner.requestPath, /lane=duo-v1&peerFor=actor1/);
+  definitions.resolve(await route('/api/definitions'));
+  await starting; await flush();
+  assert.equal(h.run('startupTaskPrefetch'), undefined);
+  if (groupView) {
+    assert.equal(partner.options.signal.aborted, false);
+    peer.resolve({ ...taskResult(7), memberId: 'reed', format: 'play-v1' });
+    await flush();
+    assert.equal(h.run("duoResults().results().get('reed')?.stateRevision"), 7);
+  }
+  assert.equal(lists().length, groupView ? 2 : 1);
+});
+
+test('same-revision Group retry keeps the claimed startup partner request alive', async () => {
+  const { h, route } = startupHarness(), peer = deferred();
+  let failed = true;
+  h.route(path => {
+    if (path.startsWith('/api/tasks?') && !path.includes('memberId=actor1')) return peer.promise;
+    if (failed && path === '/api/tasks?memberId=actor1') return { ok: false, status: 400, value: { message: 'Synthetic failure' } };
+    return route(path);
+  });
+  await h.run('start()'); await flush();
+  const partners = () => h.calls.filter(call => call.requestPath.includes('peerFor=actor1'));
+  assert.ok(h.run('taskLoadError && duoLoading'));
+  assert.equal(partners().length, 1);
+  failed = false;
+  await h.run('loadTasks()');
+  assert.equal(h.run('result.stateRevision'), 7);
+  assert.equal(partners()[0].options.signal.aborted, false);
+  peer.resolve({ ...taskResult(7), memberId: h.run('state.members[1].id'), format: 'play-v1' });
+  await flush();
+  assert.equal(h.run('duoLoadError'), undefined);
+  assert.equal(h.run('duoResults().results().get(state.members[1].id)?.stateRevision'), 7);
+  assert.equal(partners().length, 1);
+});
+
+for (const change of ['unclaimed', 'member', 'revision', 'teardown']) test(`startup cancels ${change} partner prefetch without retrying it`, async () => {
+  const { h, route } = startupHarness(), definitions = deferred(), peer = deferred();
+  let pagehide;
+  h.context.addEventListener = (name, listener) => { if (name === 'pagehide') pagehide ??= listener; };
+  h.context.createFeedback = () => ({ setSession() {}, start() {}, stop() {}, pause() {} });
+  h.route(path => path === '/api/definitions' ? definitions.promise
+    : path === '/api/tasks?memberId=reed' ? peer.promise : route(path));
+  const starting = h.run('start()');
+  await flush();
+  const partners = () => h.calls.filter(call => call.requestPath.includes('peerFor=actor1&revision=7'));
+  const first = partners()[0];
+  if (change === 'unclaimed') h.run("document.getElementById('group-view').checked = false");
+  definitions.resolve(await route('/api/definitions'));
+  await starting; await flush();
+  if (change !== 'unclaimed') {
+    assert.equal(first.options.signal.aborted, false);
+    if (change === 'teardown') pagehide({ persisted: false });
+    else h.run(change === 'member' ? "memberId=state.members[1].id; loadTasks()" : 'state.revision++; loadTasks()');
+  }
+  assert.equal(first.options.signal.aborted, true);
+  peer.reject(Object.assign(new Error('Superseded'), { name: 'AbortError' }));
+  await flush();
+  assert.equal(partners().length, 1);
+  assert.equal(h.run('startupTaskPrefetch'), undefined);
+});
+
+test('startup refuses mixed datasets after a deploy during display, rule or world reads', async () => {
+  const assets = new Map([['display-definitions', '/api/definitions'], ['rule-definitions', '/api/rules'], ['display-world', '/api/display-world']]);
+  for (const [asset, api] of assets) for (const mode of ['stale', 'mismatch', 'legacy-mismatch', 'matching', 'legacy-matching']) {
+    const { h, route } = startupHarness();
+    h.run("dataset = { assetPrefix: '/v/0123456789abcdef', digest: 'current' }");
+    h.route(async path => {
+      if (path.startsWith('/v/')) {
+        const name = path.split('/').at(-1).split('.')[0];
+        if (name !== asset) return route(assets.get(name));
+        return { ok: false, status: 404, value: { code: mode === 'stale' ? 'ASSET_VERSION_CHANGED' : undefined } };
+      }
+      if (path === '/data/dataset-runtime.json') return { dataset: { digest: mode === 'legacy-matching' ? 'current' : 'new' } };
+      if (path === api && mode === 'matching') return { ...await route(path), datasetDigest: 'current' };
+      if (path === api && mode === 'mismatch') return { datasetDigest: 'new' };
+      return route(path);
+    });
+    if (mode === 'matching' || mode === 'legacy-matching') {
+      await h.run('start()'); await flush();
+      assert.equal(h.run('state.revision'), 7);
+      assert.equal(h.run('definitionsAreFull'), false);
+    } else {
+      await assert.rejects(h.run('start()'), { code: 'ASSET_VERSION_CHANGED' });
+      assert.equal(h.run('map'), undefined);
+      assert.equal(h.calls.some(call => call.path === api), mode !== 'stale');
+    }
+  }
+});
+
+test('panel definitions propagate asset changes and verify fallback digests before merging', async () => {
+  for (const mode of ['immutable', 'stale', 'matching', 'mismatch', 'legacy', 'legacy-mismatch', 'api-stale']) {
+    const h = harness(), requests = [];
+    h.run("dataset = { assetPrefix: '/v/0123456789abcdef', digest: 'current' }; definitions = { chunks: {} }; definitionsAreFull = false");
+    h.context.panelRead = async path => {
+      requests.push(path);
+      const missing = changed => { throw Object.assign(new Error('Missing'), { status: 404, code: changed ? 'ASSET_VERSION_CHANGED' : undefined }); };
+      if (path.startsWith('/v/') && mode !== 'immutable') missing(mode === 'stale');
+      if (path.includes('panel-v1') && (mode.startsWith('legacy') || mode === 'api-stale')) missing(mode === 'api-stale');
+      if (path === '/data/dataset-runtime.json') return { dataset: { digest: mode === 'legacy-mismatch' ? 'new' : 'current' } };
+      return { datasetDigest: mode === 'mismatch' ? 'new' : 'current', equipment: { Hat: {} }, challenges: { Quest: {} } };
+    };
+    h.run('api = panelRead');
+    if (['stale', 'mismatch', 'legacy-mismatch', 'api-stale'].includes(mode)) {
+      await assert.rejects(h.run('ensurePanelDefinitions()'), { code: 'ASSET_VERSION_CHANGED' });
+      assert.equal(h.run('definitions.equipment'), undefined);
+      assert.equal(h.run('panelDefinitionsRequest'), undefined);
+    } else {
+      await h.run('ensurePanelDefinitions()');
+      assert.ok(h.run('definitions.equipment.Hat'));
+    }
+    assert.equal(requests[0], '/v/0123456789abcdef/data/panel-definitions.json');
+    if (mode === 'stale' || mode === 'immutable') assert.equal(requests.length, 1);
+    if (mode === 'api-stale') assert.equal(requests.length, 2);
+    if (mode === 'legacy') assert.equal(requests.at(-1), '/api/definitions?digest=current');
+  }
+});
+
 test('startup fetches display definitions without waiting for hung artwork, leaving full evidence deferred', async () => {
   const fixture = startupHarness(), { h } = fixture;
   await h.run('start()'); await flush();
@@ -3367,7 +3518,7 @@ test('Quests search loads full activity progress, filters before the cap, and co
   await questSearchChip(h, 'Can do now').emit('click'); await flush();
   assert.deepEqual(searchLabels(h), ['New ready quest', 'Started ready quest']);
   const query = dialogNodes(h).find(node => node.type === 'search'); query.value = 'started'; await query.emit('input');
-  const debounce = [...h.timers.values()].find(timer => timer.delay === 120); assert.ok(debounce); await debounce.action(); await flush();
+  const debounce = [...h.timers.values()].find(timer => timer.delay === 20); assert.ok(debounce); await debounce.action(); await flush();
   assert.deepEqual(searchLabels(h), ['Started ready quest']);
   h.context.questSearchSlim.tasks = [{ id: 'quest:blocked', label: 'Started blocked quest', category: 'Quest', status: 'blocked' }, { id: 'mining:test', label: 'Mining task', category: 'Mining', status: 'available' }];
   query.value = ''; mode.value = 'Tasks'; await mode.emit('change');

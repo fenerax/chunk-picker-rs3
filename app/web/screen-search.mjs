@@ -4,6 +4,8 @@ import { taskIcon } from './browser-task-icons.mjs';
 import { loadIcons, itemIcon, skillIcon } from './icons.mjs';
 import { createTaskIconPainter } from './task-icon-painter.mjs';
 
+export const SEARCH_INPUT_DEBOUNCE_MS = 20;
+
 export function createSearchDialog(c) {
   let dispose;
   const clear = () => { dispose?.(); dispose = undefined; };
@@ -120,7 +122,7 @@ export function createSearchDialog(c) {
       if (!entries.length) rows.append(c.el('p', 'No results. Try another name or note.', 'status-detail'));
     }
 
-    async function render() {
+    async function render(start, retry = false) {
       if (!dialogCurrent()) return;
       if (revision !== c.state.revision) {
         revision = c.state.revision; notes = chunkNotesForSearch(c.state.members);
@@ -130,6 +132,7 @@ export function createSearchDialog(c) {
       query = search.value.toLowerCase().trim(); requestedMode = mode.value;
       needsTaskLocations = false; taskLocationStatus = '';
       const renderedQuery = query, renderedMode = requestedMode;
+      const interaction = c.perfHud?.interactions?.begin(query ? 'results' : 'search', retry, start);
       const ready = () => current() && request === requestId && query === renderedQuery && requestedMode === renderedMode;
       results.setAttribute('aria-busy', 'true');
       try {
@@ -138,7 +141,7 @@ export function createSearchDialog(c) {
         if (['Items & drops', 'Equipment', 'Training methods'].includes(renderedMode) || !c.sandbox.active && renderedMode === 'Quests') sourceResult = await c.ensureFullResult();
         if (renderedMode === 'Tasks') sourceResult = await c.ensureResult();
         if (renderedMode === 'Chunks') await c.ensureChunkSearch();
-        if (!ready()) return;
+        if (!ready()) { interaction?.finish('interrupted'); return; }
         chunkEntries = renderedMode === 'Chunks';
         if (chunkEntries) {
           entries = matchingSearchChunks(c.chunkSearch, notes, query, c.world.areas, c.world.surface);
@@ -175,6 +178,7 @@ export function createSearchDialog(c) {
         matchIds = [...new Set(chunkEntries ? entries.map(entry => entry.id) : entries.flatMap(entry => entry.locations))];
         page = 0; results.replaceChildren(count, rows, paging); results.removeAttribute?.('aria-busy');
         paintPage();
+        interaction?.paint(ready, !!query && !entries.length);
         // Highlight geometry can be substantial for broad matches. Give the
         // result page a painted frame before doing that independent map work.
         if (query && highlight.checked && matchIds.length && typeof requestAnimationFrame === 'function') {
@@ -184,12 +188,16 @@ export function createSearchDialog(c) {
         setMatches();
         void enrichTaskMatches(request, entries);
       } catch (error) {
-        if (ready()) { matchIds = []; setMatches(); results.removeAttribute?.('aria-busy'); results.replaceChildren(c.el('p', error.message, 'error'), c.button('Retry search', render)); }
+        interaction?.finish(ready() && error.name !== 'AbortError' ? 'failed' : 'interrupted');
+        if (ready()) { matchIds = []; setMatches(); results.removeAttribute?.('aria-busy'); results.replaceChildren(c.el('p', error.message, 'error'), c.button('Retry search', () => render(undefined, true))); }
       }
     }
 
     const invalidate = () => { requestId++; clearTimeout(timer); matchIds = []; taskLocationStatus = ''; c.map?.setSearchMatches?.([]); results.setAttribute('aria-busy', 'true'); count.textContent = 'Searching…'; };
-    search.addEventListener('input', () => { invalidate(); timer = setTimeout(() => { if (dialogCurrent()) void render(); }, 120); });
+    search.addEventListener('input', () => {
+      const start = globalThis.performance?.now();
+      invalidate(); timer = setTimeout(() => { if (dialogCurrent()) void render(start); }, SEARCH_INPUT_DEBOUNCE_MS);
+    });
     const questFilters = createActivityFilterControls(c, { tab: 'Quest search', quests: true, activity: false, onChange: () => { invalidate(); return render(); } });
     const showQuestFilters = () => { questFilters.element.hidden = c.sandbox.active || mode.value !== 'Quests'; };
     mode.addEventListener('change', () => { invalidate(); showQuestFilters(); return render(); });

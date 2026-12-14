@@ -8,14 +8,57 @@ import { requireTeleportReturns } from './teleport-returns.mjs';
 import { automaticTransportEnabled, deriveAutomaticTransport, automaticRouteFacts, automaticRouteGroup,
   automaticConfirmationRequiresDeclaration } from './automatic-transport.mjs';
 
-const baseOf = id => id.split('-')[0];
+const baseOf = id => {
+  const dash = id.indexOf('-');
+  return dash === -1 ? id : id.slice(0, dash);
+};
+const partOf = id => {
+  const dash = id.indexOf('-');
+  return dash === -1 ? '0' : id.slice(dash + 1);
+};
+const EMPTY_BUDGET = Object.freeze({});
+
+// Only the shipped catalogue is deeply frozen. Custom rows can change in place.
+let shippedIndex;
+function getCatalogueIndex(catalogue) {
+  if (catalogue === TRANSPORT_ROUTES && shippedIndex) return shippedIndex;
+  const stationMap = new Map(), lodestoneRoutes = [];
+  for (const station of catalogue?.stations ?? []) stationMap.set(station.id, station);
+  for (const route of catalogue?.routes ?? []) {
+    if (route.kind === 'lodestone') lodestoneRoutes.push({ route, chunkId: stationMap.get(route.to)?.chunkId });
+  }
+  const index = { stationMap, lodestoneRoutes };
+  if (catalogue === TRANSPORT_ROUTES) shippedIndex = index;
+  return index;
+}
+export function indexTransportRows(rows) {
+  const byId = new Map();
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    let list = byId.get(row.id);
+    if (!list) { list = []; byId.set(row.id, list); }
+    list.push(row);
+  }
+  return byId;
+}
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const kinds = new Set(['canoe', 'boat', 'ferry', 'carpet', 'cart', 'glider', 'balloon', 'portal', 'shortcut', 'stairs', 'ladder', 'cave', 'teleport', 'lodestone']);
 const EMPTY_ROUTES = Object.freeze([]);
+const topologyOrderCache = new WeakMap();
+function topologyOrderFor(topology) {
+  let order = topologyOrderCache.get(topology);
+  if (!order) {
+    order = new Map();
+    let index = 0;
+    for (const base of topology.keys()) order.set(base, index++);
+    topologyOrderCache.set(topology, order);
+  }
+  return order;
+}
 export const transportAccessEnabled = state => state.rules?.[TRANSPORT_ACCESS_RULE] === true;
 
-// Only the task evaluator supplies this memo, with a fresh lifetime for each
-// immutable evaluation. Actual and hypothetical saves never share entries.
+// Task and roll evaluators supply a fresh memo for each immutable evaluation.
+// Actual and hypothetical saves never share entries.
 // Explicit and automatic transport both read only the state, the member's
 // overrides and the identity-checked catalogue and facts, so both reuse it.
 // personalFacts does not read the world; its memo entries share one key.
@@ -187,7 +230,7 @@ export function evaluateTransportRoutes(world, state, memberId, { transportRoute
     }
   }
   const automaticContext = automatic ? deriveAutomaticTransport(world, state, memberId, { transportFactsByMember, transportMemo }) : null;
-  const stations = new Map((transportRoutes.stations ?? []).map(station => [station.id, station]));
+  const stations = getCatalogueIndex(transportRoutes).stationMap;
   const blocked = sectionOverrides ?? member.sectionOverrides ?? {};
   const f2p = state.rules?.['content.f2p'] !== false;
   const evaluated = (transportRoutes.routes ?? []).map(route => {
@@ -250,8 +293,12 @@ export function evaluateTransportRoutes(world, state, memberId, { transportRoute
     const override = (automatic || _physical) && typeof member.teleportOverrides?.[route.id] === 'boolean' ? member.teleportOverrides[route.id] : null;
     // An override declares personal capability, never endpoint geometry or a
     // house-rule exception. Costs remain budgeted on every leg.
+    // An override cannot supply a missing charge or remove an explicit
+    // origin block. Geometry-only bounds still relax personal requirements.
     const personalRequirement = value => ['levels', 'quests', 'items', 'currencies', 'conditions', 'confirmations'].includes(value.requirement)
       && value.needed !== undefined
+      && !(!_physical && route.automatic?.jewellery && (value.requirement === 'items'
+        || value.key === 'teleport-origin-permitted' && value.actual === false))
       && !(value.requirement === 'conditions' && value.key === 'membership');
     if (override === true || _physical) {
       for (const list of [unmet, unknown]) for (let index = list.length - 1; index >= 0; index--) if (personalRequirement(list[index])
@@ -267,6 +314,7 @@ export function evaluateTransportRoutes(world, state, memberId, { transportRoute
       && automaticContext.facts.confirmations['canoe-familiar-state-supported'] === undefined ? ['Dismiss a familiar if present before canoe travel.'] : [];
     return { id: route.id, name: route.name, kind: route.kind, from: from.location, to: to.location, global: !!from.global,
       bidirectional: route.bidirectional === true && !from.global, available: !unmet.length && !unknown.length, unmet, unknown,
+      ...(route.automatic?.jewellery && { jewellery: route.automatic.jewellery }),
       cost: _physical ? {} : cost, provenance: route.provenance ?? [], endpointEvidence: { from: from.evidence ?? null, to: to.evidence ?? null },
       group: automaticRouteGroup(route), destination: stations.get(route.to)?.chunkId ?? null,
       destinationName: stations.get(route.to)?.name ?? world.chunks.get(stations.get(route.to)?.chunkId)?.name ?? null, estimated, levelEstimated, override, preparations, rollDestination, planningActivation };
@@ -298,7 +346,7 @@ export function evaluateTransportRoutes(world, state, memberId, { transportRoute
     if (requirement.requirement === 'levels') return `Needs ${requirement.key} ${requirement.needed}${requirement.actual === undefined ? '; personal level unknown' : `; personal level ${requirement.actual}`}.`;
     if (requirement.requirement === 'quests') return `Needs quest ${requirement.key}; personal completion ${requirement.actual === false ? 'not confirmed' : 'unknown'}.`;
     if (requirement.requirement === 'items' || requirement.requirement === 'currencies') {
-      if (automaticContext?.baseline && requirement.actual === undefined) return `${requirement.key} not obtainable from currently reachable sources.`;
+      if (automaticContext?.baseline && requirement.actual === undefined) return `No verified supply of ${requirement.key} in your reachable areas.`;
       return `Needs ${requirement.needed} ${requirement.key}; ${requirement.actual === undefined ? 'reachable supply unknown' : `${requirement.actual} available`}.`;
     }
     if (requirement.requirement === 'consumable') return 'Consumable teleport — rule off.';
@@ -317,6 +365,14 @@ export function evaluateTransportRoutes(world, state, memberId, { transportRoute
       const first = priority(a), second = priority(b);
       return (first < 0 ? 10 : first) - (second < 0 ? 10 : second);
     }).map(reasonFor);
+    if (row.jewellery && row.override !== false && !f2p) {
+      const { resource } = row.jewellery;
+      const declared = (transportFactsByMember?.[memberId] ?? member.transportFacts)?.items?.[resource];
+      if (automaticContext?.renewableBudget[`items:${resource}`]) reasons.push('A repeatable supply is available in your reachable areas.');
+      else if (declared) reasons.push(`${declared} declared charge${declared === 1 ? '' : 's'} available to this player.`);
+      else if (!automaticContext?.facts.items[resource]) reasons.push('Enter the charges you can use under Jewellery charges.');
+      else reasons.push('A reachable source provides at least one use.');
+    }
     if (!reasons.length) reasons.push(row.override === true ? 'Confirmed available by this player.' : automatic
       ? `${row.preparations?.length ? 'Usable after dismissing a familiar if present. ' : ''}Personal requirements met using obtainable supplies and game progress.${row.estimated ? ' Levels are estimated from the training you can reach.' : ''}`
       : 'Personal requirements confirmed.');
@@ -346,12 +402,27 @@ export function physicalTransportRoutes(world, state, memberId, options = {}) {
   return evaluateTransportRoutes(world, state, memberId, { ...options, _physical: true });
 }
 
-export function reviewedLodestoneUsable(catalogue = TRANSPORT_ROUTES, rows, stone, destination, lower = false) {
-  const stations = new Map((catalogue.stations ?? []).map(station => [station.id, station]));
-  const reviewed = (catalogue.routes ?? []).filter(route => route.kind === 'lodestone'
-    && (stations.get(route.to)?.chunkId === stone.chunkId || rows.some(row => row.id === route.id && row.to === destination)));
-  return !reviewed.length || !lower && reviewed.some(route => rows.some(row => row.id === route.id && row.available));
+export function reviewedLodestoneUsable(catalogue = TRANSPORT_ROUTES, rows, stone, destination, lower = false, rowsById) {
+  const { lodestoneRoutes } = getCatalogueIndex(catalogue);
+  const byId = rowsById ?? indexTransportRows(rows);
+  let hasReviewed = false, anyAvailable = false;
+  for (let i = 0; i < lodestoneRoutes.length; i++) {
+    const { route, chunkId } = lodestoneRoutes[i];
+    const matchingRows = byId.get(route.id);
+    let matches = chunkId === stone.chunkId;
+    if (!matches && matchingRows) {
+      for (let j = 0; j < matchingRows.length; j++) if (matchingRows[j].to === destination) { matches = true; break; }
+    }
+    if (!matches) continue;
+    hasReviewed = true;
+    if (!lower && !anyAvailable && matchingRows) {
+      for (let j = 0; j < matchingRows.length; j++) if (matchingRows[j].available) { anyAvailable = true; break; }
+    }
+  }
+  return !hasReviewed || !lower && anyAvailable;
 }
+
+const automaticBudgetCache = new WeakMap();
 
 export function transportBudget(state, memberId, transportFactsByMember, world, automaticContext, transportMemo) {
   const member = state.members.find(value => value.id === memberId);
@@ -363,33 +434,175 @@ export function transportBudget(state, memberId, transportFactsByMember, world, 
   const explicit = automaticContext ? null : derive ? (validateTransportFacts(transportFactsByMember?.[memberId] ?? member.transportFacts ?? {}), null)
     : personalFacts(state, member, transportFactsByMember?.[memberId]);
   const context = automaticContext ?? (derive ? deriveAutomaticTransport(world, state, memberId, { transportFactsByMember, transportMemo }) : null);
+  // Planning, return proofs and partner access all read the same potentially
+  // large supply list. Only reuse a budget for the exact derived context.
+  // Explicit declarations and per-journey overrides stay separate.
+  if (context) {
+    const cached = automaticBudgetCache.get(context);
+    if (cached) return cached;
+  }
   const facts = context?.facts ?? explicit;
   const budget = {};
   for (const field of ['items', 'currencies']) for (const [key, count] of Object.entries(facts[field] ?? {})) budget[`${field}:${key}`] = count;
   for (const [key, confirmed] of Object.entries(facts.confirmations ?? {})) if (confirmed && key.startsWith('roundtrip:')) budget[`uses:${key.slice(10)}`] = 2;
   for (const [key, count] of Object.entries(context?.renewableBudget ?? {})) budget[key] = Math.max(budget[key] ?? 0, count);
+  if (context) automaticBudgetCache.set(context, Object.freeze(budget));
   return budget;
 }
 
-export const addTransportCosts = (a, b) => Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])].map(key => [key, (a[key] ?? 0) + (b[key] ?? 0)]));
-export const affordableTransportCost = (cost, budget) => Object.entries(cost).every(([key, count]) => count <= (budget[key] ?? (key.startsWith('uses:') ? 1 : 0)));
+export function addTransportCosts(a, b) {
+  const out = {};
+  for (const key in a) out[key] = a[key];
+  for (const key in b) out[key] = (out[key] ?? 0) + b[key];
+  return out;
+}
+export function affordableTransportCost(cost, budget) {
+  for (const key in cost) {
+    const limit = budget[key];
+    if (cost[key] > (limit !== undefined ? limit : (key.startsWith('uses:') ? 1 : 0))) return false;
+  }
+  return true;
+}
+function dominatesCost(a, b) {
+  for (const key in a) if (a[key] > (b[key] ?? 0)) return false;
+  for (const key in b) if (b[key] < 0 && (a[key] ?? 0) > b[key]) return false;
+  return true;
+}
 
 /** Pareto paths retain alternative currencies/items instead of combining
  * independent minima from different journeys. A bounded path set fails closed
  * when unusually many nondominated alternatives exist. */
-export function affordableTransportPaths(seeds, graph, budget) {
+export function affordableTransportPaths(seeds, graph, budget, via, globalEdges) {
   const paths = new Map(), queue = [];
-  const dominates = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].every(key => (a[key] ?? 0) <= (b[key] ?? 0));
-  function add(id, cost) {
-    if (!affordableTransportCost(cost, budget)) return;
-    const prior = paths.get(id) ?? [];
-    if (prior.some(old => dominates(old, cost))) return;
-    const remaining = prior.filter(old => !dominates(cost, old));
-    if (remaining.length >= 64) return;
-    paths.set(id, [...remaining, cost]); queue.push({ id, cost });
+  const globalFrom = globalEdges?.globalFrom;
+  const globalToBySource = globalEdges?.globalToBySource;
+  const allNodes = globalEdges?.allNodes;
+  const interleave = globalEdges?.interleave === true;
+  const expandedGlobalFrom = globalFrom?.length ? [] : null;
+  const expandedGlobalTo = globalToBySource?.size ? [] : null;
+  function add(id, cost, previous, edge) {
+    if (!affordableTransportCost(cost, budget)) return true;
+    const prior = paths.get(id);
+    if (prior) {
+      for (let i = 0; i < prior.length; i++) if (dominatesCost(prior[i], cost)) return true;
+      const remaining = [];
+      for (let i = 0; i < prior.length; i++) if (!dominatesCost(cost, prior[i])) remaining.push(prior[i]);
+      if (remaining.length >= 64) return false;
+      if (via && previous) via.set(cost, { previous, detail: edge.detail ?? `walking via ${previous.id}` });
+      remaining.push(cost);
+      paths.set(id, remaining); queue.push({ id, cost });
+      return true;
+    }
+    if (via && previous) via.set(cost, { previous, detail: edge.detail ?? `walking via ${previous.id}` });
+    paths.set(id, [cost]); queue.push({ id, cost });
+    return true;
   }
   for (const seed of seeds) add(seed.id, seed.cost ?? {});
-  for (let cursor = 0; cursor < queue.length; cursor++) for (const edge of graph.get(queue[cursor].id) ?? []) add(edge.to, addTransportCosts(queue[cursor].cost, edge.cost ?? {}));
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const cur = queue[cursor];
+    const edges = graph.get(cur.id);
+    const broadcasts = expandedGlobalTo ? globalToBySource.get(cur.id) : undefined;
+    let activeBroadcasts;
+    if (broadcasts) {
+      for (let i = 0; i < broadcasts.length; i++) {
+        const edge = broadcasts[i];
+        const nextCost = addTransportCosts(cur.cost, edge.cost ?? {});
+        if (!affordableTransportCost(nextCost, budget)) continue;
+        let dominated = false;
+        for (let j = 0; j < expandedGlobalTo.length; j++) if (dominatesCost(expandedGlobalTo[j], nextCost)) { dominated = true; break; }
+        if (dominated) continue;
+        if (activeBroadcasts) {
+          for (let j = 0; j < activeBroadcasts.length; j++) if (dominatesCost(activeBroadcasts[j].nextCost, nextCost)) { dominated = true; break; }
+          if (dominated) continue;
+          let w = 0;
+          for (let j = 0; j < activeBroadcasts.length; j++) if (!dominatesCost(nextCost, activeBroadcasts[j].nextCost)) activeBroadcasts[w++] = activeBroadcasts[j];
+          activeBroadcasts.length = w;
+          activeBroadcasts.push({ edge, nextCost });
+        } else activeBroadcasts = [{ edge, nextCost }];
+      }
+    }
+    if (interleave && activeBroadcasts) {
+      let localByTarget;
+      if (edges?.length) {
+        localByTarget = new Map();
+        for (let i = 0; i < edges.length; i++) {
+          const edge = edges[i];
+          let list = localByTarget.get(edge.to);
+          if (!list) { list = []; localByTarget.set(edge.to, list); }
+          list.push(edge);
+        }
+      }
+      const capHits = new Uint8Array(activeBroadcasts.length);
+      for (let j = 0; j < allNodes.length; j++) {
+        const target = allNodes[j];
+        const local = localByTarget?.get(target);
+        if (local) {
+          for (let k = 0; k < local.length; k++) add(target, addTransportCosts(cur.cost, local[k].cost ?? {}), cur, local[k]);
+          localByTarget.delete(target);
+        }
+        for (let k = 0; k < activeBroadcasts.length; k++) {
+          if (!add(target, activeBroadcasts[k].nextCost, cur, activeBroadcasts[k].edge)) capHits[k] = 1;
+        }
+      }
+      if (localByTarget?.size) {
+        for (const [target, local] of localByTarget) {
+          for (let k = 0; k < local.length; k++) add(target, addTransportCosts(cur.cost, local[k].cost ?? {}), cur, local[k]);
+        }
+      }
+      for (let k = 0; k < activeBroadcasts.length; k++) {
+        if (capHits[k]) continue;
+        const nextCost = activeBroadcasts[k].nextCost;
+        let dominated = false;
+        for (let j = 0; j < expandedGlobalTo.length; j++) if (dominatesCost(expandedGlobalTo[j], nextCost)) { dominated = true; break; }
+        if (dominated) continue;
+        let w = 0;
+        for (let j = 0; j < expandedGlobalTo.length; j++) if (!dominatesCost(nextCost, expandedGlobalTo[j])) expandedGlobalTo[w++] = expandedGlobalTo[j];
+        expandedGlobalTo.length = w;
+        expandedGlobalTo.push(nextCost);
+      }
+      activeBroadcasts = undefined;
+    } else if (edges) {
+      for (let i = 0; i < edges.length; i++) {
+        const edge = edges[i];
+        add(edge.to, addTransportCosts(cur.cost, edge.cost ?? {}), cur, edge);
+      }
+    }
+    if (expandedGlobalFrom) {
+      let dominated = false;
+      for (let i = 0; i < expandedGlobalFrom.length; i++) if (dominatesCost(expandedGlobalFrom[i], cur.cost)) { dominated = true; break; }
+      if (!dominated) {
+        let capHit = false;
+        for (let i = 0; i < globalFrom.length; i++) {
+          const edge = globalFrom[i];
+          if (!add(edge.to, addTransportCosts(cur.cost, edge.cost ?? {}), cur, edge)) capHit = true;
+        }
+        if (!capHit) {
+          let w = 0;
+          for (let i = 0; i < expandedGlobalFrom.length; i++) if (!dominatesCost(cur.cost, expandedGlobalFrom[i])) expandedGlobalFrom[w++] = expandedGlobalFrom[i];
+          expandedGlobalFrom.length = w;
+          expandedGlobalFrom.push(cur.cost);
+        }
+      }
+    }
+    if (activeBroadcasts) {
+      for (let i = 0; i < activeBroadcasts.length; i++) {
+        const { edge, nextCost } = activeBroadcasts[i];
+        let dominated = false;
+        for (let j = 0; j < expandedGlobalTo.length; j++) if (dominatesCost(expandedGlobalTo[j], nextCost)) { dominated = true; break; }
+        if (dominated) continue;
+        let capHit = false;
+        for (let j = 0; j < allNodes.length; j++) {
+          if (!add(allNodes[j], nextCost, cur, edge)) capHit = true;
+        }
+        if (!capHit) {
+          let w = 0;
+          for (let j = 0; j < expandedGlobalTo.length; j++) if (!dominatesCost(nextCost, expandedGlobalTo[j])) expandedGlobalTo[w++] = expandedGlobalTo[j];
+          expandedGlobalTo.length = w;
+          expandedGlobalTo.push(nextCost);
+        }
+      }
+    }
+  }
   return paths;
 }
 
@@ -400,108 +613,237 @@ export function transportReachabilityPaths(world, state, memberId, initial, { cl
   typedRoutes, transportBudgetOverride, _physicalUpper = false, _proofLower = false, _skipNoop = false, _requireReturn = false } = {}) {
   const member = state.members.find(value => value.id === memberId), owned = new Set(claimed ?? member.unlocked ?? []);
   const overrides = sectionOverrides ?? member.sectionOverrides ?? {};
+  const topCache = !_skipNoop && typedRoutes === undefined && transportBudgetOverride === undefined ? evaluationCache(transportMemo, 'reachabilityTop', world, state) : null;
+  const topKey = topCache && JSON.stringify([memberId, [...owned].sort(), overrides, [...initial], _requireReturn]);
+  if (topCache) {
+    const hit = topCache.get(topKey);
+    if (hit && hit.transportRoutes === transportRoutes && hit.transportFactsByMember === transportFactsByMember && hit.lodestones === lodestones) return hit.result;
+  }
   if (!_skipNoop && typedRoutes === undefined && automaticTransportEnabled(state) && transportAccessEnabled(state)) {
     const common = { claimed: owned, sectionOverrides: overrides, transportRoutes, transportFactsByMember, lodestones, transportMemo,
-      transportBudgetOverride: {}, _skipNoop: true };
+      transportBudgetOverride: EMPTY_BUDGET, _skipNoop: true };
     const lower = transportReachabilityPaths(world, state, memberId, initial, { ...common, typedRoutes: EMPTY_ROUTES, _proofLower: true });
     const upper = transportReachabilityPaths(world, state, memberId, initial, { ...common,
       typedRoutes: physicalTransportRoutes(world, state, memberId, { transportRoutes, transportFactsByMember, sectionOverrides: overrides, transportMemo }), _physicalUpper: true });
-    if (lower.size === upper.size && [...upper.keys()].every(id => lower.has(id))) { lower.transportNoop = true; return lower; }
+    if (lower.size === upper.size && [...upper.keys()].every(id => lower.has(id))) {
+      const result = new Map(lower);
+      result.transportNoop = true;
+      if (lower.returnPaths) Object.defineProperty(result, 'returnPaths', { value: lower.returnPaths });
+      topCache?.set(topKey, { transportRoutes, transportFactsByMember, lodestones, result });
+      return result;
+    }
   }
   const routes = typedRoutes ?? evaluateTransportRoutes(world, state, memberId, { transportRoutes, transportFactsByMember, sectionOverrides: overrides, transportMemo });
   const f2p = state.rules?.['content.f2p'] !== false, cache = world.cacheWalking;
-  const admittedBases = new Set(routes.filter(route => route.available).flatMap(route => [route.from, route.to]).filter(Boolean).map(baseOf));
-  const eligible = id => typeof id === 'string' && owned.has(baseOf(id)) && (cache ? !componentBlocked(world, id, overrides)
-    && (!cache.blockedRegions?.has(baseOf(id)) || admittedBases.has(baseOf(id)))
-    && (!f2p || (cache.components.has(id) ? cache.components.get(id).free === true : sectionIsFree(world, baseOf(id), id.split('-')[1] ?? '0')))
-    : overrides[`${baseOf(id)}-${id.split('-')[1] ?? '0'}`] !== false && (!f2p || sectionIsFree(world, baseOf(id), id.split('-')[1] ?? '0')));
-  const topology = cache?.topology ?? world.sectionTopology;
-  const inTopology = id => {
-    const base = baseOf(id), part = id.split('-')[1] ?? '0';
-    const canonical = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
-    return id === canonical && Boolean(topology?.get(base)?.has(part));
+  const admittedBases = new Set();
+  for (let i = 0; i < routes.length; i++) {
+    const route = routes[i];
+    if (!route.available) continue;
+    if (route.from) admittedBases.add(baseOf(route.from));
+    if (route.to) admittedBases.add(baseOf(route.to));
+  }
+  let anyBlockedOverride = false;
+  for (const key in overrides) if (overrides[key] === false) { anyBlockedOverride = true; break; }
+  const eligibleCache = new Map();
+  const eligible = id => {
+    if (typeof id !== 'string') return false;
+    const known = eligibleCache.get(id);
+    if (known !== undefined) return known;
+    const base = baseOf(id);
+    const ok = owned.has(base) && (cache ? (!anyBlockedOverride || !componentBlocked(world, id, overrides))
+      && (!cache.blockedRegions?.has(base) || admittedBases.has(base))
+      && (!f2p || (cache.components.has(id) ? cache.components.get(id).free === true : sectionIsFree(world, base, partOf(id))))
+      : (!anyBlockedOverride || overrides[`${base}-${partOf(id)}`] !== false) && (!f2p || sectionIsFree(world, base, partOf(id))));
+    eligibleCache.set(id, ok);
+    return ok;
   };
+  const topology = cache?.topology ?? world.sectionTopology;
   const graphCache = evaluationCache(transportMemo, 'graphs', world, state);
-  const extras = graphCache ? [...new Set(initial)].filter(id => eligible(id) && !inTopology(id)).sort() : [];
-  const graphKey = graphCache && JSON.stringify([memberId, [...owned].sort(), overrides, extras, _physicalUpper, _proofLower]);
+  const graphKey = graphCache && JSON.stringify([memberId, [...owned].sort(), overrides, _physicalUpper, _proofLower]);
   const previous = graphCache?.get(graphKey);
   const cached = previous?.routes === routes ? previous : null;
-  let graph = cached?.graph ?? new Map();
-  const nodes = cached?.nodes ?? new Set(initial);
+  const graph = cached?.graph ?? new Map();
+  const baseNodes = cached?.baseNodes ?? new Set();
+  const globalFrom = cached?.globalFrom ?? [];
+  const externalIncomingBases = cached?.externalIncomingBases ?? new Set();
   const edge = (from, to, cost = {}) => {
     if (!eligible(from) || !eligible(to)) return;
-    nodes.add(from); nodes.add(to);
-    if (!graph.has(from)) graph.set(from, []); graph.get(from).push({ to, cost });
+    baseNodes.add(from); baseNodes.add(to);
+    let list = graph.get(from);
+    if (!list) { list = []; graph.set(from, list); }
+    list.push({ to, cost });
   };
   if (!cached) {
-    // Every node and edge target must be eligible, which requires an owned
-    // base: other bases add nothing, so skip them without changing the order.
-    for (const [base, parts] of cache?.topology ?? world.sectionTopology ?? []) if (owned.has(base)) for (const [part, incoming] of parts) {
-      const to = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
-      if (eligible(to)) nodes.add(to);
-      for (const source of incoming) if (cache || isWalkingSectionEdge(world, base, part, source)) edge(!cache && source.endsWith('-0') ? baseOf(source) : source, to);
+    // At the 64-label limit discovery order affects which journeys survive.
+    // Walk the topology in its authored order, independent of unlock order.
+    const visitBase = (base, parts) => {
+      for (const [part, incoming] of parts) {
+        const to = cache ? `${base}-${part}` : part === '0' ? base : `${base}-${part}`;
+        if (eligible(to)) baseNodes.add(to);
+        for (const source of incoming) {
+          if (cache || isWalkingSectionEdge(world, base, part, source)) {
+            const sourceBase = baseOf(source);
+            if (!owned.has(sourceBase)) externalIncomingBases.add(sourceBase);
+            edge(!cache && source.endsWith('-0') ? sourceBase : source, to);
+          }
+        }
+      }
+    };
+    if ((cache || world.componentNodes) && topology && topology.size > owned.size * 2) {
+      const order = topologyOrderFor(topology);
+      const ownedOrdered = [];
+      for (const base of owned) {
+        const idx = order.get(base);
+        if (idx !== undefined) ownedOrdered.push([idx, base]);
+      }
+      ownedOrdered.sort((a, b) => a[0] - b[0]);
+      for (let i = 0; i < ownedOrdered.length; i++) {
+        const base = ownedOrdered[i][1];
+        visitBase(base, topology.get(base));
+      }
+    } else {
+      for (const [base, parts] of topology ?? []) if (owned.has(base)) visitBase(base, parts);
     }
-    for (const leg of transportEdges(routes)) edge(leg.from, leg.to, leg.cost);
-    for (const route of routes) if (route.available && route.global && eligible(route.to)) for (const from of nodes) edge(from, route.to, route.cost);
+    for (const leg of transportEdges(routes)) {
+      const fromBase = baseOf(leg.from);
+      if (!owned.has(fromBase) && owned.has(baseOf(leg.to))) externalIncomingBases.add(fromBase);
+      edge(leg.from, leg.to, leg.cost);
+    }
+    for (let i = 0; i < routes.length; i++) {
+      const route = routes[i];
+      if (route.available && route.global && eligible(route.to)) {
+        baseNodes.add(route.to);
+        globalFrom.push({ to: route.to, cost: route.cost ?? {} });
+      }
+    }
   }
-  const seeds = [...initial].filter(eligible).map(id => ({ id }));
+  // Preserve initial-first insertion order for return paths while reusing the
+  // topology/transport graph across callers with different walking roots.
+  const nodes = new Set(initial);
+  for (const id of baseNodes) nodes.add(id);
+  const seeds = [];
+  for (const id of initial) if (eligible(id)) seeds.push({ id });
   const cachedBudget = cached && cached.facts === transportFactsByMember ? cached.budget : undefined;
   const defaultBudget = transportBudgetOverride == null
     ? (cachedBudget ?? transportBudget(state, memberId, transportFactsByMember, world, undefined, transportMemo))
     : cachedBudget;
   const budget = transportBudgetOverride ?? defaultBudget;
-  if (!cached) graphCache?.set(graphKey, { graph, nodes, routes, facts: transportFactsByMember, budget: defaultBudget });
+  if (!cached) graphCache?.set(graphKey, { graph, baseNodes, globalFrom, externalIncomingBases, routes, facts: transportFactsByMember, budget: defaultBudget });
   else if (cached.budget === undefined && defaultBudget !== undefined) { cached.facts = transportFactsByMember; cached.budget = defaultBudget; }
-  const outward = affordableTransportPaths(seeds, graph, budget);
-  if (_physicalUpper || !_requireReturn && (!automaticTransportEnabled(state) || !transportAccessEnabled(state))) return outward;
+  const reachCache = evaluationCache(transportMemo, 'reachabilityPaths', world, state);
+  const reachKey = reachCache && JSON.stringify([graphKey, [...initial], _requireReturn]);
+  if (reachCache) {
+    const prev = reachCache.get(reachKey);
+    if (prev && prev.transportRoutes === transportRoutes && prev.routes === routes && prev.budget === budget && prev.lodestones === lodestones) {
+      topCache?.set(topKey, { transportRoutes, transportFactsByMember, lodestones, result: prev.result });
+      return prev.result;
+    }
+  }
+  const outward = affordableTransportPaths(seeds, graph, budget, undefined, globalFrom.length ? { globalFrom } : undefined);
+  if (_physicalUpper || !_requireReturn && (!automaticTransportEnabled(state) || !transportAccessEnabled(state))) {
+    reachCache?.set(reachKey, { transportRoutes, routes, budget, lodestones, result: outward });
+    topCache?.set(topKey, { transportRoutes, transportFactsByMember, lodestones, result: outward });
+    return outward;
+  }
   // The original walking bound remains the only journey root. A typed
   // arrival must have a directed return with the combined journey affordable;
   // ownership or a newly reached endpoint cannot provide a free return.
   const landing = destination => {
     const candidates = cache ? componentLocations(world, destination, { landing: true })
       : [destination.endsWith('-0') ? baseOf(destination) : destination];
-    const reached = candidates.filter(id => nodes.has(id) && eligible(id));
-    return reached.length === 1 ? reached[0] : null;
+    let hit = null;
+    for (let i = 0; i < candidates.length; i++) {
+      const id = candidates[i];
+      if (nodes.has(id) && eligible(id)) {
+        if (hit !== null) return null;
+        hit = id;
+      }
+    }
+    return hit;
   };
-  const returns = (member.teleports ?? []).filter(teleport => teleport.available
-    && (!teleport.consumable || state.rules?.['roll.consumableTeleports']))
-    .map(teleport => landing(teleport.destination)).filter(Boolean);
+  const returns = [];
+  for (const teleport of member.teleports ?? []) {
+    if (teleport.available && (!teleport.consumable || state.rules?.['roll.consumableTeleports'])) {
+      const to = landing(teleport.destination);
+      if (to) returns.push(to);
+    }
+  }
   const catalogue = transportRoutes ?? TRANSPORT_ROUTES;
-  for (const stone of lodestones) if ((!f2p || stone.f2p) && world.chunks.has(stone.chunkId)) {
-    const to = landing(stone.location ?? stone.chunkId);
-    // A reached retained activation site cannot bypass reviewed special-build,
-    // quest, explicit override or consumable requirements for that same site.
-    if (to && outward.has(to) && reviewedLodestoneUsable(catalogue, routes, stone, to, _proofLower)) returns.push(to);
+  const rowsById = indexTransportRows(routes);
+  for (let i = 0; i < lodestones.length; i++) {
+    const stone = lodestones[i];
+    if ((!f2p || stone.f2p) && world.chunks.has(stone.chunkId)) {
+      const to = landing(stone.location ?? stone.chunkId);
+      // A reached retained activation site cannot bypass reviewed special-build,
+      // quest, explicit override or consumable requirements for that same site.
+      if (to && outward.has(to) && reviewedLodestoneUsable(catalogue, routes, stone, to, _proofLower, rowsById)) returns.push(to);
+    }
   }
-  // These are existing confirmed personal teleports or reached activation
-  // sites with a unique existing landing. No roll-only chunk creates an edge.
-  if (returns.length) {
-    // Activation/return links depend on the outward roots; keep them outside
-    // the memoized graph and never promote a previous arrival into a root.
-    graph = new Map([...graph].map(([id, edges]) => [id, [...edges]]));
-    for (const to of returns) for (const from of nodes) edge(from, to);
-  }
+  // Reverse local legs directly; global/return broadcasts expand on demand in
+  // original graph order while dominance pruning skips redundant O(V*G) sweeps.
   const reverse = new Map();
-  for (const [from, edges] of graph) for (const leg of edges) {
-    if (!reverse.has(leg.to)) reverse.set(leg.to, []);
-    reverse.get(leg.to).push({ to: from, cost: leg.cost });
+  function reverseLeg(to, from, cost) {
+    let list = reverse.get(to);
+    if (!list) reverse.set(to, list = []);
+    list.push({ to: from, cost });
+  }
+  for (const [from, edges] of graph) {
+    for (let i = 0; i < edges.length; i++) reverseLeg(edges[i].to, from, edges[i].cost);
+  }
+  let reverseGlobalEdges;
+  if (globalFrom.length || returns.length) {
+    const globalToBySource = new Map();
+    const addGlobal = (src, cost) => {
+      let list = globalToBySource.get(src);
+      if (!list) globalToBySource.set(src, list = []);
+      list.push({ cost });
+    };
+    for (let i = 0; i < globalFrom.length; i++) addGlobal(globalFrom[i].to, globalFrom[i].cost);
+    for (let i = 0; i < returns.length; i++) addGlobal(returns[i], {});
+    const allNodes = [];
+    for (const from of graph.keys()) allNodes.push(from);
+    for (const id of nodes) if (!graph.has(id) && eligible(id)) allNodes.push(id);
+    reverseGlobalEdges = { globalToBySource, allNodes, interleave: true };
   }
   const returnSeeds = [...seeds];
   // A usable home teleport can land just outside claimed territory and walk
   // back in. Prove that return against these same roots, without admitting the
   // outside landing as an outward task/resource node. Availability's internal
   // proof already supplies its own candidate bound, so it never recurses here.
-  if (!_requireReturn) for (const route of routes) if (route.available && route.global && route.to && !owned.has(baseOf(route.to))) {
-    const anchor = transportReachabilityPaths(world, state, memberId, initial, { claimed: new Set([...owned, baseOf(route.to)]),
-      sectionOverrides: overrides, transportRoutes, transportFactsByMember, lodestones, transportMemo, typedRoutes: routes,
-      transportBudgetOverride: budget, _requireReturn: true, _skipNoop: true });
-    for (const cost of anchor.returnPaths?.get(route.to) ?? []) for (const id of nodes) returnSeeds.push({ id, cost: addTransportCosts(route.cost ?? {}, cost) });
+  // Soundness of externalIncomingBases assumes non-negative route costs and
+  // initial roots inside claimed territory (a landing with no direct edge into
+  // claimed territory could only reach roots via another global teleport, which
+  // is already available directly at no greater cost).
+  if (!_requireReturn) for (let i = 0; i < routes.length; i++) {
+    const route = routes[i];
+    if (route.available && route.global && route.to && !owned.has(baseOf(route.to)) && externalIncomingBases.has(baseOf(route.to))) {
+      const anchor = transportReachabilityPaths(world, state, memberId, initial, { claimed: new Set([...owned, baseOf(route.to)]),
+        sectionOverrides: overrides, transportRoutes, transportFactsByMember, lodestones, transportMemo, typedRoutes: routes,
+        transportBudgetOverride: budget, _requireReturn: true, _skipNoop: true });
+      const anchorCosts = anchor.returnPaths?.get(route.to);
+      if (anchorCosts?.length) {
+        for (const cost of anchorCosts) for (const id of nodes)
+          returnSeeds.push({ id, cost: addTransportCosts(route.cost ?? {}, cost) });
+      }
+    }
   }
-  const back = affordableTransportPaths(returnSeeds, reverse, budget);
-  const roundTrips = new Map([...outward].map(([id, costs]) => [id, costs.filter(outCost => (back.get(id) ?? [])
-    .some(backCost => affordableTransportCost(addTransportCosts(outCost, backCost), budget)))])
-    .filter(([, costs]) => costs.length));
+  const back = affordableTransportPaths(returnSeeds, reverse, budget, undefined, reverseGlobalEdges);
+  const roundTrips = new Map();
+  for (const [id, costs] of outward) {
+    const backCosts = back.get(id);
+    if (!backCosts?.length) continue;
+    const validCosts = [];
+    for (let i = 0; i < costs.length; i++) {
+      const outCost = costs[i];
+      for (let j = 0; j < backCosts.length; j++) {
+        if (affordableTransportCost(addTransportCosts(outCost, backCosts[j]), budget)) { validCosts.push(outCost); break; }
+      }
+    }
+    if (validCosts.length) roundTrips.set(id, validCosts);
+  }
   Object.defineProperty(roundTrips, 'returnPaths', { value: back });
+  reachCache?.set(reachKey, { transportRoutes, routes, budget, lodestones, result: roundTrips });
+  topCache?.set(topKey, { transportRoutes, transportFactsByMember, lodestones, result: roundTrips });
   return roundTrips;
 }
 

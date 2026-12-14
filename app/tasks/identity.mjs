@@ -1,7 +1,6 @@
 import { datasetValue, selectedDataset } from "../dataset-runtime.mjs";
 import { trimTaskStars } from '../import-output.mjs';
 import { identityValue, identityEntries, isIdentityDictionary } from './identity-dictionary.mjs';
-import { identityRegistryVersion, authoredTasks, authoredEntities, authoredGoals, authoredSources } from '../data/identity-registry.mjs';
 
 const normalized = value => String(value).normalize('NFC');
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -35,42 +34,81 @@ function register(value) {
   entryMap.set(value.id, entry); addAlias(aliasMap, value.id, value.id);
   for (const alias of aliases) addAlias(aliasMap, alias, value.id);
 }
-for (const [id, category, rawLabel, oldLabels = []] of authoredTasks) {
-  register({ id, kind: 'task', category, label: plain(rawLabel), rawLabel,
-    aliases: [rawLabel, legacyTaskId(category, rawLabel), ...oldLabels.flatMap(old => {
-      const [oldCategory, label] = Array.isArray(old) ? old : [category, old];
-      return [label, legacyTaskId(oldCategory, label)];
-    })] });
+// In Node, record the identity-registry values before verifiedProgressAliases
+// so materializeDatasetValues() preserves canonical key order without forcing
+// browser startup to fetch or decode the deferred identity bundle.
+if (typeof process !== 'undefined' && process.versions?.node) {
+  datasetValue("app/data/identity-registry.mjs#identityRegistryVersion");
+  datasetValue("app/data/identity-registry.mjs#authoredTasks");
+  datasetValue("app/data/identity-registry.mjs#authoredEntities");
+  datasetValue("app/data/identity-registry.mjs#authoredGoals");
+  datasetValue("app/data/identity-registry.mjs#authoredSources");
 }
 // Exact, metadata-reviewed progress seams from the 2026-10-08 parity audit.
 // These identify challenge objectives only: they grant no personal quests,
 // inventory or usable teleports. Unreviewed quest skill clones stay unresolved.
 export const verifiedProgressAliases = datasetValue("app/tasks/identity.mjs#verifiedProgressAliases");
-const verifiedProgressKeys = new Set();
-for (const [id, category, rawLabel] of verifiedProgressAliases) {
-  const alias = legacyTaskId(category, rawLabel);
-  verifiedProgressKeys.add(alias);
-  register({ ...entryMap.get(id), aliases: [rawLabel, alias] });
+let verifiedProgressKeys;
+function ensureVerifiedProgressKeys() {
+  if (verifiedProgressKeys) return verifiedProgressKeys;
+  verifiedProgressKeys = new Set();
+  for (const [, category, rawLabel] of verifiedProgressAliases) verifiedProgressKeys.add(legacyTaskId(category, rawLabel));
+  return verifiedProgressKeys;
 }
 export function isVerifiedProgressAlias(category, rawLabel) {
-  return verifiedProgressKeys.has(legacyTaskId(category, rawLabel));
+  return ensureVerifiedProgressKeys().has(legacyTaskId(category, rawLabel));
 }
-for (const [id, kind, name, oldNames = []] of authoredEntities) {
-  register({ id, kind: 'entity', entityKind: kind, label: name, aliases: [] });
-  for (const alias of [name, ...oldNames]) {
-    addEntityAlias(kind, alias, id);
-    // Reference stars and [+] are presentation/table markers, not entities.
-    addEntityAlias(kind, normalized(alias).replaceAll('*', '').replaceAll('[+]', ''), id);
+// Build the 40k+ authored identity maps lazily on first lookup so browser
+// startup never decodes, freezes and NFC-normalizes megabytes of registry data
+// before the picker screen even fetches /api/state.
+let identityMapsReady = false;
+let identityRegistryVersionCache;
+function ensureIdentityMaps() {
+  if (identityMapsReady) return;
+  const version = datasetValue("app/data/identity-registry.mjs#identityRegistryVersion");
+  const authoredTasks = datasetValue("app/data/identity-registry.mjs#authoredTasks");
+  const authoredEntities = datasetValue("app/data/identity-registry.mjs#authoredEntities");
+  const authoredGoals = datasetValue("app/data/identity-registry.mjs#authoredGoals");
+  const authoredSources = datasetValue("app/data/identity-registry.mjs#authoredSources");
+  try {
+    identityRegistryVersionCache = version;
+    for (const [id, category, rawLabel, oldLabels = []] of authoredTasks) {
+      register({ id, kind: 'task', category, label: plain(rawLabel), rawLabel,
+        aliases: [rawLabel, legacyTaskId(category, rawLabel), ...oldLabels.flatMap(old => {
+          const [oldCategory, label] = Array.isArray(old) ? old : [category, old];
+          return [label, legacyTaskId(oldCategory, label)];
+        })] });
+    }
+    for (const [id, category, rawLabel] of verifiedProgressAliases) {
+      const alias = legacyTaskId(category, rawLabel);
+      register({ ...entryMap.get(id), aliases: [rawLabel, alias] });
+    }
+    for (const [id, kind, name, oldNames = []] of authoredEntities) {
+      register({ id, kind: 'entity', entityKind: kind, label: name, aliases: [] });
+      for (const alias of [name, ...oldNames]) {
+        addEntityAlias(kind, alias, id);
+        // Reference stars and [+] are presentation/table markers, not entities.
+        addEntityAlias(kind, normalized(alias).replaceAll('*', '').replaceAll('[+]', ''), id);
+      }
+    }
+    for (const [id, kind, rawLabel, aliases = [], category = kind === 'equipment' ? 'BiS' : 'Extra'] of authoredGoals) {
+      register({ id, kind, category, label: plain(rawLabel), rawLabel,
+        aliases: [rawLabel, legacyTaskId(category, rawLabel), ...aliases] });
+    }
+    for (const [id, names, objectives] of authoredSources) for (const name of names) for (const objective of objectives) addAlias(sourceMap, `${objective}\u0000${normalized(name)}`, id);
+    // The authored maps are complete and read-only from here: shared keys keep
+    // their IDs, in insertion order, as a frozen array.
+    for (const map of [aliasMap, entityMap, sourceMap]) for (const [key, ids] of map) if (typeof ids !== 'string') map.set(key, Object.freeze([...ids]));
+    identityMapsReady = true;
+  } catch (error) {
+    entryMap.clear();
+    aliasMap.clear();
+    entityMap.clear();
+    sourceMap.clear();
+    identityRegistryVersionCache = undefined;
+    throw error;
   }
 }
-for (const [id, kind, rawLabel, aliases = [], category = kind === 'equipment' ? 'BiS' : 'Extra'] of authoredGoals) {
-  register({ id, kind, category, label: plain(rawLabel), rawLabel,
-    aliases: [rawLabel, legacyTaskId(category, rawLabel), ...aliases] });
-}
-for (const [id, names, objectives] of authoredSources) for (const name of names) for (const objective of objectives) addAlias(sourceMap, `${objective}\u0000${normalized(name)}`, id);
-// The authored maps are complete and read-only from here: shared keys keep
-// their IDs, in insertion order, as a frozen array.
-for (const map of [aliasMap, entityMap, sourceMap]) for (const [key, ids] of map) if (typeof ids !== 'string') map.set(key, Object.freeze([...ids]));
 const idsOf = value => typeof value === 'string' ? [value] : value;
 
 /** Explicit PickerId is an authored rename seam. Unregistered custom/fixture
@@ -80,6 +118,7 @@ const idsOf = value => typeof value === 'string' ? [value] : value;
 export function permanentTaskId(category, rawLabel, data = {}) {
   if (typeof data?.PickerId === 'string' && (data.PickerId.startsWith('rs3:task:')
     || selectedDataset.capabilities.independent === true && data.PickerId.startsWith(`${selectedDataset.identityNamespace}:activity:`))) return data.PickerId;
+  ensureIdentityMaps();
   const ids = [...(idsOf(aliasMap.get(legacyTaskId(category, rawLabel))) ?? [])];
   if (ids.length === 1) return ids[0];
   const semantic = semanticCandidates(legacyTaskId(category, rawLabel), category);
@@ -88,6 +127,7 @@ export function permanentTaskId(category, rawLabel, data = {}) {
 export function entityId(kind, name, data = {}) {
   const explicit = data?.PickerEntityId ?? data?.PickerId;
   if (typeof explicit === 'string' && explicit.startsWith('rs3:entity:')) return explicit;
+  ensureIdentityMaps();
   const candidates = entityMap.get(`${kind}\u0000${normalized(name)}`)
     ?? entityMap.get(`${kind}\u0000${normalized(name).replaceAll('*', '').replaceAll('[+]', '')}`);
   return typeof candidates === 'string' ? candidates : `rs3:unregistered:${encodeURIComponent(kind)}:${encodeURIComponent(normalized(name))}`;
@@ -154,11 +194,13 @@ function semanticCandidates(id, category) {
   return goals;
 }
 export function resolveTaskAlias(id, { category } = {}) {
+  ensureIdentityMaps();
   const entries = { get: candidate => entryMap.get(candidate) ?? semanticEntry(candidate) };
   return result(id, idsOf(aliasMap.get(id)) ?? semanticCandidates(id, category), entries, category);
 }
 /** O(1) static resolution plus a small persisted registry overlay. */
 export function resolveIdentity(id, registry, category) {
+  ensureIdentityMaps();
   const sparseEntries = isIdentityDictionary(registry?.entries), sparseAliases = isIdentityDictionary(registry?.aliases);
   const saved = candidatesOf(sparseAliases ? identityValue(registry.aliases, id) : registry?.aliases?.[id]);
   const ids = [...(idsOf(aliasMap.get(id)) ?? semanticCandidates(id, category)), ...saved];
@@ -167,11 +209,13 @@ export function resolveIdentity(id, registry, category) {
   return result(id, ids, entries, category);
 }
 export function lookupPermanentId(id) {
+  ensureIdentityMaps();
   const value = entryMap.get(id) ?? semanticEntry(id);
   return value ? { ...value, aliases: [...value.aliases] } : null;
 }
 export function authoredIdentityRegistry() {
-  return { schemaVersion: identityRegistryVersion,
+  ensureIdentityMaps();
+  return { schemaVersion: identityRegistryVersionCache,
     entries: Object.fromEntries([...entryMap].map(([id, value]) => [id, { ...value, aliases: [...value.aliases] }])),
     aliases: Object.fromEntries([...aliasMap].map(([alias, ids]) => [alias, typeof ids === 'string' ? ids : [...ids]])), unresolved: [] };
 }
@@ -181,6 +225,7 @@ export function authoredIdentityRegistry() {
  * lookupIds builds a narrow lookup-only index; omit it for resolve/snapshot. */
 export function buildIdentityIndex(catalogue = [], { savedRegistry, taskMap = {}, history, mappingIds, lookupIds, onIndexBuiltForTests } = {}) {
   if (!Array.isArray(catalogue)) throw new TypeError('Identity catalogue must be an array');
+  ensureIdentityMaps();
   // Potential generated rows are a lookup surface. Snapshot mutable inputs,
   // but defer merged metadata until an objective needs a public entry.
   // Alias candidates remain complete, including unselected competing targets.
@@ -395,7 +440,7 @@ export function buildIdentityIndex(catalogue = [], { savedRegistry, taskMap = {}
         if (combined.size) savedAliases[alias] = combined.size === 1 ? combined.values().next().value : [...combined];
       }
     }
-    return { schemaVersion: identityRegistryVersion, entries: rows, aliases: savedAliases, unresolved: [...(savedRegistry?.unresolved ?? [])] };
+    return { schemaVersion: identityRegistryVersionCache, entries: rows, aliases: savedAliases, unresolved: [...(savedRegistry?.unresolved ?? [])] };
   };
   return Object.freeze({ resolve, lookup, snapshot, get registry() { return snapshot(); } });
 }

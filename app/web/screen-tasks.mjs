@@ -390,7 +390,13 @@ export function createScreenTasks(c) {
     if (!allowBeforeSelected && (c.result?.memberId !== c.memberId || c.result.stateRevision !== c.state.revision)) return;
     const request = { scope, promise: cache.ensure({ allowBeforeSelected }) }; c.duoLoading = request;
     const currentScope = () => c.duoEnabled() && !c.hasProvisionalTasks() && scope === `${c.state.revision}:${c.memberId}:${c.sandbox.signature()}`;
-    request.promise.catch(error => { if (currentScope()) { c.duoLoadError = error.code === 'TASK_RESULTS_UNAVAILABLE' ? 'waiting' : error.message; c.renderTasks(); } }).finally(() => {
+    request.promise.catch(error => {
+      if (currentScope()) {
+        c.duoLoadError = error.code === 'TASK_RESULTS_UNAVAILABLE' ? 'waiting' : error.message;
+        if (c.duoLoadError !== 'waiting' && error.name !== 'AbortError') c.perfHud?.interactions?.tasks(true);
+        c.renderTasks();
+      }
+    }).finally(() => {
       if (c.duoLoading !== request) return;
       c.duoLoading = undefined;
     });
@@ -485,6 +491,25 @@ export function createScreenTasks(c) {
       if (!detailed) throw new Error('This task is no longer in the current calculation. Refresh Tasks.');
       return { task: detailed, result, describeRule, locationName: placeName };
     } });
+  }
+
+  async function ensureBiSResult(ownerId) {
+    const revision = c.state.revision, key = `${revision}:${ownerId}`;
+    c.bisResults ??= new Map(); c.bisResultRequests ??= new Map();
+    const existing = [c.fullResult, c.result, c.duoDetails?.get(key), c.bisResults.get(key)]
+      .find(value => value?.memberId === ownerId && value.stateRevision === revision && value.currentBiS);
+    if (existing) return existing;
+    if (!c.bisResultRequests.has(key)) {
+      const loadDefs = c.ensurePanelDefinitions ?? c.ensureFullDefinitions;
+      const request = Promise.all([c.api(`/api/tasks?view=bis-v1&memberId=${encodeURIComponent(ownerId)}`), loadDefs?.()]).then(([value]) => value);
+      c.bisResultRequests.set(key, request);
+      request.finally(() => c.bisResultRequests.delete(key)).catch(() => {});
+    }
+    const value = c.bisResults.get(key) ?? await c.bisResultRequests.get(key);
+    if (revision !== c.state.revision || value.stateRevision !== revision || value.memberId !== ownerId) throw new Error('The saved gear changed while loading. Try again.');
+    if (c.bisResults.size >= c.state.members.length) c.bisResults.clear();
+    c.bisResults.set(key, value);
+    return value;
   }
 
   async function ensureDuoDetails(ownerId, guardDialog = true, requireDuo = true) {
@@ -648,6 +673,7 @@ export function createScreenTasks(c) {
   }
 
   function renderTasks() {
+    c.deferredTaskRender = false;
     // Hydrating authoritative state must not erase the inert first paint while
     // its calculator is still pending. Keep filtering usable in this interval.
     if (typeof c.startupSnapshot !== 'undefined' && c.startupSnapshot) {
@@ -750,6 +776,10 @@ export function createScreenTasks(c) {
     if (!areaList.parentElement || areaList.parentElement.open) areaList.replaceChildren(c.list(view?.access.areas ?? []));
     c.taskRenderDone = c.paintTaskJobs(jobs, generation).then(async painted => {
       if (painted && generation === c.taskRenderGeneration) c.taskFocus?.finish();
+      const viewCurrent = () => generation === c.taskRenderGeneration && view && view === c.result && view.memberId === c.memberId && view.stateRevision === c.state?.revision
+        && (!groupOn || duoReady) && !(c.inlineTaskResult && c.latestEventRevision > view.stateRevision);
+      // DOM rows are already committed here; interactions.tasks() schedules the standard two-frame paint check.
+      if (painted && viewCurrent()) c.perfHud?.interactions?.tasks(false, viewCurrent);
       if (painted && typeof requestAnimationFrame === 'function') await new Promise(resolve => requestAnimationFrame(resolve));
       if (!painted || generation !== c.taskRenderGeneration) { c.cancelPendingTaskWindows?.(generation); return false; }
       if (typeof c.inlineTaskResult === 'undefined' || !c.inlineTaskResult) c.settlePendingTaskWindows?.(generation);
@@ -762,7 +792,7 @@ export function createScreenTasks(c) {
   // View-only links never start calculations; a player's next visit fills them in.
   const viewerTaskWait = () => `Tasks will appear here when ${c.state.members.map(owner => owner.name).join(' or ')} opens the picker. This page updates by itself.`;
 
-  Object.assign(c, { viewerTaskWait, buildTaskFactsCache, taskFacts, backlogForm, taskRow, paintTaskJobs, settlePendingTaskWindows, cancelPendingTaskWindows, taskWindows, revealTaskRow, grouped, activeTaskFilters, bindTaskSearch, renderBacklog, renderCompleted, duoEnabled, duoResults, startDuoTaskLoad, duoInspectionResults, startDuoInspectionLoad, refreshDuoInspection, ensureDuoDetails, attachDuoHover, duoView, renderDuoTasks, renderTasks });
+  Object.assign(c, { viewerTaskWait, buildTaskFactsCache, taskFacts, backlogForm, taskRow, paintTaskJobs, settlePendingTaskWindows, cancelPendingTaskWindows, taskWindows, revealTaskRow, grouped, activeTaskFilters, bindTaskSearch, renderBacklog, renderCompleted, duoEnabled, duoResults, startDuoTaskLoad, duoInspectionResults, startDuoInspectionLoad, refreshDuoInspection, ensureBiSResult, ensureDuoDetails, attachDuoHover, duoView, renderDuoTasks, renderTasks });
 
   if (typeof createTaskFocus === 'function') c.taskFocus = createTaskFocus({ document, host: () => c.$('active-tasks'),
     scope: () => JSON.stringify([c.duoEnabled(), c.memberId, c.sandbox.signature(), c.dialogGeneration, !!c.$('tool-dialog').open, c.duoTaskView?.filter(), c.duoTaskView?.personalFilter()]),

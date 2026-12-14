@@ -45,7 +45,7 @@ import { resolveSavedTaskId } from '../tasks/migration.mjs';
 import { evaluateRollPool, partnerConnections, createRollPoolCache } from '../core/rules.mjs';
 import { captureProgressSnapshot, buildProgressModel } from '../core/progress-timeline.mjs';
 import { createGameplayFingerprint, canReuseGameplayFieldBytes } from './gameplay-fingerprint.mjs';
-import { createTaskReuseFingerprint } from '../tasks/unlock-reuse.mjs';
+import { createTaskReuseFingerprint, createRollPoolTaskFingerprint } from '../tasks/unlock-reuse.mjs';
 import { projectPlayState, projectPlayStateSteps, PLAY_VIEW } from '../play-view.mjs';
 import { validateOwnedCatalogueMetadata } from '../tasks/owned-catalogue-view.mjs';
 import { projectBrowserState } from '../web/browser-state.mjs';
@@ -1010,12 +1010,13 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       residentDigests.set(state.identityRegistry, hash.digest('hex'));
     }
     const digests = { identityRegistry: residentDigests.get(state.identityRegistry) };
-    fingerprint.seedStatic(state, digests); taskReuseFingerprint.seedStatic(state, digests);
+    fingerprint.seedStatic(state, digests); taskReuseFingerprint.seedStatic(state, digests); rollPoolTaskFingerprint.seedStatic(state, digests);
   }
   let poolState, fullPools, playPools, calculationSnapshot, rollPoolPreparation;
   const readSnapshot = createReadSnapshot(value => structuredClone(value)), claimReadSnapshots = new WeakMap();
   const taskReuseFingerprint = createTaskReuseFingerprint({ ownedCatalogueSemantics });
-  rollPoolCache ??= createRollPoolCache(world, registry, { inputKey: taskReuseFingerprint });
+  const rollPoolTaskFingerprint = createRollPoolTaskFingerprint({ ownedCatalogueSemantics });
+  rollPoolCache ??= createRollPoolCache(world, registry, { inputKey: rollPoolTaskFingerprint });
   const playProjections = new WeakMap();
   function playProjection(state) {
     let projection = playProjections.get(state);
@@ -1995,9 +1996,6 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     for (const listener of listeners) {
       try { listener({ revision: current.revision, ...(renamedMemberIds.length ? { renamedMemberIds } : {}), ...(operation === 'replace' ? { restored: true } : {}), ...(ownershipChanged ? { ownershipChanged: true } : {}), ...(noteEdit ? { noteEdit: true } : {}), ...(choicesChanged ? { choicesChanged: true } : {}) }); } catch { /* A subscriber cannot roll back a committed write. */ }
     }
-    // Let already-requested task lanes receive the committed snapshot before
-    // preparing the response pools.
-    if (ownershipChanged) await new Promise(resolve => setImmediate(resolve));
     if (skipSnapshot) return;
     return cleanup ? structuredClone({ revision: current.revision, taskClaims: current.taskClaims, history: current.history })
       : serializedResult ? { ...await preparedCommandSnapshot(baseline, omitUnchanged, view), ...(receiptResult ? { receipt: receiptResult } : {}) } : cloneCurrent();
@@ -2280,6 +2278,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
         .map(({ key, reference }) => [key, reference.sha256]));
       fingerprint.seedStatic(state, preparedDigests);
       taskReuseFingerprint.seedStatic(state, preparedDigests);
+      rollPoolTaskFingerprint.seedStatic(state, preparedDigests);
       seedResidentFingerprint(state);
       return { state: ownedStorage ? copyState(state) : state, disk, backup, dependencies: importDependencies, fields, summary, restoredMemberIds, digest: createHash('sha256').update(disk).digest('hex'),
         fingerprints: { gameplay: fingerprint.exportStatic(state, serializedFields), tasks: taskReuseFingerprint.exportStatic(state, serializedFields) },

@@ -16,6 +16,39 @@ const fixedNow = 1800000000000;
 const openLiveTimings = (dir, options = {}) => openCollector(dir, { now: () => fixedNow, ...options });
 
 async function temporary(t) { const dir = await mkdtemp(path.join(tmpdir(), 'live-timings-unit-')); t.after(() => rm(dir, { recursive: true, force: true })); return dir; }
+test('player actions keep hourly totals only, with exact budget counts and completed-only percentiles', async t => {
+  const dir = await temporary(t);
+  let now = fixedNow;
+  const open = () => openLiveTimings(dir, { now: () => now });
+  const timings = await open();
+  const sample = { action: 'client-ui-roll', durationMs: 500, outcome: 'shown', repeated: false };
+  const unknown = 'unrecorded private detail';
+  assert.deepEqual(timings.recordClientBatch({ samples: [
+    sample, { ...sample, durationMs: 500.01 }, { ...sample, durationMs: 10000, outcome: 'failed', repeated: true },
+    { ...sample, durationMs: 20000, outcome: 'interrupted' }, { ...sample, action: 'client-ui-results', outcome: 'empty' },
+    { ...sample, action: unknown }, { ...sample, input: unknown }, { ...sample, outcome: unknown },
+    { ...sample, repeated: 1 }, { ...sample, durationMs: -1 }, { ...sample, outcome: 'empty' },
+    { ...sample, stages: {} }, { ...sample, action: 'client-lcp' }, { action: sample.action, durationMs: 120 },
+  ] }), { accepted: 5, rejected: 9 });
+  const first = timings.summary();
+  const roll = first.windows['24h'].find(row => row.action === sample.action);
+  assert.deepEqual([roll.count, roll.completed, roll.overTarget, roll.repeated, roll.failed, roll.aborted], [4, 2, 1, 1, 1, 1]);
+  assert.deepEqual([roll.p90, roll.max], [500.01, 500.01]);
+  assert.equal(first.windows['24h'].find(row => row.action === 'client-ui-results').empty, 1);
+  assert.deepEqual(first.slowest, []);
+  await timings.close();
+  const raw = await readFile(path.join(dir, 'live-timings.json'), 'utf8');
+  assert.ok(!raw.includes(unknown));
+  assert.deepEqual(JSON.parse(raw).recent, []);
+  const restored = await open();
+  t.after(() => restored.close());
+  assert.deepEqual(restored.summary().windows, first.windows);
+  now += 24 * 3600000;
+  assert.equal(restored.summary().windows['24h'].find(row => row.action === sample.action).count, 0);
+  assert.equal(restored.summary().windows['7d'].find(row => row.action === sample.action).count, 4);
+  now += 144 * 3600000;
+  assert.equal(restored.summary().windows['7d'].find(row => row.action === sample.action).count, 0);
+});
 test('bounded summaries, numeric stages, windows, restart and private-byte allowlist', async t => {
   const dir = await temporary(t); let now = 1800000000000;
   let timings = await openLiveTimings(dir, { now: () => now });

@@ -5,6 +5,120 @@ import { createUsageCounter, USAGE_STORAGE_KEY, usageDevice, dialogUsageId, hand
 import { usageEvents } from '../app/web/usage-catalogue.mjs';
 import { usageSummary } from '../app/web/usage-model.mjs';
 import { createScreenUsage } from '../app/web/screen-usage.mjs';
+import { createInteractionTracker, createScreenPerfHud } from '../app/web/perf-hud.mjs';
+
+function trackerFixture() {
+  const c = { state: { revision: 3 }, memberId: 'private', usage: { enabled: true } };
+  const requests = [], frames = [];
+  let at = 0;
+  const tracker = createInteractionTracker(c, row => requests.push(row), {
+    now: () => at, frame: callback => frames.push(callback),
+  });
+  const paint = () => { for (const callback of frames.splice(0)) callback(); };
+  return { c, tracker, requests, advance: ms => { at += ms; }, paint };
+}
+
+test('gameplay timings wait for the requested current list and a paint, discarding superseded results', () => {
+  const { c, tracker, requests, advance, paint } = trackerFixture();
+  const roll = tracker.command('roll');
+  advance(440); tracker.tasks(); paint(); paint();
+  assert.deepEqual(requests, []);
+  roll.waitForTasks(4);
+  c.state.revision = 4; tracker.tasks(); advance(50); paint();
+  assert.deepEqual(requests, []);
+  advance(12); paint(); tracker.tasks(); roll.finish('failed');
+  assert.deepEqual(requests, [{ action: 'client-ui-roll', durationMs: 502, outcome: 'shown', repeated: false }]);
+  tracker.command('set-task-status').waitForTasks(4); tracker.tasks(); paint(); c.state.revision++; paint();
+  tracker.command('set-chunk').waitForTasks(5); c.memberId = 'another'; tracker.tasks();
+  tracker.command('undo').waitForTasks(5); tracker.tasks(true);
+  tracker.command('set-transport-facts').finish('failed');
+  tracker.begin('preview').paint(() => false); paint(); paint();
+  assert.deepEqual(requests.slice(1).map(row => row.outcome), ['interrupted', 'interrupted', 'failed', 'failed', 'interrupted']);
+  assert.ok(!JSON.stringify(requests).includes('private'));
+});
+
+test('rapid repeats require the same opening control, never zoom, filter, typed values or adjacent tasks', () => {
+  const { c, tracker, requests, advance, paint } = trackerFixture();
+  const first = { textContent: 'unrecorded' };
+  for (const target of [first, {}, first]) { tracker.control('tasks:row-name', target); tracker.claimDetails().paint(); advance(400); }
+  advance(1600); tracker.control('tasks:row-name', first); tracker.claimDetails().paint();
+  for (const id of ['dom:zoom-in', 'dom:task-doable', 'dom:task-filter', 'private']) {
+    tracker.control(id, first); tracker.control(id, first);
+  }
+  paint(); paint();
+  assert.deepEqual(requests.map(row => row.repeated), [false, false, true, false, false, false, false, false]);
+  assert.ok(!JSON.stringify(requests).includes('unrecorded'));
+  assert.equal(tracker.begin('unknown'), undefined);
+  c.sessionReadOnly = true; assert.equal(tracker.begin('preview'), undefined);
+  c.sessionReadOnly = false; c.sandbox = { active: true }; assert.equal(tracker.begin('preview'), undefined);
+  c.sandbox.active = false; tracker.begin('preview').paint(); tracker.interrupt(); paint(); paint();
+  assert.equal(requests.at(-1).outcome, 'interrupted');
+});
+
+test('task detail timings wait for async detail rendering or failure instead of painting the placeholder', () => {
+  const { tracker, requests, advance, paint } = trackerFixture();
+  const row = {};
+  tracker.control('tasks:row-name', row);
+  const loaded = tracker.claimDetails();
+  advance(50); paint(); paint();
+  assert.deepEqual(requests, [], 'placeholder paint must not finish async detail timing');
+  advance(850); loaded.paint(() => true); paint(); paint();
+  assert.deepEqual(requests, [{ action: 'client-ui-details', durationMs: 900, outcome: 'shown', repeated: false }]);
+  tracker.control('tasks:row-name', row);
+  const failed = tracker.claimDetails();
+  advance(200); failed.finish('failed');
+  assert.deepEqual(requests[1], { action: 'client-ui-details', durationMs: 200, outcome: 'failed', repeated: true });
+});
+
+test('async tool dialog timings wait for catalogue/history load while sync rules paints immediately', () => {
+  const { tracker, requests, advance, paint } = trackerFixture();
+  const teleportsBtn = {}, historyBtn = {}, rulesBtn = {};
+  tracker.control('dom:teleports-open', teleportsBtn);
+  const teleports = tracker.claimTool('dom:teleports-open');
+  assert.equal(tracker.claimTool('dom:teleports-open'), undefined, 'in-dialog refresh must not emit a duplicate tool sample');
+  advance(40); paint(); paint();
+  assert.deepEqual(requests, [], 'loading placeholder paint must not finish async tool timing');
+  advance(310); teleports.paint(() => true); paint(); paint();
+  assert.deepEqual(requests, [{ action: 'client-ui-tools', durationMs: 350, outcome: 'shown', repeated: false }]);
+  tracker.control('dom:history-open', historyBtn);
+  const history = tracker.claimTool('dom:history-open');
+  advance(120); history.finish('failed');
+  assert.deepEqual(requests[1], { action: 'client-ui-tools', durationMs: 120, outcome: 'failed', repeated: false });
+  tracker.control('dom:rules-open', rulesBtn);
+  advance(15); paint(); paint();
+  assert.deepEqual(requests[2], { action: 'client-ui-tools', durationMs: 15, outcome: 'shown', repeated: false });
+});
+
+test('disabling usage drops queued and in-flight action samples while preserving browser load metrics', async t => {
+  const requests = [], memory = new Map();
+  const c = { state: { revision: 7 }, memberId: 'private', onPerfMark(listener) { this.mark = listener; },
+    panelContext: { pickerSession: { enabled: true, fetch: async (url, { body }) => requests.push(JSON.parse(body)) } } };
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { addEventListener() {} } });
+  t.after(() => { if (descriptor) Object.defineProperty(globalThis, 'document', descriptor); else delete globalThis.document; });
+  t.mock.method(globalThis, 'setInterval', () => 1);
+  t.mock.method(globalThis, 'fetch', async () => assert.fail('should use the picker session'));
+  createScreenUsage(c, { storage: { getItem: key => memory.get(key), setItem: (key, value) => memory.set(key, value) } });
+  const hud = createScreenPerfHud(c);
+  c.mark('tasks-shown', 120);
+  const earlier = hud.interactions.begin('preview');
+  hud.interactions.command('set-rule').finish('failed');
+  c.usage.setEnabled(false); c.usage.setEnabled(true); earlier.finish('failed');
+  await hud.flush();
+  assert.deepEqual(requests[0].samples.map(row => row.action), ['client-load-tasks']);
+  hud.interactions.command('roll').finish('failed');
+  memory.set(USAGE_STORAGE_KEY, 'false');
+  await hud.flush();
+  assert.equal(requests.length, 1);
+  assert.equal(hud.interactions.command('roll'), undefined);
+});
+
+test('a local opt-out survives a missing or unwritable preference store', () => {
+  for (const storage of [undefined, { getItem: () => 'true', setItem() { throw new Error('unavailable'); } }]) {
+    const counter = createUsageCounter({ storage });
+    counter.setEnabled(false); counter.refreshPreference(); assert.equal(counter.enabled, false);
+  }
+});
 
 function fixture({ off = false, send } = {}) {
   let at = new Date('2026-10-13T23:59:59Z'), person = 'reed', width = 767;

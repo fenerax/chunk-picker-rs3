@@ -1,11 +1,11 @@
 import { memberSelect, refreshMemberSelect } from './screen-ui.mjs';
 // Sections are loaded on demand; closing Helper releases their data and requests.
 export const helperSections = Object.freeze([
-  { id: 'training', label: 'Grind planner', module: './helper-training.mjs', render: 'renderTraining' },
-  { id: 'goals', label: 'Our chunk goals', module: './helper-goals.mjs', render: 'renderGoals' },
-  { id: 'drops', label: 'Drop chances', module: './helper-drops.mjs', render: 'renderDrops' },
-  { id: 'utilities', label: 'XP & combat', module: './helper-utilities.mjs', render: 'renderUtilities' },
-  { id: 'progress', label: 'Progress', module: './helper-progress.mjs', render: 'renderProgress' },
+  { id: 'training', label: 'Grind planner', load: () => import('./helper-training.mjs'), render: 'renderTraining' },
+  { id: 'goals', label: 'Our chunk goals', load: () => import('./helper-goals.mjs'), render: 'renderGoals' },
+  { id: 'drops', label: 'Drop chances', load: () => import('./helper-drops.mjs'), render: 'renderDrops' },
+  { id: 'utilities', label: 'XP & combat', load: () => import('./helper-utilities.mjs'), render: 'renderUtilities' },
+  { id: 'progress', label: 'Progress', load: () => import('./helper-progress.mjs'), render: 'renderProgress' },
 ]);
 export function createHelperView({ viewCache, api, getState, getMemberId, getResult, getPreferences = () => ({}), canWrite = () => false, command, usage, document = globalThis.document }) {
   const launch = document.getElementById('helper-open'); if (!launch) return;
@@ -28,12 +28,21 @@ export function createHelperView({ viewCache, api, getState, getMemberId, getRes
     host.setAttribute('aria-busy', 'true'); host.replaceChildren(el('p', 'Opening tool…', 'helper-note'));
     const section = helperSections.find(section => section.id === active);
     try {
-      const module = await import(section.module); if (generation !== request || page.hidden) return;
+      const module = await section.load(); if (generation !== request || page.hidden) return;
       host.replaceChildren(); renderedKey = `${owner}:${active}`; dispose = module[section.render](host, { viewCache, document, api, member, f2p, command, canWrite, getState, getPreferences: () => getPreferences(member.id), advanced: canWrite() && getPreferences(member.id).advanced === true, partners: getState().members.filter(other => other.id !== member.id), stateRevision: getState().revision, getResult: matchingResult, target: requestedTarget, draft: drafts.get(renderedKey),
         isCurrent: () => generation === request && !page.hidden && scope === currentScope(),
         onPlan: (skill, level) => { requestedTarget = { skill, level }; active = 'training'; void render(); } });
       requestedTarget = undefined;
-    } catch (error) { if (generation === request) { const retry = el('button', 'Try again'); retry.addEventListener('click', render); host.replaceChildren(el('p', `Could not open this tool. ${error.message}`, 'helper-error'), retry); } }
+    } catch (error) {
+      if (generation === request) {
+        const retry = el('button', 'Try again'); retry.type = 'button'; retry.addEventListener('click', render);
+        const refresh = el('button', 'Refresh picker'); refresh.type = 'button'; refresh.addEventListener('click', () => globalThis.location?.reload());
+        const detail = /^\/v\/[a-f0-9]{16}\//.test(new URL(import.meta.url).pathname)
+          ? `Could not open this tool. If the picker was updated, refresh to load the latest version. (${error.message})`
+          : `Could not open this tool. ${error.message}`;
+        host.replaceChildren(el('p', detail, 'helper-error'), refresh, retry);
+      }
+    }
     finally { if (generation === request) host.setAttribute('aria-busy', 'false'); }
   }
   function watch() {

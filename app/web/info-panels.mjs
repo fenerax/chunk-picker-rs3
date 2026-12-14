@@ -11,48 +11,53 @@ import { createEquipmentRecorder, createHandRecordActions } from './bis-recorded
 import { createBiSComparisonView } from './bis-comparison-view.mjs';
 
 // Translate narrative explanations only. Item and activity names keep their spelling.
+const plainInfoPhrases = [
+  ['No declared weight metadata.', 'Item weights are unknown.'],
+  ['The dataset does not identify item tradeability; access and challenge completion do not establish a transferable reward.', 'Tradeability is unknown. Being able to reach an item or finish a task does not mean you can share its reward.'],
+  ['A personal obtain record exists, but the engine currently has no eligible source and equipability result for this item.', 'You marked this obtained, but a source and the requirements to equip it are not confirmed in your current chunks.'],
+  ['Only explicit personal obtain-task records with current engine eligibility participate. Unrecorded ammunition, challenge-only checks and another member’s obtain records do not supply gear.', 'Only gear you marked obtained and can use in your chunks is compared. Mark ammunition obtained too. A shared task check or someone else’s gear does not mean you own it.'],
+  ['Explicit personal obtain-task completion; current possession and equipped slot are unconfirmed.', 'You marked this obtained. Whether you still own or wear it is unknown.'],
+  ['Personal obtain record added by hand; current possession and equipped slot are unconfirmed.', 'You recorded this as obtained. Whether you still own or wear it is unknown.'],
+  ['No engine-confirmed reachable assignment method for this master.', 'No way to get an assignment from this Slayer master is known in your chunks yet.'],
+  ['This assignment has no declared target-monster mapping.', 'The monsters for this assignment are unknown.'],
+  ['Eligibility uses reachable training ceilings. Current combat/Slayer levels and the in-game assignment are not independently verified by manual declarations. Personal quest requirements are not satisfied by another member’s completion.', 'Possible assignments use the levels your chunks can support. Your current combat and Slayer levels and in-game assignment may differ. You must complete required quests yourself.'],
+  ['Counts describe declared clue steps and locations. They do not predict complete-scroll success or prove possession of a clue.', 'Counts show known clue steps and locations. They do not mean you own a clue or can finish a whole scroll.'],
+  ['ActivityInfo indexes engine-supported declarative records. Blocked and unsupported rows retain their reasons; display alternatives remain visible here.', 'This view shows known activities, including other options and reasons some are blocked or unknown.'],
+  ['Reachable training and possible quest points are planning results, not current account statistics.', 'Possible levels and quest points show what your chunks support. Your account progress may differ.'],
+  ['Engine-confirmed item sources and equipment eligibility.', 'Known sources and requirements to equip the item.'],
+  ['Loadout ranking uses damage/accuracy tiers, compatible ammunition, and declared special/passive bonuses.', 'Weapon setups compare damage and accuracy tiers, compatible ammunition, special attacks and passive effects.'],
+  ['Relic availability and prerequisites only. The dataset does not declare relic-energy budgets, simultaneous activation limits or an optimal relic combination.', 'Relics show availability and requirements. Energy costs, how many you can activate at once and the best combination are unknown.'],
+  ['Weight comparisons require explicit weight metadata; coupled weight weapon layouts are not ranked.', 'Known item weights are compared. Combined weapon setups are not compared by weight yet.'],
+  ['Skilling Set/Priority metadata supports tool comparisons; independent quality-of-life and relic goals have no universal numeric ranking.', 'Tools are compared within their skilling sets. Other useful items and relics are listed separately.'],
+  ['Combat equipment set-effect simulation remains unsupported.', 'Combat set effects are not included in the comparison.'],
+  ['Combat set bonuses and relic-energy combination optimization are not implemented. Skilling tools use explicit Set/Priority metadata; weight requires declared weights.', 'Combat set bonuses and the best relic combinations are not included. Tools are compared within skilling sets, and weight comparisons need known item weights.'],
+  ['Magic spell/rune availability is inherited from engine eligibility; individual spell loadouts are not ranked.', 'Magic spells use reachable rune supplies and requirements. Individual spell setups are not compared.'],
+  ['Explicit skilling-tool priorities and independent quality-of-life goals come from the reference task metadata, not combat tiers or guessed XP rates. The BIS Skilling rule controls active goals; this catalogue keeps comparisons visible.', 'Tools use known skilling comparisons. Other useful items are listed separately. The Best skilling gear rule controls which become tasks; you can compare tools here either way.'],
+  ['Tank scores compare declared defence; weapon modes are coupled and ordinary slots use armour then life points.', 'Tank choices compare armour, then life points. Weapons and shields are compared together.'],
+  ['Lower declared Priority wins within this explicit equipment Set; equal priorities remain alternatives.', 'Tools are compared within their set. Equally good choices stay listed.'],
+  ['No complete declared priority ranking is available for this set.', 'Some tool comparisons in this set are unknown.'],
+  ['No eligible item has a declared weight. Weight reduction is not inferred from names, tiers or armour.', 'Weights are unknown for the items you can use. Names, tiers and armour do not tell us their weight.'],
+  ['The minimum declared weight wins per ordinary slot. Weapon-hand combinations require a separate compatible loadout.', 'The lightest item wins in each armour slot. Weapons must be compared in compatible setups.'],
+  ['Declared permanent, ability and prayer unlock goals have distinct effects. They are listed with prerequisites rather than assigned a shared equipment score.', 'Permanent unlocks, abilities and prayers have different effects. Their requirements are shown separately.'],
+  ['personal completion evidence', 'your own quest completion'],
+  ['declared special/passive bonuses', 'known special attacks and passive effects'],
+  ['Lower declared equipment weight wins.', 'Lighter equipment wins.'],
+  ['Higher declared prayer bonus wins.', 'Higher Prayer bonus wins.'],
+  ['personal obtain-record', 'obtained gear'],
+  ['Personal obtain-record', 'Obtained gear'],
+  ['personal obtain records', 'items you marked obtained'],
+  ['personal obtain-task completion', 'marking the item obtained yourself'],
+  ['Declared priority', 'Tool ranking'],
+];
+const plainInfoMap = new Map(plainInfoPhrases);
+const plainInfoRegex = new RegExp(
+  `${[...plainInfoMap.keys()].sort((a, b) => b.length - a.length).map(k => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')}|Unresolved assignment metadata: [^.]+\\.`,
+  'g',
+);
 function plainInfoText(value) {
-  let text = String(value ?? '');
-  const phrases = [
-    ['No declared weight metadata.', 'Item weights are unknown.'],
-    ['The dataset does not identify item tradeability; access and challenge completion do not establish a transferable reward.', 'Tradeability is unknown. Being able to reach an item or finish a task does not mean you can share its reward.'],
-    ['A personal obtain record exists, but the engine currently has no eligible source and equipability result for this item.', 'You marked this obtained, but a source and the requirements to equip it are not confirmed in your current chunks.'],
-    ['Only explicit personal obtain-task records with current engine eligibility participate. Unrecorded ammunition, challenge-only checks and another member’s obtain records do not supply gear.', 'Only gear you marked obtained and can use in your chunks is compared. Mark ammunition obtained too. A shared task check or someone else’s gear does not mean you own it.'],
-    ['Explicit personal obtain-task completion; current possession and equipped slot are unconfirmed.', 'You marked this obtained. Whether you still own or wear it is unknown.'],
-    ['Personal obtain record added by hand; current possession and equipped slot are unconfirmed.', 'You recorded this as obtained. Whether you still own or wear it is unknown.'],
-    ['No engine-confirmed reachable assignment method for this master.', 'No way to get an assignment from this Slayer master is known in your chunks yet.'],
-    ['This assignment has no declared target-monster mapping.', 'The monsters for this assignment are unknown.'],
-    ['Eligibility uses reachable training ceilings. Current combat/Slayer levels and the in-game assignment are not independently verified by manual declarations. Personal quest requirements are not satisfied by another member’s completion.', 'Possible assignments use the levels your chunks can support. Your current combat and Slayer levels and in-game assignment may differ. You must complete required quests yourself.'],
-    ['Counts describe declared clue steps and locations. They do not predict complete-scroll success or prove possession of a clue.', 'Counts show known clue steps and locations. They do not mean you own a clue or can finish a whole scroll.'],
-    ['ActivityInfo indexes engine-supported declarative records. Blocked and unsupported rows retain their reasons; display alternatives remain visible here.', 'This view shows known activities, including other options and reasons some are blocked or unknown.'],
-    ['Reachable training and possible quest points are planning results, not current account statistics.', 'Possible levels and quest points show what your chunks support. Your account progress may differ.'],
-    ['Engine-confirmed item sources and equipment eligibility.', 'Known sources and requirements to equip the item.'],
-    ['Loadout ranking uses damage/accuracy tiers, compatible ammunition, and declared special/passive bonuses.', 'Weapon setups compare damage and accuracy tiers, compatible ammunition, special attacks and passive effects.'],
-    ['Relic availability and prerequisites only. The dataset does not declare relic-energy budgets, simultaneous activation limits or an optimal relic combination.', 'Relics show availability and requirements. Energy costs, how many you can activate at once and the best combination are unknown.'],
-    ['Weight comparisons require explicit weight metadata; coupled weight weapon layouts are not ranked.', 'Known item weights are compared. Combined weapon setups are not compared by weight yet.'],
-    ['Skilling Set/Priority metadata supports tool comparisons; independent quality-of-life and relic goals have no universal numeric ranking.', 'Tools are compared within their skilling sets. Other useful items and relics are listed separately.'],
-    ['Combat equipment set-effect simulation remains unsupported.', 'Combat set effects are not included in the comparison.'],
-    ['Combat set bonuses and relic-energy combination optimization are not implemented. Skilling tools use explicit Set/Priority metadata; weight requires declared weights.', 'Combat set bonuses and the best relic combinations are not included. Tools are compared within skilling sets, and weight comparisons need known item weights.'],
-    ['Magic spell/rune availability is inherited from engine eligibility; individual spell loadouts are not ranked.', 'Magic spells use reachable rune supplies and requirements. Individual spell setups are not compared.'],
-    ['Explicit skilling-tool priorities and independent quality-of-life goals come from the reference task metadata, not combat tiers or guessed XP rates. The BIS Skilling rule controls active goals; this catalogue keeps comparisons visible.', 'Tools use known skilling comparisons. Other useful items are listed separately. The Best skilling gear rule controls which become tasks; you can compare tools here either way.'],
-    ['Tank scores compare declared defence; weapon modes are coupled and ordinary slots use armour then life points.', 'Tank choices compare armour, then life points. Weapons and shields are compared together.'],
-    ['Lower declared Priority wins within this explicit equipment Set; equal priorities remain alternatives.', 'Tools are compared within their set. Equally good choices stay listed.'],
-    ['No complete declared priority ranking is available for this set.', 'Some tool comparisons in this set are unknown.'],
-    ['No eligible item has a declared weight. Weight reduction is not inferred from names, tiers or armour.', 'Weights are unknown for the items you can use. Names, tiers and armour do not tell us their weight.'],
-    ['The minimum declared weight wins per ordinary slot. Weapon-hand combinations require a separate compatible loadout.', 'The lightest item wins in each armour slot. Weapons must be compared in compatible setups.'],
-    ['Declared permanent, ability and prayer unlock goals have distinct effects. They are listed with prerequisites rather than assigned a shared equipment score.', 'Permanent unlocks, abilities and prayers have different effects. Their requirements are shown separately.'],
-    ['personal completion evidence', 'your own quest completion'],
-    ['declared special/passive bonuses', 'known special attacks and passive effects'],
-    ['Lower declared equipment weight wins.', 'Lighter equipment wins.'],
-    ['Higher declared prayer bonus wins.', 'Higher Prayer bonus wins.'],
-    ['personal obtain-record', 'obtained gear'],
-    ['Personal obtain-record', 'Obtained gear'],
-    ['personal obtain records', 'items you marked obtained'],
-    ['personal obtain-task completion', 'marking the item obtained yourself'],
-    ['Declared priority', 'Tool ranking'],
-  ];
-  for (const [before, after] of phrases) text = text.replaceAll(before, after);
-  return text.replace(/Unresolved assignment metadata: [^.]+\./g, 'Some assignment requirements are unknown. Check them in-game.');
+  const text = String(value ?? '');
+  if (text.length < 17) return text;
+  return text.replace(plainInfoRegex, match => plainInfoMap.get(match) ?? 'Some assignment requirements are unknown. Check them in-game.');
 }
 
 export function savedNote(state, payload) {
@@ -117,8 +122,8 @@ export function createInfoPanels(context) {
   const requestCurrent = request => context.memberId() === request.memberId && context.state().members.some(member => member.id === request.memberId)
     && (request.generation === undefined || context.dialogGeneration?.() === request.generation)
     && (!request.wasOpen || context.isDialogOpen?.() !== false);
-  async function requestedResult(request) {
-    try { return await ensureResult(); }
+  async function requestedResult(request, loader = ensureResult) {
+    try { return await loader(); }
     catch (error) { if (requestCurrent(request)) throw error; return undefined; }
   }
   function capture(result, request) {
@@ -366,8 +371,9 @@ export function createInfoPanels(context) {
     }
     return lines;
   }
-  function gearSources(gear) {
-    return values(gear.sources).map(source => [source.source ?? source.name ?? source.kind ?? 'Source', ...values(source.location).map(locationName), ...values(source.locations).map(locationName), sourceRateText(source)].filter(Boolean).map(text).join(' · '));
+  function gearSources(gear, limit) {
+    const raw = values(gear.sources), slice = limit !== undefined && raw.length > limit ? raw.slice(0, limit) : raw;
+    return slice.map(source => [source.source ?? source.name ?? source.kind ?? 'Source', ...values(source.location).map(locationName), ...values(source.locations).map(locationName), sourceRateText(source)].filter(Boolean).map(text).join(' · '));
   }
   function gearEvidence(recommendation, result) {
     const node = lazy(`Details: ${text(recommendation.equipment.name)}`, () => equipmentRow(recommendation, result)); node.className = 'bis-evidence'; return node;
@@ -390,11 +396,20 @@ export function createInfoPanels(context) {
   function gearOverview(loadouts = [], recommendations = [], result, label = 'gear recommendations', hiddenNames = new Set()) {
     const node = el('div', undefined, 'bis-overview'), toolbar = el('div', undefined, 'bis-filters'), search = el('input'), style = el('select'), count = paragraph('', 'bis-result-count'), body = el('div', undefined, 'bis-style-list');
     const models = [], coupledNames = new Map(), definitions = context.definitions?.()?.equipment ?? {};
+    const equipmentByName = new Map((result.equipment ?? []).map(row => [row.name, row]));
+    const recsByStyleName = new Map();
+    for (const row of recommendations) {
+      const key = `${row.style}\0${row.equipment?.name}`;
+      let list = recsByStyleName.get(key);
+      if (!list) { list = []; recsByStyleName.set(key, list); }
+      list.push(row);
+    }
     for (const loadout of loadouts) for (const chosen of loadout.selected ?? [loadout.best].filter(Boolean)) {
       const parts = [['Main hand', chosen.mainHand, chosen.mode === 'two-handed' ? '2h weapon' : 'main hand weapon'], ['Off-hand', chosen.offHand, 'off-hand'], ['Ammunition', chosen.ammunition, 'ammo']];
       const items = parts.filter(([, name]) => name).map(([role, name, slot]) => {
-        const recommendation = recommendations.find(row => row.style === loadout.style && row.equipment?.name === name && (!row.loadoutMode || row.loadoutMode === chosen.mode));
-        const supplied = recommendation?.equipment ?? result.equipment?.find(row => row.name === name) ?? { name, slot };
+        const candidates = recsByStyleName.get(`${loadout.style}\0${name}`);
+        const recommendation = candidates?.find(row => !row.loadoutMode || row.loadoutMode === chosen.mode);
+        const supplied = recommendation?.equipment ?? equipmentByName.get(name) ?? { name, slot };
         return { role, recommendation, equipment: { ...supplied, data: supplied.data ?? definitions[name] } };
       });
       const used = coupledNames.get(loadout.style) ?? new Set(); items.forEach(item => used.add(item.equipment.name)); coupledNames.set(loadout.style, used);
@@ -404,9 +419,9 @@ export function createInfoPanels(context) {
     const visibleModels = models.map(model => ({ ...model, items: model.items.flatMap(item => {
       if (!hiddenNames.has(item.equipment.name)) return [item];
       if (model.chosen) return [];
-      return values(item.recommendation?.alternatives).filter(name => !hiddenNames.has(name)).map(name => ({ equipment: result.equipment?.find(row => row.name === name) ?? { name, slot: model.slot, data: definitions[name] }, role: 'Equally good alternative' }));
+      return values(item.recommendation?.alternatives).filter(name => !hiddenNames.has(name)).map(name => ({ equipment: equipmentByName.get(name) ?? { name, slot: model.slot, data: definitions[name] }, role: 'Equally good alternative' }));
     }) })).filter(model => model.items.length);
-    const searchable = model => [model.style, model.slot, model.mode, ...model.items.flatMap(item => [item.role, searchText(item.recommendation ?? { equipment: item.equipment }), ...gearStats(item.equipment), ...gearSources(item.equipment)])].join(' ').toLowerCase();
+    const searchable = model => (model._searchText ??= [model.style, model.slot, model.mode, ...model.items.flatMap(item => [item.role, searchText(item.recommendation ?? { equipment: item.equipment }), ...gearStats(item.equipment), ...gearSources(item.equipment)])].join(' ').toLowerCase());
     search.type = 'search'; search.placeholder = `Filter ${label}`; search.setAttribute('aria-label', `Filter ${label}`);
     style.setAttribute('aria-label', `Filter ${label} by style`);
     const all = el('option', 'All styles'); all.value = ''; style.append(all);
@@ -430,8 +445,8 @@ export function createInfoPanels(context) {
         identity.append(entry);
         const declared = gearStats(gear);
         if (declared.length) stats.append(paragraph(`${model.chosen ? `${text(gear.name)}: ` : ''}${declared.join(' · ')}`, 'bis-declared-stats'));
-        const lines = gearSources(gear), evidence = el('div', undefined, 'bis-item-source');
-        evidence.append(paragraph(`${model.chosen ? `${text(gear.name)}: ` : ''}${lines.slice(0, 2).join('; ') || 'No known source for this item.'}${lines.length > 2 ? `; +${lines.length - 2} more sources` : ''}`));
+        const totalSources = values(gear.sources).length, lines = gearSources(gear, 2), evidence = el('div', undefined, 'bis-item-source');
+        evidence.append(paragraph(`${model.chosen ? `${text(gear.name)}: ` : ''}${lines.join('; ') || 'No known source for this item.'}${totalSources > 2 ? `; +${totalSources - 2} more sources` : ''}`));
         if (item.recommendation) evidence.append(gearEvidence(item.recommendation, result));
         else evidence.append(lazy(`Sources: ${text(gear.name)}`, () => { const detail = el('div', undefined, 'form-stack'); detail.append(paragraph('This item supports the weapon setup. Being able to reach it does not mean you own it or have to obtain it.'), requirementsView({ skills: gear.data?.requirements ?? {} }), sourceView(gear.sources, result)); if (gear.data?.charges) detail.append(paragraph(`Degrades after ${gear.data.charges} charges. Upkeep is not subtracted from the ranking.`)); return detail; }));
         source.append(evidence);
@@ -515,7 +530,7 @@ export function createInfoPanels(context) {
     // The calculation can take a few seconds, so the dialog opens first, as Profile does.
     const memberId = context.memberId(), loading = openDialog('Current BiS', paragraph('Loading…', 'status-detail'));
     const request = { memberId, generation: loading ?? context.dialogGeneration?.(), wasOpen: true };
-    const result = await requestedResult(request), view = result?.currentBiS;
+    const result = await requestedResult(request, context.ensureBiSResult ? () => context.ensureBiSResult(memberId) : ensureResult), view = result?.currentBiS;
     if (!requestCurrent(request)) {
       // Don't leave our own Loading… behind when the selected player changed underneath it.
       if (context.dialogGeneration?.() === request.generation && context.isDialogOpen?.() !== false) openDialog('Current BiS', empty('The selected player changed. Open Current BiS again.'));

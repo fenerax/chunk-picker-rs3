@@ -37,7 +37,7 @@ export function createScreenSettings(c) {
       c.taskRequest++; c.taskController?.abort();
       c.startupSnapshot = undefined;
       c.result = c.shownResult = c.fullResult = undefined; c.taskFactsCache = undefined;
-      for (const map of [c.normalPlayResults, c.planningResults, c.predictions, c.duoDetails]) map?.clear();
+      for (const map of [c.normalPlayResults, c.planningResults, c.predictions, c.duoDetails, c.bisResults]) map?.clear();
       c.duoResultCache = c.duoInspectionCache = undefined; c.lastDuoResults = []; c.lastDuoInspectionResults = [];
       c.closeDialog?.();
       if (c.state) { c.renderTasks?.(); c.poolRanking?.refresh(); c.syncPredictionIntents?.(); }

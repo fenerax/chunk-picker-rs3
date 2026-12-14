@@ -137,12 +137,20 @@ export function predictChunkFromPreparedState(baseline, memberId, chunkId, optio
   return predictionFromBaseline(freeze(baseline), memberId, chunkId, options);
 }
 
+/** Fast path for scheduler-owned workers whose state snapshot is already
+ * store-validated and immutable: skips redundant full-state cloning and deep
+ * freezing while never mutating the caller's snapshot. */
+export function predictChunkFromValidatedState(baseline, memberId, chunkId, options = {}) {
+  predictionInputs(chunkId, options);
+  return predictionFromBaseline(baseline, memberId, chunkId, { ...options, skipFreeze: true });
+}
+
 export function predictChunk(state, memberId, chunkId, { world, engine, registry } = {}) {
   predictionInputs(chunkId, { world, engine });
   return predictionFromBaseline(freeze(hasResidentIdentities(state) ? validateOwnedState(cloneCalculationState(state), registry) : validateState(state, registry)), memberId, chunkId, { world, engine });
 }
 
-function predictionFromBaseline(baseline, memberId, chunkId, { engine, world }) {
+function predictionFromBaseline(baseline, memberId, chunkId, { engine, world, skipFreeze = false }) {
   memberOf(baseline, memberId);
   const sandbox = { ...baseline, members: baseline.members.map(member => ({ ...member })) };
   const target = memberOf(sandbox, memberId);
@@ -155,7 +163,7 @@ function predictionFromBaseline(baseline, memberId, chunkId, { engine, world }) 
     target.pendingRoll = [];
   }
   const originalResult = checkedResult(engine.evaluate(baseline, memberId));
-  const result = checkedResult(engine.evaluate(freeze(sandbox), memberId));
+  const result = checkedResult(engine.evaluate(skipFreeze ? sandbox : freeze(sandbox), memberId));
   const available = value => value.tasks.filter(task => task.status === 'available' && !task.hidden && task.obligation !== false);
   const beforeTasks = available(originalResult), afterTasks = available(result);
   const beforeById = new Map(originalResult.tasks.map(task => [task.id, task]));
