@@ -155,6 +155,91 @@ test('chunk-planning proceeds immediately while an active preview is still in fl
   assert.equal((await predictReq).status, 200);
 });
 
+test('chunk-planning proceeds immediately on foreground while prediction-intent is cold-starting advisory', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'phase1-intent-cold-'));
+  const workers = [];
+  let handler, releaseAdvisoryReady;
+  const initialState = createGroupState([{ id: 'actor1', name: 'Synth 1', unlocked: [ids[0]] }]);
+  const app = await createServer({
+    dataDir,
+    dataset: await emptyMetadataDataset(),
+    definitions,
+    taskMap: {},
+    initialState,
+    port: 0,
+    predictionPrewarm: false,
+    onRequestHandler: value => { handler = value; },
+    taskWorkerOptions: {
+      maxCalculators: 2,
+      workerFactory() {
+        const w = new EventEmitter();
+        w.messages = [];
+        w.postMessage = message => w.messages.push(message);
+        w.terminate = async () => { w.emit('exit', 0); };
+        const emitReady = () => w.emit('message', { type: 'ready', catalogue: [], supports: ['evaluate', 'predict', 'chunk-planning', 'resident-chunk-planning'] });
+        workers.push(w);
+        if (workers.length === 1) queueMicrotask(emitReady);
+        else releaseAdvisoryReady = emitReady;
+        return w;
+      },
+    },
+  });
+  t.after(async () => { await app.close(); await rm(dataDir, { recursive: true, force: true }); });
+
+  function request(method, url, body) {
+    const payload = body === undefined ? [] : [Buffer.from(JSON.stringify(body))];
+    const incoming = Readable.from(payload);
+    Object.assign(incoming, {
+      method, url, socket: { remoteAddress: '127.0.0.1' },
+      headers: { host: '127.0.0.1', authorization: `Bearer ${app.store.getAccessToken()}`, 'accept-encoding': 'identity',
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    });
+    const chunks = [], headers = new Map();
+    const response = new Writable({ write(chunk, _enc, done) { chunks.push(Buffer.from(chunk)); done(); } });
+    response.setHeader = (name, value) => headers.set(name.toLowerCase(), value);
+    response.getHeader = name => headers.get(name.toLowerCase());
+    response.writeHead = (status, values = {}) => { response.statusCode = status; response.headersSent = true; for (const [k, v] of Object.entries(values)) response.setHeader(k, v); return response; };
+    const finished = once(response, 'finish');
+    return Promise.resolve(handler(incoming, response)).then(() => finished).then(() => ({ status: response.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+  }
+
+  // Settle initial foreground tasks so the baseline is hot on foreground.
+  const tasksReq = request('GET', '/api/tasks?memberId=actor1&view=play-v1');
+  await until(() => workers[0].messages.some(m => m.type === 'evaluate'), () => 'initial evaluate not dispatched');
+  const initMsg = workers[0].messages.find(m => m.type === 'evaluate');
+  workers[0].emit('message', { id: initMsg.id, result: { tasks: [], metrics: { availableCount: 0 } } });
+  assert.equal((await tasksReq).status, 200);
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Fire /api/prediction-intent first: it allocates the cold advisory worker and waits on ready.
+  let intentSettled = false;
+  const intentReq = request('POST', '/api/prediction-intent', { memberId: 'actor1', chunkId: ids[1], revision: 0 });
+  intentReq.then(() => { intentSettled = true; }, () => { intentSettled = true; });
+  await until(() => workers.length === 2 && typeof releaseAdvisoryReady === 'function', () => 'cold advisory worker never started');
+  assert.equal(workers[1].messages.length, 0, 'advisory startup is still held');
+
+  // Clicking a locked chunk fires /api/chunk-planning while advisory is still cold-starting.
+  const planReq = request('GET', `/api/chunk-planning?memberId=actor1&chunkId=${ids[1]}`);
+  const planMsg = () => workers[0].messages.find(m => m.type === 'chunk-planning');
+  await until(planMsg, () => 'chunk-planning was blocked by cold-starting advisory prediction-intent');
+  assert.equal(planMsg().residentOnly, true);
+  assert.equal(intentSettled, false);
+  workers[0].emit('message', { id: planMsg().id, result: { format: 'chunk-planning-v1', chunkId: ids[1], rows: [], clueLocations: [], access: {} } });
+  const planRes = await planReq;
+  assert.equal(planRes.status, 200);
+  assert.equal(planRes.body.format, 'chunk-planning-v1');
+  assert.equal(intentSettled, false, 'chunk-planning completed before advisory even finished starting');
+
+  // Release advisory startup and finish the held prediction-intent.
+  releaseAdvisoryReady();
+  await until(() => workers[1].messages.some(m => m.type === 'predict'), () => 'predict never dispatched to advisory');
+  const predMsg = workers[1].messages.find(m => m.type === 'predict');
+  const preview = { delta: { tasksAdded: [], tasksRemoved: [] } };
+  workers[1].emit('message', { id: predMsg.id, type: 'prediction-prepared', result: preview, evaluationMs: 0 });
+  workers[1].emit('message', { id: predMsg.id, result: preview, evaluationMs: 0 });
+  assert.equal((await intentReq).status, 200);
+});
+
 test('a served Preview skips partner pre-caching when interactive work queues behind it', async t => {
   const workers = [];
   const scheduler = await createTaskScheduler({

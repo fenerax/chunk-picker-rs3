@@ -493,3 +493,112 @@ test('bookkeeping-state blocks resident tryIdle for chunk-planning while allowin
     await predict;
   }
 });
+
+for (const limit of [2, 3]) test(`starting advisory calculator does not block foreground resident planning (limit=${limit})`, async t => {
+  const workers = [];
+  let holdAdvisoryReady = false;
+  const create = () => {
+    const worker = new EventEmitter();
+    worker.messages = [];
+    worker.postMessage = message => worker.messages.push(message);
+    worker.finish = () => {
+      const last = worker.messages.findLast(message => message.id !== undefined && !['cancel', 'supersede'].includes(message.type));
+      worker.emit('message', { id: last.id, result: last.type === 'chunk-planning'
+        ? { format: 'chunk-planning-v1', chunkId: last.chunkId, rows: [], clueLocations: [], access: {} }
+        : last.type === 'predict' ? { delta: { tasksAdded: [], tasksRemoved: [] } } : { tasks: [], metrics: {} } });
+    };
+    worker.releaseReady = () => worker.emit('message', { type: 'ready', catalogue: [], supports: ['evaluate', 'predict', 'chunk-planning', 'resident-chunk-planning'] });
+    worker.terminate = async () => { worker.emit('exit', 0); };
+    workers.push(worker);
+    if (!holdAdvisoryReady || workers.length === 1) queueMicrotask(() => worker.releaseReady());
+    return worker;
+  };
+  const scheduler = await createTaskScheduler({ workerFactory: create, maxCalculators: limit, eligibilityProofSeeding: false });
+  t.after(() => scheduler.close());
+  const baseline = scheduler.evaluate(state(), 'one', 'evaluate', undefined, 'init', 'input');
+  workers[0].finish();
+  await baseline;
+
+  // Hold the cold advisory worker's startup while an interactive prediction waits on it.
+  holdAdvisoryReady = true;
+  const predict = scheduler.evaluate(state(), 'one', 'predict', '12851', 'pred-1', 'input');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(workers.length, 2, 'cold advisory worker started');
+  assert.equal(workers[1].messages.length, 0, 'advisory startup is still held');
+
+  // Foreground chunk-planning must run immediately on the idle foreground worker.
+  const planning = scheduler.evaluate(state(), 'one', 'chunk-planning', '12851', 'plan-1', 'input', undefined, [], 'full', undefined, 'side');
+  await new Promise(resolve => setImmediate(resolve));
+  const planMsg = workers[0].messages.findLast(message => message.type === 'chunk-planning');
+  assert.ok(planMsg, 'chunk-planning dispatched to foreground while advisory is starting');
+  assert.equal(planMsg.residentOnly, true);
+  workers[0].finish();
+  assert.equal((await planning).result.format, 'chunk-planning-v1');
+
+  // Release advisory startup and verify prediction finishes cleanly.
+  workers[1].releaseReady();
+  await new Promise(resolve => setImmediate(resolve));
+  workers[1].finish();
+  await predict;
+});
+
+test('saturated advisory share ceiling allows foreground resident planning, while queued foreground or limit=1 still blocks it', async t => {
+  const manualFactory = () => {
+    const workers = [];
+    return {
+      workers,
+      create() {
+        const worker = new EventEmitter();
+        worker.messages = [];
+        worker.postMessage = message => worker.messages.push(message);
+        worker.finish = () => {
+          const last = worker.messages.findLast(message => message.id !== undefined);
+          worker.emit('message', { id: last.id, result: {} });
+        };
+        worker.terminate = async () => { worker.emit('exit', 0); };
+        workers.push(worker);
+        queueMicrotask(() => worker.emit('message', { type: 'ready' }));
+        return worker;
+      },
+    };
+  };
+
+  // limit=2: 1 advisory slot is already busy (advisoryCount === limit - 1), and a second
+  // advisory endpoint waits interactively. Foreground resident reads remain unblocked,
+  // unless a foreground endpoint is also waiting interactively.
+  const f = manualFactory(), pool = createCalculatorPool({ limit: 2, workerFactory: f.create, workerData: () => ({}) });
+  t.after(() => pool.close());
+  const fg = pool.createEndpoint(true), fg2 = pool.createEndpoint(true), adv1 = pool.createEndpoint(false), adv2 = pool.createEndpoint(false);
+  await Promise.all([once(fg, 'message'), once(fg2, 'message'), once(adv1, 'message'), once(adv2, 'message')]);
+  fg.schedule(() => ({ pickerId: A, interactive: true }), () => fg.postMessage({ id: 1, pickerId: A, type: 'evaluate' }));
+  f.workers[0].finish();
+  adv1.schedule(() => ({ pickerId: A, interactive: true }), () => adv1.postMessage({ id: 2, pickerId: A, type: 'predict' }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.workers.length, 2, 'advisory slot allocated');
+  // Second advisory waiter is queued at the advisory share ceiling (limit - 1 = 1).
+  adv2.schedule(() => ({ pickerId: B, interactive: true }), () => adv2.postMessage({ id: 3, pickerId: B, type: 'predict' }));
+  assert.equal(pool.diagnostics().waiting, 1);
+  assert.equal(fg.tryIdle(A, () => fg.postMessage({ id: 4, pickerId: A, type: 'chunk-planning' })), true,
+    'saturated advisory waiter cannot reclaim foreground and must not block resident planning');
+  f.workers[0].finish();
+  // Adding an interactive foreground waiter behind the exempt advisory waiter must still block.
+  fg.schedule(() => ({ pickerId: A, interactive: true }), () => fg.postMessage({ id: 5, pickerId: A, type: 'evaluate' }));
+  fg2.schedule(() => ({ pickerId: B, interactive: true }), () => fg2.postMessage({ id: 6, pickerId: B, type: 'evaluate' }));
+  fg.once('message', () => assert.equal(fg.tryIdle(A, () => assert.fail('foreground waiter must still block')), false));
+  f.workers[0].finish();
+  f.workers[0].finish();
+  f.workers[1].finish();
+  await new Promise(resolve => setImmediate(resolve));
+  f.workers[1].finish();
+
+  // limit=1: single-slot pool still blocks resident reads when an advisory endpoint waits interactively.
+  const s = manualFactory(), single = createCalculatorPool({ limit: 1, workerFactory: s.create, workerData: () => ({}) });
+  t.after(() => single.close());
+  const sfg = single.createEndpoint(true), sadv = single.createEndpoint(false);
+  await Promise.all([once(sfg, 'message'), once(sadv, 'message')]);
+  sfg.schedule(() => ({ pickerId: A, interactive: true }), () => sfg.postMessage({ id: 1, pickerId: A, type: 'evaluate' }));
+  sadv.schedule(() => ({ pickerId: A, interactive: true }), () => sadv.postMessage({ id: 2, pickerId: A, type: 'predict' }));
+  sfg.once('message', () => assert.equal(sfg.tryIdle(A, () => assert.fail('limit=1 advisory waiter must still block')), false));
+  s.workers[0].finish();
+  s.workers[0].finish();
+});

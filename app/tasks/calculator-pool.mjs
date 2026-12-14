@@ -197,6 +197,18 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     });
     return slot;
   }
+  const usable = (slot, endpoint) => limit === 1 || slot.group === endpoint.group;
+  const advisoryCount = () => [...slots].filter(value => value.group === 'advisory').length;
+  const startingFor = endpoint => [...slots].some(value => !value.ready && !value.stopping && usable(value, endpoint));
+  const idleSlotsForPool = () => [...slots].filter(value => value.ready && !value.stopping && !value.worker.profileRetiring && !value.owner);
+  const hasIdleUsableSlot = endpoint => idleSlotsForPool().some(value => usable(value, endpoint));
+  // Advisory lanes share at most limit - 1 slots, including retiring
+  // slots. Foreground can then wake even after its idle worker exits.
+  const canAllocate = endpoint => slots.size < limit && (!sessions || sessions.memoryBytes > 0
+    && reserved() + estimate() + (limit > 1 && endpoint.group === 'advisory'
+      && ![...slots].some(slot => slot.group === 'foreground') ? estimate() : 0) <= sessions.memoryBytes)
+    && (limit === 1 || endpoint.group === 'foreground' || advisoryCount() < limit - 1)
+    && !startingFor(endpoint);
   function pump() {
     if (closed || pumping) return;
     pumping = true;
@@ -217,16 +229,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         const ids = new Set(eligible.map(value => value.pickerId));
         for (let i = turns.length - 1; i >= 0; i--) if (!ids.has(turns[i])) turns.splice(i, 1);
         for (const id of ids) if (!turns.includes(id)) turns.push(id);
-        const idleSlots = [...slots].filter(value => value.ready && !value.stopping && !value.worker.profileRetiring && !value.owner);
-        const usable = (slot, endpoint) => limit === 1 || slot.group === endpoint.group;
-        // Advisory lanes share at most limit - 1 slots, including retiring
-        // slots. Foreground can then wake even after its idle worker exits.
-        const canAllocate = endpoint => slots.size < limit && (!sessions || sessions.memoryBytes > 0
-          && reserved() + estimate() + (limit > 1 && endpoint.group === 'advisory'
-            && ![...slots].some(slot => slot.group === 'foreground') ? estimate() : 0) <= sessions.memoryBytes)
-          && (limit === 1 || endpoint.group === 'foreground'
-            || [...slots].filter(value => value.group === 'advisory').length < limit - 1)
-          && ![...slots].some(value => !value.ready && !value.stopping && usable(value, endpoint));
+        const idleSlots = idleSlotsForPool();
         const ordered = turns.flatMap(id => eligible.filter(value => value.pickerId === id));
         // A request awaiting its group's cold start cannot block another
         // picker's interactive request on an already-ready calculator.
@@ -236,14 +239,14 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
         if (sessions && (sessions.memoryBytes === 0 || reserved() > sessions.memoryBytes)) break;
         const slot = idleSlots.find(value => usable(value, selected.endpoint));
         if (!slot) {
-          const starting = [...slots].some(value => !value.ready && !value.stopping && usable(value, selected.endpoint));
+          const starting = startingFor(selected.endpoint);
           if (canAllocate(selected.endpoint)) {
             const endpoint = selected.endpoint;
             try { allocate(endpoint); } catch (error) {
               waiting.delete(endpoint); queueMicrotask(() => { if (!endpoint.stopped) endpoint.emit('error', error); });
             }
           } else if (interactive && sessions && !starting && idleSlots.length && ![...slots].some(value => value.stopping)
-            && (selected.endpoint.group === 'foreground' || limit === 1 || [...slots].filter(value => value.group === 'advisory').length < limit - 1)) {
+            && (selected.endpoint.group === 'foreground' || limit === 1 || advisoryCount() < limit - 1)) {
             // Requested advisory work may reclaim an idle foreground graph.
             // Retirement stays charged until exit, and canAllocate still reserves
             // headroom to respawn foreground lazily for the next request.
@@ -257,7 +260,7 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
             // that retired the foreground graph for nothing and left the next
             // list, roll or Chunk Tasks request waiting on a cold start.
             const helps = value => usable(value, selected.endpoint) || selected.endpoint.group === 'foreground'
-              || [...slots].filter(slot => slot.group === 'advisory').length < limit - 1;
+              || advisoryCount() < limit - 1;
             for (const value of evictionOrder([...slots])) if (!value.stopping && helps(value)) {
               if (!value.ready && value.group === 'advisory' && selected.endpoint.group === 'foreground'
                 && value.pendingOwner?.yieldWhileStarting?.()) break;
@@ -359,16 +362,22 @@ export function createCalculatorPool({ limit, workerFactory, workerData, onReady
     }
     unref() { return this; }
   }
-  // Optional resident work yields to every queued interactive request (it may
-  // reclaim or evict this slot) and to admitted optional work that could run on
-  // this slot now. Optional work refused admission, or confined to another
-  // group, cannot use this slot and does not block a resident read.
+  // Optional resident work yields to queued interactive requests that can use
+  // or reclaim this slot, and to admitted optional work that could run here
+  // now. Waiters confined to another group with no claim on this slot (already
+  // starting, at their advisory share ceiling, able to use an idle slot, or
+  // able to allocate) do not block a resident read.
   function residentBlocked(slot) {
     for (const [endpoint, request] of waiting) {
       if (endpoint.stopped) continue;
       const next = request.peek();
       if (!next) continue;
-      if (next.interactive) return true;
+      if (next.interactive) {
+        if (limit === 1 || slot.group !== 'foreground' || endpoint.group !== 'advisory') return true;
+        if (startingFor(endpoint) || advisoryCount() >= limit - 1
+          || hasIdleUsableSlot(endpoint) || canAllocate(endpoint)) continue;
+        return true;
+      }
       if ((limit === 1 || slot.group === endpoint.group) && (next.maintenance ? canMaintenance() : canPrewarm(next.pickerId))) return true;
     }
     return false;

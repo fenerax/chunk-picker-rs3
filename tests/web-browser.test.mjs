@@ -2568,6 +2568,118 @@ test('intent abandoned while foreground loads stays quiet after close, chunk, me
   }
 });
 
+test('panel-only prediction-intent on Tasks and Clues waits for coalesced planning before firing', async () => {
+  for (const tab of ['tasks', 'clues']) {
+    const h = harness(), planningGate = deferred(), order = [];
+    h.context.intentReady = taskResult(7); h.run('result = intentReady');
+    const fetch = h.context.fetch;
+    h.context.fetch = async (path, options) => {
+      if (path.startsWith('/api/chunk-planning?')) {
+        order.push('planning-start');
+        return { ok: true, json: async () => { const value = await planningGate.promise; order.push('planning-end'); return value; } };
+      }
+      if (path === '/api/prediction-intent') order.push('intent');
+      return fetch(path, options);
+    };
+    h.run(`chunkTab = ${JSON.stringify(tab)}; showChunk('12341')`);
+    await flush(); await flush();
+    assert.deepEqual(order, ['planning-start'], `${tab}: planning started first and only once`);
+    assert.equal(h.intentCalls.length, 0, `${tab}: speculative intent waits for planning`);
+    planningGate.resolve(planningResult({ chunkId: '12341' }));
+    await h.run("predictionIntents.get('12341').promise");
+    await flush();
+    assert.deepEqual(order, ['planning-start', 'planning-end', 'intent']);
+    assert.equal(h.intentCalls.length, 1);
+    assert.equal(h.intentCalls[0].body.chunkId, '12341');
+  }
+});
+
+test('stale navigation during deferred planning skips intent; failed planning still rechecks and sends when current', async () => {
+  // Stale navigation: clicking away to chunk 12342 while 12341 planning is in flight never sends intent for 12341.
+  {
+    const h = harness(), firstGate = deferred(), secondGate = deferred();
+    h.context.intentReady = taskResult(7); h.run('result = intentReady');
+    const fetch = h.context.fetch;
+    h.context.fetch = async (path, options) => {
+      if (path.startsWith('/api/chunk-planning?') && path.includes('chunkId=12341')) return { ok: true, json: () => firstGate.promise };
+      if (path.startsWith('/api/chunk-planning?') && path.includes('chunkId=12342')) return { ok: true, json: () => secondGate.promise };
+      return fetch(path, options);
+    };
+    h.run("chunkTab = 'tasks'; showChunk('12341')");
+    const firstIntent = h.run("predictionIntents.get('12341')");
+    await flush(); await flush();
+    assert.equal(h.intentCalls.length, 0);
+    h.run("showChunk('12342')");
+    assert.equal(firstIntent.controller.signal.aborted, true);
+    firstGate.resolve(planningResult({ chunkId: '12341' }));
+    await firstIntent.promise;
+    await flush();
+    assert.equal(h.intentCalls.some(call => call.body.chunkId === '12341'), false, 'abandoned chunk never sends intent');
+    secondGate.resolve(planningResult({ chunkId: '12342' }));
+    await h.run("predictionIntents.get('12342').promise");
+    assert.deepEqual(h.intentCalls.map(call => call.body.chunkId), ['12342']);
+  }
+
+  // Failed planning: while still viewing chunk 12341, settling planning lets speculative intent proceed.
+  {
+    const h = harness(), planningGate = deferred();
+    h.context.intentReady = taskResult(7); h.run('result = intentReady');
+    const fetch = h.context.fetch;
+    h.context.fetch = async (path, options) => {
+      if (path.startsWith('/api/chunk-planning?')) return planningGate.promise;
+      return fetch(path, options);
+    };
+    h.run("chunkTab = 'tasks'; showChunk('12341')");
+    await flush(); await flush();
+    assert.equal(h.intentCalls.length, 0);
+    planningGate.resolve({ ok: false, status: 503, json: async () => ({ message: 'Temporary planning failure' }) });
+    await h.run("predictionIntents.get('12341').promise");
+    await flush();
+    assert.deepEqual(h.intentCalls.map(call => call.body.chunkId), ['12341']);
+  }
+});
+
+test('explicit Preview and pending-roll preparation stay immediate even when Tasks planning is pending', async () => {
+  // Pending-roll offer fires /api/prediction-intent immediately without waiting on Tasks planning.
+  {
+    const h = harness(), planningGate = deferred();
+    h.context.intentReady = taskResult(7);
+    h.run("result = intentReady; state.members[0].pendingRoll = ['12341']");
+    const fetch = h.context.fetch;
+    h.context.fetch = async (path, options) => path.startsWith('/api/chunk-planning?')
+      ? { ok: true, json: () => planningGate.promise } : fetch(path, options);
+    h.run("chunkTab = 'tasks'; showChunk('12341')");
+    await h.run("predictionIntents.get('12341').promise");
+    assert.equal(h.intentCalls.length, 1, 'pending-roll intent does not wait for Tasks planning');
+    planningGate.resolve(planningResult({ chunkId: '12341' }));
+    await flush();
+  }
+
+  // Explicit Preview bypasses deferred planning immediately.
+  {
+    const h = harness(), planningGate = deferred(), predictCalls = [];
+    h.context.intentReady = taskResult(7); h.run('result = intentReady');
+    const fetch = h.context.fetch;
+    h.context.fetch = async (path, options) => {
+      if (path.startsWith('/api/chunk-planning?')) return { ok: true, json: () => planningGate.promise };
+      if (path.startsWith('/api/predict?')) {
+        predictCalls.push(path);
+        return { ok: true, json: async () => ({ memberId: 'actor1', stateRevision: 7, delta: { tasksAdded: [], tasksRemoved: [] }, coverage: {}, metrics: {} }) };
+      }
+      return fetch(path, options);
+    };
+    h.run("chunkTab = 'tasks'; showChunk('12341')");
+    await flush(); await flush();
+    assert.equal(h.intentCalls.length, 0, 'speculative intent still waiting on planning');
+    // Switching explicitly to Preview immediately calls /api/predict without waiting for planningGate.
+    h.run("predictUnlock('12341')");
+    await flush();
+    assert.equal(predictCalls.length, 1, 'explicit Preview fires immediately');
+    planningGate.resolve(planningResult({ chunkId: '12341' }));
+    await flush();
+  }
+});
+
 
 test('personal foreground releases planning immediately and save refresh coalesces without a 100ms delay', async () => {
   const h = harness();
