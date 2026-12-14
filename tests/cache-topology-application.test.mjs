@@ -14,7 +14,7 @@ const stateFor = (unlocked, sectionOverrides = {}, rules = {}) => ({ rules,
 const pool = state => evaluateRollPool(world, state, 'player1').eligible;
 
 test('runtime walking edges are reciprocal cache component portals on orthogonal boundaries', () => {
-  assert.equal(world.cacheWalking.components.size, 6741);
+  assert.equal(world.cacheWalking.components.size, 6735);
   for (const [base, sections] of world.cacheWalking.topology) for (const [part, edges] of sections) {
     const to = `${base}-${part}`;
     for (const from of edges) {
@@ -27,7 +27,8 @@ test('runtime walking edges are reciprocal cache component portals on orthogonal
 });
 
 test('open ocean cannot bridge the icebergs, while Nardah and the ship entry remain valid', () => {
-  for (const [sea, neighbor] of [['10302', '10046'], ['10303', '10047'], ['10815', '10814']]) {
+  for (const [sea, neighbor] of [['10302', '10046'], ['10303', '10047'], ['10815', '10814'],
+    ['12334', '12333'], ['12335', '12334'], ['14617', '14873'], ['14873', '14617'], ['17431', '17175']]) {
     assert.equal(world.cacheWalking.eligibility.get(sea).reason, 'reviewed-open-ocean');
     assert.ok(world.chunks.has(sea), 'saved IDs must still resolve');
     assert.ok(!world.walkable.has(sea) && !world.cacheWalking.fallback.has(sea));

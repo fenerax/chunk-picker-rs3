@@ -11,6 +11,20 @@ const rememberCost = (samples, duration, units) => {
 };
 const MIN_REGION_X = Math.floor(SURFACE_GRID.startId / SURFACE_GRID.stride);
 const MAX_REGION_Y = SURFACE_GRID.startId % SURFACE_GRID.stride;
+// The Adventurous has a typed entrance, but the v5 surface render loses
+// its deck over water. Topmost floor overlays 61 and 42 on planes 1 and 2
+// agree in the October and December caches. Coordinates are north-up.
+const ship = surfaceCoordinates('14902');
+function paintDeck(ctx, x, y, unit, gray) {
+  const previous = ctx.fillStyle;
+  ctx.fillStyle = gray ? '#998a75' : '#bf955c';
+  ctx.fillRect(x + unit, y + 13 * unit, 3 * unit, unit);
+  ctx.fillRect(x, y + 14 * unit, 5 * unit, 16 * unit);
+  ctx.fillStyle = gray ? '#554f46' : '#654526';
+  for (const [dx, dy] of [[1, 18], [3, 18], [3, 22], [1, 23], [3, 23]])
+    ctx.fillRect(x + dx * unit, y + dy * unit, unit, unit);
+  ctx.fillStyle = previous;
+}
 const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
 export const TERRAIN_LEVELS = Object.freeze([0.0625, 0.125, 0.25, 0.5]);
 export const TERRAIN_OVERVIEW_MAX_ZOOM = 0.75;
@@ -97,6 +111,7 @@ export class MapTerrain {
       && baseColour?.length === 3
       && baseColour.every(c => Number.isInteger(c) && c >= 0 && c <= 255);
     if (this.modernBase) this.oceanColour = `rgb(${baseColour.join(',')})`;
+    this.restoreDeck = this.modernBase && current.directory === 'terrain.cache-mapfix3-transparent-v5/28/2' && !!ship;
     const addSource = (source, cache = false) => {
       if (source?.zoom !== 2 || source.mapId !== 28 || source.plane !== 0) return;
       if (cache && (source.iconFree !== true || !/^terrain\.cache-[a-zA-Z0-9_-]+\/28\/2$/.test(source.directory ?? ''))) return;
@@ -798,6 +813,7 @@ export class MapTerrain {
     const image = this.chunkImages.get(key) ?? this.images.get(key) ?? this.previews.get(key);
     this.paintLegacyRegion(context, point.x * CELL, point.y * CELL, CELL, CELL, 0, 0, size, size, !image);
     if (image) context.drawImage(image, 0, 0, size, size);
+    if (this.restoreDeck && chunkId === '14902') paintDeck(context, 0, 0, size / 64, false);
     return !!image || this.modernBase || !!this.fallbackImage;
   }
 
@@ -818,7 +834,22 @@ export class MapTerrain {
   }
 
   /** Both overview and native modes preserve the legacy underlay through gaps. */
-  draw(context, bounds, { offset, zoom, dpr = 1, fallback, desaturated = false }) {
+  draw(context, bounds, options) {
+    this.drawSurface(context, bounds, options);
+    if (!this.restoreDeck) return;
+    const x = ship.x * CELL, y = ship.y * CELL;
+    if (bounds.right <= x || bounds.left >= x + CELL || bounds.bottom <= y || bounds.top >= y + CELL) return;
+    const { zoom, offset, desaturated } = options;
+    context.save();
+    context.beginPath();
+    context.rect(offset.x + bounds.left * zoom, offset.y + bounds.top * zoom,
+      (bounds.right - bounds.left) * zoom, (bounds.bottom - bounds.top) * zoom);
+    context.clip();
+    paintDeck(context, offset.x + x * zoom, offset.y + y * zoom, CELL * zoom / 64, desaturated);
+    context.restore();
+  }
+
+  drawSurface(context, bounds, { offset, zoom, dpr = 1, fallback, desaturated = false }) {
     if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
     const scale = terrainLevelForZoom(zoom, dpr), level = this.levels.get(scale ?? 0.5);
     if (level && this.baseReady) {

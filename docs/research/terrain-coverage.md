@@ -35,8 +35,27 @@ surface tiles under water with no upper floor or placed objects. None
 had a typed entry. The picker now excludes these three on the audited
 walkability snapshot. It keeps their IDs for existing saves.
 
-The audit of the remaining 643 eligible regions still reports six blank
-overview cells. Each native tile contains exactly one non-ocean pixel.
-These are 12334, 12335, 14617, 14873, 14902 and 17431. They have upper
-plane data, and 14902 has a reviewed ship entry. Their gameplay status
-needs separate confirmation. The audit deliberately keeps flagging them.
+Six further cells had only one non-ocean pixel at native resolution and
+no artwork in the overview. Both snapshots report water over all 4,096
+surface tiles in each region. Inspecting the upper planes distinguishes
+empty height records from actual floor materials.
+
+| Region | Walkable tiles in the mask | Finding |
+| --- | ---: | --- |
+| 12334 | 4,096 | No upper materials or objects. The portals led across water to the old islands. |
+| 12335 | 4,096 | Only the old Anima Islands label remains. No objects or upper floor materials. |
+| 14617 | 1 | Single portal into 14873, no other connection. |
+| 14873 | 3,782 | Only the return to 14617. No upper materials, named objects or entrance. |
+| 17431 | 7 | Two components on open water with no upper materials or objects. |
+| 14902 | 34 | Bill Teach's ship has a typed entry from 14646-1, masts, a climbing net and deck materials. |
+
+The first five are excluded only for the reviewed collision snapshot.
+Existing region IDs still resolve. The raw artwork audit now reports one
+missing overview among 638 eligible regions and still exits nonzero.
+The v5 browser renderer restores the deck of The Adventurous in both the
+map and the chunk crop. The footprint comes from the highest non-empty
+overlay at each point on planes 1 and 2. Overlay 61 covers the deck and
+overlay 42 marks five details. The colours are illustrative. This fallback
+does not change collision, the archived images or future terrain versions.
+The browser check sampled the deck in the original and optimized bundles
+at all five zooms listed above, in colour and grayscale.

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MapTerrain, TERRAIN_LEVELS, TERRAIN_OVERVIEW_MAX_ZOOM, terrainLevelForZoom, isBlankTerrainPixels } from '../app/web/map-terrain.mjs';
 import { MapPinRenderer, PIN_MIN_ZOOM } from '../app/web/map-pin-renderer.mjs';
+import { surfaceCoordinates } from '../app/data/surface-grid.mjs';
 
 const manifest = tiles => ({ terrain: { mapId: 28, plane: 0, zoom: 2,
   tiles: tiles.map(([x, y]) => ({ x, y, path: `terrain/28/2/0_${x}_${y}.png`, status: 'downloaded' })) } });
@@ -19,6 +20,24 @@ const recordedCanvas = (width, height) => {
     fillRect(...args) { fills.push({ colour: this.fillStyle, args }); } };
   return { width, height, calls, fills, getContext: () => ctx };
 };
+
+test('the reviewed ship deck is visible on its own crop and at both map resolutions', t => {
+  const current = { ...cacheTerrain([]), directory: 'terrain.cache-mapfix3-transparent-v5/28/2',
+    layoutComplete: true, transparentWater: true, oceanColour: [96, 118, 154] };
+  const terrain = new MapTerrain({ cacheTerrain: current }, { canvasFactory: recordedCanvas });
+  t.after(() => terrain.dispose());
+  const panel = recordedCanvas(256, 256);
+  terrain.drawChunk(panel.getContext(), '14902');
+  assert.deepEqual(panel.fills.slice(-7, -5).map(f => f.args), [[4, 52, 12, 4], [0, 56, 20, 64]]);
+  const { x, y } = surfaceCoordinates('14902'), left = x * 128, top = y * 128;
+  for (const zoom of [0.25, 0.75, 1, 2]) {
+    const canvas = recordedCanvas(256, 256);
+    const ctx = Object.assign(canvas.getContext(), { save() {}, restore() {}, beginPath() {}, rect() {}, clip() {} });
+    terrain.draw(ctx, { left, top, right: left + 128, bottom: top + 128 },
+      { zoom, offset: { x: -left * zoom, y: -top * zoom }, fallback() {}, desaturated: zoom < 1 });
+    assert.deepEqual(canvas.fills.at(-6).args, [0, 28 * zoom, 10 * zoom, 32 * zoom]);
+  }
+});
 
 test('verified uncovered ocean replaces legacy water in overview and clipped native underlays', t => {
   const terrain = new MapTerrain({ cacheTerrain: cacheTerrain([]), oceanFallback: oceanFallback([[29, 71]]) }, {
