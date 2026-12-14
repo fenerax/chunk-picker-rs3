@@ -28,6 +28,7 @@ export function createInteractionTracker(c, send, {
 } = {}) {
   const active = new Set();
   let lastPress = new WeakMap();
+  let pendingDetail;
   const allowed = () => c.usage?.enabled && c.state && !c.sessionReadOnly && c.canWrite?.() !== false
     && !c.sandbox?.active && !c.panelContext?.pickerSession?.stopped
     && !globalThis.__rs3BenchReadOnly && !globalThis.__rs3PerfSilent;
@@ -78,10 +79,22 @@ export function createInteractionTracker(c, send, {
       const repeatable = element && family !== 'map' && family !== 'filter';
       const time = now(), previous = repeatable ? lastPress.get(element) : undefined;
       if (repeatable) lastPress.set(element, time);
-      begin(family, previous !== undefined && time - previous <= 1500)?.paint();
+      const op = begin(family, previous !== undefined && time - previous <= 1500);
+      if (family === 'details') {
+        if (pendingDetail && pendingDetail !== op) pendingDetail.finish('interrupted');
+        pendingDetail = op;
+        return op;
+      }
+      op?.paint();
+      return op;
+    },
+    claimDetails() {
+      const op = pendingDetail;
+      pendingDetail = undefined;
+      return op ?? begin('details');
     },
     tasks(failed = false, valid) { for (const op of active) op.tasks(failed, valid); },
-    interrupt() { for (const op of active) op.finish('interrupted'); lastPress = new WeakMap(); },
+    interrupt() { pendingDetail = undefined; for (const op of active) op.finish('interrupted'); lastPress = new WeakMap(); },
   };
 }
 

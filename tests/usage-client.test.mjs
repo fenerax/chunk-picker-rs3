@@ -40,8 +40,8 @@ test('gameplay timings wait for the requested current list and a paint, discardi
 test('rapid repeats require the same opening control, never zoom, filter, typed values or adjacent tasks', () => {
   const { c, tracker, requests, advance, paint } = trackerFixture();
   const first = { textContent: 'unrecorded' };
-  for (const target of [first, {}, first]) { tracker.control('tasks:row-name', target); advance(400); }
-  advance(1600); tracker.control('tasks:row-name', first);
+  for (const target of [first, {}, first]) { tracker.control('tasks:row-name', target); tracker.claimDetails().paint(); advance(400); }
+  advance(1600); tracker.control('tasks:row-name', first); tracker.claimDetails().paint();
   for (const id of ['dom:zoom-in', 'dom:task-doable', 'dom:task-filter', 'private']) {
     tracker.control(id, first); tracker.control(id, first);
   }
@@ -53,6 +53,21 @@ test('rapid repeats require the same opening control, never zoom, filter, typed 
   c.sessionReadOnly = false; c.sandbox = { active: true }; assert.equal(tracker.begin('preview'), undefined);
   c.sandbox.active = false; tracker.begin('preview').paint(); tracker.interrupt(); paint(); paint();
   assert.equal(requests.at(-1).outcome, 'interrupted');
+});
+
+test('task detail timings wait for async detail rendering or failure instead of painting the placeholder', () => {
+  const { tracker, requests, advance, paint } = trackerFixture();
+  const row = {};
+  tracker.control('tasks:row-name', row);
+  const loaded = tracker.claimDetails();
+  advance(50); paint(); paint();
+  assert.deepEqual(requests, [], 'placeholder paint must not finish async detail timing');
+  advance(850); loaded.paint(() => true); paint(); paint();
+  assert.deepEqual(requests, [{ action: 'client-ui-details', durationMs: 900, outcome: 'shown', repeated: false }]);
+  tracker.control('tasks:row-name', row);
+  const failed = tracker.claimDetails();
+  advance(200); failed.finish('failed');
+  assert.deepEqual(requests[1], { action: 'client-ui-details', durationMs: 200, outcome: 'failed', repeated: true });
 });
 
 test('disabling usage drops queued and in-flight action samples while preserving browser load metrics', async t => {
