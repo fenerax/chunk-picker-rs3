@@ -44,6 +44,7 @@ test('buildBrowserModuleBundle produces syntactically valid JS for the full real
   assert.ok(routes.length >= 150, `Expected full browser graph, got ${routes.length}`);
   assert.ok(routes.includes('/main.mjs'));
   assert.ok(routes.includes('/dataset-runtime.mjs'));
+  assert.ok(source.includes('"/v/0123456789abcdef/duo-tasks.css"'), 'Dynamically injected startup stylesheets use the versioned prefix');
   assert.ok(!source.includes('node:worker_threads'), 'No Node-only import specifiers in browser bundle');
   assert.ok(!source.includes('node:fs'), 'No Node-only fs import specifiers in browser bundle');
   // Parse inside an async module wrapper with V8 to verify zero syntax errors.

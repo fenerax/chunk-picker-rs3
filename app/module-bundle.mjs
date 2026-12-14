@@ -286,6 +286,14 @@ function analyzeModule(source, route) {
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     const prev = i > 0 ? tokens[i - 1] : null;
+    // Version root-relative stylesheet URLs injected dynamically by bundled web modules.
+    if (tok.kind === 'string') {
+      const value = unquote(tok.text);
+      if (/^\/(?!\/|v\/|guest\/|assets\/)[a-zA-Z0-9._-]+\.css$/.test(value)) {
+        edits.push({ start: tok.start, end: tok.end, cssRoute: value });
+      }
+      continue;
+    }
     // import.meta.url -> accurate per-module URL inside the single bundle
     if (tok.kind === 'ident' && tok.text === 'import' && !(prev?.kind === 'punct' && prev.text === '.')
       && tokens[i + 1]?.kind === 'punct' && tokens[i + 1].text === '.'
@@ -444,6 +452,9 @@ function analyzeModule(source, route) {
       for (const edit of edits) {
         if (edit.metaUrl) {
           out += source.slice(cursor, edit.start) + moduleUrlExpr;
+          cursor = edit.end;
+        } else if (edit.cssRoute) {
+          out += source.slice(cursor, edit.start) + JSON.stringify(prefix ? `${prefix}${edit.cssRoute}` : edit.cssRoute);
           cursor = edit.end;
         } else if (edit.dynTarget) {
           if (bundledRoutes.has(edit.dynTarget)) {
