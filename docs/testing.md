@@ -103,6 +103,15 @@ is recorded in `docs/incremental-unlocks.md`.
 fixtures cover personal and partner unlocks, dependency reuse, negative
 processing prerequisites and full fallbacks without loading the full game.
 
+For personal roll previews, run the opt-in worker check with the full dataset
+and the same shared-PC limits. It accepts each of two pending choices on a
+fresh copy of one synthetic save and compares added and removed task IDs
+against the calculator's compact sidebar replies.
+
+```sh
+node --test --test-concurrency=1 tests/opt-in/active-roll-preview-full.test.mjs
+```
+
 ## Browser benchmarks are not tests
 
 The browser benchmark lanes (`scripts/perf/README.md`, "What each lane proves")
