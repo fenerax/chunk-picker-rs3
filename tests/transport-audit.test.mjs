@@ -123,9 +123,11 @@ test('normal connection payload includes new members transport and teleport dest
   const old = read('archive/data/map-connections.2026-10-08.v3.json');
   const inputs = MAP_CONNECTIONS.inputs.slice(old.inputs.length);
   for (const row of inputs) assert.equal(sha256RepositoryText(readFileSync(new URL(`../${row.path}`, import.meta.url))), row.sha256);
-  assert.deepEqual(buildSupplementConnections(old, TRANSPORT_ROUTES, supplement, inputs), MAP_CONNECTIONS);
+  const archived = read('app/data/map-connections.2026-10-09.v1.json');
+  assert.deepEqual(buildSupplementConnections(old, TRANSPORT_ROUTES, supplement, inputs), archived);
+  assert.deepEqual(MAP_CONNECTIONS.connections, archived.connections.filter(row => row.routeId !== 'taverley--daemonheim'));
   assert.deepEqual(MAP_CONNECTIONS.connections.filter(row => row.kind === 'walking'), old.connections.filter(row => row.kind === 'walking'));
-  for (const row of old.connections) assert.deepEqual(MAP_CONNECTIONS.connections.find(next => next.id === row.id), row);
+  for (const row of old.connections) assert.deepEqual(archived.connections.find(next => next.id === row.id), row);
   for (const row of old.destinations) assert.deepEqual(MAP_CONNECTIONS.destinations.find(next => next.id === row.id), row);
   const shantay = mapConnectionsPayload({ chunkId: stations.get('carpet-shantay-pass').chunkId });
   const carpets = shantay.connections.filter(row => row.routeKind === 'carpet'); assert.equal(carpets.length, 16);

@@ -1,4 +1,4 @@
-import { datasetJSON } from "../dataset-runtime.mjs";
+import { datasetJSON, selectedDataset } from "../dataset-runtime.mjs";
 const catalogue = await datasetJSON("app/data/map-connections.2026-10-09.v1.json");
 
 function freeze(value) {
@@ -8,7 +8,15 @@ function freeze(value) {
   }
   return value;
 }
-export const MAP_CONNECTIONS = freeze(catalogue);
+function decemberConnections(data) {
+  const edge = data.connections.find(row => row.routeId === 'taverley--daemonheim');
+  if (!edge || selectedDataset.id !== 'duo-legacy') return data;
+  const summary = { ...data.summary };
+  for (const field of ['connections', edge.drawable ? 'drawableConnections' : 'unresolvedConnections',
+    'supplementalConnections', 'reviewedTransportRoutes', 'reviewedTransportConnections']) summary[field]--;
+  return { ...data, connections: data.connections.filter(row => row !== edge), summary };
+}
+export const MAP_CONNECTIONS = freeze(decemberConnections(catalogue));
 const byLocation = new Map(), destinationsByChunk = new Map();
 for (const edge of MAP_CONNECTIONS.connections) {
   const ids = new Set([edge.from,edge.to].flatMap(point => [point.chunkId,point.areaId,point.sectionId,point.displayChunkId,point.locationId]).filter(Boolean));

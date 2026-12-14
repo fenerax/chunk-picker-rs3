@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
-import { TRANSPORT_ROUTES } from '../app/data/transport-routes.mjs';
+import { TRANSPORT_ROUTES, withoutTaverleyBoat } from '../app/data/transport-routes.mjs';
+import { MAP_CONNECTIONS } from '../app/data/map-connections.mjs';
 import { withJewelleryRoutes } from '../app/data/transport-jewellery.mjs';
 import { selectedDataset } from '../app/dataset-runtime.mjs';
 import { buildWorld } from '../app/data/world.mjs';
@@ -27,15 +28,24 @@ test('automatic catalogue reproduces with canonical repository hashes and preser
   for (const input of TRANSPORT_ROUTES.inputs) assert.equal(input.sha256, sha256RepositoryText(bytes(input.path)));
   const original = buildAutomaticTeleportCatalogue(baseline, supplement, components, evidence, rollDestinations, TRANSPORT_ROUTES.inputs);
   assert.deepEqual(original, read(AUTOMATIC_TELEPORT_PATHS.output));
-  assert.deepEqual(withJewelleryRoutes(original), TRANSPORT_ROUTES);
+  assert.deepEqual(withoutTaverleyBoat(withJewelleryRoutes(original)), TRANSPORT_ROUTES);
   assert.equal(withJewelleryRoutes(TRANSPORT_ROUTES), TRANSPORT_ROUTES);
   for (const old of baseline.routes) {
+    if (old.id === 'taverley--daemonheim') {
+      assert.ok(!byId.has(old.id));
+      assert.ok(!MAP_CONNECTIONS.connections.some(row => row.routeId === old.id));
+      continue;
+    }
     const current = structuredClone(byId.get(old.id)); delete current.automatic; delete current.rollDestination;
     assert.deepEqual(current, old, old.id);
   }
-  for (const old of baseline.stations) assert.deepEqual(stationById.get(old.id), old, old.id);
-  assert.equal(TRANSPORT_ROUTES.summary.routes, baseline.routes.length + 19);
-  assert.equal(TRANSPORT_ROUTES.summary.f2p, baseline.summary.f2p + 9);
+  for (const old of baseline.stations) {
+    if (['ship-taverley-daemonheim', 'ship-daemonheim-coast'].includes(old.id)) assert.ok(!stationById.has(old.id));
+    else assert.deepEqual(stationById.get(old.id), old, old.id);
+  }
+  assert.equal(TRANSPORT_ROUTES.summary.routes, baseline.routes.length + 18);
+  assert.equal(TRANSPORT_ROUTES.summary.f2p, baseline.summary.f2p + 8);
+  assert.equal(TRANSPORT_ROUTES.summary.byKind.boat.total, TRANSPORT_ROUTES.routes.filter(r => r.kind === 'boat').length);
 });
 
 test('jewellery uses verified destination tiles and a common budget per item', () => {

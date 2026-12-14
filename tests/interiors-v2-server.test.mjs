@@ -12,11 +12,13 @@ import { sha256 } from '../scripts/lib/provenance-hash.mjs';
 import { puroWheatFootprints, addWheatFootprints } from '../scripts/cache/interiors-v2-scenery.mjs';
 
 test('active connections preserve every route/access field and link Draynor interiors without surface lines', () => {
-  const originalIds = new Set(before.connections.map(edge => edge.id));
-  assert.deepEqual(MAP_CONNECTIONS.connections.filter(edge => originalIds.has(edge.id)).map(edge => edge.id), before.connections.map(edge => edge.id));
+  const retained = before.connections.filter(edge => edge.routeId !== 'taverley--daemonheim');
+  const originalIds = new Set(retained.map(edge => edge.id));
+  assert.deepEqual(MAP_CONNECTIONS.connections.filter(edge => originalIds.has(edge.id)).map(edge => edge.id), retained.map(edge => edge.id));
   const activeById = new Map(MAP_CONNECTIONS.connections.map(edge => [edge.id, edge]));
-  for (let i = 0; i < before.connections.length; i++) {
-    const original = before.connections[i], current = activeById.get(original.id);
+  assert.ok(!activeById.has('connection-taverley--daemonheim'));
+  for (const original of retained) {
+    const current = activeById.get(original.id);
     for (const field of ['kind', 'members', 'requirement', 'bidirectional', 'provenance', 'sourceSchema']) assert.deepEqual(current[field], original[field], `${original.id}/${field}`);
     for (const point of [current.from, current.to].filter(p => p.offSurface)) {
       assert.equal(current.drawable, false); assert.equal(point.worldX, null); assert.equal(point.worldY, null);
