@@ -335,6 +335,19 @@ export async function createLiveSwapSupervisor({
   }
 
   let controlQueue = Promise.resolve();
+  // A rehearsed child has never held the writer lock. Keep it separate from
+  // an in-flight swap so it cannot hold traffic or accept a commit command.
+  let reserve, reserveTimer;
+  function takeReserve() {
+    clearTimeout(reserveTimer);
+    const slot = reserve;
+    reserve = undefined;
+    return slot;
+  }
+  function discardReserve() {
+    const slot = takeReserve();
+    if (slot && !slot.child.exited) slot.child.kill('SIGKILL');
+  }
   async function handleControl(method, argument = {}) {
     if (method === 'status') {
       return {
@@ -342,6 +355,7 @@ export async function createLiveSwapSupervisor({
         activeReleaseId: active?.release.pointer.releaseId ?? null,
         activeIdentity: active?.release.identity ?? null,
         preparedRollbackVersion: 1,
+        rollbackStandby: Boolean(reserve && !reserve.child.exited),
         activeVersion: active?.version ?? null,
         childPid: active?.child.pid ?? null,
         standbyPid: standby?.child.pid ?? null,
@@ -351,9 +365,31 @@ export async function createLiveSwapSupervisor({
         memoryFreeBytes: await memoryAvailable(),
       };
     }
+    if (method === 'warm-rollback') {
+      if (argument.current !== active?.release.identity || !argument.candidate) throw new Error('Rollback release changed.');
+      discardReserve();
+      const result = await handleControl('prepare-standby', { candidatePointer: argument.candidatePointer });
+      reserve = standby;
+      standby = null;
+      swapping = false;
+      if (reserve.release.identity !== argument.candidate || closed) {
+        discardReserve();
+        throw new Error('Rollback candidate changed during preparation.');
+      }
+      reserveTimer = setTimeout(discardReserve, 30 * 60 * 1000);
+      reserveTimer.unref();
+      return result;
+    }
     if (method === 'prepare-standby') {
       if (swapping || standby) throw Object.assign(new Error('A hot-swap is already in progress.'), { code: 'LIVE_SWAP_IN_PROGRESS' });
       if (!active) throw Object.assign(new Error('No active child is running.'), { code: 'LIVE_SWAP_NO_ACTIVE' });
+      if (reserve && argument.checkedCandidate === reserve.release.identity && !reserve.child.exited) {
+        // The operator has just rehashed both releases and matched the rehearsal.
+        standby = takeReserve();
+        swapping = true;
+        return { standbyPid: standby.child.pid, standbyMs: 0, reusedStandby: true };
+      }
+      discardReserve();
       const freeBytes = await memoryAvailable();
       if (freeBytes < minFreeBytes) {
         throw Object.assign(new Error(`Insufficient free memory for hot-swap (${Math.round(freeBytes / 1024 ** 2)} MiB free).`), { code: 'LIVE_SWAP_LOW_MEMORY' });
@@ -568,6 +604,7 @@ export async function createLiveSwapSupervisor({
       if (closed) return;
       closed = true;
       rejectHeldQueue();
+      discardReserve();
       for (const req of upstreamRequests) req.destroy();
       for (const sock of clientSockets) sock.destroy();
       for (const sock of controlSockets) sock.destroy();

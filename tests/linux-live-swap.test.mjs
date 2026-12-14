@@ -735,7 +735,11 @@ test('runServiceOperator deploy records previous-release.json and rollback hot-s
   assert.equal(recordedAfter.previousReleaseId, 'rel-b');
   assert.equal(recordedAfter.deployedReleaseId, 'rel-a');
   const currentA = await readRelease(currentPointer, dataDir);
-  await prepare(currentA);
+  assert.equal((await prepare(currentA)).warmed, true);
+  const status = await callSupervisor(socketPath, 'status', {});
+  assert.equal(status.rollbackStandby, true);
+  assert.equal(status.swapping, false);
+  assert.equal(status.holding, false);
   const file = preparationPath(settings);
   const proof = await json(file);
   const match = () => matchingPreparation(settings, currentA, currentB, proof.toolsIdentity);
@@ -754,13 +758,17 @@ test('runServiceOperator deploy records previous-release.json and rollback hot-s
   try { assert.equal(await match(), null, 'a different dataset binding invalidates a rehearsal'); }
   finally { await writeFile(dataDir + '.dataset.json', binding); }
   const checked = checkCount;
+  const began = performance.now();
   const rolledForward = await runServiceOperator({
     settings, command: 'rollback', release: currentA, controller: activeController,
     request: async () => ({}), deployStopped: async () => assert.fail('expected hot-swap roll-forward'),
     supervisorCall: callSupervisor, capture: fakeCapture, check: fakeCheck,
   });
   assert.equal(rolledForward.fromReleaseId, 'rel-a');
+  t.diagnostic(`Prepared synthetic rollback: ${Math.round(performance.now() - began)} ms, traffic held ${rolledForward.totalHoldMs} ms`);
   assert.equal(rolledForward.preparedRollback, true);
+  assert.equal(rolledForward.reusedStandby, true);
+  assert.equal((await callSupervisor(socketPath, 'status', {})).rollbackStandby, false);
   assert.equal(checkCount, checked, 'unchanged saves reuse the rehearsal');
   assert.equal(rolledForward.toReleaseId, 'rel-b');
   assert.equal((await httpRequest(privateOrigin, '/api/health', { headers: auth })).json().revision, 1);

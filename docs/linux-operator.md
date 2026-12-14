@@ -19,8 +19,9 @@ release identities, tools, active gameplay files and dataset bindings still
 match. The supervisor checks the digest again after writer shutdown before
 activating the standby. A stopped deployment checks each store again under
 exclusive ownership. A stale or missing rehearsal takes the ordinary path.
-Binding changes and quarantined stores are ineligible. Allow time for the
-standby to start. Read the phase receipt to distinguish preparation, handover
+Binding changes and quarantined stores are ineligible. A compatible supervisor
+can also hold one non-writing standby for up to 30 minutes. Low memory or a
+discarded standby requires a fresh boot. Read the phase receipt to distinguish preparation, handover
 and actual downtime. Never restore an older save to speed up a rollback.
 
 ## Files and Windows equivalents

@@ -283,7 +283,9 @@ export async function deployServiceLiveSwap({
       ? await inPhase(timings, 'rollback:match', () => matchingPreparation(settings, current, candidate, timings.document.toolsIdentity)) : null;
     if (!proof) await precheckServiceOnline({ settings, current, candidate, candidateBinding, savedIdentityAdditions, request, capture, check, timings });
     await inPhase(timings, 'release-hash', async () => { await assertSameRelease(current); await assertSameRelease(candidate); });
-    const prepared = await inPhase(timings, 'live-swap:standby', () => supervisorCall(socketPath, 'prepare-standby', { candidatePointer: argument }, { timeoutMs: 240000 }));
+    const prepared = await inPhase(timings, 'live-swap:standby', () => supervisorCall(socketPath, 'prepare-standby', {
+      candidatePointer: argument, ...(proof ? { checkedCandidate: candidate.identity } : {}),
+    }, { timeoutMs: 240000 }));
     await inPhase(timings, 'live-swap:handover', () => supervisorCall(socketPath, 'handover', {
       requireIdle: false, ...(proof ? { checkedGameplay: proof.digest, checkedCandidate: candidate.identity } : {}),
     }, { timeoutMs: 30000 }));
@@ -313,7 +315,7 @@ export async function deployServiceLiveSwap({
     return {
       activated: true,
       liveSwap: true,
-      ...(proof ? { preparedRollback: true } : {}),
+      ...(proof ? { preparedRollback: true, reusedStandby: prepared.reusedStandby === true } : {}),
       standbyMs: prepared.standbyMs,
       totalHoldMs: resumed.totalHoldMs,
       phaseReceipt: timings.file,
@@ -447,8 +449,17 @@ export async function runServiceOperator({ settings, command, argument, evidence
         await assertSameRelease(release);
         await assertSameRelease(candidate);
         await recordPreparation(settings, release, candidate, timings.document.toolsIdentity, checked);
+        let warmed = false;
+        if (settings.liveSwap && await supportsLiveSwapCore(release) && await supportsLiveSwapCore(candidate)) {
+          try {
+            await inPhase(timings, 'rollback:warm', () => supervisorCall(defaultSupervisorSocket(settings), 'warm-rollback', {
+              current: release.identity, candidate: candidate.identity, candidatePointer: targetPointer,
+            }, { timeoutMs: 240000 }));
+            warmed = true;
+          } catch { /* Low memory or an older supervisor still permits a normal standby boot. */ }
+        }
         await timings.finish('success');
-        return { prepared: true, phaseReceipt: timings.file };
+        return { prepared: true, warmed, phaseReceipt: timings.file };
       } catch (error) {
         await timings.finish('failed');
         throw error;
