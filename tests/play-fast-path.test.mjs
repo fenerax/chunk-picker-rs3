@@ -154,6 +154,13 @@ test('the play fast path matches JS discovery on empty and personal saves and ne
   const tickedFast = withSolver(true, () => wasm.evaluate(tickedState, 'p1', { playFastPath: true }));
   assert.equal(tickedFast.metrics.playOnly, true);
   assert.equal(tickedFast.metrics.eligibilityCacheHit, true, 'closure-neutral challenge tick reuses hot play-only eligibility');
+  const custom = { ...state, tasks: [...state.tasks, { id: 'custom:added', label: 'Added goal', category: 'Custom' }] };
+  const declined = withSolver(true, () => wasm.evaluate(custom, 'p1', { playFastPath: true }));
+  assert.equal(declined.metrics.playOnly, undefined, 'a warm play proof cannot bypass the custom task fallback');
+  assert.equal(counts(wasm).playDeclineReason, 'custom-tasks');
+  const undone = withSolver(true, () => wasm.evaluate(state, 'p1', { playFastPath: true }));
+  assert.equal(undone.metrics.playOnly, true);
+  assert.equal(undone.metrics.eligibilityCacheHit, true);
   const full = withSolver(true, () => wasm.evaluate(state, 'p1'));
   assert.equal(full.metrics.playOnly, undefined, 'a full caller never receives the play-only result');
   assert.equal(full.metrics.eligibilityCacheHit, false);

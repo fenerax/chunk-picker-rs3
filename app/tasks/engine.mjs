@@ -8,7 +8,7 @@ const profile = PROFILE_ENABLED ? await import('../profile-spans.mjs') : undefin
 import { unknownDropContext, addUnknownDropWarnings } from './unknown-drop-warnings.mjs';
 import { EARLY_TRAVEL_UNLOCKS_RULE, travelRewardKind, usefulTravelRecord, furnitureWorkbenches, nexusDestinationClauses, unlockLabel } from '../data/travel-reward-gates.mjs';
 import { createHowCapture } from './how-proof.mjs';
-import { eligibilityInputKey } from './eligibility-cache.mjs';
+import { eligibilityInputKey, hasCustomTasks } from './eligibility-cache.mjs';
 import { serialize, deserialize } from 'node:v8';
 import { createDependencyMemo } from './dependency-memo.mjs';
 import { retainedDataBytes } from './retained-data.mjs';
@@ -3238,7 +3238,6 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     }
     return { obligationMismatches };
   }
-  const customTaskId = id => typeof id === 'string' && (id.startsWith('custom:') || id.startsWith('rs3:task:custom:'));
   // Play fast path (evaluate option playFastPath): the solver's converged
   // validity, obligation and availability seed one projection pass that keeps
   // only the play view's fields (evaluatePass fastPlay). Nothing proves the
@@ -3248,7 +3247,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const decline = reason => { coldSolverCounts.playDeclined++; coldSolverCounts.playDeclineReason = reason; return null; };
     if (!uniqueTaskKeys || proposal.duplicateTaskIds) return decline('duplicate-ids');
     if (proposal.status.length !== compiled.length || proposal.taskIds.some((id, t) => compiled[t].id !== id)) return decline('catalogue');
-    if (state.tasks?.some(task => customTaskId(task?.id))) return decline('custom-tasks');
+    if (hasCustomTasks(state)) return decline('custom-tasks');
     const replay = { dependencyMemo: undefined, access: [], rawAccess: new Map(), transportMemo: {}, surfaceEligibility: new WeakMap(), spatialFailures: new WeakMap(), base: new Map(), baseOwnership: new WeakMap(), expansions: new Map(), entitySources: new Map(), accessEvaluations: 0, rawAccessEvaluations: 0, baseCollections: 0,
       incrementalPasses: 0, finalizations: 0, membership, fastPlay: { status: proposal.status } };
     const result = evaluatePass(state, memberId, options, proposal.admitted, proposal.multiAdmitted, replay, true).next().value;
@@ -3400,7 +3399,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
       };
       const seedDecline = !uniqueTaskKeys || proposal.duplicateTaskIds ? 'duplicate-ids'
         : proposal.status.length !== compiled.length || proposal.taskIds.some((id, t) => compiled[t].id !== id) ? 'catalogue'
-          : state.tasks?.some(task => customTaskId(task?.id)) ? 'custom-tasks' : null;
+          : hasCustomTasks(state) ? 'custom-tasks' : null;
       let declined = seedDecline;
       if (!declined) {
         const seededReplay = baselineReplay({ seedValid: proposal.status });
@@ -3568,7 +3567,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   }
   // Dataset-bound engines serve shared workers; injected definitions retain
   // the existing small-cache default for direct callers.
-  const eligibilityCache = createEligibilityCache({ limit: dataset ? 64 : 2, budget: eligibilityBudget, ownedCatalogueSemantics, deferBookkeeping });
+  const eligibilityCache = createEligibilityCache({ limit: dataset ? 64 : 2, budget: eligibilityBudget, ownedCatalogueSemantics });
   const computeProfiledEligibility = PROFILE_ENABLED ? (...args) => profile.span('eligibility', () => computeEligibility(...args)) : computeEligibility;
   const howInputs = new WeakMap();
   const projectedState = state => ({ ...state, members: state.members.map(owner => projectMemberTaskFacts(state, owner, catalogue)) });

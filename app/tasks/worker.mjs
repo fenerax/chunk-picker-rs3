@@ -1212,7 +1212,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
     // or serializing the full task graph. Direct worker clients keep objects.
     // snapshotFor queued this evaluation's admission; it measures the final graph.
     const playResult = type === 'evaluate' && resultTransport === 'json-shared-v1'
-      ? resultView === BIS_VIEW ? projectPlayResult(result) : mapPlayResult(result, false) : undefined;
+      ? mapPlayResult(result, false) : undefined;
     if (playResult && typeof setBisPlayResult === 'function') setBisPlayResult(playResult);
     // Both group lanes need the owner's ordinary Completed and Backlog rows,
     // including completion families absent from the active presentation.

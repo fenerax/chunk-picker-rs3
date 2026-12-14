@@ -1,5 +1,6 @@
 import { createRequestReader, requestError } from '../app/web/live-swap-client.mjs';
 import test from 'node:test';
+import { projectBiSResult } from '../app/play-view.mjs';
 import { masterGateFixture } from './fixtures/slayer-master-gates.mjs';
 import assert from 'node:assert/strict';
 import { buildActivityInfo } from '../app/tasks/activity.mjs';
@@ -522,6 +523,54 @@ test('Slayer locking uses manual reported levels and declared assignments, with 
   h.inputFor('Slayer locked for Player').checked = false;
   await h.find('button', 'Save Slayer lock').events.click();
   assert.deepEqual(h.ui.attempts[1].command, { type: 'set-slayer-lock', memberId: 'a', lock: null });
+});
+
+test('compact BiS renders full specialist requirements and sources, supporting ammo and unowned ties', async () => {
+  async function rendered(compact) {
+    const h = harness(), { bow, hat, arrows } = bisFixture(h);
+    const view = h.result.currentBiS;
+    hat.alternatives = ['Equal hat'];
+    view.obtainable.recommendations = [bow, hat];
+    view.owned.recordedObtained = [{ name: hat.equipment.name }];
+    arrows.equipment.sources = [{ kind: 'shop', name: 'Ammo shop' }];
+    h.result.equipment.push({ name: 'Equal hat', sources: [{ kind: 'shop', name: 'Hat shop' }] });
+    const goals = ['Skilling', 'Relics', 'Unlocks'].map(label => {
+      const id = 'goal-' + label;
+      h.result.tasks.push({ id, label, hidden: true, status: 'available', category: 'Extra',
+        record: { Skills: { Mining: 30 }, Items: ['Ore'], Chunks: ['12345'], Tasks: { Training: 'Skill' }, unrelated: 'omit' },
+        sources: [{ kind: 'shop', name: label + ' supplier' }] });
+      return { id: 'summary-' + label, evidenceTaskId: id, label };
+    });
+    view.obtainable.specialist = {
+      skilling: { sets: [{ name: 'Tools', best: [goals[0]], alternatives: [], unavailable: [] }] },
+      relics: { tasks: [goals[1]] }, misc: { tasks: [goals[2]] },
+    };
+    if (compact) {
+      const wire = JSON.parse(JSON.stringify(projectBiSResult(h.result)));
+      assert.equal(wire.tasks[0].sources, undefined);
+      assert.equal(wire.tasks[1].record.unrelated, undefined);
+      assert.equal(wire.equipment.some(row => row.name === 'Rune platebody'), false);
+      assert.equal(wire.activityInfo, undefined);
+      h.ctx.ensureBiSResult = () => wire;
+    }
+    await h.panels.currentBiS();
+    const hide = h.nodes().find(node => node.tag === 'input' && node.type === 'checkbox');
+    hide.checked = true; hide.events.change();
+    h.openDetails('Sources: Rune arrow'); h.openDetails('Sources: Equal hat');
+    assert.ok(h.find('strong', 'Ammo shop')); assert.ok(h.find('strong', 'Hat shop'));
+    h.openDetails('Specialist comparisons');
+    const evidence = [];
+    for (const { label } of goals) {
+      await h.find('button', label).events.click();
+      if (label === 'Skilling') h.openDetails('Tools');
+      h.openDetails('Requirements and sources');
+      assert.ok(h.find('li', 'Mining: 30')); assert.ok(h.find('strong', label + ' supplier'));
+      evidence.push(h.nodes().map(node => node.textContent));
+    }
+    if (compact) assert.equal(h.ui.calculations, 0);
+    return evidence;
+  }
+  assert.deepEqual(await rendered(true), await rendered(false));
 });
 
 test('specialist evidence resolves canonical requirements and keeps personal-record comparisons separate', async () => {

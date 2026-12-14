@@ -188,12 +188,59 @@ export function projectPlayResult(result, { reuse = true } = {}) {
   };
 }
 
-/** Compact BiS + task-identity projection for Profile, Finish Line and gear
- * comparisons. Omits Activity Info and raw task records/item sources. */
+// The panel opens these disclosures locally. Only an explicit task button
+// fetches full details. Keep evidence off the shared play projection.
+function bisReferences(view) {
+  const tasks = new Set(), equipment = new Set(), obtainNames = new Set();
+  const addTasks = rows => {
+    for (const row of rows ?? []) tasks.add(row.evidenceTaskId ?? row.id);
+  };
+  for (const ranking of [view?.obtainable, view?.owned?.recordedBest]) {
+    const specialist = ranking?.specialist;
+    for (const set of specialist?.skilling?.sets ?? []) {
+      addTasks(set.best); addTasks(set.alternatives); addTasks(set.unavailable);
+    }
+    addTasks(specialist?.skilling?.unranked);
+    addTasks(specialist?.relics?.tasks);
+    addTasks(specialist?.misc?.tasks);
+    for (const path of specialist?.upgradePaths ?? []) {
+      for (const step of path.steps) for (const name of step.items) obtainNames.add(name);
+    }
+    for (const group of [ranking, specialist?.tank, specialist?.weight]) {
+      const recommendations = group?.recommendations ?? [];
+      for (const row of recommendations) {
+        if (row.equipment?.name) obtainNames.add(row.equipment.name);
+        for (const name of row.alternatives ?? []) equipment.add(name);
+      }
+      for (const loadout of group?.loadouts ?? []) {
+        for (const choice of loadout.selected ?? [loadout.best].filter(Boolean)) {
+          for (const name of [choice.mainHand, choice.offHand, choice.ammunition]) {
+            if (name && !recommendations.some(row => row.style === loadout.style && row.equipment?.name === name
+              && (!row.loadoutMode || row.loadoutMode === choice.mode))) equipment.add(name);
+          }
+        }
+      }
+    }
+  }
+  return { tasks, equipment, obtainNames };
+}
+
+/** Compact BiS and the evidence used by its local disclosures. */
 export function projectBiSResult(result, playResult = projectPlayResult(result)) {
+  const refs = bisReferences(result.currentBiS);
+  const tasks = playResult.tasks.map((row, index) => {
+    const task = result.tasks[index];
+    // Hidden rows normally lack the equipment name used to link obtain tasks.
+    if (!refs.tasks.has(row.id)) return !row.equipmentName && refs.obtainNames.has(task.equipmentName)
+      ? { ...row, equipmentName: task.equipmentName } : row;
+    const { Skills, Tasks, Items, Chunks } = task.record ?? {};
+    return { ...projectPlayTask(task, { retainHiddenDisplay: true }), record: { Skills, Tasks, Items, Chunks },
+      sources: task.sources, blockers: task.blockers };
+  });
   return {
     format: BIS_VIEW,
-    tasks: playResult.tasks,
+    tasks,
+    ...(refs.equipment.size ? { equipment: (result.equipment ?? []).filter(row => refs.equipment.has(row.name)) } : {}),
     ...(result.currentBiS ? { currentBiS: result.currentBiS } : {}),
     ...(result.metrics ? { metrics: result.metrics } : {}),
   };

@@ -149,6 +149,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     ));
     let displayDefsDigest, panelDefsDigest, displayWorldDigest, ruleDefsDigest, coreDigest, identityDigest, cachedAssets;
     const panelDefinitionsPayload = () => ({
+      datasetDigest: dataset.digest,
       equipment: parsedDefinitions.equipment ?? {},
       challenges: {
         ...(parsedDefinitions.challenges?.Quest ? { Quest: parsedDefinitions.challenges.Quest } : {}),
@@ -729,7 +730,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   const SAVED_TASK_BYTES = 32 * 1024 * 1024;
   const retainedRowBytes = row => [...new Set(['playJSON', 'bisJSON', 'duoJSON', 'duoSidebarJSON', 'duoInspectionJSON', ...Object.values(PLAY_V2_FIELDS)]
     .map(key => row[key]).filter(Boolean))].reduce((sum, bytes) => sum + bytes.length, 0);
-  const retainedTotalBytes = () => [...savedTaskResults.values()].reduce((sum, row) => sum + row.bytes, 0);
+  const retainedTotalBytes = () => [...savedTaskResults.values()].reduce((sum, row) => sum + row.bytes, 0)
+    + [...pendingBiSPrepared.values()].reduce((sum, row) => sum + row.bisJSON.length, 0);
   // Compact twins are optional: they go before inspection bytes, before a list
   // is refused, and before another player's play-v1 list is evicted.
   function dropRetainedPlayV2(row) {
@@ -780,6 +782,11 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     if (entry.bytes > SAVED_TASK_BYTES) return;
     savedTaskResults.set(memberId, entry);
     gamePlugin?.rememberTasks(memberId, entry.playJSON);
+    // Speculative buffers go before any projection of a saved list.
+    for (const id of pendingBiSPrepared.keys()) {
+      if (retainedTotalBytes() <= SAVED_TASK_BYTES) break;
+      pendingBiSPrepared.delete(id);
+    }
     // Oldest first; the new entry is last.
     for (const row of savedTaskResults.values()) {
       if (retainedTotalBytes() <= SAVED_TASK_BYTES) break;
@@ -1066,7 +1073,9 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     const revision = store.getInfo().revision;
     const entry = savedTaskResults.get(memberId);
     if (!entry || entry.revision !== revision) {
-      if (bisJSON.length <= SAVED_TASK_BYTES) pendingBiSPrepared.set(memberId, { input, bisJSON });
+      if (!pendingBiSPrepared.has(memberId) && retainedTotalBytes() + bisJSON.length <= SAVED_TASK_BYTES) {
+        pendingBiSPrepared.set(memberId, { input, bisJSON });
+      }
       return;
     }
     if (entry.bisJSON) return;
@@ -1719,12 +1728,15 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
               idleGc: idleMemory.diagnostics(),
               viewerTaskCache: { entries: savedTaskResults.size,
                 parsedEvidence: savedWhyEvidence.stats(),
-                playBytes: [...savedTaskResults.values()].reduce((sum, row) => sum + row.bytes, 0),
+                playBytes: retainedTotalBytes(),
                 fullCompressedBytes: [...savedTaskResults.values()].reduce((sum, row) => sum + retainedFullBytes(row), 0) },
               responseCache: { entries: responseCache.size, bytes: responseCache.bytes }, staticCache: { entries: runtime.staticCache.size, bytes: runtime.staticCache.bytes } }); return;
           }
           if (route === '/api/definitions') {
-            const view = new URL(request.url, 'http://localhost').searchParams.get('view');
+            const params = new URL(request.url, 'http://localhost').searchParams, view = params.get('view');
+            if (params.has('digest') && params.get('digest') !== dataset.digest) {
+              throw Object.assign(httpError(404, 'Game data changed. Reload the picker.'), { code: 'ASSET_VERSION_CHANGED' });
+            }
             if (view === 'map-layers-v1') { await sendCached(request, response, cachedValue('map-layer-definitions', () => projectMapLayerData(parsedDefinitions))); return; }
             if (view === 'panel-v1') { await sendCached(request, response, cachedValue('panel-definitions', () => sharedStatic.panelDefinitionsPayload())); return; }
             const display = view === 'display-v1';

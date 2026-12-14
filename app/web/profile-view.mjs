@@ -153,7 +153,9 @@ export function createProfileView(c) {
           if (!current(request)) return;
           if (c.state.revision !== revision) { refresh('Your save changed. Refresh to see the latest profile.'); return; }
           return createInfoPanels({ ...c.panelContext, memberId: () => memberId,
-            ensureResult: () => loadBiSMemberResult(c, memberId), canWrite: () => false, canWriteMember: () => false,
+            ensureBiSResult: () => loadBiSMemberResult(c, memberId),
+            ensureResult: () => c.ensureDuoDetails(memberId, true, false),
+            canWrite: () => false, canWriteMember: () => false,
             showTask: task => c.openDialog(task.label, c.el('p', c.plain(task.explanation ?? task.label))) }).currentBiS('Recorded obtained');
         } : undefined }));
       } catch (error) {

@@ -3089,6 +3089,85 @@ function startupHarness() {
   return { h, route, indexedChunks: () => indexedChunks };
 }
 
+for (const groupView of [false, true]) test(`startup restores groupView=${groupView} before prefetch and claims each list once`, async () => {
+  const { h, route } = startupHarness(), definitions = deferred(), peer = deferred();
+  h.context.localStorage.setItem('rs3:task-view', JSON.stringify({ groupView }));
+  h.run("document.getElementById('group-view').checked = " + !groupView);
+  h.route(path => path === '/api/definitions' ? definitions.promise
+    : path === '/api/tasks?memberId=reed' ? peer.promise : route(path));
+  const starting = h.run('start()');
+  await flush();
+  const lists = () => h.calls.filter(call => call.path.startsWith('/api/tasks?'));
+  assert.equal(lists().length, groupView ? 2 : 1);
+  assert.equal(lists()[0].requestPath.includes('projection=duo-sidebar-v1'), groupView);
+  const partner = lists()[1];
+  if (groupView) assert.match(partner.requestPath, /lane=duo-v1&peerFor=actor1/);
+  definitions.resolve(await route('/api/definitions'));
+  await starting; await flush();
+  assert.equal(h.run('startupTaskPrefetch'), undefined);
+  if (groupView) {
+    assert.equal(partner.options.signal.aborted, false);
+    peer.resolve({ ...taskResult(7), memberId: 'reed', format: 'play-v1' });
+    await flush();
+    assert.equal(h.run("duoResults().results().get('reed')?.stateRevision"), 7);
+  }
+  assert.equal(lists().length, groupView ? 2 : 1);
+});
+
+for (const change of ['unclaimed', 'member', 'revision', 'teardown']) test(`startup cancels ${change} partner prefetch without retrying it`, async () => {
+  const { h, route } = startupHarness(), definitions = deferred(), peer = deferred();
+  let pagehide;
+  h.context.addEventListener = (name, listener) => { if (name === 'pagehide') pagehide ??= listener; };
+  h.context.createFeedback = () => ({ setSession() {}, start() {}, stop() {}, pause() {} });
+  h.route(path => path === '/api/definitions' ? definitions.promise
+    : path === '/api/tasks?memberId=reed' ? peer.promise : route(path));
+  const starting = h.run('start()');
+  await flush();
+  const partners = () => h.calls.filter(call => call.requestPath.includes('peerFor=actor1&revision=7'));
+  const first = partners()[0];
+  if (change === 'unclaimed') h.run("document.getElementById('group-view').checked = false");
+  definitions.resolve(await route('/api/definitions'));
+  await starting; await flush();
+  if (change !== 'unclaimed') {
+    assert.equal(first.options.signal.aborted, false);
+    if (change === 'teardown') pagehide({ persisted: false });
+    else h.run(change === 'member' ? "memberId=state.members[1].id; loadTasks()" : 'state.revision++; loadTasks()');
+  }
+  assert.equal(first.options.signal.aborted, true);
+  peer.reject(Object.assign(new Error('Superseded'), { name: 'AbortError' }));
+  await flush();
+  assert.equal(partners().length, 1);
+  assert.equal(h.run('startupTaskPrefetch'), undefined);
+});
+
+test('panel definitions propagate asset changes and verify fallback digests before merging', async () => {
+  for (const mode of ['immutable', 'stale', 'matching', 'mismatch', 'legacy', 'legacy-mismatch', 'api-stale']) {
+    const h = harness(), requests = [];
+    h.run("dataset = { assetPrefix: '/v/0123456789abcdef', digest: 'current' }; definitions = { chunks: {} }; definitionsAreFull = false");
+    h.context.panelRead = async path => {
+      requests.push(path);
+      const missing = changed => { throw Object.assign(new Error('Missing'), { status: 404, code: changed ? 'ASSET_VERSION_CHANGED' : undefined }); };
+      if (path.startsWith('/v/') && mode !== 'immutable') missing(mode === 'stale');
+      if (path.includes('panel-v1') && (mode.startsWith('legacy') || mode === 'api-stale')) missing(mode === 'api-stale');
+      if (path === '/data/dataset-runtime.json') return { dataset: { digest: mode === 'legacy-mismatch' ? 'new' : 'current' } };
+      return { datasetDigest: mode === 'mismatch' ? 'new' : 'current', equipment: { Hat: {} }, challenges: { Quest: {} } };
+    };
+    h.run('api = panelRead');
+    if (['stale', 'mismatch', 'legacy-mismatch', 'api-stale'].includes(mode)) {
+      await assert.rejects(h.run('ensurePanelDefinitions()'), { code: 'ASSET_VERSION_CHANGED' });
+      assert.equal(h.run('definitions.equipment'), undefined);
+      assert.equal(h.run('panelDefinitionsRequest'), undefined);
+    } else {
+      await h.run('ensurePanelDefinitions()');
+      assert.ok(h.run('definitions.equipment.Hat'));
+    }
+    assert.equal(requests[0], '/v/0123456789abcdef/data/panel-definitions.json');
+    if (mode === 'stale' || mode === 'immutable') assert.equal(requests.length, 1);
+    if (mode === 'api-stale') assert.equal(requests.length, 2);
+    if (mode === 'legacy') assert.equal(requests.at(-1), '/api/definitions?digest=current');
+  }
+});
+
 test('startup fetches display definitions without waiting for hung artwork, leaving full evidence deferred', async () => {
   const fixture = startupHarness(), { h } = fixture;
   await h.run('start()'); await flush();

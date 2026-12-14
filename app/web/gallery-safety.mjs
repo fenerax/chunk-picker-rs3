@@ -4,7 +4,7 @@ export function createGallerySafety(report = () => {}) {
 }
 // Only catalogue artwork and read-only game data may leave the fixture sandbox.
 // No API/save requests, event streams, beacons or browser preference writes from this preview.
-const READABLE = /^\/(?:assets\/|icons\.mjs$|data\/[\w.-]+\.json$|gallery-fixture-data\.json$)/;
+const READABLE = /^\/(?:assets\/|icons\.mjs$|data\/[\w.-]+\.json$|v\/[a-f0-9]{16}\/data\/panel-definitions\.json$|gallery-fixture-data\.json$)/;
 export function installGallerySafety(report) {
   const safety = createGallerySafety(report), fetcher = globalThis.fetch.bind(globalThis);
   globalThis.fetch = (url, options = {}) => {

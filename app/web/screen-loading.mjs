@@ -237,10 +237,12 @@ export function createScreenLoading(c) {
     if (prefetched) {
       c.startupTaskPrefetch.delete(path);
       if (!c.startupTaskPrefetch.size) c.startupTaskPrefetch = undefined;
+      // A startup partner belongs to the same foreground selection.
+      signal ??= c.taskController?.signal;
       const abort = () => prefetched.controller.abort();
       if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
       return prefetched.promise.catch(error => {
-        if (signal?.aborted) throw error;
+        if (signal?.aborted || prefetched.controller.signal.aborted) throw error;
         return c.api(path, undefined, signal);
       }).finally(() => signal?.removeEventListener('abort', abort));
     }
@@ -431,10 +433,25 @@ export function createScreenLoading(c) {
     if (c.definitionsAreFull || c.definitionsHavePanels) return c.definitions;
     if (!c.panelDefinitionsRequest) {
       const prefix = c.dataset?.assetPrefix || '';
-      const readPanel = () => (prefix
-        ? c.api(`${prefix}/data/panel-definitions.json`).catch(error => (error?.status === 404 ? c.api('/api/definitions?view=panel-v1') : Promise.reject(error)))
-        : c.api('/api/definitions?view=panel-v1')
-      ).catch(error => (error?.status === 404 ? ensureFullDefinitions() : Promise.reject(error)));
+      const missing = error => error?.status === 404 && error.code !== 'ASSET_VERSION_CHANGED';
+      const readPanel = async () => {
+        if (prefix) {
+          try { return await c.api(`${prefix}/data/panel-definitions.json`); }
+          catch (error) { if (!missing(error)) throw error; }
+        }
+        let panel;
+        try { panel = await c.api('/api/definitions?view=panel-v1'); }
+        catch (error) { if (!missing(error)) throw error; }
+        const expected = c.dataset?.digest;
+        if (prefix || expected) {
+          // Older servers can return full definitions for an unknown view.
+          const actual = panel?.datasetDigest ?? (await c.api('/data/dataset-runtime.json'))?.dataset?.digest;
+          if (!expected || actual !== expected) {
+            throw Object.assign(new Error('Game data changed. Reload the picker.'), { status: 404, code: 'ASSET_VERSION_CHANGED' });
+          }
+        }
+        return panel ?? ensureFullDefinitions();
+      };
       c.panelDefinitionsRequest = readPanel().then(value => {
         if (!c.definitionsAreFull) {
           c.definitions = { ...(c.definitions ?? {}), equipment: value.equipment ?? {},
@@ -450,7 +467,8 @@ export function createScreenLoading(c) {
   async function ensureFullDefinitions() {
     if (c.definitionsAreFull) return c.definitions;
     if (!c.fullDefinitionsRequest) {
-      c.fullDefinitionsRequest = c.api('/api/definitions').then(value => { c.definitions = value; c.definitionsAreFull = true; c.definitionsHavePanels = true; return value; })
+      const digest = c.dataset?.digest;
+      c.fullDefinitionsRequest = c.api(digest ? `/api/definitions?digest=${encodeURIComponent(digest)}` : '/api/definitions').then(value => { c.definitions = value; c.definitionsAreFull = true; c.definitionsHavePanels = true; return value; })
         .finally(() => { c.fullDefinitionsRequest = undefined; });
     }
     return c.fullDefinitionsRequest;

@@ -40,6 +40,12 @@ export function createScreenStartup(c) {
   }
   async function start() {
     const startup = new AbortController();
+    const discardPrefetch = () => {
+      const unclaimed = c.startupTaskPrefetch;
+      c.startupTaskPrefetch = undefined;
+      for (const entry of unclaimed?.values() ?? []) entry.controller.abort();
+    };
+    startup.signal.addEventListener('abort', discardPrefetch, { once: true });
     const read = path => retryStartupRead((signal, readJSON) => c.api(path, undefined, signal, { retryRead: false, readJSON }), { signal: startup.signal });
     setStartupSession(undefined);
     feedbackSessionReady = false;
@@ -97,7 +103,10 @@ export function createScreenStartup(c) {
       if (/^[a-f0-9]{64}$/.test(pinnedCatalogue) && c.taskCatalogue && !c.taskCatalogue.ready()) void c.taskCatalogue.load();
     }
     const viewerSession = invites.loadSession(read).then(session => { setStartupSession(session); if (session.multiPicker) c.panelContext?.pickerSession.initialize(session); c.applySession(session); account.setSession(session); accounts.setSession(session); if (c.$('overlays-open')) c.$('overlays-open').hidden = !c.sessionAdmin; feedbackSessionReady = true; feedbackPanel.setSession(session); return session; });
-    globalThis.addEventListener?.('pagehide', () => feedbackPanel.pause());
+    globalThis.addEventListener?.('pagehide', event => {
+      feedbackPanel.pause();
+      if (!event.persisted) { startup.abort(); c.taskController?.abort(); }
+    });
     globalThis.addEventListener?.('pageshow', event => { if (event.persisted) { c.streamSafe.refreshFromStorage(); feedbackPanel.start(); } });
     c.$('invites-open').addEventListener('click', () => invites.open().catch(c.showError));
     const activeSession = await viewerSession.catch(error => { startup.abort(); throw error; });
@@ -124,6 +133,7 @@ export function createScreenStartup(c) {
       .catch(error => (assetPrefix && error?.status === 404 ? read(apiPath) : Promise.reject(error)));
     const terrainManifest = c.supportsFeature?.('mapMetadata') === false ? Promise.resolve(null) : loadTerrainManifest();
     const statePromise = preloadedState ?? read('/api/state');
+    bindTaskViewPreferences(c.$);
     // As soon as state arrives, overlap the initial task list reads with
     // definitions/world hydration and ChunkMap construction.
     const primeInitialTasks = !isMultiPickerPath && !c.panelContext?.guest && typeof c.savedTaskPath === 'function'
@@ -153,7 +163,6 @@ export function createScreenStartup(c) {
       viewerSession,
     ]).catch(error => {
       startup.abort();
-      if (c.startupTaskPrefetch) { for (const entry of c.startupTaskPrefetch.values()) entry.controller.abort(); c.startupTaskPrefetch = undefined; }
       throw error;
     });
     void primeInitialTasks;
@@ -181,7 +190,6 @@ export function createScreenStartup(c) {
       onContext: (id, x, y, pointerType) => c.chunkMenu(id, x, y, pointerType) });
     c.perfMark?.('map-constructed');
     c.$('chunk-close').addEventListener('click', () => { c.disposeAccessSections(); c.map.setConnectionChunk(null); });
-    bindTaskViewPreferences(c.$);
     c.adopt(loaded.state, loaded.pools, undefined, false);
     // Start the critical foreground task read before secondary metadata fetches
     // and map centering so it takes the first available connection slot.
@@ -204,10 +212,9 @@ export function createScreenStartup(c) {
       setTimeout(load, typeof requestAnimationFrame === 'function' ? 1000 : 0);
     };
     void c.loadTasks();
-    if (c.startupTaskPrefetch) {
-      for (const entry of c.startupTaskPrefetch.values()) entry.controller.abort();
-      c.startupTaskPrefetch = undefined;
-    }
+    // The selected loader claims synchronously. createDuoResultCache queues
+    // each partner's claim in a microtask before loadTasks returns.
+    void Promise.resolve().then(discardPrefetch);
     c.map.centerOnUnlocked(); c.saved('Saved', false, c.state.revision);
     // Optional presentation and status polls start after the critical task read is on the wire.
     void loadArtStatus();
