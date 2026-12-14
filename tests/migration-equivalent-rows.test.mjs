@@ -34,6 +34,30 @@ test('new explicit definition and label rows merge without resetting unrelated H
   assert.deepEqual(result.report.identities.conflicts, []);
 });
 
+test('Archaeology 101 reuses the saved tutorial without adding a quest key or resetting Undo', () => {
+  const tutorial = 'Complete the ~|Archaeology tutorial|~', quest = '~|Archaeology 101|~ Complete the quest';
+  const id = 'rs3:task:0000e0';
+  const old = { id, category: 'Archaeology', rawLabel: tutorial, label: 'Complete the Archaeology tutorial',
+    aliases: [legacyTaskId('Archaeology', tutorial)], kind: 'task' };
+  const renamed = { id, category: 'Quest', rawLabel: quest, label: 'Archaeology 101 Complete the quest',
+    aliases: [legacyTaskId('Quest', quest)], kind: 'task' };
+  const base = createGroupState([{ id: 'player', name: 'Player' }]);
+  const initial = migrateGameplay(base, { catalogue: [old] }).state;
+  const before = applyCommand(initial, { type: 'complete-task', memberId: 'player', taskId: id, completed: true });
+  const options = { catalogue: [renamed], definitions: { challenges: { Quest: { [quest]: { PickerId: id } } } } };
+  const { state, report } = migrateGameplay(before, options);
+  assert.deepEqual(report.identities.conflicts, []);
+  assert.deepEqual(state.history, before.history);
+  assert.deepEqual(state.tasks, before.tasks);
+  assert.deepEqual(state.members[0].completedTasks, [id]);
+  assert.equal(state.identityRegistry.aliases[old.aliases[0]], id);
+  assert.equal(state.identityRegistry.aliases[renamed.aliases[0]], undefined);
+  const undone = applyCommand(importBackup(exportBackup(state)), { type: 'undo' });
+  assert.deepEqual(importBackup(exportBackup(undone)).members, initial.members);
+  assert.equal(migrateGameplay(base, options).state.tasks[0].category, 'Quest');
+  assert.equal(options.catalogue[0], renamed);
+});
+
 test('different catalogue rows retain the explicit Undo boundary', () => {
   const before = saved(); before.tasks[0].label = 'Different saved objective';
   const result = migrateTaskIdentities(before, { catalogue });

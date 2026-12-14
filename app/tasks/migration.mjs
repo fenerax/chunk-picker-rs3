@@ -244,6 +244,21 @@ function encounteredBis(map, reverse) {
   return result;
 }
 
+// Archaeology 101 reuses the tutorial's permanent ID. During an upgrade,
+// keep the saved category for Undo and don't manufacture a second identity
+// from the quest label. The runtime and quest importer keep the live row.
+const archaeologyQuest = '~|Archaeology 101|~ Complete the quest';
+function savedTutorialUpgrade(state, catalogue) {
+  const id = 'rs3:task:0000e0';
+  const key = legacyTaskId('Archaeology', 'Complete the ~|Archaeology tutorial|~');
+  if (state.identityRegistry?.aliases?.[key] !== id) return;
+  const saved = state.tasks.find(row => row.id === id && row.category === 'Archaeology');
+  if (!saved) return;
+  const position = catalogueArray(catalogue).findIndex(row => row.id === id && row.category === 'Quest'
+    && row.rawLabel === archaeologyQuest);
+  if (position >= 0) return { saved, position };
+}
+
 function catalogueIndex(state, options, getReverse, customRequirements) {
   const tasks = new Map(), representedIds = new Set();
   const currentAliasTargets = new Map(), savedIds = new Set((state.tasks ?? []).map(task => task.id));
@@ -292,7 +307,11 @@ function catalogueIndex(state, options, getReverse, customRequirements) {
   };
   for (const [category, definitions] of Object.entries(definitionChallenges(options.definitions))) {
     if (!record(definitions)) continue;
-    for (const rawLabel of Object.keys(definitions)) add(category, rawLabel);
+    for (const rawLabel of Object.keys(definitions)) {
+      if (options.tutorial && category === 'Quest' && rawLabel === archaeologyQuest
+        && definitions[rawLabel]?.PickerId === options.tutorial.saved.id) continue;
+      add(category, rawLabel);
+    }
   }
   for (const [mapId, map] of Object.entries(state.legacy?.maps ?? {})) {
     if (state.members?.filter(member => member.sourceMapId === mapId).every(member => hasGameplayMigration(state, member))) continue;
@@ -627,7 +646,8 @@ export function migrateOwnedGameplay(state, { definitions, taskMap, catalogue, d
     return reverse;
   };
   const customRequirements = customTaskRequirements(next);
-  const taskIndex = catalogueIndex(next, { definitions, catalogue, dynamicCatalogue }, getReverse, customRequirements.tasks);
+  const tutorial = savedTutorialUpgrade(next, catalogue);
+  const taskIndex = catalogueIndex(next, { definitions, catalogue, dynamicCatalogue, tutorial }, getReverse, customRequirements.tasks);
   const dynamicIndex = dynamicCatalogueIndex(dynamicCatalogue);
   let progressIdentityIndex;
   const getProgressIdentityIndex = () => progressIdentityIndex ??= buildIdentityIndex([
@@ -724,7 +744,7 @@ export function migrateOwnedGameplay(state, { definitions, taskMap, catalogue, d
   migrationRecord.warnings = [...new Set(warnings)];
 
   const catalogueTasks = next.tasks.length;
-  const ordinaryCatalogue = catalogueArray(catalogue);
+  const ordinaryCatalogue = tutorial ? catalogue.with(tutorial.position, tutorial.saved) : catalogueArray(catalogue);
   const identities = migrateOwnedTaskIdentities(next, { catalogue: [...ordinaryCatalogue, ...dynamicIndex.values()], taskMap: historicalMap, history: taskMapHistory,
     projectCatalogueTask: (task, position) => position < ordinaryCatalogue.length ? task : dynamicIndex.project(task) });
   return { state: identities.state, warnings: [...new Set([...migrationRecord.warnings, ...identities.warnings])], report: {
