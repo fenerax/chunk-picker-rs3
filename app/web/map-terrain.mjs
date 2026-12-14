@@ -15,14 +15,20 @@ const MAX_REGION_Y = SURFACE_GRID.startId % SURFACE_GRID.stride;
 // its deck over water. Topmost floor overlays 61 and 42 on planes 1 and 2
 // agree in the October and December caches. Coordinates are north-up.
 const ship = surfaceCoordinates('14902');
+export const shipDeck = {
+  region: 14902,
+  layers: [
+    { colour: '#bf955c', gray: '#998a75', rectangles: [[1, 13, 3, 1], [0, 14, 5, 16]] },
+    { colour: '#654526', gray: '#554f46', rectangles: [[1, 18, 1, 1], [3, 18, 1, 1], [3, 22, 1, 1], [1, 23, 1, 1], [3, 23, 1, 1]] },
+  ],
+};
 function paintDeck(ctx, x, y, unit, gray) {
   const previous = ctx.fillStyle;
-  ctx.fillStyle = gray ? '#998a75' : '#bf955c';
-  ctx.fillRect(x + unit, y + 13 * unit, 3 * unit, unit);
-  ctx.fillRect(x, y + 14 * unit, 5 * unit, 16 * unit);
-  ctx.fillStyle = gray ? '#554f46' : '#654526';
-  for (const [dx, dy] of [[1, 18], [3, 18], [3, 22], [1, 23], [3, 23]])
-    ctx.fillRect(x + dx * unit, y + dy * unit, unit, unit);
+  for (const layer of shipDeck.layers) {
+    ctx.fillStyle = gray ? layer.gray : layer.colour;
+    for (const [dx, dy, width, height] of layer.rectangles)
+      ctx.fillRect(x + dx * unit, y + dy * unit, width * unit, height * unit);
+  }
   ctx.fillStyle = previous;
 }
 const clamp = (n, a, b) => Math.max(a, Math.min(b, n));

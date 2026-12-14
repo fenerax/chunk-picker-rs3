@@ -50,12 +50,16 @@ empty height records from actual floor materials.
 | 14902 | 34 | Bill Teach's ship has a typed entry from 14646-1, masts, a climbing net and deck materials. |
 
 The first five are excluded only for the reviewed collision snapshot.
-Existing region IDs still resolve. The raw artwork audit now reports one
-missing overview among 638 eligible regions and still exits nonzero.
-The v5 browser renderer restores the deck of The Adventurous in both the
-map and the chunk crop. The footprint comes from the highest non-empty
-overlay at each point on planes 1 and 2. Overlay 61 covers the deck and
-overlay 42 marks five details. The colours are illustrative. This fallback
-does not change collision, the archived images or future terrain versions.
-The browser check sampled the deck in the original and optimized bundles
-at all five zooms listed above, in colour and grayscale.
+Existing region IDs still resolve. The archived optimized bundle has one
+missing overview among 638 eligible regions, the deck of The Adventurous
+in 14902. The v5 browser renderer restores it on the map and in the chunk
+crop. The browser check sampled the original and optimized bundles at all
+five zooms listed above, in colour and grayscale.
+
+The offline exporter uses the same footprint for the two reviewed source
+image hashes in 14902 and records the correction in the tile provenance.
+The highest non-empty overlay at each point on planes 1 and 2 determines
+the footprint. Overlay 61 covers the deck and overlay 42 marks five
+details. The colours are illustrative. The rebuilt bundle passed the
+artwork audit for all 638 eligible regions at native and overview sizes.
+Collision and archived images are unchanged.

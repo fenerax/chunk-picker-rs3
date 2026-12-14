@@ -58,6 +58,18 @@ class TerrainExporterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "integrity mismatch"):
             coverage.audit(self.root, bundle, walking)
 
+    def test_deck_restoration_is_limited_to_reviewed_inputs_and_survives_downsampling(self):
+        image = Image.new("RGBA", (256, 256))
+        record = {"path": "terrain/28/2/0_58_54.png", "sha256": "0" * 64}
+        exporter.restore_deck(image, record)
+        self.assertIsNone(image.getbbox())
+        record["sha256"] = "1eba319e8b8cadcc73e3ed3608773c9eb2b2ff1c30b84bc2d0f735e883a58df9"
+        exporter.restore_deck(image, record)
+        self.assertEqual(record["upperFloorCorrection"]["region"], 14902)
+        self.assertEqual(image.getbbox(), (0, 52, 20, 120))
+        self.assertEqual(image.getpixel((4, 72)), (101, 69, 38, 255))
+        self.assertTrue(coverage.artwork(image.resize((64, 64), Image.Resampling.BILINEAR), [96, 118, 154]))
+
     def test_near_empty_community_uses_certified_cache_and_preserves_black_cache_floors(self):
         community = self.source("terrain/28/2/0_29_71.png", Image.new("RGBA", (256, 256), "black"))
         cache = self.source("terrain.cache-fixture/28/2/0_29_71.png", Image.new("RGBA", (256, 256), "black"))

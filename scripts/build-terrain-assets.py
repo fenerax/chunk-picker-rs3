@@ -70,6 +70,23 @@ def sources(manifest, bounds):
     return selected, ocean
 
 
+def restore_deck(image, record):
+    # Only the two reviewed blank source images. Future artwork takes priority.
+    if record["sha256"] not in {
+        "1eba319e8b8cadcc73e3ed3608773c9eb2b2ff1c30b84bc2d0f735e883a58df9",
+        "3c6c50f94ab35e9f96c772731fe6b7950048179bc81b8ab0396cc1edbde89163",
+    } or not record["path"].endswith("/0_58_54.png"):
+        return
+    script = Path(__file__).with_name("terrain-surface.mjs")
+    deck = json.loads(subprocess.check_output(["node", script, "--ship-deck"]))
+    if deck["region"] != 58 * 256 + 54:
+        raise ValueError("Unexpected ship deck region")
+    for layer in deck["layers"]:
+        for x, y, width, height in layer["rectangles"]:
+            image.paste(layer["colour"], (4 * x, 4 * y, 4 * (x + width), 4 * (y + height)))
+    record["upperFloorCorrection"] = deck
+
+
 def select_image(root, candidates):
     rejected = []
     for tile, source in candidates:
@@ -88,6 +105,7 @@ def select_image(root, candidates):
         if source == "community" and is_blank(image):
             rejected.append({**record, "rejectedBlank": True})
             continue
+        restore_deck(image, record)
         return image, record, rejected
     return Image.new("RGBA", (256, 256)), None, rejected
 

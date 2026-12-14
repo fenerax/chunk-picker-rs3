@@ -8,7 +8,10 @@ import { prepareServerDefinitions } from '../app/dataset-pipeline.mjs';
 const { startId, stride, columns, rows } = SURFACE_GRID;
 if (stride !== 256) throw new Error('Expected the RS3 surface grid');
 const grid = [Math.floor(startId / stride), startId % stride, columns, rows];
-if (process.argv.includes('--grid')) {
+if (process.argv.includes('--ship-deck')) {
+  const { shipDeck } = await import('../app/web/map-terrain.mjs');
+  console.log(JSON.stringify(shipDeck));
+} else if (process.argv.includes('--grid')) {
   console.log(JSON.stringify(grid));
 } else {
   const raw = await loadDatasetInputs(selectedDataset, { loadTaskMap: false });
