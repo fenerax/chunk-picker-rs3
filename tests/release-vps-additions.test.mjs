@@ -13,6 +13,7 @@ import { releaseVps } from '../scripts/release/vps/release.mjs';
 import { digestValue } from '../scripts/private-companion/release-identity.mjs';
 import { probeChain } from '../scripts/release/pc/quick-build.mjs';
 import { runServiceOperator } from '../scripts/linux/service-operator.mjs';
+import { additionsForPicker, hasAdditions, reviewedDeploymentAdditions } from '../scripts/linux/deployment-receipt.mjs';
 import { captureServiceCheckpoint, publishServiceBackup } from '../scripts/linux/service-checkpoint.mjs';
 import { openRegistry } from '../app/storage/registry.mjs';
 import { withStatus } from '../scripts/linux/ops-status.mjs';
@@ -251,7 +252,7 @@ test('VPS derivation uses the candidate pack binding only on disposable forward 
   assert.deepEqual(await json(f.settings.dataDir + '.dataset.json'), binding(old));
 });
 
-test('multi-picker VPS review selects the newest verified service v2 backup and derives from its legacy store', async t => {
+test('multi-picker review binds different additions to each initialized store in the newest verified backup', async t => {
   const f = await fixture(t);
   const settings = {
     ...f.settings,
@@ -263,7 +264,17 @@ test('multi-picker VPS review selects the newest verified service v2 backup and 
   await writeFile(path.join(settings.dataDir, 'state.json'), encode({ format: 'rs3-chunk-picker', state: { members: [{ id: 'one' }, { id: 'two' }] } }));
   const registry = await openRegistry({ ...settings.multiPicker, legacyDir: settings.dataDir });
   try {
-    await registry.registerLegacy({ memberIds: ['one', 'two'], accounts: [], droppedMemberships: 0 });
+    const legacy = await registry.registerLegacy({ memberIds: ['one', 'two'], accounts: [], droppedMemberships: 0 });
+    const link = await registry.issueBetaLink();
+    const { picker } = await registry.firstLogin('discord', 'synthetic-new', { betaSecret: link.secret });
+    const dir = registry.pickerDirectory(picker.id);
+    // This store has already seen the candidate before a rollback.
+    await writeFile(path.join(dir, 'state.json'), encode({ format: 'rs3-chunk-picker', state: {
+      members: picker.memberIds.map(id => ({ id })),
+      tasks: ['rs3:task:existing', ...syntheticAdditions.map(row => row.target)].map(id => ({ id })),
+      identityRegistry: Object.fromEntries(syntheticAdditions.map(row => [row.key, row.target])),
+    } }));
+    await writeFile(dir + '.dataset.json', encode({ datasetId: 'open-starter' }));
     for (const selected of [f.current, f.candidate]) {
       const bytes = encode({ ...selected.config, multiPicker: settings.multiPicker });
       await writeFile(selected.pointer.config.path, bytes);
@@ -292,9 +303,51 @@ test('multi-picker VPS review selects the newest verified service v2 backup and 
     assert.equal((await newestVerifiedBackup(settings.backupDir, { multiPicker: true })).backup, second.target);
 
     const derived = await deriveVpsAdditions({ settings, pointer: candidate.pointerFile, receiptFile: f.receiptFile });
-    assert.deepEqual(derived.savedIdentityAdditions, syntheticAdditions);
+    const expected = new Map([[legacy.id, syntheticAdditions], [picker.id, []]]);
+    assert.deepEqual(new Map(derived.pickerAdditions.map(row => [row.pickerId, row.additions])), expected);
     const accepted = await deriveVpsAdditions({ settings, pointer: candidate.pointerFile, receiptFile: f.receiptFile, acceptDigest: derived.digest });
     assert.equal(accepted.accepted, true);
+    const readReview = () => reviewedDeploymentAdditions(f.receiptFile, candidate.pointerFile, current, candidate);
+    const review = await readReview();
+    assert.deepEqual(review, expected);
+    assert.equal(hasAdditions(review), true);
+    assert.equal(hasAdditions(new Map([[picker.id, []]])), false);
+    assert.deepEqual(additionsForPicker(review, legacy.id), syntheticAdditions);
+    assert.deepEqual(additionsForPicker(review, picker.id), []);
+    assert.throws(() => additionsForPicker(review, 'unreviewed'), { code: 'OPERATOR_ADDITIONS_REVIEW' });
+    const seen = { online: new Map(), stopped: new Map() };
+    let active = true;
+    await runServiceOperator({
+      settings, command: 'deploy', release: current, argument: candidate.pointerFile, evidence: f.receiptFile,
+      controller: { state: async () => ({ active, stopped: !active }) },
+      capture: async () => ({ serviceDir: second.target, cleanup: async () => {} }),
+      check: async ({ phase, dataDir, savedIdentityAdditions }) => {
+        const id = dataDir === settings.dataDir ? legacy.id : path.basename(dataDir);
+        seen[phase === 'online' ? 'online' : 'stopped'].set(id, savedIdentityAdditions);
+      },
+      deployStopped: async options => {
+        assert.deepEqual(seen.online, expected);
+        await registry.close();
+        active = false;
+        // Both files changed after the online check. Each must be checked again.
+        for (const root of [settings.dataDir, dir]) {
+          const file = path.join(root, 'state.json');
+          await writeFile(file, (await readFile(file, 'utf8')) + '\n');
+        }
+        await options.check(options);
+        return { activated: true };
+      },
+    });
+    assert.deepEqual(seen.stopped, expected);
+    const receipt = await json(f.receiptFile);
+    const [firstRow, secondRow] = receipt.pickerAdditions;
+    [firstRow.additions, secondRow.additions] = [secondRow.additions, firstRow.additions];
+    await writeFile(f.receiptFile, encode(receipt));
+    await assert.rejects(readReview(), { code: 'OPERATOR_ADDITIONS_REVIEW' });
+    secondRow.pickerId = firstRow.pickerId;
+    receipt.savedIdentityAdditionsDigest = digestValue({ pickerAdditions: receipt.pickerAdditions });
+    await writeFile(f.receiptFile, encode(receipt));
+    await assert.rejects(readReview(), { code: 'OPERATOR_ADDITIONS_REVIEW' });
 
     // Mismatched multiPicker admission between operator and release must refuse before reading backups.
     const mismatched = { ...settings, multiPicker: { ...settings.multiPicker, admission: 'open' } };

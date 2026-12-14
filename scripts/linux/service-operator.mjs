@@ -13,7 +13,7 @@ import { recordStatus } from './ops-status.mjs';
 import { captureOnline } from './online.mjs';
 import { serviceOperation } from './service-lock.mjs';
 import { checkStoppedCompatibility, storeIdentity, writeBackupStatus } from './recovery.mjs';
-import { reviewedDeploymentAdditions } from './deployment-receipt.mjs';
+import { additionsForPicker, hasAdditions, reviewedDeploymentAdditions } from './deployment-receipt.mjs';
 import { retainReleaseDatasetEvidence, serviceEvidenceBinding } from './dataset-evidence.mjs';
 import { phaseReceipt, inPhase } from './phases.mjs';
 import { callSupervisor, defaultSupervisorSocket, supportsLiveSwapCore } from './live-swap-supervisor.mjs';
@@ -241,7 +241,7 @@ async function precheckServiceOnline({ settings, current, candidate, candidateBi
       const before = await inPhase(timings, 'online:identity-hash', () => gameplayStoreIdentity(snapDir));
       await check({
         dataDir: snapDir, scratchRoot: settings.scratchRoot, minFreeBytes: settings.minFreeBytes,
-        current, candidate, candidateBinding, savedIdentityAdditions,
+        current, candidate, candidateBinding, savedIdentityAdditions: additionsForPicker(savedIdentityAdditions, picker.id),
         assertStopped: () => assertReleased(snapDir), timings, phase: 'online',
       });
       if (encode(before) !== encode(await gameplayStoreIdentity(snapDir))) throw new Error('Checked snapshot changed.');
@@ -490,7 +490,7 @@ export async function runServiceOperator({ settings, command, argument, evidence
     } else if (command === 'quarantine-release') {
       result = await releaseServiceQuarantine({ settings, id: argument, release, assertStopped: stopped });
     } else {
-      const liveSwapEligible = wasActive && Boolean(settings.liveSwap) && !candidateBinding && (!savedIdentityAdditions || savedIdentityAdditions.length === 0);
+      const liveSwapEligible = wasActive && Boolean(settings.liveSwap) && !candidateBinding && !hasAdditions(savedIdentityAdditions);
       if (liveSwapEligible) {
         try {
           const swapped = await deployServiceLiveSwap({
@@ -532,7 +532,8 @@ export async function runServiceOperator({ settings, command, argument, evidence
             if (await exists(path.join(dataDir, 'state.json'))) {
               const matched = onlineIdentities?.has(picker.id)
                 && onlineIdentities.get(picker.id) === encode(await gameplayStoreIdentity(dataDir)).toString('utf8');
-              if (!matched) await check({ ...options, dataDir, assertStopped: stopped });
+              if (!matched) await check({ ...options, dataDir, assertStopped: stopped,
+                savedIdentityAdditions: additionsForPicker(savedIdentityAdditions, picker.id) });
             }
           }
         };

@@ -587,6 +587,16 @@ Acceptance re-derives from the newest verified backup and requires the exact
 digest. It binds the accepted list to the staged receipt. Nothing is accepted
 by staging or by deriving without that flag.
 
+For multi-picker services, review every entry in the private `pickerAdditions`
+array. Each initialized picker in the verified backup gets its own four probes.
+One save may already contain entries from an earlier deployment while another
+still needs them. The digest covers picker IDs and their respective lists,
+including empty lists. Activation checks each save against its own list, both
+online and whenever a changed save requires another check after shutdown.
+If a new picker has been initialized or a list differs, take a fresh online
+backup, wait for the backup uploader to release the operator lock, and repeat
+the review and acceptance. Never combine the lists or edit a receipt.
+
 Before activation, rehearse every release with a new data pack on a disposable
 backup copy rebound to the candidate's pack. Keep the immutable backup unchanged;
 its old binding must not be used to claim a successful candidate-pack rehearsal.

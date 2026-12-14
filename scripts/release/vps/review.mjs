@@ -60,25 +60,28 @@ export async function deriveVpsAdditions({ settings, pointer, receiptFile, accep
     await headroom(settings.scratchRoot, manifest.files.reduce((sum, row) => sum + (row.bytes ?? 0), 0) * 8, settings.minFreeBytes);
     const scratch = await mkdtemp(path.join(settings.scratchRoot, 'vps-additions-'));
     try {
-      const dataDir = path.join(scratch, 'store');
-      let sourceStore = path.join(backup, 'store');
-      if (multiPicker) {
-        const legacy = (manifest.pickers ?? []).find(p => p.kind === 'legacy-shared' && !p.absent && p.initialized);
-        if (!legacy) throw new Error('No initialized legacy store in service backup.');
-        sourceStore = path.join(backup, 'pickers', legacy.id);
+      const stores = multiPicker ? manifest.pickers.filter(p => !p.absent && p.initialized)
+        .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : [null];
+      if (multiPicker && !stores.some(p => p.kind === 'legacy-shared')) throw new Error('No initialized legacy store in service backup.');
+      const old = candidate.config.packs?.data && await configDescriptor(current.pointer.config.path);
+      const next = old && await configDescriptor(candidate.pointer.config.path);
+      const candidateBinding = old && encode(old.descriptor) !== encode(next.descriptor) ? bindingBytes(next.descriptor) : undefined;
+      const pickerAdditions = [];
+      for (const [index, picker] of stores.entries()) {
+        const dataDir = path.join(scratch, 'store-' + index);
+        const sourceStore = picker ? path.join(backup, 'pickers', picker.id) : path.join(backup, 'store');
+        await inPhase(timings, 'backup:copy', () => copyTree(sourceStore, dataDir));
+        await copyFile(sourceStore + '.dataset.json', dataDir + '.dataset.json', 1);
+        if (old) {
+          const binding = await json(dataDir + '.dataset.json');
+          if (['datasetId', 'datasetContractVersion', 'digest'].some(key => binding[key] !== old.descriptor[key])) throw new Error('Backup binding differs from selected release.');
+        }
+        const proof = await check({ dataDir, scratchRoot: path.join(scratch, 'probes'), current, candidate, candidateBinding,
+          minFreeBytes: settings.minFreeBytes, assertStopped: () => assertReleased(dataDir), timings, phase: 'derive' });
+        pickerAdditions.push({ pickerId: picker?.id, additions: proof.savedIdentityAdditions });
       }
-      await inPhase(timings, 'backup:copy', () => copyTree(sourceStore, dataDir));
-      await copyFile(sourceStore + '.dataset.json', dataDir + '.dataset.json', 1);
-      let candidateBinding;
-      if (candidate.config.packs?.data) {
-        const old = await configDescriptor(current.pointer.config.path), next = await configDescriptor(candidate.pointer.config.path);
-        const binding = await json(dataDir + '.dataset.json');
-        if (['datasetId', 'datasetContractVersion', 'digest'].some(key => binding[key] !== old.descriptor[key])) throw new Error('Backup binding differs from selected release.');
-        if (encode(old.descriptor) !== encode(next.descriptor)) candidateBinding = bindingBytes(next.descriptor);
-      }
-      const proof = await check({ dataDir, scratchRoot: path.join(scratch, 'probes'), current, candidate, candidateBinding,
-        minFreeBytes: settings.minFreeBytes, assertStopped: () => assertReleased(dataDir), timings, phase: 'derive' });
-      const savedIdentityAdditions = proof.savedIdentityAdditions, digest = digestValue(savedIdentityAdditions);
+      const review = multiPicker ? { pickerAdditions } : { savedIdentityAdditions: pickerAdditions[0].additions };
+      const digest = digestValue(multiPicker ? review : review.savedIdentityAdditions);
       // Probes only open scratch; neither the backup nor its manifest may change.
       if (encode(manifest) !== encode(await verifyBackup(backup))) throw new Error('Recovery backup changed.');
       category = 'receipt';
@@ -87,11 +90,14 @@ export async function deriveVpsAdditions({ settings, pointer, receiptFile, accep
       if (acceptDigest !== undefined) {
         category = 'digest';
         if (!/^[a-f0-9]{64}$/.test(acceptDigest) || acceptDigest !== digest) throw new Error('Reviewed additions digest differs.');
-        await atomic(receiptFile, encode({ ...receipt, savedIdentityAdditions, savedIdentityAdditionsDigest: digest,
+        // Replace any earlier review, including a pre-upgrade single list.
+        delete receipt.savedIdentityAdditions;
+        delete receipt.pickerAdditions;
+        await atomic(receiptFile, encode({ ...receipt, ...review, savedIdentityAdditionsDigest: digest,
           savedIdentityAdditionsReviewed: true, additionsBackupManifestSha256: sha(encode(manifest)) }));
       }
       await timings.finish('success');
-      return { savedIdentityAdditions, digest, accepted: acceptDigest !== undefined, phaseReceipt: timings.file };
+      return { ...review, digest, accepted: acceptDigest !== undefined, phaseReceipt: timings.file };
     } finally { await rm(scratch, { recursive: true, force: true }); }
   });
   } catch (error) {
