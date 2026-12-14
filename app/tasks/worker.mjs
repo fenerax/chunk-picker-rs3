@@ -637,14 +637,14 @@ function predictionFor(state, memberId, chunkId, snapshot, timingMs, source = st
   let evaluations = 0;
   const planningEngine = { ...engine, evaluate: (input, member) => evaluations++ === 0 ? snapshot.baseline : evaluateFull(input, member, { includeViews: false, timingMs, pickerId }) };
   return timed(timingMs, 'predictionMs', () => {
-    if (trustedState) return predictChunkFromValidatedState(state, memberId, chunkId, { world: rollWorld, engine: planningEngine });
+    if (trustedState) return predictChunkFromValidatedState(state, memberId, chunkId, { world: rollWorld, engine: planningEngine, registry });
     // A cached sandbox draft keeps its prediction but not its state; the caller's state carries the revision.
     if (!snapshot.predictionState || snapshot.predictionRevision !== source.revision) {
       snapshot.predictionState = prepareChunkPredictionState(state, registry);
       snapshot.predictionRevision = source.revision;
       completeCache.refresh(snapshot); sandboxCache.refresh(snapshot);
     }
-    return predictChunkFromPreparedState(snapshot.predictionState, memberId, chunkId, { world: rollWorld, engine: planningEngine });
+    return predictChunkFromPreparedState(snapshot.predictionState, memberId, chunkId, { world: rollWorld, engine: planningEngine, registry });
   });
 }
 const noPlanningCheckpoint = () => {};

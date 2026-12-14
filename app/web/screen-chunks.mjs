@@ -8,7 +8,7 @@ import { CACHE_SECTION_OFFSET } from './data/surface-grid.mjs';
 import { itemIcon } from './icons.mjs';
 import { createChunkQuestList } from './chunk-quest-filters.mjs';
 import { travelIntoChunk, partnerRouteReason } from './teleports.mjs';
-import { appendPreviewTasks } from './preview-additions.mjs';
+import { showUnlockChanges } from './preview-additions.mjs';
 
 // Main-screen chunks; shared values and callbacks live in the explicit screen context.
 export function createScreenChunks(c) {
@@ -364,7 +364,7 @@ export function createScreenChunks(c) {
     const hint = c.el('p', '', 'status-detail'); hint.setAttribute('role', 'status'); hint.setAttribute('aria-live', 'polite');
     hint.hidden = true; box.prepend(hint);
     const display = value => {
-      appendPreviewTasks(c, outcome, value.delta.tasksAdded);
+      showUnlockChanges(c, outcome, value.delta);
       if (value.delta.itemsAdded?.length || value.delta.areasAdded?.length) { const additions = c.el('div'); if (value.delta.itemsAdded?.length) additions.append(c.el('h4', 'Items'), c.list(value.delta.itemsAdded.map(item => c.plain(typeof item === 'string' ? item : item.name ?? item.label)))); if (value.delta.areasAdded?.length) additions.append(c.el('h4', 'Areas'), c.list(value.delta.areasAdded.map(area => c.plain(c.world.areas.get(typeof area === 'string' ? area : area.id)?.name ?? (typeof area === 'string' ? area : area.name ?? area.label))))); if (c.advanced()) additions.append(c.jsonPreview({ items: value.delta.itemsAdded, areas: value.delta.areasAdded })); outcome.append(c.details('New items and areas', additions)); }
     };
     const cached = !c.sandbox.active && c.viewCache?.peek('preview', key, revision);

@@ -66,6 +66,23 @@ test('invalid profiles and revision conflicts fail before timestamp and preserve
   assert.deepEqual(state, before);
 });
 
+test('unlock deltas distinguish sidebar replacements from availability, completion and backlog', () => {
+  const { state, world } = fixture();
+  const tasks = ['old', 'new', 'also', 'done', 'later', 'suppressed'].map(id => ({ id, category: 'Mining', skill: 'Mining', label: id, level: 10 }));
+  state.tasks = tasks;
+  state.members[0].completedTasks = ['done'];
+  state.members[0].taskStatus = { later: { backlogged: true } };
+  const engine = { evaluate(input) {
+    const after = input.members[0].unlocked.includes('2');
+    const rows = tasks.map(row => ({ ...row, status: after || ['old', 'new'].includes(row.id) ? 'available' : 'blocked' }));
+    return { tasks: rows, presentation: { tasks: after ? rows.slice(1, 5) : rows.slice(0, 1) }, items: [], access: {} };
+  } };
+  const { delta } = predictChunk(state, 'actor1', '2', { engine, world });
+  assert.deepEqual(delta.activeTasksAdded.map(row => row.id), ['also', 'new']);
+  assert.deepEqual(delta.activeTasksRemoved.map(row => row.id), ['old']);
+  assert.deepEqual(delta.tasksAdded.map(row => row.id), ['also', 'done', 'later', 'suppressed']);
+});
+
 test('prediction finds newly available tasks, source items, areas and training without game completion or synthetic events', () => {
   const { state, engine, world } = fixture();
   const current = applyCommand(state, { type: 'set-rule', ruleId: 'access.shared', value: true }, { now });

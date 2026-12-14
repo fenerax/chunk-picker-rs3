@@ -1,6 +1,7 @@
 import { applyCommand, validateState, validateOwnedState, hasRandomStartChoices, seedRandomStartSections } from './state.mjs';
 import { hasResidentIdentities, cloneCalculationState } from './resident-copy.mjs';
 import { identityEntries } from '../tasks/identity-dictionary.mjs';
+import { activeTaskRows } from './progress.mjs';
 import { createRuleRegistry } from './rules.mjs';
 
 export const RULE_PROFILE_FORMAT = 'rs3-chunk-rule-profile';
@@ -113,7 +114,7 @@ function predictionInputs(chunkId, { world, engine }) {
  * cache. Every candidate still evaluates its complete hypothetical state. */
 export function prepareChunkPrediction(state, registry) {
   const baseline = validatedPredictionState(state, registry);
-  return (memberId, chunkId, options = {}) => predictChunkFromPreparedState(baseline, memberId, chunkId, options);
+  return (memberId, chunkId, options = {}) => predictChunkFromPreparedState(baseline, memberId, chunkId, { registry, ...options });
 }
 
 // Explicit data lets worker caches charge and serialize the validated clone
@@ -147,10 +148,10 @@ export function predictChunkFromValidatedState(baseline, memberId, chunkId, opti
 
 export function predictChunk(state, memberId, chunkId, { world, engine, registry } = {}) {
   predictionInputs(chunkId, { world, engine });
-  return predictionFromBaseline(freeze(hasResidentIdentities(state) ? validateOwnedState(cloneCalculationState(state), registry) : validateState(state, registry)), memberId, chunkId, { world, engine });
+  return predictionFromBaseline(freeze(hasResidentIdentities(state) ? validateOwnedState(cloneCalculationState(state), registry) : validateState(state, registry)), memberId, chunkId, { world, engine, registry });
 }
 
-function predictionFromBaseline(baseline, memberId, chunkId, { engine, world, skipFreeze = false }) {
+function predictionFromBaseline(baseline, memberId, chunkId, { engine, world, registry, skipFreeze = false }) {
   memberOf(baseline, memberId);
   const sandbox = { ...baseline, members: baseline.members.map(member => ({ ...member })) };
   const target = memberOf(sandbox, memberId);
@@ -177,6 +178,17 @@ function predictionFromBaseline(baseline, memberId, chunkId, { engine, world, sk
   for (const key of ['bases', 'sections', 'areas', 'objects', 'npcs', 'monsters', 'shops']) {
     delta[`${key}Added`] = stringsDifference(originalResult.access[key], result.access[key]);
     delta[`${key}Removed`] = stringsDifference(result.access[key], originalResult.access[key]);
+  }
+  // Keep raw availability for ranking, plugin summaries and other consumers.
+  // A task may enter the sidebar without changing its raw availability.
+  if (originalResult.presentation?.tasks && result.presentation?.tasks) {
+    const rules = registryOf(registry);
+    const before = activeTaskRows(originalResult, baseline, memberId, rules);
+    const after = activeTaskRows(result, sandbox, memberId, rules);
+    const summary = ({ id, label, category, level, record }) => ({ id, label, category, level,
+      ...(record?.ClueTier && record?.ClueType ? { record: { ClueTier: record.ClueTier, ClueType: record.ClueType } } : {}) });
+    delta.activeTasksAdded = rowsDifference(before, after, 'id').map(summary);
+    delta.activeTasksRemoved = rowsDifference(after, before, 'id').map(summary);
   }
   return { state: sandbox, result, delta };
 }

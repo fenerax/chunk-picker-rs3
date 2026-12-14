@@ -1,11 +1,12 @@
 // Both previews count tasks individually while grouping related clue locations.
-export function appendPreviewTasks(c, outcome, added, { expandable = false } = {}) {
+export function appendPreviewTasks(c, outcome, added, { expandable = false, active = false } = {}) {
   const groups = new Map();
   for (const task of added) {
     if (!groups.has(task.category)) groups.set(task.category, []);
     groups.get(task.category).push(task);
   }
-  outcome.replaceChildren(c.el('p', added.length ? `${added.length} new possible task${added.length === 1 ? '' : 's'}` : 'No new possible tasks', 'unlock-count'));
+  const kind = active ? 'active' : 'possible';
+  outcome.replaceChildren(c.el('p', added.length ? `${added.length} new ${kind} task${added.length === 1 ? '' : 's'}` : `No new ${kind} tasks`, 'unlock-count'));
   for (const [category, tasks] of groups) {
     const rows = [], clues = new Map(), list = c.el('ul');
     for (const task of tasks) {
@@ -25,5 +26,14 @@ export function appendPreviewTasks(c, outcome, added, { expandable = false } = {
     const label = `${category} (${tasks.length})`;
     if (expandable) outcome.append(c.details(label, list));
     else outcome.append(c.el('h4', label, 'content-heading'), list);
+  }
+}
+
+export function showUnlockChanges(c, outcome, delta, options) {
+  const added = delta.activeTasksAdded;
+  appendPreviewTasks(c, outcome, added ?? delta.tasksAdded, { ...options, active: !!added });
+  if (delta.activeTasksRemoved?.length) {
+    outcome.append(c.details(`Leaving Active Tasks (${delta.activeTasksRemoved.length})`,
+      c.list(delta.activeTasksRemoved.map(task => c.plain(task.label)))));
   }
 }

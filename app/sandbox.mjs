@@ -1,6 +1,6 @@
 import { taskRuleDefinitions, taskRuleCutoffDefaults, taskRuleValueError } from './data/settings.mjs';
 import { projectPlayTask } from './play-view.mjs';
-import { createTaskFactsIndex } from './core/progress.mjs';
+import { activeTaskRows } from './core/progress.mjs';
 
 export const SANDBOX_FORMAT = 'sandbox-v1';
 export const SANDBOX_MAX_CHUNKS = 40;
@@ -103,21 +103,8 @@ const difference = (before, after, key) => {
 };
 const stringsDifference = (before = [], after = []) => [...new Set(after)].filter(id => !before.includes(id)).sort(compare);
 export function sandboxDelta(before, after, { beforeState, afterState, memberId, registry } = {}) {
-  const active = (result, state) => {
-    const rows = new Map((result.presentation?.tasks ?? result.tasks ?? []).map(task => [task.id, task]));
-    // The sidebar also shows saved custom goals outside the engine catalogue.
-    for (const task of state?.tasks ?? []) if (task.id.startsWith('custom:') && !rows.has(task.id)) {
-      rows.set(task.id, result.tasks?.find(row => row.id === task.id) ?? { ...task, status: 'available' });
-    }
-    const facts = state ? createTaskFactsIndex(state, memberId, registry, { tasks: result.tasks,
-      completionGroups: result.collectionPlanning?.completionGroups }) : null;
-    const status = state?.members.find(row => row.id === memberId)?.taskStatus ?? {};
-    return [...rows.values()]
-      .filter(task => task.status === 'available' && !task.hidden && task.obligation !== false
-        && !status[task.id]?.backlogged
-        && !(facts ? facts.get(task.id, task.completionIds).group : task.challengeSatisfied || task.personalCompleted));
-  };
-  const beforeTasks = active(before, beforeState), afterTasks = active(after, afterState);
+  const beforeTasks = activeTaskRows(before, beforeState, memberId, registry);
+  const afterTasks = activeTaskRows(after, afterState, memberId, registry);
   const delta = {
     tasksAdded: difference(beforeTasks, afterTasks, 'id').map(previewTask),
     tasksRemoved: difference(afterTasks, beforeTasks, 'id').map(row => projectPlayTask(row)),

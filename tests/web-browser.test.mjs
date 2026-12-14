@@ -4861,6 +4861,25 @@ test('viewer Why uses saved facts when full details are absent, keeping all requ
 });
 
 
+test('Compare tasks shows each choice independently, reuses previews and closes on a changed offer', async () => {
+  const h = harness(), slow = deferred();
+  const result = label => ({ memberId: 'actor1', stateRevision: 7, delta: {
+    tasksAdded: [{ label: 'Hidden method' }], activeTasksAdded: [{ label, category: 'Mining' }], activeTasksRemoved: [{ label: 'Old goal' }] } });
+  h.run("state.members[0].pendingRoll = ['12341', '12342']; renderState()");
+  h.route(path => path.includes('12341') ? slow.promise : result('Second goal'));
+  await h.find('button', 'Compare tasks').emit('click'); await flush();
+  assert.ok(h.find('li', 'Second goal'));
+  assert.ok(!h.find('li', 'Hidden method'));
+  slow.resolve(result('First goal')); await flush();
+  assert.ok(h.find('li', 'First goal'));
+  assert.ok(h.find('li', 'Old goal'));
+  h.run("closeDialog()");
+  await h.find('button', 'Compare tasks').emit('click'); await flush();
+  assert.equal(h.calls.filter(call => call.path.startsWith('/api/predict?')).length, 2);
+  h.run("state.members[0].pendingRoll = []; renderState()");
+  assert.equal(h.nodes.get('tool-dialog').open, false);
+});
+
 // F4.1: hold the response open so repeated and competing player clicks overlap.
 for (const action of ['Unlock Chunk 12341', 'Unlock Chunk 12342', 'Pick for me', 'Unlock both', 'Cancel roll'])
 test(`F4 pending choice suppresses competing action ${action}`, async () => {

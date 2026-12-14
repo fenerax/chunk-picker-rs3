@@ -9,9 +9,44 @@ import { createMapActivityLayers } from './map-activity-layers.mjs';
 import { resolveDeathSettings } from '../core/death-settings.mjs';
 import { CHOOSE_START } from '../core/setup-guide.mjs';
 import { startChunkSearch } from './setup-guide.mjs';
+import { showUnlockChanges } from './preview-additions.mjs';
 
 // Main-screen map; shared values and callbacks live in the explicit screen context.
 export function createScreenMap(c) {
+  let comparison;
+  function compareChoices() {
+    const ids = [...c.member().pendingRoll], memberId = c.memberId, revision = c.state.revision;
+    if (ids.length !== 2 || !c.canWrite() || c.sandbox.active) return;
+    const body = c.el('div', undefined, 'roll-comparison');
+    const generation = c.openDialog('Compare roll choices',
+      c.el('p', `Changes to ${c.member().name}’s Active Tasks for each choice separately, before display filters.`, 'status-detail'), body);
+    const current = () => c.dialogCurrent(generation) && c.memberId === memberId && c.canWrite() && !c.sandbox.active
+      && c.compatibleTaskRevision(revision) && ids.every((id, i) => c.member().pendingRoll[i] === id);
+    comparison = { current, generation };
+    for (const id of ids) {
+      const column = c.el('section'), name = c.plain(c.world.chunks.get(id)?.name) || id;
+      const outcome = c.el('div', undefined, 'unlock-preview');
+      outcome.setAttribute('aria-live', 'polite');
+      column.append(c.el('h3', name), outcome);
+      body.append(column);
+      const load = async () => {
+        if (!current()) return;
+        outcome.replaceChildren(c.el('p', 'Calculating tasks…', 'status-detail'));
+        try {
+          const value = await c.predictUnlock(id);
+          if (!current()) return;
+          if (value.memberId !== memberId || !c.compatibleTaskRevision(value.stateRevision)) {
+            outcome.replaceChildren(c.el('p', 'The map changed. Reopen the comparison.'));
+            return;
+          }
+          showUnlockChanges(c, outcome, value.delta);
+        } catch {
+          if (current()) outcome.replaceChildren(c.el('p', 'Could not load this preview.'), c.button(`Retry ${name}`, load));
+        }
+      };
+      void load();
+    }
+  }
   c.mapAvailability = createMapAvailability(c);
   c.mapTaskCounts = createMapTaskCounts(c);
   c.activityLayers = createMapActivityLayers(c);
@@ -25,6 +60,10 @@ export function createScreenMap(c) {
   }
   function renderState(options) {
     if (!c.member()) return;
+    if (comparison && !comparison.current()) {
+      if (c.dialogCurrent(comparison.generation)) c.closeDialog(comparison.generation);
+      comparison = undefined;
+    }
     c.syncViewCache?.();
     c.originalSync.refresh();
     c.applyPreferences();
@@ -74,6 +113,7 @@ export function createScreenMap(c) {
         pending.append(row);
       }
       const actions = c.el('div', undefined, 'pending-actions');
+      if (c.member().pendingRoll.length === 2 && !c.sandbox.active) actions.append(c.button('Compare tasks', compareChoices));
       actions.append(c.button('Pick for me', () => c.acceptRoll({ type: 'pick-for-me', memberId: c.memberId })));
       if (c.member().pendingRoll.length > 1) actions.append(c.button('Unlock both', () => c.acceptRoll({ type: 'unlock-both', memberId: c.memberId })));
       actions.append(c.button('Cancel roll', () => c.acceptRoll({ type: 'cancel-roll', memberId: c.memberId }), 'cancel-roll')); if (c.canWrite()) pending.append(actions);
