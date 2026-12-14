@@ -10,6 +10,7 @@ export const galleryEntries = [
   entry('summary', 'Map summary and legend', 'screen-map.mjs', 'region', ['dom:map-summary', 'region:map-summary', 'dom:map-counts', 'dom:legend-details', 'dom:map-legend', 'dom:map-hint'], { selector: '.map-summary' }),
   entry('recent', 'Recent Chunks', 'map-tools.mjs', 'region', ['dom:recent-panel'], { selector: '#recent-panel' }),
   entry('pending', 'Pending roll choices', 'screen-map.mjs', 'region', ['dom:pending-panel'], { selector: '#pending-panel' }),
+  entry('roll-compare', 'Compare roll choices', 'screen-map.mjs', 'roll-compare'),
   entry('compare-pool', 'Compare roll pool', 'pool-ranking.mjs', 'pool', ['dom:pool-ranking-panel', 'dom:pool-ranking-advanced']),
   entry('map-display', 'Map display', 'map-display.mjs', 'display', ['dom:map-display-panel']),
   entry('map-icons', 'Map icons', 'map-pins.mjs', 'icons', ['dom:map-pins-panel']),

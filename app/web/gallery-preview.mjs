@@ -185,6 +185,17 @@ async function render(entry) {
     const point = { x: c.map.width / 2, y: c.map.height / 2 }; c.map.pointerTool.corner(point); c.map.pointerTool.corner(point); return;
   }
   if (type === 'xp') return c.openXpChoices();
+  if (type === 'roll-compare') {
+    c.member().pendingRoll = ['12342', '12343'];
+    c.predictUnlock = async id => {
+      const added = id === '12342' ? [c.result.tasks[2]] : [
+        { label: 'Catch a shrimp', category: 'Fishing' }, { label: 'Cook a shrimp', category: 'Cooking' },
+      ];
+      return { memberId: c.memberId, stateRevision: 7, delta: { activeTasksAdded: added, activeTasksRemoved: [] } };
+    };
+    c.renderState();
+    return clickLabel('Compare tasks', c.$('pending-panel'));
+  }
   if (type === 'roll-confirm') return c.rollChunks(2);
   if (type === 'roll-new') return c.newTaskPopup({ presentation: { tasks: [] } });
   if (type === 'roll-forfeit') return c.unpickDialog();
