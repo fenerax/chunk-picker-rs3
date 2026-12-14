@@ -652,7 +652,8 @@ function* chunkPlanningRows(rows, checkpoint = noPlanningCheckpoint) {
   for (const { task, evidence } of rows) {
     checkpoint();
     const row = { task: { ...projectPlayTask(task, { retainHiddenDisplay: true }),
-      ...(task.record?.ClueTier !== undefined ? { record: { ClueTier: task.record.ClueTier } } : {}) }, evidence };
+      ...(task.record?.ClueTier !== undefined ? { record: { ClueTier: task.record.ClueTier } } : {}) }, evidence,
+      ...(task.record?.Chunks?.length ? { hasChunkRequirement: true } : {}) };
     checkpoint();
     yield row;
   }

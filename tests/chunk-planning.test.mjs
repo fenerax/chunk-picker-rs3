@@ -119,13 +119,15 @@ test('focused planning rows preserve every filter, clue marker and hidden task s
   const tasks = [
     { ...task('highest', { Objects: ['Anvil'] }), category: 'Smithing', level: 50, status: 'available' },
     { ...task('lower', { Objects: ['Anvil'] }), category: 'Smithing', level: 10, status: 'available' },
+    { ...task('remote diary', { Objects: ['Anvil'], Chunks: ['Puro-Puro'] }), status: 'available' },
+    { ...task('finished', { Chunks: ['12342-1'] }), status: 'available', personalCompleted: true },
     { ...task('hidden', { Chunks: ['12342-1'] }), hidden: true },
     task('clue', { ClueTier: 'easy' }, [{ location: '12342-1', name: 'Anvil' }]),
   ];
   const full = { tasks, memberId: 'a', stateRevision: 1, access: { bases: ['12342'], sections: ['12342-1'], areas: [] } };
   const index = buildChunkPlanningIndex(definitions, full);
   const focused = { format: 'chunk-planning-v1', chunkId: '12342', memberId: 'a', stateRevision: 1, access: full.access,
-    rows: [...index.byLocation.get('12342').values()].map(({ task: { record, sources, ...display }, evidence }) => ({ task: { ...display, ...(record.ClueTier ? { record: { ClueTier: record.ClueTier } } : {}) }, evidence })),
+    rows: [...index.byLocation.get('12342').values()].map(({ task: { record, sources, ...display }, evidence }) => ({ task: { ...display, ...(record.ClueTier ? { record: { ClueTier: record.ClueTier } } : {}) }, evidence, hasChunkRequirement: !!record.Chunks?.length })),
     clueLocations: index.clueLocations.get('12342') };
   let fullRequests = 0, focusedRequests = 0;
   const context = { el, button: (text, action) => { const node = el('button', text); node.events.click = action; return node; },
@@ -140,12 +142,15 @@ test('focused planning rows preserve every filter, clue marker and hidden task s
   for (const filter of ['Highest level', 'Doable', 'Blocked', 'All']) {
     for (const view of [fallbackView, focusedView]) walk(view.children[1]).find(node => node.tag === 'button' && node.textContent.startsWith(filter)).events.click();
     assert.deepEqual(projection(focusedView), projection(fallbackView), filter);
+    assert.equal(walk(focusedView).some(node => node.textContent === 'remote diary'), filter === 'All');
   }
   assert.ok(walk(focusedView).some(node => node.textContent === 'hidden'), 'Hidden catalogue tasks remain visible in location planning');
+  assert.ok(walk(focusedView).some(node => node.textContent === 'Extra · completed'));
+  assert.ok(walk(focusedView).some(node => node.textContent.includes('Supplies for another chunk')));
   assert.equal(fullRequests, 2); assert.equal(focusedRequests, 2);
 });
 
-test('If unlocked lists the predicted new tasks, highest per skill, only for chunks this member has not unlocked', async () => {
+test('If unlocked opens first and preserves every presented addition, even in the same skill', async () => {
   class Node {
     constructor(tag, text) { this.tag = tag; this.textContent = text ?? ''; this.children = []; this.events = {}; this.value = ''; }
     append(...nodes) { this.children.push(...nodes); }
@@ -155,7 +160,7 @@ test('If unlocked lists the predicted new tasks, highest per skill, only for chu
   }
   const el = (tag, text) => new Node(tag, text), state = { revision: 1, members: [{ id: 'a' }] };
   const result = { memberId: 'a', stateRevision: 1, tasks: [task('linked', {})] };
-  const predicted = { delta: { tasksAdded: [
+  const predicted = { delta: { tasksAdded: [{ label: 'Suppressed task' }], activeTasksRemoved: [{ label: 'Old goal' }], activeTasksAdded: [
     { id: 'w50', label: 'Cut a willow', category: 'Woodcutting', level: 30 },
     { id: 'w60', label: 'Cut a maple', category: 'Woodcutting', level: 45 },
     { id: 'q', label: 'Finish a quest', category: 'Quest' },
@@ -169,14 +174,12 @@ test('If unlocked lists the predicted new tasks, highest per skill, only for chu
   const open = () => openSection(createChunkPlanning(context).render('12342').children[1]);
   let section = await open();
   const chip = walk(section).find(node => node.tag === 'button' && node.textContent.startsWith('If unlocked'));
-  assert.ok(chip); assert.equal(chip.textContent, 'If unlocked'); assert.equal(predictions, 0, 'no prediction until asked');
-  chip.events.click();
-  const predictionBody = walk(section).find(node => node.children[0]?.textContent === 'Working out what unlocking this chunk would add…');
-  await afterReplacement(predictionBody, () => {});
-  assert.equal(chip.textContent, 'If unlocked 2', 'highest woodcutting task plus the quest');
+  assert.ok(chip); assert.equal(predictions, 1);
+  assert.equal(chip.textContent, 'If unlocked 3');
   const texts = walk(section).map(node => node.textContent);
   assert.ok(texts.includes('Cut a maple')); assert.ok(texts.includes('Finish a quest'));
-  assert.ok(texts.some(text => /Lower-level tasks in the same skills \(1\)/.test(text)));
+  assert.ok(texts.includes('Cut a willow')); assert.ok(!texts.includes('Suppressed task'));
+  assert.ok(texts.includes('Leaving Active Tasks (1)'));
   unlockable = false; section = await open();
   assert.ok(!walk(section).some(node => node.tag === 'button' && node.textContent.startsWith('If unlocked')), 'hidden for unlocked chunks');
   assert.ok(predictions >= 1);

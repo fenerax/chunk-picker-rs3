@@ -26,6 +26,7 @@ export function createScreenPanels(c) {
     dialogGeneration: () => c.dialogGeneration, beginDialogRequest: c.beginDialogRequest, dialogCurrent: c.dialogCurrent, isDialogOpen: () => c.$('tool-dialog').open, closeDialog: c.closeDialog,
     questMapControls: options => c.questMap.controls(options),
     beginPlanning: retry => c.perfHud?.interactions?.begin('planning', retry),
+    taskCompleted: task => c.taskFacts(task).group,
     openXpChoices: id => c.openXpChoices(id),
     centerOnChunk: id => c.map.centerOnChunk(id), preferences: c.preferences, el: c.el, button: c.button, input: c.input, select: c.select, field: c.field, details: c.details, list: c.list, openDialog: c.openDialog, command: c.command, api: c.api, applyRuneMetrics: c.applyRuneMetrics, showError: c.showError, plain: c.plain, showTask: c.showTask,
     showChunk: id => { c.closeDialog(); c.map.centerOnChunk(id); c.showChunk(id); }, ensureResult: c.ensureFullResult, ensureBiSResult: id => c.sandbox.active ? c.ensureFullResult() : loadBiSMemberResult(c, id), ensureMemberResult: id => loadBiSMemberResult(c, id), ensurePlanningResult: c.ensurePlanningResult, rulesDialog: c.rulesDialog, startingChunk: () => c.mapTools.startingChunk(), mapDisplay: c.mapDisplay.open,

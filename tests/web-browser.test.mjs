@@ -2844,14 +2844,20 @@ test('default Tasks tab refreshes through focused planning and task details stay
   h.context.compact = { ...taskResult(7), format: 'play-v1', tasks: planningResult().rows.map(row => row.task) };
   h.run("result = compact; member().preferences.defaultChunkinfo = 'challenges'; showChunk('12341')");
   h.route(async path => path.startsWith('/api/chunk-planning?') ? planningResult(h.run('state.revision'))
+    : path.startsWith('/api/predict?') ? { memberId: 'actor1', stateRevision: h.run('state.revision'), delta: { activeTasksAdded: [{ label: 'After unlock', category: 'Extra' }] } }
     : { ...taskResult(h.run('state.revision')), format: 'play-v1', tasks: planningResult().rows.map(row => row.task) });
   const tasksSection = () => h.all().find(node => node.tagName === 'DETAILS' && node.children.some(child => child.textContent === 'Possible Tasks'));
   assert.equal(tasksSection().open, true); await tasksSection().emit('toggle'); await h.run('Promise.all(planningRequests.values())'); await flush();
-  assert.ok(h.find('span', 'Planning goal')); assert.equal(h.calls.length, 1); assert.ok(h.calls[0].path.startsWith('/api/chunk-planning?'));
+  assert.ok(h.find('span', 'After unlock'));
+  assert.ok(h.calls[0].path.startsWith('/api/chunk-planning?'));
+  assert.equal(h.calls.filter(call => call.path.startsWith('/api/predict?')).length, 1);
+  await h.click('All 1');
+  assert.ok(h.find('span', 'Planning goal'));
   const next = h.snapshot(); next.revision++; h.adopt(next); await h.run('ensureForegroundSettled()'); await tasksSection().emit('toggle'); await flush(); await flush();
   await tasksSection().emit('toggle'); await flush();
   assert.ok(h.calls.every(call => !call.path.startsWith('/api/tasks?') || call.requestPath.includes('view=play-v1')));
   assert.ok(h.calls.some(call => call.path.startsWith('/api/chunk-planning?') && h.run('result.stateRevision') === 8));
+  await h.click('All 1');
   h.route(async () => ({ ...taskResult(8), tasks: [{ ...planningResult().rows[0].task, explanation: 'Full task evidence', sources: [] }] }));
   const linked = h.all().find(node => node.tagName === 'BUTTON' && node.className?.includes('linked-task'));
   assert.ok(linked); await linked.emit('click'); await flush();
