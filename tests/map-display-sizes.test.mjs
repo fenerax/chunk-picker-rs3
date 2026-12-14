@@ -103,6 +103,18 @@ test('a chunk ID keeps its chosen size beside starting flags by moving the flags
   }
 });
 
+test('pending offers hide ordinary numbers without changing eligibility or hiding IDs', () => {
+  const { map, texts } = drawingMap(128, { ids: true });
+  map.active.pendingSet = new Set(['12341', '12342']);
+  map.drawState();
+  assert.ok(texts.some(row => row.value === chunkId));
+  assert.ok(!texts.some(row => row.value === '123'));
+  assert.equal(map.candidateRanks.get(chunkId), 123);
+  map.active.pendingSet.clear();
+  map.drawState();
+  assert.ok(texts.some(row => row.value === '123'));
+});
+
 test('with chunk IDs on, the roll number stays above the ID line', () => {
   for (const scale of [.6, 1, 2]) for (const size of [35, 64, 128]) {
     const { map, texts } = drawingMap(size, { ids: true, chunkIdScale: scale, rollNumberScale: scale });

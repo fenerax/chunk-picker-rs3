@@ -1153,7 +1153,7 @@ export class ChunkMap {
       if (!this.pins && owners.length && owners.length < this.visibleMembers.length && size >= 12) this.drawOwnerTabs(context, owners, x, y, size, id);
       const idLayout = showIds && size >= 35 ? chunkIdLayout(this.visibleMembers, id, size,
         this.model.preferences.stickerScale, this.model.preferences.chunkIdScale) : null;
-      if (rank && size >= 11) {
+      if (rank && !this.active.pendingSet?.size && size >= 11) {
         // With chunk IDs on, the roll number stays above the ID line.
         const height = Math.max(1, size - 4 - (idLayout ? idLayout.fontSize + 4 : 0));
         const width = Math.max(1, size - 4);

@@ -146,7 +146,7 @@ export function createScreenMap(c) {
     c.$('map-counts').replaceChildren(
       count(owner.unlocked.length, `${chunkWord(owner.unlocked.length)} unlocked by ${owner.name}`, 'unlocked'),
       ...(projected.members.length > 1 ? [count(uniqueUnlocked, `unique ${chunkWord(uniqueUnlocked)} unlocked by group`, 'group-unlocked')] : []),
-      count(c.pool.eligible.length, `${chunkWord(c.pool.eligible.length)} in ${owner.name}’s ordinary roll pool`, 'pool'),
+      count(c.pool.eligible.length, `${owner.pendingRoll.length ? 'other ' : ''}${chunkWord(c.pool.eligible.length)} in ${owner.name}’s ordinary roll pool`, 'pool'),
       ...(c.preferences().randomStartAlways ? [count(rollCandidates, `roll-anywhere candidate ${chunkWord(rollCandidates)} for ${owner.name}`, 'roll-anywhere')] : []));
     c.copyLists?.map(owner, c.pool);
     c.$('empty-map').hidden = owner.unlocked.length > 0 || owner.pendingRoll.length > 0;
@@ -192,9 +192,10 @@ export function createScreenMap(c) {
     c.$('map-legend').replaceChildren(
       ...(visible.some(owner => owner.unlocked?.length) ? [item('Unlocked', 'border', c.preferences().unlockedBorderColor || '#FF0000')] : []), ...owners,
       ...(disconnected ? [item(c.state.members.length === 2 ? 'Disconnected partner' : 'Disconnected group chunks', 'disconnected')] : []),
-      ...(c.pool?.eligible?.length ? [item(`${c.member().name}’s roll options (numbered)`, 'pool')] : []),
+      ...(c.pool?.eligible?.length ? [item(c.member().pendingRoll.length ? 'Other roll options' : `${c.member().name}’s roll options (numbered)`, 'pool')] : []),
       ...visible.filter(owner => owner.selected?.length).map(owner => item(`${owner.name}’s saved hand selections`, 'selected')),
-      c.el('span', `Numbers show ${c.member().name}’s current roll options. Saved selections and ${c.state.members.length === 1 ? 'map overlays' : c.state.members.length === 2 ? 'partner overlays' : 'group overlays'} do not imply eligibility.`, 'status-detail'),
+      c.el('span', c.member().pendingRoll.length ? 'Only the pending choices can be picked for this roll.'
+        : `Numbers show ${c.member().name}’s current roll options. Saved selections and ${c.state.members.length === 1 ? 'map overlays' : c.state.members.length === 2 ? 'partner overlays' : 'group overlays'} do not imply eligibility.`, 'status-detail'),
       ...(visible.some(owner => owner.pendingRoll?.length) ? [item('Roll choices', 'pending')] : []),
       item('Chunk info open', 'open'),
       chunkColourLegend(c, visible),
