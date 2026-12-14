@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { createSessionResidency, residencyDefaults } from '../app/tasks/session-residency.mjs';
@@ -556,4 +556,40 @@ for (const requested of [false, true]) test(`expired queued warming releases the
   workers[1].finish(); await tick();
   assert.equal(scheduler.getDiagnostics().predictionLane.retainedWork.pending, 0);
   assert.equal(scheduler.getDiagnostics().predictionLane.prewarm.completed, 1);
+});
+
+test('resident planning still yields when tight memory requires reclaiming an idle foreground slot for advisory work', async t => {
+  const clock = createManualClock(), sessions = createSessionResidency({ ...config, memoryBytes: 200, estimatedBytes: 100 }, clock);
+  const workers = [];
+  const create = () => {
+    const worker = new EventEmitter();
+    worker.bytes = 150;
+    worker.messages = [];
+    worker.postMessage = message => worker.messages.push(message);
+    worker.finish = () => {
+      const last = worker.messages.findLast(message => message.id !== undefined);
+      worker.emit('message', { id: last.id, result: {} });
+    };
+    worker.terminate = async () => { worker.terminated = true; worker.emit('exit', 0); };
+    workers.push(worker);
+    queueMicrotask(() => worker.emit('message', { type: 'ready' }));
+    return worker;
+  };
+  const pool = createCalculatorPool({ limit: 2, sessions, clock, workerFactory: create, workerData: () => ({}), memoryUsage: w => w.bytes });
+  t.after(() => pool.close());
+  const fg = pool.createEndpoint(true), adv = pool.createEndpoint(false);
+  await Promise.all([once(fg, 'message'), once(adv, 'message')]);
+  fg.schedule(() => ({ pickerId: ids[0], interactive: true }), () => fg.postMessage({ id: 1, pickerId: ids[0], type: 'evaluate' }));
+  // Queue interactive advisory work while foreground holds 150/200 bytes (cannot allocate
+  // another 100-byte slot without reclaiming foreground once foreground finishes).
+  adv.schedule(() => ({ pickerId: ids[0], interactive: true }), () => adv.postMessage({ id: 2, pickerId: ids[0], type: 'predict' }));
+  fg.once('message', () => {
+    // At the moment foreground releases, advisory still waits and needs foreground's memory.
+    assert.equal(fg.tryIdle(ids[0], () => assert.fail('must yield so advisory can reclaim foreground memory')), false);
+  });
+  workers[0].finish();
+  await tick(); await tick();
+  assert.equal(workers[0].terminated, true, 'idle foreground slot was reclaimed for advisory work');
+  assert.equal(workers.length, 2, 'advisory slot started after reclamation');
+  workers[1].finish();
 });

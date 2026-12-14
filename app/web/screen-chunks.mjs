@@ -49,6 +49,15 @@ export function createScreenChunks(c) {
               && currentOwner && !currentOwner.unlocked.includes(id) && (currentOwner.pendingRoll.includes(id)
                 || !c.$('chunk-info').hidden && String(c.chunkId) === id);
           };
+          const deferForPlanning = () => {
+            const currentOwner = c.member();
+            return typeof c.ensurePlanningResult === 'function'
+              && currentOwner && !currentOwner.pendingRoll.includes(id)
+              && !c.$('chunk-info').hidden && String(c.chunkId) === id
+              && (c.panelContext?.guest || c.supportsFeature?.('training') !== false)
+              && ['tasks', 'clues'].includes(c.chunkTab ?? c.defaultChunkTab?.());
+          };
+          let waitedPlanning = false;
           while (current()) {
             const waitingRevision = c.state.revision;
             try { await c.ensureForegroundSettled(); }
@@ -62,6 +71,19 @@ export function createScreenChunks(c) {
             if (waitingRevision !== c.state.revision) {
               if (c.compatibleTaskRevision(waitingRevision)) continue;
               return;
+            }
+            // Panel-only speculation on Tasks/Clues waits for that chunk's own
+            // coalesced planning request so a resident miss never queues the
+            // visible tab behind silent unlock prefetching.
+            if (!waitedPlanning && deferForPlanning()) {
+              waitedPlanning = true;
+              try { await c.ensurePlanningResult(id); }
+              catch { /* Recheck scope, revision and cancellation after planning settles. */ }
+              if (!current()) return;
+              if (waitingRevision !== c.state.revision) {
+                if (c.compatibleTaskRevision(waitingRevision)) continue;
+                return;
+              }
             }
             request.revision = c.state.revision;
             break;
