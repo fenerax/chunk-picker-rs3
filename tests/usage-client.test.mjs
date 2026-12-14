@@ -70,6 +70,25 @@ test('task detail timings wait for async detail rendering or failure instead of 
   assert.deepEqual(requests[1], { action: 'client-ui-details', durationMs: 200, outcome: 'failed', repeated: true });
 });
 
+test('async tool dialog timings wait for catalogue/history load while sync rules paints immediately', () => {
+  const { tracker, requests, advance, paint } = trackerFixture();
+  const teleportsBtn = {}, historyBtn = {}, rulesBtn = {};
+  tracker.control('dom:teleports-open', teleportsBtn);
+  const teleports = tracker.claimTool('dom:teleports-open');
+  assert.equal(tracker.claimTool('dom:teleports-open'), undefined, 'in-dialog refresh must not emit a duplicate tool sample');
+  advance(40); paint(); paint();
+  assert.deepEqual(requests, [], 'loading placeholder paint must not finish async tool timing');
+  advance(310); teleports.paint(() => true); paint(); paint();
+  assert.deepEqual(requests, [{ action: 'client-ui-tools', durationMs: 350, outcome: 'shown', repeated: false }]);
+  tracker.control('dom:history-open', historyBtn);
+  const history = tracker.claimTool('dom:history-open');
+  advance(120); history.finish('failed');
+  assert.deepEqual(requests[1], { action: 'client-ui-tools', durationMs: 120, outcome: 'failed', repeated: false });
+  tracker.control('dom:rules-open', rulesBtn);
+  advance(15); paint(); paint();
+  assert.deepEqual(requests[2], { action: 'client-ui-tools', durationMs: 15, outcome: 'shown', repeated: false });
+});
+
 test('disabling usage drops queued and in-flight action samples while preserving browser load metrics', async t => {
   const requests = [], memory = new Map();
   const c = { state: { revision: 7 }, memberId: 'private', onPerfMark(listener) { this.mark = listener; },

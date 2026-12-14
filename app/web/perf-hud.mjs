@@ -21,6 +21,8 @@ const commandFamilies = new Map([
     'set-transport-facts'].map(type => [type, 'rules']),
 ]);
 
+const asyncTools = new Set(['dom:teleports-open', 'dom:history-open']);
+
 // Only the fixed family and numeric/boolean measurements leave this closure.
 // A render must still belong to the requested view when the browser paints.
 export function createInteractionTracker(c, send, {
@@ -28,7 +30,7 @@ export function createInteractionTracker(c, send, {
 } = {}) {
   const active = new Set();
   let lastPress = new WeakMap();
-  let pendingDetail;
+  let pendingDetail, pendingTool;
   const allowed = () => c.usage?.enabled && c.state && !c.sessionReadOnly && c.canWrite?.() !== false
     && !c.sandbox?.active && !c.panelContext?.pickerSession?.stopped
     && !globalThis.__rs3BenchReadOnly && !globalThis.__rs3PerfSilent;
@@ -85,6 +87,15 @@ export function createInteractionTracker(c, send, {
         pendingDetail = op;
         return op;
       }
+      if (asyncTools.has(id)) {
+        if (pendingTool && pendingTool.op !== op) pendingTool.op.finish('interrupted');
+        pendingTool = op ? { id, op } : undefined;
+        return op;
+      }
+      if (family === 'tools' && pendingTool) {
+        pendingTool.op.finish('interrupted');
+        pendingTool = undefined;
+      }
       op?.paint();
       return op;
     },
@@ -93,8 +104,14 @@ export function createInteractionTracker(c, send, {
       pendingDetail = undefined;
       return op ?? begin('details');
     },
+    claimTool(id) {
+      if (pendingTool?.id !== id) return undefined;
+      const { op } = pendingTool;
+      pendingTool = undefined;
+      return op;
+    },
     tasks(failed = false, valid) { for (const op of active) op.tasks(failed, valid); },
-    interrupt() { pendingDetail = undefined; for (const op of active) op.finish('interrupted'); lastPress = new WeakMap(); },
+    interrupt() { pendingDetail = undefined; pendingTool = undefined; for (const op of active) op.finish('interrupted'); lastPress = new WeakMap(); },
   };
 }
 

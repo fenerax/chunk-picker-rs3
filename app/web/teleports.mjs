@@ -69,7 +69,7 @@ if (globalThis.document?.head && !document.querySelector('link[data-teleports-st
 }
 
 /** Personal route review. No catalogue response mutates saved state. */
-export function openTeleportsDialog(ctx, { uuid = browserUUID } = {}) {
+export function openTeleportsDialog(ctx, { uuid = browserUUID, interaction } = {}) {
   const { el, input, field, select, button } = ctx;
   const advanced = () => ctx.advanced?.() ?? ctx.preferences?.()?.advanced === true;
   const destinationLabel = (name, id) => name ? `${ctx.plain?.(name) ?? name}${advanced() ? ` · Chunk ${id}` : ''}` : `Chunk ${id}`;
@@ -80,7 +80,7 @@ export function openTeleportsDialog(ctx, { uuid = browserUUID } = {}) {
   const content = el('div', undefined, 'teleports-panel');
   const generation = ctx.openDialog(`${owner().name}’s Teleports`, content);
   const current = () => ctx.memberId() === requestedMember && ctx.dialogCurrent(generation);
-  let request = 0, controller, saving = false;
+  let request = 0, controller, saving = false, initialInteraction = interaction;
   const controls = [];
   const customStatuses = new Map();
   let feedback, catalogue;
@@ -204,15 +204,17 @@ export function openTeleportsDialog(ctx, { uuid = browserUUID } = {}) {
     wrap.append(body, field('Override', choice)); return wrap;
   }
   async function loadCatalogue() {
+    const op = initialInteraction; initialInteraction = undefined;
     const token = ++request, revision = ctx.state().revision;
     controller?.abort(); controller = new AbortController();
     catalogue.setAttribute('aria-busy', 'true');
     catalogue.replaceChildren(el('p', 'Checking which teleports you can use…', 'teleports-empty'));
     try {
       const value = await ctx.api(`/api/teleports?member=${encodeURIComponent(requestedMember)}`, undefined, controller.signal);
-      if (!current() || token !== request) return;
+      if (!current() || token !== request) { op?.finish('interrupted'); return; }
       if (!scopeValid(revision) || value.memberId !== requestedMember || value.stateRevision !== revision) {
         catalogue.replaceChildren(el('p', 'The saved map changed while checking teleports. Refresh to see the latest personal availability.', 'teleports-empty'));
+        op?.finish('interrupted');
         return;
       }
       const rows = value.rows ?? []; ctx.onTravelRoutes?.(rows); const usable = rows.filter(row => row.available).length;
@@ -243,13 +245,15 @@ export function openTeleportsDialog(ctx, { uuid = browserUUID } = {}) {
         }
         catalogue.append(section);
       }
+      op?.paint(current);
     } catch (error) {
-      if (!current() || token !== request || error.name === 'AbortError') return;
+      if (!current() || token !== request || error.name === 'AbortError') { op?.finish('interrupted'); return; }
       catalogue.replaceChildren(el('p', `Could not check teleport availability. ${error.message || String(error)}`, 'teleports-error'), button('Retry availability', loadCatalogue));
+      op?.finish('failed');
     } finally { if (current() && token === request) catalogue.setAttribute('aria-busy', 'false'); }
   }
   async function render() {
-    if (!current()) return;
+    if (!current()) { initialInteraction?.finish('interrupted'); initialInteraction = undefined; return; }
     const personal = owner(), revision = ctx.state().revision;
     controls.length = 0;
     customStatuses.clear();
