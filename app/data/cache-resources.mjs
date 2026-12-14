@@ -1,11 +1,14 @@
 import { datasetJSON, selectedDataset } from "../dataset-runtime.mjs";
+import { legacyReview } from './selected-definition-overlays.mjs';
+import { removedBankPlacement } from './december-update.2026-12-02.v1.mjs';
 const baseCatalogue = await datasetJSON("app/data/cache-resources.2026-10-08.v1.json");
 const baseSelectors = await datasetJSON("app/data/cache-resource-selectors.2026-10-08.v1.json");
 const divination = await datasetJSON("app/data/cache-divination.2026-10-13.v1.json");
 
 const catalogue = { ...baseCatalogue, classes: [...baseCatalogue.classes, ...divination.classes],
   coverage: [...new Set([...baseCatalogue.coverage, ...divination.coverage])],
-  placements: [...baseCatalogue.placements, ...divination.placements],
+  placements: [...baseCatalogue.placements.filter(row => !legacyReview || (row.id ?? row[0]) !== removedBankPlacement),
+    ...divination.placements],
   provenance: { ...baseCatalogue.provenance, divination: divination.provenance } };
 const selectors = { ...baseSelectors, mappings: [...baseSelectors.mappings, ...divination.mappings] };
 

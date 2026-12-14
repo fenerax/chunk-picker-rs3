@@ -6077,36 +6077,6 @@
       "path": [
         "challenges",
         "Extra",
-        "Obtain ~|brawling gloves (FM)|~",
-        "Items"
-      ],
-      "token": "Brawling gloves (FM)",
-      "required": 1,
-      "unresolved": [
-        "Brawling gloves (FM)"
-      ],
-      "reason": "Retained unresolved selector reviewed against the audited namespace; no confirmed equivalent in this correction batch. Acquisition/variant or name review remains open; keep fail-closed."
-    },
-    {
-      "kind": "task-selector",
-      "path": [
-        "challenges",
-        "Extra",
-        "Obtain ~|brawling gloves (WC)|~",
-        "Items"
-      ],
-      "token": "Brawling gloves (WC)",
-      "required": 1,
-      "unresolved": [
-        "Brawling gloves (WC)"
-      ],
-      "reason": "Retained unresolved selector reviewed against the audited namespace; no confirmed equivalent in this correction batch. Acquisition/variant or name review remains open; keep fail-closed."
-    },
-    {
-      "kind": "task-selector",
-      "path": [
-        "challenges",
-        "Extra",
         "Obtain ~|golden mining boots|~",
         "Items"
       ],

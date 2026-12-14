@@ -5,8 +5,7 @@ import { applyDivinationTraining } from './data/divination-training.mjs';
 import { applyRetainedTaskCorrections, applySelectedRetainedTaskCorrections } from './data/retained-task-corrections.mjs';
 import { applyRetainedUnsupportedCorrections } from './data/retained-unsupported-corrections.mjs';
 import { applyMetadataCorrections } from './data/metadata-corrections.mjs';
-import { applyDefinitionOverlays } from './data/definition-overlays.mjs';
-import { selectedDefinitionOverlays } from './data/selected-definition-overlays.mjs';
+import { applySelectedDefinitionOverlays, selectedDefinitionOverlays } from './data/selected-definition-overlays.mjs';
 
 const defaultOperations = {
   divinationTraining: data => applyDivinationTraining(data, { enabled: true }),
@@ -40,7 +39,7 @@ export function createDefinitionPipeline({ requireDataset = requireSelectedDatas
       result = applySelectedCorrections(result); stages.add('selectedRetainedTaskCorrections');
     }
     if (reviewedOverlays && !stages.has('definitionOverlays')) {
-      result = applyDefinitionOverlays(result, overlays); stages.add('definitionOverlays');
+      result = applySelectedDefinitionOverlays(result, overlays); stages.add('definitionOverlays');
     }
     prepared.set(result, { key, stages });
     return result;
