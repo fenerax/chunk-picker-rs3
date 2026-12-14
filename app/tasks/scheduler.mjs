@@ -63,6 +63,7 @@ export const nativeWorkerInput = (workerData, includeReadyCatalogue) => ({ ...wo
 const scheduledWorkerInput = (workerData, includeReadyCatalogue) => ({
   ...nativeWorkerInput(workerData, includeReadyCatalogue),
   publishTaskCatalogue: true,
+  activeTaskPreviews: true,
   ...(workerData?.playV2 === false ? {} : { playV2: true }),
 });
 // Rules are included even for direct callers that omit the gameplay fingerprint.

@@ -135,6 +135,9 @@ test('worker accepts a bounded keyed state snapshot and rejects an evicted key w
   };
   const first = await send('one', true), repeat = await send('one', false);
   assert.equal(first.error, undefined);
+  assert.ok(!Object.hasOwn(first.result.delta, 'activeTasksAdded'));
+  assert.ok(!Object.hasOwn(first.result.delta, 'activeTasksRemoved'));
+  assert.ok(!first.result.coverage.supportedFields.includes('DisplayLabel'));
   assert.equal(fingerprint(first.result), fingerprint(repeat.result));
   assert.equal((await send('one', false, 'reed')).error, undefined, 'Both member baselines can share one state snapshot');
   for (const key of ['two', 'three', 'four', 'five']) assert.equal((await send(key, true)).error, undefined);

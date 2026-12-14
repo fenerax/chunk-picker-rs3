@@ -151,7 +151,7 @@ export function predictChunk(state, memberId, chunkId, { world, engine, registry
   return predictionFromBaseline(freeze(hasResidentIdentities(state) ? validateOwnedState(cloneCalculationState(state), registry) : validateState(state, registry)), memberId, chunkId, { world, engine, registry });
 }
 
-function predictionFromBaseline(baseline, memberId, chunkId, { engine, world, registry, skipFreeze = false }) {
+function predictionFromBaseline(baseline, memberId, chunkId, { engine, world, registry, skipFreeze = false, includeActiveTasks = true }) {
   memberOf(baseline, memberId);
   const sandbox = { ...baseline, members: baseline.members.map(member => ({ ...member })) };
   const target = memberOf(sandbox, memberId);
@@ -181,7 +181,7 @@ function predictionFromBaseline(baseline, memberId, chunkId, { engine, world, re
   }
   // Keep raw availability for ranking, plugin summaries and other consumers.
   // A task may enter the sidebar without changing its raw availability.
-  if (originalResult.presentation?.tasks && result.presentation?.tasks) {
+  if (includeActiveTasks && originalResult.presentation?.tasks && result.presentation?.tasks) {
     const rules = registryOf(registry);
     const before = activeTaskRows(originalResult, baseline, memberId, rules);
     const after = activeTaskRows(result, sandbox, memberId, rules);

@@ -25,7 +25,7 @@ test('both Varrock previews match the actual personal sidebar after each choice'
   assert.ok(Object.keys(definitions.chunks).length >= 2500, 'Select the full game dataset');
   const world = buildWorld(definitions, { dataset: selectedDataset }), registry = createRuleRegistry();
   const worker = new Worker(new URL('../../app/tasks/worker.mjs', import.meta.url), { workerData: {
-    definitionBytes: sharedJSONBytes(definitions), datasetSelection: selectedDataset.workerSelection(),
+    activeTaskPreviews: true, definitionBytes: sharedJSONBytes(definitions), datasetSelection: selectedDataset.workerSelection(),
     datasetDigest: selectedDataset.digest, datasetOptions: { reviewedOverlays: true },
     preparedDatasetStages: preparedDefinitionStages(definitions), extraRules: [],
     world: { chunks: world.chunks, areas: world.areas, surface: world.surface },

@@ -52,6 +52,9 @@ test('HTTP previews follow random-start provenance across warm caches, edits, ba
     const predicted = await preview(chunkId);
     assert.equal(predicted.delta.tasksAdded.length, 1);
     const expected = predictChunk(app.store.getState(), 'synthetic', chunkId, { world, engine });
+    // Each choice adds its only task to this player's unfiltered sidebar.
+    assert.deepEqual(predicted.delta.activeTasksAdded.map(row => row.id), expected.delta.tasksAdded.map(row => row.id));
+    assert.deepEqual(predicted.delta.activeTasksRemoved, []);
     assert.deepEqual(predicted.delta.tasksAdded.map(row => row.id), expected.delta.tasksAdded.map(row => row.id));
   }
   assert.equal((await preview('12850')).cache.hit, true);

@@ -237,11 +237,17 @@ test('boss unlocks and level gates bind for the focus and each automatic baselin
   const levels = differential('boss level gates', withMember(duo(), 0, strong));
   const qbd = gate => gate.id === 'queen-black-dragon';
   assert.equal(levels.bossGates.find(qbd).openedBy, 'levels', 'observed levels open a gate');
-  // F2P gear eligibility: with every level met, members-only gear no longer
-  // opens a gate (the Queen Black Dragon needs a tier-60 melee weapon).
+  // The December Splitbark wand meets the tier-60 magic requirement.
+  // Corporeal Beast still needs melee, so it isolates membership filtering.
   const f2p = differential('F2P boss level gates', withMember(duo({ rules: { 'content.f2p': true } }), 0, strong));
   const f2pQbd = f2p.bossGates.find(qbd);
-  assert(!f2pQbd.open && f2pQbd.checks.every(check => check.met) && f2pQbd.gear.met === false, 'F2P gear keeps the gate closed');
+  assert.equal(f2pQbd.openedBy, 'levels');
+  assert.equal(f2pQbd.gear.style, 'magic');
+  assert(f2pQbd.gear.items.includes('Splitbark wand'));
+  const corp = gate => gate.id === 'corporeal-beast';
+  assert.equal(levels.bossGates.find(corp).openedBy, 'levels');
+  const f2pCorp = f2p.bossGates.find(corp);
+  assert(!f2pCorp.open && f2pCorp.checks.every(check => check.met) && f2pCorp.gear.met === false, 'F2P gear keeps the melee gate closed');
   // The partner's levels open the partner's own gates in its automatic baseline.
   const partner = withMember(duo({ rules: AUTOMATIC }), 1, { ...strong, skillProgress: Object.fromEntries(Object.entries(strong.skillProgress).map(([skill, o]) => [skill, { ...o, memberId: 'p2' }])) });
   differential('partner boss levels with automatic transport', partner);

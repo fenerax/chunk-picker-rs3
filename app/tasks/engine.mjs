@@ -73,7 +73,6 @@ export function plainLabel(value) {
 }
 // Display context only: raw keys and plainLabel remain the identity inputs.
 function displayTaskLabel(rawLabel, record) {
-  if (typeof record.DisplayLabel === 'string') rawLabel = record.DisplayLabel;
   if (!record.ClueTier || !record.ClueType) return plainLabel(rawLabel);
   const tier = String(record.ClueTier).trim().toLowerCase();
   const type = String(record.ClueType).trim().toLowerCase();
@@ -103,7 +102,6 @@ const FIELD_ALIASES = { Priamry: 'Primary', primary: 'Primary', priority: 'Prior
 const KNOWN = new Set(`Chunks Level Primary Priority Category Objects NoPet Skills Output Tasks Mix NPCs Monsters SkillsNeeded NoBoost Not F2P|Allow Virtual|Partial|Not Equip|Output Object|Shops|TotalVirtualLevelNeeded|Requirements|Categories|AllowMulti|Source|Hide drops|BaseQuest|Description|QuestPoints|Reward|XpReward|RuneScore|QuestPointsNeeded|KudosNeeded|ManualShow|CombatScore|CombatScoreNeeded|TotalLevelNeeded|Not Skiller|Label|AllowedSources|NonShop|Monster|Set|UnlocksArea|Sections|ConnectsSections|Kudos|ClueTier|ClueType|OutputVar`.split('|').flatMap((v, i) => i === 0 ? v.replace('Not F2P', 'Not_F2P').split(' ').map(x => x.replace('_', ' ')) : [v]));
 KNOWN.add('Items');
 KNOWN.add('PickerId');
-KNOWN.add('DisplayLabel');
 KNOWN.add('RequirementAlternatives');
 KNOWN.add('RequirementAlternativesDescription');
 KNOWN.add('PersonalQuestProgress');
@@ -435,6 +433,10 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
   const compiled = [], byKey = new Map(), compileDiagnostics = [];
   for (const [category, entries] of Object.entries(definitions.challenges)) for (const [rawLabel, rawRecord] of Object.entries(entries)) {
     const record = normalize(usefulTravelRecord(category, rawLabel, withPortsScrollRule(category, withActivityTimingTags(category, rawRecord, rawLabel), rawLabel), definitions, earlyTravelUnlocks));
+    // Consume display metadata before interpreting gameplay requirements.
+    // It changes neither the task's identity nor the engine's supported gates.
+    const displayLabel = typeof record.DisplayLabel === 'string' ? record.DisplayLabel : rawLabel;
+    if (typeof record.DisplayLabel === 'string') delete record.DisplayLabel;
     for (const field of ['Skills', 'SkillsNeeded', 'Requirements']) if (record[field]) {
       record[field] = Object.fromEntries(Object.entries(record[field]).map(([skill, level]) => {
         const canonical = canonicalSkills.get(skill.toLowerCase()) ?? (skill === 'Constituiton' ? 'Constitution' : skill);
@@ -482,7 +484,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     const needs = { ...record.Requirements, ...record.SkillsNeeded, ...record.Skills };
     if (skillCaps[category] !== undefined) needs[category] = Math.max(Number(needs[category] ?? 1), level);
     const wiki = /~\|([^|]+)\|~/.exec(rawLabel)?.[1];
-    const item = { id: taskId(category, rawLabel, record), key: keyOf(category, rawLabel), order: compiled.length, label: displayTaskLabel(rawLabel, record), rawLabel, category, level, record, unknown, requirements, dependencies,
+    const item = { id: taskId(category, rawLabel, record), key: keyOf(category, rawLabel), order: compiled.length, label: displayTaskLabel(displayLabel, record), rawLabel, category, level, record, unknown, requirements, dependencies,
       wiki: wiki ? `https://runescape.wiki/w/${encodeURIComponent(wiki.replace(/#/g, '/'))}` : undefined,
       needs: Object.entries(needs), presentationNeeds: Object.entries({ ...record.Requirements, ...record.SkillsNeeded, ...record.Skills, ...(skillCaps[category] ? { [category]: level } : {}) }),
       tags: array(record.Category), manualChecks: manualChecks ?? [], dialogueSupply, finiteRewards: finiteRewards ?? [], personalAlternatives: personalAlternatives ?? [], sourceLocations: sourceLocations ?? [], completedDependencies: validCompletedDependencies ? [...new Set(completedDependencies)] : [], requirementAlternatives: requirementAlternatives ?? [], localRequirements: requirements.filter(requirement => requirement.field !== 'Items'), itemRequirements: requirements.filter(requirement => requirement.field === 'Items') };

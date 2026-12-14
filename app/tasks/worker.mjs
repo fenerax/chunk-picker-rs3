@@ -633,18 +633,22 @@ function rollPoolFor(state, memberId, draft) {
     partnerConnections: partnerConnections(rollWorld, state, memberId, registry, transportMemo),
   });
 }
-function predictionFor(state, memberId, chunkId, snapshot, timingMs, source = state, pickerId, trustedState = false) {
+// Only clients displaying the personal sidebar need the extra task projections.
+// Keep the original direct-worker format and avoid building them for estimates.
+const activeTaskPreviews = workerData.activeTaskPreviews === true;
+function predictionFor(state, memberId, chunkId, snapshot, timingMs, source = state, pickerId, trustedState = false, includeActiveTasks = false) {
   let evaluations = 0;
   const planningEngine = { ...engine, evaluate: (input, member) => evaluations++ === 0 ? snapshot.baseline : evaluateFull(input, member, { includeViews: false, timingMs, pickerId }) };
   return timed(timingMs, 'predictionMs', () => {
-    if (trustedState) return predictChunkFromValidatedState(state, memberId, chunkId, { world: rollWorld, engine: planningEngine, registry });
+    const options = { world: rollWorld, engine: planningEngine, registry, includeActiveTasks };
+    if (trustedState) return predictChunkFromValidatedState(state, memberId, chunkId, options);
     // A cached sandbox draft keeps its prediction but not its state; the caller's state carries the revision.
     if (!snapshot.predictionState || snapshot.predictionRevision !== source.revision) {
       snapshot.predictionState = prepareChunkPredictionState(state, registry);
       snapshot.predictionRevision = source.revision;
       completeCache.refresh(snapshot); sandboxCache.refresh(snapshot);
     }
-    return predictChunkFromPreparedState(snapshot.predictionState, memberId, chunkId, { world: rollWorld, engine: planningEngine, registry });
+    return predictChunkFromPreparedState(snapshot.predictionState, memberId, chunkId, options);
   });
 }
 const noPlanningCheckpoint = () => {};
@@ -653,7 +657,7 @@ function* chunkPlanningRows(rows, checkpoint = noPlanningCheckpoint) {
     checkpoint();
     const row = { task: { ...projectPlayTask(task, { retainHiddenDisplay: true }),
       ...(task.record?.ClueTier !== undefined ? { record: { ClueTier: task.record.ClueTier } } : {}) }, evidence,
-      ...(task.record?.Chunks?.length ? { hasChunkRequirement: true } : {}) };
+      ...(activeTaskPreviews && task.record?.Chunks?.length ? { hasChunkRequirement: true } : {}) };
     checkpoint();
     yield row;
   }
@@ -1141,7 +1145,7 @@ const handleMessage = async ({ id, pickerId = 'legacy-shared', type = 'evaluate'
           return;
         }
       }
-      const prediction = type === 'predict' ? predictionFor(state, memberId, chunkId, snapshot, timingMs, state, pickerId, reportProgress) : null;
+      const prediction = type === 'predict' ? predictionFor(state, memberId, chunkId, snapshot, timingMs, state, pickerId, reportProgress, activeTaskPreviews) : null;
       if (prediction && predictionProgress && previewProgress) {
         // Native Preview callers can display the completed delta before even
         // building reusable task projections. Ordinary/protocol clients retain
