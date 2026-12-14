@@ -773,6 +773,31 @@ test('runServiceOperator deploy records previous-release.json and rollback hot-s
   assert.equal(rolledForward.toReleaseId, 'rel-b');
   assert.equal((await httpRequest(privateOrigin, '/api/health', { headers: auth })).json().revision, 1);
 
+  // A rehearsal can finish between a journaled save and idle compaction.
+  // Freeze folds the journal into state.json without another player edit.
+  const journaled = await httpRequest(privateOrigin, '/api/command', {
+    method: 'POST', headers: auth,
+    body: { expectedRevision: 1, command: { type: 'set-rule', ruleId: 'access.shared', value: true } },
+  });
+  assert.equal(journaled.status, 200);
+  const journal = path.join(dataDir, 'state.journal');
+  assert.equal(await exists(journal), true);
+  await prepare(currentB);
+  assert.equal(await exists(journal), true);
+  const checksWithJournal = checkCount;
+  const afterJournal = await runServiceOperator({
+    settings, command: 'rollback', release: currentB, controller: activeController,
+    request: async () => ({}), deployStopped: async () => assert.fail('expected hot-swap after fresh checks'),
+    supervisorCall: callSupervisor, capture: fakeCapture, check: fakeCheck,
+  });
+  assert.equal(afterJournal.liveSwap, true);
+  assert.equal(afterJournal.preparedRollback, undefined);
+  assert.ok(checkCount > checksWithJournal);
+  assert.equal(await exists(journal), false);
+  assert.equal((await json(currentPointer)).releaseId, 'rel-a');
+  assert.equal((await httpRequest(privateOrigin, '/api/health', { headers: auth })).json().revision, 2);
+  assert.equal(await exists(path.join(controlDir, 'maintenance.json')), false);
+
   // Tampering with previous-release.json makes default rollback fail closed without touching maintenance.json.
   const latest = await json(path.join(controlDir, 'previous-release.json'));
   await writeFile(path.join(controlDir, 'previous-release.json'), encode({ ...latest, deployedPointerSha256: '0'.repeat(64) }));
