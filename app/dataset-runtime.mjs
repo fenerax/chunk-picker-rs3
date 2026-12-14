@@ -127,7 +127,7 @@ export let selectedDataset = await (async () => {
       const route = key.startsWith('app/data/') ? `${versionPrefix}/data/${key.slice('app/data/'.length)}`
         : key === 'app/web/gallery-fixture-data.json' ? '/gallery-fixture-data.json'
           : `/api/dataset-input?key=${encodeURIComponent(key)}`;
-      const immutable = key.startsWith('app/data/');
+      const immutable = Boolean(versionPrefix) && key.startsWith('app/data/');
       if (!cache.has(key)) cache.set(key, readStartupJSON(
         `${route}${route.includes('?') ? '&' : '?'}digest=${payload.dataset.digest}`,
         immutable ? { cache: 'default' } : undefined)

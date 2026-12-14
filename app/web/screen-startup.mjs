@@ -43,7 +43,7 @@ export function createScreenStartup(c) {
     const discardPrefetch = () => {
       const unclaimed = c.startupTaskPrefetch;
       c.startupTaskPrefetch = undefined;
-      for (const entry of unclaimed?.values() ?? []) entry.controller.abort();
+      if (typeof unclaimed?.values === 'function') for (const entry of unclaimed.values()) entry.controller.abort();
     };
     startup.signal.addEventListener('abort', discardPrefetch, { once: true });
     const read = path => retryStartupRead((signal, readJSON) => c.api(path, undefined, signal, { retryRead: false, readJSON }), { signal: startup.signal });

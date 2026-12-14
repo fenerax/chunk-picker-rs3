@@ -275,7 +275,7 @@ async function instrument(scratch, appDir) {
   // Preserve the complete initializer in tracked and pre-provider archived sources.
   worker = replace(worker, 'const engineOptions = ',
     'registerAutomaticTransportEngineFactory(createTaskEngine);\nconst engineOptions = ', 'instrumented automatic factory');
-  worker = replace(worker, 'projectPlayResult, projectPlayTask }', 'projectPlayResult as rawProjectPlayResult, projectPlayTask }', 'play projection import');
+  worker = replace(worker, 'projectPlayResult, projectPlayTask', 'projectPlayResult as rawProjectPlayResult, projectPlayTask', 'play projection import');
   const peerProjection = worker.includes('projectDuoPlayResult, projectDuoSidebarResult }') ? 'active' : 'sidebar';
   worker = peerProjection === 'active'
     ? replace(worker, 'projectDuoPlayResult, projectDuoSidebarResult }', 'projectDuoPlayResult as rawProjectDuoPlayResult, projectDuoSidebarResult as rawProjectDuoSidebarResult }', 'duo projection import')

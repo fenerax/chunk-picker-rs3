@@ -40,7 +40,7 @@ test('browser bootstrap uses the selected digest, decodes exact values and cache
   const fetch = async (url, options) => {
     requests.push({ url, options }); return { ok: true, json: async () => url === '/data/dataset-runtime.json' ? payload : { selected: true } };
   };
-  const runtime = await runInNewContext(`(async () => { ${source}\nreturn { selectedDataset, datasetJSON, datasetValue }; })()`, { fetch,
+  const runtime = await runInNewContext(`(async () => { ${source}\nreturn { selectedDataset, datasetJSON, datasetValue }; })()`, { fetch, URL,
     readStartupJSON: (path, options) => readStartupJSON(path, { ...options, fetch }), showStartupError });
   assert.equal(runtime.selectedDataset.status().digest, digest);
   const value = runtime.datasetValue('fixture');
