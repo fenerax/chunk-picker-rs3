@@ -225,7 +225,9 @@ export async function prewarmCalculation({ root, dataDir, warmDirectory, maxMemb
     worker.postMessage({ id, type, state, memberId, input: type === 'roll-pool' ? rollInput : input, ...extra });
   });
   try {
-    worker = new ProcessWorker(prepared.input());
+    // Match the scheduler's preview format. It changes the stored prediction
+    // payload, so legacy workers must keep a separate result namespace.
+    worker = new ProcessWorker({ ...prepared.input(), activeTaskPreviews: true });
     const [ready] = await once(worker, 'message');
     if (ready.type !== 'ready') throw Error('Warm startup unavailable.');
     prepared.accept(ready); await prepared.settled();

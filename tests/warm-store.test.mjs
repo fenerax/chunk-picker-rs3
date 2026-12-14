@@ -253,7 +253,7 @@ test('a persistent lock acquisition failure is logged once across prune and publ
 test('result namespace binds source, runtime, dataset, exact definitions, world and every semantic worker option', () => {
   const data = { datasetDigest: key('dataset'), definitions: { chunks: {} }, world: { chunks: new Map() }, extraRules: [], datasetOptions: {} };
   const environment = { source: key('source'), node: '24.21.0', v8: '1' }, namespace = warmResultNamespace(data, environment);
-  for (const changed of [{ datasetDigest: key('other') }, { definitions: {} }, { world: {} }, { extraRules: [{}] },
+  for (const changed of [{ datasetDigest: key('other') }, { definitions: {} }, { world: {} }, { extraRules: [{}] }, { activeTaskPreviews: true },
     { datasetOptions: { reviewedOverlays: true } }, { preparedDatasetStages: ['stage'] }, { skillGuideCatalogue: [] }, { datasetSelection: {} }]) {
     assert.notEqual(warmResultNamespace({ ...data, ...changed }, environment), namespace);
   }
