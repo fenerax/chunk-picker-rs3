@@ -173,8 +173,13 @@ test('random-start excludes no-entry regions even when a caller supplies the old
   assert.deepEqual(state.members[0].pendingRoll, []);
 });
 
+const reviewedOcean = ['10302', '10303', '10815', '12334', '12335', '14617', '14873', '17431'];
 test('audited phantom floors and isolated ocean components cannot create cache components or walking edges', () => {
-  assert.equal(world.cacheWalking.components.size, 6741);
+  // Eight excluded regions account for nine components (two in 17431).
+  assert.equal(world.cacheWalking.components.size, 6735);
+  const retainedBases = new Set([...world.cacheWalking.components.values()].map(component => component.base));
+  for (const base of reviewedOcean) assert.ok(!retainedBases.has(base), base);
+  assert.ok(retainedBases.has('14902'), 'the ship still has a usable deck');
   for (const base of surfaceCorrections.invalidRegionIds) {
     assert.ok(world.surface.has(base), 'the known region record survives for saved IDs');
     assert.equal(world.walkable.has(base), false);
@@ -237,7 +242,7 @@ function randomOffer(id) {
 
 test('members random-start enumerates every exposed outcome outside the reviewed bank subset', () => {
   const broad = originalStartCandidates(false), outcomes = new Set();
-  assert.equal(broad.length, 643);
+  assert.equal(broad.length, 638);
   // A grid finer than either pool exercises every real RNG interval. Do not
   // replace production admission with the expected candidate list.
   for (let i = 0; i < broad.length; i++) {
@@ -246,7 +251,9 @@ test('members random-start enumerates every exposed outcome outside the reviewed
     outcomes.add(changed.members[0].unlocked[0]);
   }
   assert.deepEqual([...outcomes].sort(), currentStartCandidates);
-  assert.equal(outcomes.size, 642);
+  assert.equal(outcomes.size, 637);
+  for (const id of reviewedOcean) assert.ok(!outcomes.has(id), id);
+  assert.ok(outcomes.has('14902'), 'the ship retains its typed entry');
   const missing = [...outcomes].filter(id => startWorld.sectionTopology.get(id)?.has('0')
     && !startWorld.cacheWalking.legacyToComponents.has(`${id}-0`));
   assert.deepEqual(missing, certifiedStarts);
