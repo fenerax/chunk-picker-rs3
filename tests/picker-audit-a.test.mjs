@@ -112,7 +112,7 @@ test('MP12A-2: legacy and owned pickers share neutral versioned assets while iso
     const f = await fixture(t), cookie = await f.login(subjects[0]);
     const readLegacy = async () => {
       const shell = await f.privateSend('/'); assert.equal(shell.status, 200);
-      const prefix = /^\/v\/[a-f0-9]{16}/.exec(shell.text.match(/src="(\/v\/[a-f0-9]{16}\/main\.mjs)"/)?.[1] ?? '')?.[0];
+      const prefix = /^\/v\/[a-f0-9]{16}/.exec(shell.text.match(/src="(\/v\/[a-f0-9]{16}\/app\.mjs)"/)?.[1] ?? '')?.[0];
       assert.ok(prefix, `${order}: legacy shell exposes versioned prefix`);
       assert.match(shell.text, /<meta name="rs3-runtime-scope" content="legacy">/, `${order}: legacy shell marks runtime scope`);
       const unversioned = await f.privateSend('/data/dataset-runtime.json'); assert.equal(unversioned.status, 200);
@@ -130,7 +130,7 @@ test('MP12A-2: legacy and owned pickers share neutral versioned assets while iso
         shell = await f.send(next.pathname + next.search, cookie);
       }
       assert.equal(shell.status, 200);
-      const prefix = /^\/v\/[a-f0-9]{16}/.exec(shell.text.match(/src="(\/v\/[a-f0-9]{16}\/main\.mjs)"/)?.[1] ?? '')?.[0];
+      const prefix = /^\/v\/[a-f0-9]{16}/.exec(shell.text.match(/src="(\/v\/[a-f0-9]{16}\/app\.mjs)"/)?.[1] ?? '')?.[0];
       assert.ok(prefix, `${order}: owned shell exposes versioned prefix`);
       assert.doesNotMatch(shell.text, /rs3-runtime-scope/, `${order}: owned shell omits legacy scope`);
       const unversioned = await f.send('/data/dataset-runtime.json', cookie); assert.equal(unversioned.status, 200);

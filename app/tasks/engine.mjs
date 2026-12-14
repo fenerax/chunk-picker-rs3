@@ -2579,7 +2579,7 @@ function createCompiledTaskEngine(definitions, { dataset, cacheWalking = false, 
     };
     if (transportBaseline && !proof) {
       if (projectionFast) { obligationCache.release(); ownRootProofs.clear(); }
-      const baselineAccess = { bases: [...access.bases], sections: [...access.sections], components: [...access.components] };
+      const baselineAccess = serializeAccess(access);
       const itemsList = [...items].sort().map(name => ({ name, sources: sourceList(name) }));
       const processingRows = new Array(compiled.length);
       for (let i = 0; i < compiled.length; i++) {

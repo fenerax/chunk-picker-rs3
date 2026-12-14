@@ -34,6 +34,16 @@ function register(value) {
   entryMap.set(value.id, entry); addAlias(aliasMap, value.id, value.id);
   for (const alias of aliases) addAlias(aliasMap, alias, value.id);
 }
+// In Node, record the identity-registry values before verifiedProgressAliases
+// so materializeDatasetValues() preserves canonical key order without forcing
+// browser startup to fetch or decode the deferred identity bundle.
+if (typeof process !== 'undefined' && process.versions?.node) {
+  datasetValue("app/data/identity-registry.mjs#identityRegistryVersion");
+  datasetValue("app/data/identity-registry.mjs#authoredTasks");
+  datasetValue("app/data/identity-registry.mjs#authoredEntities");
+  datasetValue("app/data/identity-registry.mjs#authoredGoals");
+  datasetValue("app/data/identity-registry.mjs#authoredSources");
+}
 // Exact, metadata-reviewed progress seams from the 2026-10-08 parity audit.
 // These identify challenge objectives only: they grant no personal quests,
 // inventory or usable teleports. Unreviewed quest skill clones stay unresolved.
