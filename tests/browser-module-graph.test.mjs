@@ -101,6 +101,27 @@ test('real browser entry and optional full-state tools serve every module depend
   assert.deepEqual(Object.keys({ ...coreData.values, ...idData.values }).sort(), Object.keys(fullData.values).sort());
   assert.ok(!Object.hasOwn(coreData.values, 'app/data/identity-registry.mjs#authoredTasks'));
   assert.ok(Object.hasOwn(idData.values, 'app/data/identity-registry.mjs#authoredTasks'));
+  // Execute the served registry with browser dataset selection. Suppress only
+  // automatic screen mounting, as the guest entry does before configuration.
+  const page = { location: { pathname: '/guest/' }, setTimeout, clearTimeout };
+  const source = (await (await get(versionedApp)).text()).replaceAll('import.meta.url', JSON.stringify(origin + versionedApp));
+  const reads = [];
+  const browserFetch = path => { reads.push(path); return get(path); };
+  page.fetch = browserFetch;
+  await new Function('globalThis', 'process', 'fetch', `return (async () => {\n${source}\n})();`)(page, undefined, browserFetch);
+  const resolve = page[Symbol.for(`rs3.bundle:${versionPrefix}`)];
+  const runtime = await resolve('/dataset-runtime.mjs');
+  const { helperSections } = await resolve('/helper.mjs');
+  const bootstraps = () => reads.filter(path => /dataset-runtime(?:-core)?\.json/.test(path));
+  assert.deepEqual(bootstraps(), [`${versionPrefix}/data/dataset-runtime-core.json`]);
+  assert.ok(helperSections.some(section => section.id === 'training'));
+  for (const section of helperSections) {
+    const tool = await section.load();
+    assert.equal(typeof tool[section.render], 'function');
+    assert.equal(tool, await resolve(`/helper-${section.id}.mjs`));
+  }
+  assert.equal((await resolve('/dataset-runtime.mjs')).selectedDataset, runtime.selectedDataset);
+  assert.deepEqual(bootstraps(), [`${versionPrefix}/data/dataset-runtime-core.json`]);
   // Individual versioned modules stay available for lazy dynamic imports and reference checks.
   queue.push(versionedMain);
   await walk();
