@@ -597,6 +597,11 @@ If a new picker has been initialized or a list differs, take a fresh online
 backup, wait for the backup uploader to release the operator lock, and repeat
 the review and acceptance. Never combine the lists or edit a receipt.
 
+An owned picker can retain an earlier dataset digest after an evidence-only
+update. Review accepts that digest only when the binding carries evidence
+that reproduces it against both releases' pinned game inputs. The four probes
+still run. Legacy and single-store backups require the exact current digest.
+
 Before activation, rehearse every release with a new data pack on a disposable
 backup copy rebound to the candidate's pack. Keep the immutable backup unchanged;
 its old binding must not be used to claim a successful candidate-pack rehearsal.

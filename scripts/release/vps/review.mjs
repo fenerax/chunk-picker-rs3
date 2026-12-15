@@ -9,6 +9,26 @@ import { checkStoppedCompatibility, verifyBackup } from '../../linux/recovery.mj
 import { bindingBytes, configDescriptor } from '../../private-companion/release-pack-check.mjs';
 import { digestValue } from '../../private-companion/release-identity.mjs';
 import { phaseReceipt, inPhase } from '../../linux/phases.mjs';
+import { releaseEvidenceDataset } from '../../linux/dataset-evidence.mjs';
+import { verifyDatasetBinding } from '../../../app/dataset-binding.mjs';
+
+export async function checkBackupBinding(dataDir, picker, descriptor, current, candidate) {
+  const binding = await json(dataDir + '.dataset.json');
+  if (['datasetId', 'datasetContractVersion', 'digest'].every(key => binding[key] === descriptor[key])) return;
+  // An owned picker can retain its original stamp through evidence-only releases.
+  // Verify the untouched copy against both pinned packs before any probe runs.
+  if (picker?.kind === 'default' && binding.requiresPack === true && binding.datasetEvidence
+    && binding.datasetId === descriptor.datasetId && binding.datasetContractVersion === descriptor.datasetContractVersion) {
+    for (const release of [current, candidate]) {
+      const dataset = await releaseEvidenceDataset(release);
+      if (!dataset) throw new Error('Missing release evidence for backup binding.');
+      const checked = await verifyDatasetBinding(dataDir, { ...dataset, packed: true }, { evidenceOnly: true });
+      if (!checked.bound || checked.digest !== binding.digest) throw new Error('Backup binding changed during review.');
+    }
+    return;
+  }
+  throw new Error('Backup binding differs from selected release.');
+}
 
 export async function newestVerifiedBackup(backupDir, { multiPicker = false } = {}) {
   await noLinks(backupDir);
@@ -72,10 +92,7 @@ export async function deriveVpsAdditions({ settings, pointer, receiptFile, accep
         const sourceStore = picker ? path.join(backup, 'pickers', picker.id) : path.join(backup, 'store');
         await inPhase(timings, 'backup:copy', () => copyTree(sourceStore, dataDir));
         await copyFile(sourceStore + '.dataset.json', dataDir + '.dataset.json', 1);
-        if (old) {
-          const binding = await json(dataDir + '.dataset.json');
-          if (['datasetId', 'datasetContractVersion', 'digest'].some(key => binding[key] !== old.descriptor[key])) throw new Error('Backup binding differs from selected release.');
-        }
+        if (old) await checkBackupBinding(dataDir, picker, old.descriptor, current, candidate);
         const proof = await check({ dataDir, scratchRoot: path.join(scratch, 'probes'), current, candidate, candidateBinding,
           minFreeBytes: settings.minFreeBytes, assertStopped: () => assertReleased(dataDir), timings, phase: 'derive' });
         pickerAdditions.push({ pickerId: picker?.id, additions: proof.savedIdentityAdditions });

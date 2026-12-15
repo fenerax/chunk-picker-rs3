@@ -10,6 +10,7 @@ import { bindDatasetStorage, verifyDatasetBinding } from '../app/dataset-binding
 import { openStore } from '../app/storage/store.mjs';
 import { releaseEvidenceDataset, retainReleaseDatasetEvidence, checkSavedDatasetEvidence, serviceEvidenceBinding } from '../scripts/linux/dataset-evidence.mjs';
 import { checkStoppedCompatibility, storeIdentity } from '../scripts/linux/recovery.mjs';
+import { checkBackupBinding } from '../scripts/release/vps/review.mjs';
 import { readRelease } from '../scripts/linux/runtime.mjs';
 import { encode, sha } from '../scripts/linux/files.mjs';
 import { compatibilityReports } from './helpers/release-compatibility.mjs';
@@ -52,6 +53,31 @@ async function fixture(t) {
   }
   return { root, dataDir, old, next, release, current: await release('old', old), candidate: await release('new', next) };
 }
+
+test('backup review accepts an older owned stamp only when both releases reproduce it from evidence', async t => {
+  const f = await fixture(t);
+  const owned = { kind: 'default' };
+  const saved = syntheticDataset({ evidence: 'before either release' });
+  const file = f.dataDir + '.dataset.json';
+  const original = { schemaVersion: 1, requiresPack: true, datasetId: saved.datasetId,
+    datasetContractVersion: saved.datasetContractVersion, digest: saved.digest, datasetEvidence: datasetEvidenceRecord(saved) };
+  await writeFile(file, encode(original));
+  const descriptor = { datasetId: f.old.datasetId, datasetContractVersion: f.old.datasetContractVersion, digest: f.old.digest };
+  const review = (picker, current = f.current, candidate = f.candidate) =>
+    checkBackupBinding(f.dataDir, picker, descriptor, current, candidate);
+  const before = await storeIdentity(f.dataDir);
+  await review(owned);
+  assert.deepEqual(await storeIdentity(f.dataDir), before);
+  for (const picker of [null, { kind: 'legacy-shared' }]) await assert.rejects(review(picker), /Backup binding differs/);
+  const changed = await f.release('changed', syntheticDataset({ input: 'other game data' }));
+  await assert.rejects(review(owned, changed), { code: 'DATASET_BINDING_MISMATCH' });
+  await assert.rejects(review(owned, f.current, changed), { code: 'DATASET_BINDING_MISMATCH' });
+  for (const override of [{ datasetEvidence: undefined }, { requiresPack: false }, { datasetId: 'other' },
+    { datasetContractVersion: -1 }, { datasetEvidence: datasetEvidenceRecord(f.next) }]) {
+    await writeFile(file, encode({ ...original, ...override }));
+    await assert.rejects(review(owned), /Backup binding differs|bound data pack/);
+  }
+});
 
 test('stopped compatibility proves old saves from pinned release manifests on copies only', async t => {
   const f = await fixture(t), before = await storeIdentity(f.dataDir), calls = [];
