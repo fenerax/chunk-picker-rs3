@@ -10,6 +10,8 @@ The owner decided on 2026-11-11 to open an invite-only beta of roughly 25–50 g
 
 Owners below are responsible roles; no outside tester or operator has been booked by this document.
 
+Use the [first outside session checklist](first-beta-session.md) for the human journey and real-phone checks. Both require an observed session before sign-off.
+
 | Gate | Owner | Status and acceptance evidence still needed |
 | --- | --- | --- |
 | Account and key caps | Core implementation | Partial. Registry, character and key caps implemented and tested in this branch. Legacy invite sign-up authority remains open. |
