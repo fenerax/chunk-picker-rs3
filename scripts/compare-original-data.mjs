@@ -62,12 +62,22 @@ function validateInputs(definitions, taskMap) {
   if (!object(taskMap)) throw new TypeError('Original task map must be an object.');
   for (const [label, id] of Object.entries(taskMap)) {
     if (label === 'currentNextIndex') { if (!Number.isSafeInteger(id) || id < 1) throw new TypeError('Invalid task allocation cursor.'); }
-    else if (typeof id !== 'string' || !/^t_[1-9]\d*$/.test(id)) throw new TypeError(`Invalid upstream task code: ${label}`);
+    else if (typeof id !== 'string') throw new TypeError(`Invalid upstream task code: ${label}`);
   }
 }
 
+// Keep malformed strings in the raw diff. Never guess a replacement code or
+// let an invalid association pass just because it appears in retained history.
+function invalidTaskCodes(taskMap) {
+  return Object.entries(taskMap).filter(([label, id]) => label !== 'currentNextIndex'
+    && (typeof id !== 'string' || !/^t_[1-9]\d*$/.test(id)));
+}
+
 export function taskMapConflicts(before, after, history = {}) {
-  const conflicts = [];
+  const conflicts = invalidTaskCodes(after).map(([target, id]) => ({
+    kind: 'Invalid upstream task code', target,
+    message: `Expected t_ followed by a positive integer, received ${JSON.stringify(id)}. No replacement inferred.`,
+  }));
   for (const row of diffRecords(before, after).changed) if (row.key !== 'currentNextIndex') {
     conflicts.push({ kind: 'Legacy task code', target: row.label, message: `Existing label changed from ${row.before} to ${row.after}; preserve historical decoding and review identity.` });
   }
@@ -186,6 +196,7 @@ export async function adoptOriginalData(report, inputs, { root = ROOT, version =
   const source = await readFile(loader, 'utf8');
   const pattern = /import selection from '\.\/original-data\.\d{4}-\d{2}-\d{2}\.v\d+\.json'/;
   if (!pattern.test(source)) throw new Error('Selection import could not be located; no adoption files were written.');
+  if (invalidTaskCodes(inputs.currentTaskMap).length) throw new Error('Adoption stopped: invalid upstream task code.');
   const changed = report.activeComparison.definitionsChanged || report.activeComparison.taskMapChanged;
   const stagedRegistry = path.join(root, 'app/data/identity-registry.origdata.tmp.mjs');
   for (const relative of [stagedLoader,

@@ -12,6 +12,8 @@ The script makes one unauthenticated GET per file, a second apart, with a 60-sec
 
 Read `docs/research/original-data-<date>.v1.md` and its JSON. They compare all original sections against the frozen copy and the current runtime selection, including F2P and members content. The JSON includes full changed records. Item, monster and source views overlap, so their counts are not a unique-content total.
 
+Malformed string codes appear in the report as blocking conflicts. The comparison preserves the literal value and never guesses a replacement. A non-string code or invalid allocation cursor still stops validation. Check the adoption status even when the comparison command succeeds. See the [December beta review](research/source-chunk-beta-2026-12-16.md) for an example.
+
 After review, reuse those captured bytes offline:
 
 ```powershell

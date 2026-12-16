@@ -88,6 +88,27 @@ test('existing upstream code collisions are tolerated; new reuse or remapping ne
   assert.ok(taskMapConflicts(before, { ...before, NewA: 't_20', NewB: 't_20' }).some(row => row.kind === 'New ambiguous legacy task code'));
 });
 
+test('malformed codes stay visible in the diff and block adoption before staging', async t => {
+  const before = { Keep: 't_1', currentNextIndex: 2 };
+  const after = { ...before, Keep: 't_~1', Add: 't_0', Valid: 't_2', currentNextIndex: 3 };
+  const diff = compareOriginalData({}, {}, before, after);
+  assert.equal(diff.taskMap.changed[0].after, 't_~1');
+  const conflicts = taskMapConflicts(before, after);
+  const invalid = conflicts.filter(row => row.kind === 'Invalid upstream task code');
+  assert.deepEqual(invalid.map(row => row.target), ['Keep', 'Add']);
+  assert.match(invalid[0].message, /t_~1/);
+  assert.ok(conflicts.some(row => row.kind === 'Legacy task code'));
+  const root = await scratch(t), data = path.join(root, 'app/data');
+  await mkdir(data, { recursive: true });
+  await writeFile(path.join(data, 'original-data.mjs'), "import selection from './original-data.2026-09-28.v1.json' with { type: 'json' };\n");
+  const report = { date: '2026-10-13', audit: { conflicts, protectedFiles: [] } };
+  const inputs = { currentTaskMap: after };
+  await assert.rejects(adoptOriginalData(report, inputs, { root }), /unresolved conflicts/);
+  report.audit.conflicts = [];
+  await assert.rejects(adoptOriginalData(report, inputs, { root }), /invalid upstream task code/);
+  await assert.rejects(readFile(path.join(data, 'original-task-map.2026-10-13.v1.json')), { code: 'ENOENT' });
+});
+
 test('snapshot loader validates LF identity and rejects hash mismatch and path traversal', async t => {
   const root = await scratch(t);
   const bytes = Buffer.from('{"fixture":true}\r\n');
