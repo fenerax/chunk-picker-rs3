@@ -57,24 +57,28 @@ may temporarily exceed the group allowance to reduce file pressure, but still
 reserves shared headroom for the extra durable copy. Gameplay waits only for
 an overlapping publication's accounting, not full archive validation.
 
-Every change keeps one standalone copy of the previous save, so age alone
-would let an active group reach the file ceiling well before `backupDays`
-(about 3,570 changes at the defaults). Packing therefore also responds to file
-pressure. When a maintenance pass counts more than half of `maxFiles` (1,792
-at the default), it packs the oldest standalone copies regardless of age until
-the group is back near 40% (1,433), continuing across passes until it gets
-there. A full pack of 32 copies removes 31 files; very large saves make smaller
-packs, so another pass follows only after a pass actually reduced the count. The
-same packs, source validation, reread and verification apply, so a copy packed
-under pressure is listed, downloaded and restored exactly like one packed by
-age. The first and latest copies, each UTC day's newest copy and pinned copies
-stay standalone, as before. With the optional save journal, copies its open
-records still reference stay standalone until the journal is folded back into
-`state.json`; that fold queues the deferred pass. Before any standalone copy is
-removed, its pack's directory entry is synchronized, including on a retry that
-finds a pack an interrupted pass left behind. A pass packs at most 256 copies
-under pressure. When more are needed it queues another pass behind any pending
-backup publication, rather than holding the maintenance queue. Passes run after every 50 changes, on open
+Every change keeps one standalone copy of the previous save, so age alone would
+let an active group reach the file ceiling well before `backupDays` (about
+3,570 changes at the defaults). Packing therefore also responds to file
+pressure. When a maintenance pass counts more than half of `maxFiles` (1,792 at
+the default), it packs the oldest standalone copies regardless of age until the
+group is back near 40% (1,433), continuing across passes until it gets there. A
+full pack of 32 copies removes 31 files; very large saves make smaller packs,
+so another pass follows only after a pass actually reduced the count. The same
+packs, source validation, reread and verification apply, so a copy packed under
+pressure is listed, downloaded and restored exactly like one packed by age. The
+first and latest copies, each UTC day's newest copy and pinned copies stay
+standalone, as before. With the optional save journal, copies its open records
+still reference stay standalone until the journal is folded back into
+`state.json` by a durable checkpoint (a journal fold or a full save), which
+then queues the deferred pass. Before any standalone copy is removed, the
+directory entries of its pack and of the archives folder are synchronized,
+including on a retry that finds a pack an interrupted pass left behind. Pinned
+copies discovered while packing are skipped in later passes; a few passes that
+only discover pins may follow each other, then packing waits for the next
+scheduled pass. A pass packs at most 256 copies under pressure. When more are
+needed it queues another pass behind any pending backup publication, rather
+than holding the maintenance queue. Passes run after every 50 changes, on open
 and close and before snapshots. At the defaults this keeps an active group far
 below the ceiling, whatever its daily change rate. `retention: false` disables
 pressure packing too. The ceiling, `backupDays` and one copy per change are
@@ -104,7 +108,7 @@ that stopped it; packing retries on the next pass, and every source stays in
 place until its packed copy has been reread and matched. A group that was full
 needs a pass to run: reopen it (restart the writer), because a refused save does
 not trigger maintenance. Opening first folds any save journal into `state.json`,
-which needs file room of its own; do not lower `RS3_STORE_MAX_FILES` below a
+which needs file room of its own beyond the eight reserved slots; do not lower `RS3_STORE_MAX_FILES` below a
 group's current count, and if that has happened, restore the earlier ceiling so
 the fold and the packing pass can run. If the count stays high after a successful pass,
 pinned copies, daily checkpoints, packs or History segments make up the files;

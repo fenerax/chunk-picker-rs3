@@ -358,7 +358,7 @@ test('a backlog larger than one pass is packed down to the target by follow-up p
   await store.close();
 });
 
-test('journal compaction resumes pressure packing that waited for the journal', async t => {
+for (const checkpoint of ['journal compaction', 'a full save']) test(`${checkpoint} resumes pressure packing that waited for the journal`, async t => {
   const root = await fixture(t), dataDir = path.join(root, 'group');
   environment(t, { RS3_STORE_MAX_FILES: 64 });
   const store = await openStore({ dataDir, initialState: state(), now: fixed, journaledSave: { idleMs: 600_000, maxRecords: 40 } });
@@ -367,14 +367,16 @@ test('journal compaction resumes pressure packing that waited for the journal', 
   // Above half the ceiling, but the open journal references every young copy.
   await store.prepareSnapshot();
   assert.equal((await packedDocuments(dataDir)).size, 0);
-  // The 40th record compacts the journal; the next save follows that compaction.
-  await store.command(command(39), 39);
-  await store.command(command(40), 40);
+  if (checkpoint === 'journal compaction') {
+    // The 40th record compacts the journal; the next save follows that compaction.
+    await store.command(command(39), 39);
+    await store.command(command(40), 40);
+  } else await store.replace(await store.backup(), 39);
   await store.listBackups();
   assert.equal(store.getInfo().retention.failure, undefined);
   assert((await packedDocuments(dataDir)).size > 0);
   assert((await storageUsage(dataDir)).files <= Math.floor(64 * 0.4) + 2);
-  assert.equal((await store.listBackups()).length, 41);
+  assert.equal((await store.listBackups()).length, checkpoint === 'journal compaction' ? 41 : 40);
   await store.close();
 });
 

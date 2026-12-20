@@ -276,6 +276,11 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
   // hooks or randomness. Every reader replays it, whether or not it writes.
   const journalFile = path.join(directory, JOURNAL_FILE);
   // `journal` is the open append target; its header is already durable.
+  // Lowest revision a retired but not yet durably superseded journal references.
+  let journalFloor;
+  // File-pressure packing continues down to its target across passes, and is
+  // resumed by a durable checkpoint when the journal held its only candidates.
+  let pressureActive = false, pressureWaitsForJournal = false, pressureStalls = 0;
   let journal, journalOnDisk = false, journalDisabled = false, journalFailure, journalTimer, compactionQueued = false;
   // Exact parts of currentDiskSerialized, and of the latest serialization.
   let durableParts, lastParts;
@@ -590,12 +595,19 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
   }
   async function retireJournal(publication) {
     clearTimeout(journalTimer); journalTimer = undefined;
-    if (journal) { const { handle } = journal; journal = undefined; await handle.close().catch(() => {}); }
+    if (journal) { const { handle } = journal; journalFloor = journal.revision; journal = undefined; await handle.close().catch(() => {}); }
     // A checkpoint whose rename may not survive a crash must not anchor new
     // records. Full writes continue until one is durable; the journal (now
     // ending with this checkpoint's marker) stays until then.
     if (publication?.durable === false) { journalDisabled = true; return; }
     journalDisabled = false;
+    // Its records can no longer be replayed: their copies are ordinary young
+    // copies, so resume a pressure pass that waited for them.
+    journalFloor = undefined;
+    if (pressureWaitsForJournal && !closing && !frozen) {
+      pressureWaitsForJournal = false;
+      void enqueueMaintenance(maintainRetention, { defer: true }).catch(() => {});
+    }
     if (!journalOnDisk) return;
     // A remaining file is stale (superseded by this checkpoint) either way.
     try { await unlink(journalFile); journalOnDisk = false; }
@@ -618,14 +630,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     compactionQueued = true;
     const run = queue.then(() => withStoreWrite(directory, () => withCatalogue(() => withPluginEvidence(directory, async () => {
       compactionQueued = false;
-      if (!closing && !frozen) {
-        await compactJournal();
-        // Copies the open journal referenced are now ordinary young copies.
-        if (pressureWaitsForJournal && !journal) {
-          pressureWaitsForJournal = false;
-          void enqueueMaintenance(maintainRetention, { defer: true }).catch(() => {});
-        }
-      }
+      if (!closing && !frozen) await compactJournal();
     })))).catch(error => { compactionQueued = false; journalWarning('journal compaction', error); });
     queue = run;
   }
@@ -744,9 +749,6 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
   let maintenancePending = 0;
   let maintenanceWrites = 0;
   let retentionFailure;
-  // File-pressure packing continues down to its target across passes, and is
-  // resumed after journal compaction when the journal held its only candidates.
-  let pressureActive = false, pressureWaitsForJournal = false;
   const archiveIndexes = new Map();
   const listeners = new Set();
   let rosterProjection;
@@ -1519,7 +1521,8 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     // An open journal may republish the copies it references after a crash,
     // so those stay standalone until compaction retires the journal.
     let pressureWork = false;
-    const eligible = young.filter(backup => !journal || backup.revision < journal.revision).reverse();
+    const floor = journal?.revision ?? journalFloor;
+    const eligible = young.filter(backup => floor === undefined || backup.revision < floor).reverse();
     if (eligible.length > 1 || eligible.length < young.length) {
       const { files } = await storageUsage(directory), target = Math.floor(storageLimits.maxFiles * FILE_PRESSURE.target);
       pressureActive = files > Math.floor(storageLimits.maxFiles * FILE_PRESSURE.start) || pressureActive && files > target;
@@ -1535,7 +1538,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     // Selection is metadata-only. In particular, do not rebuild an archive
     // index (and parse every preserved document) just to discover no work.
     if (!candidates.length) return false;
-    let removed = 0, packs = 0;
+    let removed = 0, packs = 0, pinned = 0;
     let archived;
     const historyCache = { documents: new Map(), bytes: 0 };
     // Cached immutable content is checked once while resident, never inherited
@@ -1558,8 +1561,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
         // even for a restorable standalone. Leave this batch's sources intact.
         if (Buffer.byteLength(json) > MAX_PORTABLE_BACKUP_BYTES) return;
         const bytes = await gzipAsync(json, { level: constants.Z_BEST_COMPRESSION });
-        // A new archives directory entry must be durable before any source goes.
-        if (await mkdir(archivesDir, { recursive: true })) await syncDirectory(backupsDir);
+        await mkdir(archivesDir, { recursive: true });
         const output = path.join(archivesDir, packId);
         reportDurability(await budgeted([{ file: output, bytes }], () => atomicWrite(output, bytes), { maintenance: true }));
         packs++;
@@ -1601,9 +1603,10 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       // that path still validates the source and rereads/compares its archive.
       if (published) archiveIndexes.set(published.id, { version: published.version,
         index: new Map(snapshots.map(snapshot => [snapshot.id, locations.get(snapshot.id)])) });
-      // A pack found by a retry may follow a failed directory sync: confirm the
-      // archive entries are durable before the standalone copies are removed.
+      // A pack or archives directory found by a retry may follow a failed
+      // directory sync: confirm both entries are durable before any removal.
       await syncDirectory(archivesDir);
+      await syncDirectory(backupsDir);
       for (const snapshot of removable) { await unlink(path.join(backupsDir, snapshot.id)); removed++; }
     }
     let batch = [];
@@ -1618,6 +1621,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
         if (version === retainedFileVersion(await stat(file, { bigint: true }))) {
           if (retainedPins.size >= RETAINED_PIN_CACHE_ENTRIES) retainedPins.delete(retainedPins.keys().next().value);
           retainedPins.set(file, version);
+          pinned++;
         }
         continue;
       }
@@ -1639,7 +1643,11 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     }
     await archiveSnapshots(batch);
     // Another pass only after real net progress, with candidates left over.
-    return pressureWork && removed - packs > 0;
+    // Newly found pins are excluded next time, so a few passes that only
+    // discovered pins may continue; the stall bound keeps rescheduling finite.
+    if (!pressureWork) return false;
+    if (removed - packs > 0) { pressureStalls = 0; return true; }
+    return pinned > 0 && ++pressureStalls <= 4;
   }
   async function maintainRetention() {
     let more = false;
