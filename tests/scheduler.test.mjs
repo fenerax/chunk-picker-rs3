@@ -260,6 +260,33 @@ for (const [form, cancel] of [
   assert.equal(scheduler.getHealth().restartRequired, true);
 });
 
+test('a served Preview counts as healthy running when its optional partner work then fails', async t => {
+  let now = 0, dispatch;
+  const scheduler = await createTaskScheduler({ eligibilityProofSeeding: false, maxRestarts: 1, backoffMs: 5, maxBackoffMs: 10, restartClock: { now: () => now },
+    workerFactory() {
+      const worker = new EventEmitter();
+      worker.postMessage = message => { if (message.type === 'predict') dispatch.resolve({ worker, message }); };
+      worker.terminate = async () => { worker.emit('exit', 0); };
+      queueMicrotask(() => worker.emit('message', { type: 'ready', catalogue: [], supports: ['evaluate', 'predict'] }));
+      return worker;
+    },
+  });
+  t.after(() => scheduler.close());
+  const state = { revision: 0, rules: {}, members: [{ id: 'actor1', unlocked: [], selected: [], pendingRoll: [] }] };
+  for (let round = 1; round <= 4; round++) {
+    await until(() => !scheduler.getHealth().recovering);
+    dispatch = Promise.withResolvers();
+    const key = `preview-${round}`, pending = scheduler.evaluate(state, 'actor1', 'predict', key, undefined, key);
+    const { worker, message } = await dispatch.promise;
+    worker.emit('message', { id: message.id, type: 'prediction-prepared', result: { delta: { tasksAdded: [] } }, evaluationMs: 2, timingMs: { engineMs: 1, totalMs: 2 } });
+    await pending;
+    // The owner's Preview was served; the calculator then fails during partner work.
+    worker.emit('exit', 2);
+    assert.equal(scheduler.getHealth().restartRequired, false, `partner failure ${round}, an hour after the last, keeps Preview available`);
+    now += 60 * 60 * 1000;
+  }
+});
+
 test('failures in quick succession still exhaust the allowance even with successful calculations between them', async t => {
   let now = 0;
   const { workers, scheduler, evaluate } = await fixture(t, { maxRestarts: 3, restartClock: { now: () => now } });

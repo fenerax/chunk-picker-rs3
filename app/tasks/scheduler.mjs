@@ -754,7 +754,7 @@ export const EVALUATE_CANCELLED_GRACE_MS = 3000;
 // refills once a calculation has completed successfully since the most recent
 // counted failure and at least restartRefillMs has passed since that failure,
 // checked on each success and again before the next failure spends a restart.
-// A cancelled reply is not a success. That separates two cases: occasional
+// A served Preview counts; a cancelled reply does not. That separates two cases: occasional
 // failures hours apart on a calculator that otherwise works, which must not
 // accumulate into an outage for every group, and a calculator that cannot start
 // or keeps failing, which never completes a calculation in between (or does so
@@ -1558,6 +1558,9 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
             // deadline and calculator lease until its partner preparation ends.
             const value = active.previewValue = workerEvaluation(message, active);
             storeEvaluation(active.key, active.revision, active.type, value, active.pickerId);
+            // A served Preview is a completed calculation: later partner work
+            // that fails is charged, but the calculator did work after recovery.
+            succeededSinceFailure = true; refillRestarts();
             for (const waiter of active.waiters) {
               waiter.releaseFair?.();
               waiter.signal?.removeEventListener('abort', waiter.abort);
