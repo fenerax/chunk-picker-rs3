@@ -27,7 +27,7 @@ import { computeRollStats } from './core/roll-stats.mjs';
 import { buildXpChoiceCatalogue, buildXpChoiceView } from './core/xp-choices.mjs';
 
 assertWorkerHeapLimit();
-const allowedCommands = new Set(['set-chunk', 'set-note', 'roll', 'unpick', 'unlock-selection', 'pick-for-me',
+const allowedCommands = new Set(['set-chunk', 'unlock-chunks', 'set-note', 'roll', 'unpick', 'unlock-selection', 'pick-for-me',
   'unlock-both', 'cancel-roll', 'undo', 'set-rule', 'set-task-rule', 'set-task-status', 'complete-task', 'set-skill-levels',
   'set-preference', 'set-profile', 'reset-task-rule', 'set-task-alternative', 'set-primary-override', 'set-rule-review', 'setup-start', 'choose-start',
   'clear-backlog', 'clear-challenge-ticks', 'tick-active-tasks', 'add-task', 'update-task', 'delete-task', 'set-journal',

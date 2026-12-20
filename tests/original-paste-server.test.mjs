@@ -145,7 +145,7 @@ function dialogFixture(enabled, overrides = {}) {
     nodes.push(node); return node;
   };
   const c = { el, originalPasteEnabled: enabled, state: createGroupState([{ id: 'destination', name: 'Synthetic player' }]),
-    sessionAdmin: true, sessionMember: 'destination', dataset: { capabilities: {} }, advanced: () => false,
+    sessionAdmin: true, sessionMember: 'destination', canWrite: () => true, dataset: { capabilities: {} }, advanced: () => false,
     input: type => Object.assign(el('input'), { type, files: [] }),
     select: (options, value) => Object.assign(el('select'), { options, value }), field: (label, node) => Object.assign(el('label', label), { control: node, firstChild: { id: 'synthetic-label' } }),
     button: (text, click) => Object.assign(el('button', text), { click }), $: () => null, openDialog() {}, notice() {}, ...overrides };

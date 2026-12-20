@@ -60,7 +60,7 @@ export const commandPermissions = Object.freeze(Object.fromEntries([
   ...groupGoalCommandTypes,
   'set-finish-line-item', 'add-finish-line-custom', 'set-finish-line-custom', 'delete-finish-line-custom',
   'set-teleport-override', 'set-transport-facts', 'sync-original', 'set-rule', 'set-rule-review', 'set-profile',
-  'set-teleport', 'delete-teleport', 'set-chunk', 'set-note', 'set-journal', 'add-task', 'update-task', 'delete-task', 'clear-challenge-ticks',
+  'set-teleport', 'delete-teleport', 'set-chunk', 'unlock-chunks', 'set-note', 'set-journal', 'add-task', 'update-task', 'delete-task', 'clear-challenge-ticks',
   'clear-backlog', 'set-task-status', 'set-task-rule', 'set-preference', 'reset-task-rule',
   'set-task-alternative', 'set-primary-override', 'set-skill-levels', 'set-xp-choices', 'replace-member',
   'set-runescape-name', 'apply-runemetrics', 'apply-game-progress', 'set-slayer-lock', 'set-sticker', 'add-sticker',

@@ -214,6 +214,16 @@ export function createSetupGuide(ctx) {
     return area;
   }
 
+  // Players rebuilding a map they play elsewhere unlock its chunks from a
+  // pasted list instead of rolling a start: one unlock-chunks command.
+  function bringArea() {
+    const area = el('details', undefined, 'setup-guide-pick');
+    area.append(el('summary', 'Bring a map you already play'),
+      el('p', 'Paste the chunk numbers of a map you play elsewhere, review them, then unlock them all as one change. Undo reverses it.', 'field-help'),
+      button('Unlock chunks from a list', () => ctx.openUnlockChunks()));
+    return area;
+  }
+
   async function startStep(body, current, notice, refresh) {
     const solo = ctx.state().members.length === 1;
     body.append(el('h3', 'Your starting chunk'), el('p', `Roll a start from the reviewed F2P banks${solo ? '' : ', with different banks for each of you where possible'}, or pick the exact chunk you want.`, 'section-intro'));
@@ -229,6 +239,8 @@ export function createSetupGuide(ctx) {
     const own = waiting.find(owner => owner.id === memberId);
     const pickNode = own ? pickArea(own, state, current, refresh) : null;
     if (pickNode) body.append(pickNode);
+    const bringNode = own && ctx.openUnlockChunks ? bringArea() : null;
+    if (bringNode) body.append(bringNode);
     const status = el('p', 'Loading starting banks…', 'setup-guide-status'); status.setAttribute('role', 'status'); rollArea.append(status);
     const retry = button('Retry', loadBanks);
     retry.hidden = true; rollArea.append(retry);
@@ -270,6 +282,7 @@ export function createSetupGuide(ctx) {
           const shown = starts.find(start => start.memberId === memberId) ?? starts[0];
           ctx.centerOnChunk?.(shown.chunkId);
           if (pickNode) pickNode.hidden = true;
+          if (bringNode) bringNode.hidden = true;
           status.textContent = 'Saved. Use Undo or History to change it.';
           startResults(rollArea, starts.map(start => ({ name: latest.members.find(owner => owner.id === start.memberId)?.name ?? start.memberId,
             place: bankName(banks.find(bank => bank.chunkId === start.chunkId) ?? { place: start.place, chunkId: start.chunkId }) })));
@@ -373,6 +386,7 @@ export function createScreenSetupGuide(c) {
     canNameCharacter: id => c.panelContext?.account?.isMultiPicker?.() === true && c.panelContext?.canRenameMember?.(id) === true && c.supportsFeature?.('externalNames') !== false,
     onCharacterNamed: (_id, name) => c.panelContext?.account?.syncCharacterName?.(name),
     openInvites: () => c.$('invites-open')?.click(), openGroupInvites: () => c.panelContext?.account?.openInvites?.(),
+    openUnlockChunks: () => c.unlockChunks?.open(),
   });
   c.setupGuide = guide;
   if (c.panelContext) c.panelContext.setupGuide = guide.open;

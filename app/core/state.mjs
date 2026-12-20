@@ -32,6 +32,7 @@ import { validateRuleReviewId, normalizeRuleReviewNote, validateRuleReviews, rul
   validateRuleReviewChange, restoreRuleReviewChange } from './rule-reviews.mjs';
 import { bossGates } from '../data/boss-gates.mjs';
 import { TICK_ACTIVE_TASKS, tickActiveTasksKeys, applyTickActiveTasks } from './tick-active-tasks.mjs';
+import { UNLOCK_CHUNKS, unlockChunksKeys, applyUnlockChunks } from './unlock-chunks.mjs';
 export { MAX_RULE_REVIEW_NOTE_LENGTH } from './rule-reviews.mjs';
 export { preferenceDefinitions, validatePreference } from './preferences.mjs';
 
@@ -74,6 +75,7 @@ const COMMAND_KEYS = new Map([
   ['unlock-selection', new Set(['type', 'memberId', 'chunkId'])],
   ['pick-for-me', new Set(['type', 'memberId'])],
   ['set-chunk', new Set(['type', 'memberId', 'chunkId', 'status'])],
+  [UNLOCK_CHUNKS, unlockChunksKeys],
   ['cancel-roll', new Set(['type', 'memberId'])],
   ['unlock-both', new Set(['type', 'memberId'])],
   ['random-start', new Set(['type', 'memberId', 'count'])],
@@ -1828,6 +1830,9 @@ function applyCommandCopy(next, command, { expectedRevision, world, registry, ra
       if (payload.status !== 'locked') member[payload.status].push(payload.chunkId);
       break;
     }
+    case 'unlock-chunks':
+      applyUnlockChunks(findMember(next, payload.memberId), payload, { checkChunk: chunk, checkDestination: id => knownDestination(world, id) });
+      break;
     case 'set-journal': {
       const member = findMember(next, payload.memberId);
       journalText(payload.note, 'journal');

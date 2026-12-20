@@ -2727,9 +2727,9 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       else if (['/helper.mjs', '/helper.css', '/helper-model.mjs', '/helper-training.mjs', '/helper-goals.mjs', '/helper-drops.mjs', '/helper-charts.mjs', '/helper-utilities.mjs', '/helper-progress.mjs', '/helper-progress-model.mjs'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/amount-input.mjs', '/group-invites.mjs', '/group-handover.mjs', '/group-departure.mjs', '/character-deletion.mjs'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/core/interior-maps.mjs', '/core/archaeology.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'core'), route.slice('/core/'.length));
-      else if (['/core/experience.mjs', '/core/combat-level.mjs', '/core/f2p-skill-caps.mjs', '/core/finish-line.mjs', '/core/group-goals.mjs', '/core/group-goal-types.mjs', '/core/tick-active-tasks.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'core'), route.slice('/core/'.length));
+      else if (['/core/experience.mjs', '/core/combat-level.mjs', '/core/f2p-skill-caps.mjs', '/core/finish-line.mjs', '/core/group-goals.mjs', '/core/group-goal-types.mjs', '/core/tick-active-tasks.mjs', '/core/unlock-chunks.mjs'].includes(route)) file = await containedFile(path.join(ROOT, 'app', 'core'), route.slice('/core/'.length));
       else if (['/copy-lists.mjs', '/copy-list-control.mjs', '/copy-list-model.mjs', '/copy-lists.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
-      else if (['/tick-active-tasks.mjs', '/tick-active-tasks-model.mjs', '/tick-active-tasks.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
+      else if (['/tick-active-tasks.mjs', '/tick-active-tasks-model.mjs', '/tick-active-tasks.css', '/unlock-chunks.mjs'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (['/setup-guide.mjs', '/setup-guide.css', '/perf-hud.mjs', '/perf-hud.css'].includes(route)) file = await containedFile(webRoot, route.slice(1));
       else if (route === '/core/setup-guide.mjs') file = await containedFile(path.join(ROOT, 'app', 'core'), 'setup-guide.mjs');
       else if (route === '/original-sync.mjs' && privateAddon?.features.originalSync) {

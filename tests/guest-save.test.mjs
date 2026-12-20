@@ -61,6 +61,9 @@ test('shared picker adapter keeps commands browser-owned and shares task reads w
   const synchronized = await createGuestTransport(options);
   await guest.commandClient.send({ command: { type: 'set-note' }, expectedRevision: 1 });
   await assert.rejects(synchronized.commandClient.send({ command: { type: 'set-note' }, expectedRevision: 1 }), /another tab/);
+  // A change reviewed before this tab's own earlier save is refused with the revision now loaded.
+  await assert.rejects(guest.commandClient.send({ command: { type: 'set-note' }, expectedRevision: 1 }),
+    error => error.status === 409 && error.stateRevision === 2 && /Review the change again/.test(error.message));
   await assert.rejects(guest.api('/api/invites', {}), /Sign in/);
   assert.equal(guest.commandClient.pending(), null, 'Guest commands never enter the authenticated outbox');
 });

@@ -331,6 +331,11 @@
       "tick-active"
     ]
   },
+  "app/web/unlock-chunks.mjs :: 'Unlock chunks from a list'": {
+    "entries": [
+      "unlock-chunks"
+    ]
+  },
   "app/web/updates.mjs :: 'Roadmap'": {
     "entries": [
       "news",

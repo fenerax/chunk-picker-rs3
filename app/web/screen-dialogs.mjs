@@ -5,6 +5,7 @@ import { createSearchDialog } from './screen-search.mjs';
 import { createBackupUpload, createOriginalPasteUpload, downloadFullBackup, originalTransferList } from './backup-transfer.mjs';
 import { createOriginalMapCodeUpload } from './original-map-code.mjs';
 import { BACKUP_LIMIT_LABEL } from './backup-limits.mjs';
+import { createUnlockChunks } from './unlock-chunks.mjs';
 
 // Native textarea focus can reveal only the caret, and progressive details can
 // move a control after the browser has scrolled it. Keep the whole focused box
@@ -36,6 +37,8 @@ export function keepDialogFocusVisible({ document, dialog, content, view = globa
 // Main-screen dialogs; shared values and callbacks live in the explicit screen context.
 export function createScreenDialogs(c) {
   const search = createSearchDialog(c);
+  // Screen fixtures load this module without the list dialog, like the task-list collaborators.
+  if (typeof createUnlockChunks === 'function') c.unlockChunks = createUnlockChunks(c);
   let returnFocus, returnToTasks;
   function restoreDialogFocus() {
     let target = returnFocus;
@@ -194,7 +197,12 @@ export function createScreenDialogs(c) {
       instructions.append(c.el('h3', '5. Review before playing'), c.el('p', 'Check the original map, rules and notes. Task checks, backlog, favorites, pending choices and never-roll chunks need manual review. Keep your full backup for returning to this picker.'));
       c.openDialog('Move to the original picker', instructions);
     });
-    content.append(c.el('h3', 'Move between pickers'), originalTransferList(c), c.el('p', 'Move to the original below, or use original-picker import here when enabled. Full legacy RS3 coordinates are required. Full backups move between copies of this picker with the same dataset.', 'status-detail'), c.field('Player to move to the original', exportMember), chunkExport, c.el('h3', 'Import a backup'));
+    content.append(c.el('h3', 'Move between pickers'), originalTransferList(c), c.el('p', 'Move to the original below, or use original-picker import here when enabled. Full legacy RS3 coordinates are required. Full backups move between copies of this picker with the same dataset.', 'status-detail'), c.field('Player to move to the original', exportMember), chunkExport);
+    if (c.unlockChunks && c.canWrite() && !c.sandbox?.active) {
+      content.append(c.el('h3', 'Unlock chunks from a list'), c.el('p', 'Rebuilding a map you play elsewhere? Paste its chunk numbers, review them, then unlock them all as one change.', 'status-detail'),
+        c.button('Unlock chunks from a list', () => c.unlockChunks.open()));
+    }
+    content.append(c.el('h3', 'Import a backup'));
     if (statusLine) content.prepend(statusLine);
     const owner = c.panelContext?.account?.isOwner?.() === true;
     let originalMode = false, mapCodeMode = false;
