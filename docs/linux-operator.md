@@ -718,7 +718,7 @@ are sized for single-duo development rather than multi-group beta hosting:
 
 | `multiPicker` key | Compiled default | Beta trial profile (`docs/perf/beta-load-trial.md`) | Notes |
 | --- | --- | --- | --- |
-| `maxOpenContexts` | `7` (6 owned + legacy) | `128` | Active groups above `maxOpenContexts - 1` evict idle contexts and cold-reopen. Size to available RAM (~78–257 MiB per resident context; see `docs/perf/picker-footprint.md`). |
+| `maxOpenContexts` | `7` (6 owned + legacy) | `128` | Active groups above `maxOpenContexts - 1` evict a resident group and cold-reopen. Eviction picks the least recently used group with no open page (event stream); a group with its page open goes only when every evictable group has one, again least recently used first. Size to available RAM (~78–257 MiB per resident context; see `docs/perf/picker-footprint.md`). |
 | `streamsGlobal` | `64` | `512` | Total live SSE connections across all logins/groups. |
 | `coldStartsGlobal` | `1` | `4` | Concurrent cold picker opens; `1` serializes every cold open globally. |
 | `pluginRequestsGlobal` | `128` | `256` | Global companion-plugin requests per 1-second window. |
@@ -728,10 +728,29 @@ are sized for single-duo development rather than multi-group beta hosting:
 
 `scripts/linux/runtime.mjs` forwards `config.multiPicker` from the pinned release
 configuration into `app/server.mjs`. At startup, `app/server.mjs` emits a
-non-fatal `[multi-picker]` warning on stderr (and exposes `getRuntimeWarnings()`)
-whenever `betaPickerCap` exceeds `maxOpenContexts`, or when a beta-sized
-configuration (`betaPickerCap > 7` or `maxOpenContexts > 7`) still leaves
-`coldStartsGlobal` at `1` or `streamsGlobal` at or below `64`. Verify the chosen
+non-fatal `[multi-picker]` warning on stderr (and exposes `getRuntimeWarnings()`):
+
+- `compiled-defaults`, whenever any of `maxOpenContexts`, `coldStartsGlobal`,
+  `streamsGlobal`, `pluginRequestsGlobal` or `coldOpenAdmission.deadlineMs` is
+  still at its compiled default, whether or not `betaPickerCap` is set. The
+  message names each such setting and its value.
+- `beta-cap-exceeds-residency`, whenever `betaPickerCap` exceeds `maxOpenContexts`.
+- `beta-defaults-tight`, when a beta-sized configuration (`betaPickerCap > 7`
+  or `maxOpenContexts > 7`) still leaves `coldStartsGlobal` at `1` or
+  `streamsGlobal` at or below `64`.
+
+The private operator health view (`GET /api/health` on the private listener
+with operator credentials) prints the limits the service actually runs with,
+defaults included, next to the resident and dormant counts in `service`:
+
+```json
+"limits": { "maxOpenContexts": 7, "coldStartsGlobal": 1, "streamsGlobal": 64,
+  "pluginRequestsGlobal": 128, "coldOpenDeadlineMs": 2000, "betaPickerCap": null },
+"limitWarnings": ["compiled-defaults"]
+```
+
+`betaPickerCap` is `null` when unset. `limitWarnings` lists the codes of the
+startup warnings above. Players' own health responses never include either field. Verify the chosen
 settings against the host's RAM budget and `docs/perf/beta-load-trial.md` before
 expanding past Wave 1.
 

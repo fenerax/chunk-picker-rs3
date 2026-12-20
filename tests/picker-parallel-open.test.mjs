@@ -28,7 +28,7 @@ function receipts() {
 async function fixture(t, { coldStartsGlobal = 4, maxOpenContexts = 8, observeAdmission = () => {} } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'parallel-picker-'));
   const events = receipts(), gates = [], owners = new Set(), calls = [], contexts = [];
-  const factories = new Map(), preparations = new Map(), closes = new Map(), revocations = new Map(), pickers = new Map(), deletions = new Map();
+  const factories = new Map(), preparations = new Map(), closes = new Map(), revocations = new Map(), pickers = new Map(), deletions = new Map(), finishes = new Map();
   const timers = new Map(); let timerId = 0;
   const clock = {
     setTimeout(callback) { const id = ++timerId; timers.set(id, callback); return id; },
@@ -106,9 +106,12 @@ async function fixture(t, { coldStartsGlobal = 4, maxOpenContexts = 8, observeAd
             owners.delete(id); events.push({ event: 'closed', pickerId: id });
           })();
         },
-        async handle(_request, response) {
+        async handle(request, response) {
           assert.equal(fenced, false, 'fenced contexts cannot deliver or write');
-          events.push({ event: 'handle', pickerId: id }); response.writeHead(200); response.end('{}');
+          events.push({ event: 'handle', pickerId: id }); response.writeHead(200);
+          // A synthetic event stream: the response stays open after handle returns.
+          if (request.url === '/api/events') { response.write('event: ready\n\n'); return; }
+          response.end('{}');
         },
       };
       contexts.push(context); return context;
@@ -121,7 +124,7 @@ async function fixture(t, { coldStartsGlobal = 4, maxOpenContexts = 8, observeAd
   function defer() { const gate = Promise.withResolvers(); gates.push(gate); return gate; }
   function hold(phase, id) {
     const gate = defer();
-    ({ factory: factories, prepare: preparations, close: closes, revoke: revocations })[phase].set(id, gate); return gate;
+    ({ factory: factories, prepare: preparations, close: closes, revoke: revocations, finish: finishes })[phase].set(id, gate); return gate;
   }
   function send(id, { account = id, route = '/api/state', body } = {}) {
     if (!pickers.has(id)) pickers.set(id, { id, kind: 'default', ownerAccountId: account, lifecycle: 'active', provisioning: 'ready' });
@@ -131,13 +134,15 @@ async function fixture(t, { coldStartsGlobal = 4, maxOpenContexts = 8, observeAd
       ...(body === undefined ? {} : { 'content-type': 'application/json', 'content-length': String(bytes.length) }) },
     method: body === undefined ? 'GET' : 'POST', url: route, complete: true, socket: { remoteAddress: '127.0.0.1' } });
     const chunks = [], headers = new Map();
-    const response = new Writable({ write(chunk, _encoding, done) { chunks.push(Buffer.from(chunk)); done(); } });
+    // A held 'finish' gate keeps an ended response from closing, like a socket still flushing.
+    const response = new Writable({ write(chunk, _encoding, done) { chunks.push(Buffer.from(chunk)); done(); },
+      final(done) { const gate = finishes.get(id); if (gate) gate.promise.then(() => done()); else done(); } });
     response.setHeader = (key, value) => headers.set(key.toLowerCase(), value);
     response.getHeader = key => headers.get(key.toLowerCase());
     response.writeHead = status => { response.statusCode = status; response.headersSent = true; };
     const done = router.handle(request, response, { host: '127.0.0.1' })
       .then(() => ({ status: response.statusCode, headers, text: Buffer.concat(chunks).toString() }));
-    return { done, disconnect() { request.aborted = true; request.emit('aborted'); response.destroy(); } };
+    return { done, response, disconnect() { request.aborted = true; request.emit('aborted'); response.destroy(); } };
   }
   const wait = (event, id) => events.wait(row => row.event === event && row.pickerId === id);
   const expire = admissionId => { const callback = timers.get(admissionId); assert.ok(callback, 'live deadline'); timers.delete(admissionId); callback(); };
@@ -286,6 +291,60 @@ test('a held eviction close fences its picker while unrelated warm reads and oth
   assert.equal(f.calls.filter(id => id === 'a').length, 1); assert.equal(f.owners.has('a'), true);
   close.resolve(); assert.equal((await replacement.done).status, 200);
   assert.equal((await f.send('a').done).status, 200); assert.equal(f.calls.filter(id => id === 'a').length, 2);
+});
+
+test('capacity eviction prefers the least recently used group with no open event stream', async t => {
+  const f = await fixture(t, { maxOpenContexts: 4 });
+  // Oldest first: a group with its page open, then two groups nobody is watching.
+  const watched = f.send('watched', { route: '/api/events' }); assert.equal((await watched.done).status, 200);
+  for (const id of ['idle-old', 'idle-new']) assert.equal((await f.send(id).done).status, 200);
+  // Using idle-old again makes idle-new the least recently used idle group.
+  assert.equal((await f.send('idle-old').done).status, 200);
+  assert.equal((await f.send('newcomer').done).status, 200);
+  const closed = f.events.rows.filter(row => row.event === 'close').map(row => row.pickerId);
+  assert.deepEqual(closed, ['idle-new'], 'the watched group keeps its stream and calculator work');
+  assert.equal(f.calls.filter(id => id === 'watched').length, 1);
+  assert.equal((await f.send('watched').done).status, 200);
+  assert.equal(f.calls.filter(id => id === 'watched').length, 1, 'the watched group stayed resident');
+});
+
+test('capacity eviction falls back to the least recently used streaming group only when every evictable group has streams', async t => {
+  const f = await fixture(t, { maxOpenContexts: 4 });
+  for (const id of ['w1', 'w2', 'w3']) assert.equal((await f.send(id, { route: '/api/events' }).done).status, 200);
+  // w1 is used again, so w2 becomes the least recently used streaming group.
+  assert.equal((await f.send('w1').done).status, 200);
+  assert.equal((await f.send('newcomer').done).status, 200);
+  assert.deepEqual(f.events.rows.filter(row => row.event === 'close').map(row => row.pickerId), ['w2']);
+  // The newcomer has no stream, so it goes next even though w3 is older.
+  assert.equal((await f.send('another').done).status, 200);
+  assert.deepEqual(f.events.rows.filter(row => row.event === 'close').map(row => row.pickerId), ['w2', 'newcomer']);
+});
+
+test('a stream that already ended does not protect its group from eviction before its close event', async t => {
+  const f = await fixture(t, { maxOpenContexts: 3 });
+  const older = f.send('older', { route: '/api/events' }); assert.equal((await older.done).status, 200);
+  const newer = f.send('newer', { route: '/api/events' }); assert.equal((await newer.done).status, 200);
+  const finish = f.hold('finish', 'newer');
+  newer.response.end();
+  assert.equal(newer.response.writableEnded, true); assert.equal(newer.response.closed, false, 'still finishing');
+  assert.equal((await f.send('newcomer').done).status, 200);
+  assert.deepEqual(f.events.rows.filter(row => row.event === 'close').map(row => row.pickerId), ['newer'], 'the live stream of the older group survives');
+  finish.resolve();
+});
+
+for (const [form, socket] of [
+  // A reset destroys the socket before the response reports it or closes.
+  ['reset', { destroyed: true, writableEnded: false }],
+  // A graceful client close ends the socket's writable side the same way.
+  ['graceful close', { destroyed: false, writableEnded: true }],
+]) test(`a stream whose connection already dropped (${form}) does not protect its group from eviction before its close event`, async t => {
+  const f = await fixture(t, { maxOpenContexts: 3 });
+  const older = f.send('older', { route: '/api/events' }); assert.equal((await older.done).status, 200);
+  const newer = f.send('newer', { route: '/api/events' }); assert.equal((await newer.done).status, 200);
+  newer.response.socket = socket;
+  assert.equal(newer.response.writableEnded, false); assert.equal(newer.response.destroyed, false);
+  assert.equal((await f.send('newcomer').done).status, 200);
+  assert.deepEqual(f.events.rows.filter(row => row.event === 'close').map(row => row.pickerId), ['newer'], 'the live stream of the older group survives');
 });
 
 test('idle close drains outside residency while its picker stays fenced', async t => {

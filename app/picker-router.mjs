@@ -233,7 +233,20 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
           if (!entry) {
             if (maxOpenContexts === 1) throw retry();
             if (entries.size >= maxOpenContexts - 1) {
-              const victim = [...entries.values()].find(candidate => available(candidate) && !candidate.active && !waiting(candidate) && !checkpointBlocked(candidate));
+              // Map order is least recently acquired first (pin re-inserts). Prefer a
+              // group nobody is watching: evicting one with open event streams ends
+              // them and cancels its calculator work. Fall back to the least recently
+              // used streaming group only when every evictable group has streams.
+              // A response that already ended, or whose connection already dropped,
+              // is not watched, even before its close event removes it from the set.
+              const evictable = candidate => available(candidate) && !candidate.active && !waiting(candidate) && !checkpointBlocked(candidate);
+              // A reset destroys the socket and a graceful client close ends its
+              // writable side; both happen before the response reports anything.
+              const live = response => !response.writableEnded && !response.destroyed
+                && response.socket?.destroyed !== true && response.socket?.writableEnded !== true;
+              const watched = candidate => [...candidate.streams].some(live);
+              const resident = [...entries.values()];
+              const victim = resident.find(candidate => !watched(candidate) && evictable(candidate)) ?? resident.find(evictable);
               if (victim) { victim.closing = true; return { victim }; }
               return {};
             }

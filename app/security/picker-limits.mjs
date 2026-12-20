@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { COLD_OPEN_ADMISSION } from '../picker-admission.mjs';
 
 // Conservative admission bounds. EN6 capacity measurements can replace these
 // defaults without changing accounting or the disabled-mode request path.
@@ -29,13 +30,37 @@ export function pickerLimitOptions(options = {}) {
   return Object.freeze(config);
 }
 
-/** Return non-fatal operator warnings when multi-picker caps outgrow single-duo defaults. */
-export function multiPickerRuntimeWarnings(options = {}) {
+/** The capacity limits a multi-picker service actually runs with, for operator status. */
+export function multiPickerEffectiveLimits(options = {}) {
   const config = pickerLimitOptions(options);
   const maxOpenContexts = options.maxOpenContexts ?? DEFAULT_MAX_OPEN_CONTEXTS;
   if (!Number.isSafeInteger(maxOpenContexts) || maxOpenContexts < 1) throw new TypeError('Invalid picker residency limits.');
+  const coldOpenDeadlineMs = options.coldOpenAdmission?.deadlineMs ?? COLD_OPEN_ADMISSION.deadlineMs;
+  return Object.freeze({ maxOpenContexts, coldStartsGlobal: config.coldStartsGlobal, streamsGlobal: config.streamsGlobal,
+    pluginRequestsGlobal: config.pluginRequestsGlobal, coldOpenDeadlineMs,
+    betaPickerCap: Number.isSafeInteger(options.betaPickerCap) ? options.betaPickerCap : null });
+}
+const COMPILED_CAPACITY_DEFAULTS = Object.freeze({ maxOpenContexts: DEFAULT_MAX_OPEN_CONTEXTS, coldStartsGlobal: MP7_DEFAULTS.coldStartsGlobal,
+  streamsGlobal: MP7_DEFAULTS.streamsGlobal, pluginRequestsGlobal: MP7_DEFAULTS.pluginRequestsGlobal, coldOpenDeadlineMs: COLD_OPEN_ADMISSION.deadlineMs });
+
+/** Return non-fatal operator warnings when multi-picker caps outgrow single-duo defaults. */
+export function multiPickerRuntimeWarnings(options = {}) {
+  const config = pickerLimitOptions(options);
+  const effective = multiPickerEffectiveLimits(options);
+  const { maxOpenContexts } = effective;
   const betaPickerCap = options.betaPickerCap;
   const warnings = [];
+  // The compiled capacity defaults are sized for one duo, not for hosting
+  // groups. Say so whenever a service still runs on any of them, whether or
+  // not a beta picker cap is configured.
+  const onDefaults = Object.keys(COMPILED_CAPACITY_DEFAULTS).filter(key => effective[key] === COMPILED_CAPACITY_DEFAULTS[key]);
+  if (onDefaults.length) {
+    warnings.push(Object.freeze({
+      code: 'compiled-defaults',
+      settings: Object.freeze(onDefaults),
+      message: `Multi-picker service runs on compiled single-duo defaults for ${onDefaults.map(key => `${key}=${effective[key]}`).join(', ')}. ${onDefaults.includes('maxOpenContexts') ? `More than ${Math.max(0, maxOpenContexts - 1)} active groups evict each other and cold-reopen. ` : ''}Size these in release configuration (see docs/linux-operator.md).`,
+    }));
+  }
   if (Number.isSafeInteger(betaPickerCap) && betaPickerCap > maxOpenContexts) {
     warnings.push(Object.freeze({
       code: 'beta-cap-exceeds-residency',
