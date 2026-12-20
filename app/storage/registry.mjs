@@ -712,6 +712,9 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       const d = { id: input.requestId, kind: plan.kind, accountId, characterId: plan.characterId, pickerId: plan.pickerId, deleteGroup: plan.deleteGroup,
         targets: plan.targets, groups: plan.groups, createdAt: timestamp(), completedAt: null, receiptProof: input.receiptProof ?? null };
       const nextLedger = copy(ledger); nextLedger.deletions.push(d);
+      // The reviewed retired solos are tombstoned with the intent, so recovery
+      // from a registry restored to before they were retired still removes them.
+      if (plan.kind === 'account') for (const id of plan.retiredPickers) deletion(nextLedger, id);
       for (const t of d.targets) {
         if (!nextLedger.characters.some(c => c.characterId === t.characterId)) nextLedger.characters.push({ characterId: t.characterId, deletedAt: d.createdAt });
         if (!nextLedger.slots.some(s => slotKey(s) === slotKey(t))) nextLedger.slots.push({ pickerId: t.pickerId, memberId: t.memberId, characterId: t.characterId, retiredAt: d.createdAt });

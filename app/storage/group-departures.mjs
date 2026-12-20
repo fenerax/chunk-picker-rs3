@@ -132,16 +132,19 @@ export function createGroupDepartures({ read, save, saveLedgerId, allocate, vers
       await point('departure-snapshot-file', meta.pickerId);
       const doc = structuredClone(read()); doc.pastMaps.push(m); await save(doc); await point('departure-snapshot', meta.pickerId); return structuredClone(m);
     },
-    /** Deleted logins only. Files go first: a crash leaves records whose files
-     * are already gone, and the next reconciliation removes those records. */
+    /** Deleted logins only. One map at a time, file before record: a failed
+     * removal leaves that map whole, and only a crash can leave one record
+     * without its file, which the next reconciliation removes. */
     async purge(accountIds) {
       const removed = (read().pastMaps ?? []).filter(m => accountIds.has(m.accountId));
-      if (!removed.length) return 0;
-      for (const m of removed) await rm(snapshotFile(m.id), { force: true });
-      try { await syncDirectory(path.join(registryDir, 'past-maps')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-      await point('past-map-files-removed');
-      const doc = structuredClone(read()); doc.pastMaps = doc.pastMaps.filter(m => !accountIds.has(m.accountId));
-      await save(doc); await point('past-maps-removed'); return removed.length;
+      for (const m of removed) {
+        await rm(snapshotFile(m.id), { force: true });
+        try { await syncDirectory(path.join(registryDir, 'past-maps')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+        await point('past-map-files-removed');
+        const doc = structuredClone(read()); doc.pastMaps = doc.pastMaps.filter(row => row.id !== m.id);
+        await save(doc); await point('past-maps-removed');
+      }
+      return removed.length;
     },
     list(accountId) { return structuredClone((read().pastMaps ?? []).filter(m => m.accountId === accountId)); },
     async readMap(accountId, id) {

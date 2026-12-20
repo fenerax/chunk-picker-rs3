@@ -355,3 +355,44 @@ test('retrying a login deletion whose cleanup failed finishes it before reportin
   assert.equal(result.requestId, input.requestId);
   await assertLoginPurged(h.f, s, leaverMaps, otherMaps);
 });
+
+test('a Past map that cannot be removed stays whole, and backups never see a record without its file', async t => {
+  const h = await fixture(t), s = await pastMapScenario(h.f), { leaver, other } = s;
+  const leaverMaps = h.f.registry.listPastMaps(leaver.account.id), otherMaps = h.f.registry.listPastMaps(other.account.id);
+  const rows = (await json(path.join(h.f.options.registryDir, 'registry.json'))).pastMaps.filter(m => m.accountId === leaver.account.id);
+  // The last map in removal order cannot be unlinked (a directory stands in for a transient filesystem error).
+  const blocked = pastMapFile(h.f, rows.at(-1).id), kept = await readFile(blocked);
+  await rm(blocked); await fs.promises.mkdir(path.join(blocked, 'busy'), { recursive: true });
+  const service = purgingService(h.f), review = await service.review(leaver.account.id, loginInput), input = { ...loginInput, requestId: randomUUID() };
+  await assert.rejects(service.delete(leaver.account.id, input, review));
+  const left = h.f.registry.listPastMaps(leaver.account.id);
+  assert.deepEqual(left.map(m => m.id), [rows.at(-1).id]);
+  for (const m of h.f.registry.listPastMaps(other.account.id).concat(left)) assert.equal(await present(pastMapFile(h.f, m.id)), true);
+  // Once the error clears, retrying the same confirmation finishes the removal.
+  await fs.promises.rmdir(path.join(blocked, 'busy')); await fs.promises.rmdir(blocked); await writeFile(blocked, kept);
+  await service.delete(leaver.account.id, input, review);
+  await assertLoginPurged(h.f, s, leaverMaps, otherMaps);
+});
+
+test('login deletion interrupted after its intent finishes from a registry restored to before the solo was retired', async t => {
+  const h = await fixture(t), registryFile = () => path.join(h.f.options.registryDir, 'registry.json');
+  const owner = await h.f.registry.firstLogin('google', 'owner'), leaver = await h.f.registry.firstLogin('google', 'leaver');
+  const solo = (await h.f.open(leaver.picker.id)).store;
+  await solo.command({ type: 'add-task', task: { id: 'custom:solo', label: 'Synthetic solo task', category: 'Custom' } }, solo.getInfo().revision);
+  const beforeJoin = await readFile(registryFile());
+  await h.f.join(await h.f.registry.createGroupInvite(owner.account.id, owner.picker.id), leaver.account, { characterId: leaver.character.id });
+  assert.equal(h.f.registry.getPicker(leaver.picker.id).lifecycle, 'retired');
+  const input = { ...loginInput, requestId: randomUUID() };
+  await writeFile(path.join(h.root, 'request.json'), JSON.stringify({ accountId: leaver.account.id, input }));
+  await h.f.close();
+  const child = spawnSync(process.execPath, ['tests/helpers/deletion-crash-child.mjs', h.root, 'deletion-intent', 'purge'], { cwd: process.cwd(), env: process.env, encoding: 'utf8', timeout: 30000 });
+  assert.equal(child.status, 73, child.stderr + child.stdout);
+  for (let i = 0; i < 2; i++) {
+    await h.restart(i ? undefined : async () => { await writeFile(registryFile(), beforeJoin); });
+    await purgingService(h.f).recover();
+    assert.equal(h.f.registry.getAccount(leaver.account.id), null);
+    assert.equal(h.f.registry.getPicker(leaver.picker.id).lifecycle, 'deleted');
+    assert.equal(await present(path.join(h.f.options.pickerRoot, leaver.picker.id)), false);
+    assert.equal(h.f.registry.getPicker(owner.picker.id).lifecycle, 'active'); assert.ok(h.f.registry.getAccount(owner.account.id));
+  }
+});
