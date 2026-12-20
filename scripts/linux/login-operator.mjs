@@ -12,7 +12,11 @@ export async function loginOperation({ registry, revokeSessions }, body) {
   if (!body || Object.keys(body).length !== 2 || !Object.values(LOGIN_COMMANDS).includes(body.action) || typeof body.accountId !== 'string') {
     throw Object.assign(new Error('Use an action (revoke-sessions, suspend or unsuspend) and a registry account ID.'), { status: 400 });
   }
-  if (body.action === 'unsuspend') return registry.unsuspendLogin(body.accountId);
+  if (body.action === 'unsuspend') {
+    // An interrupted suspension may have left sessions on disk; end them before the suspension stops refusing them.
+    if (registry.loginSuspended(body.accountId)) await revokeSessions(body.accountId);
+    return registry.unsuspendLogin(body.accountId);
+  }
   let result;
   // Suspend first, so no new session can start while the old ones are revoked.
   if (body.action === 'suspend') result = await registry.suspendLogin(body.accountId);

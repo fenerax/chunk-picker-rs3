@@ -1,4 +1,5 @@
 import { openPluginKeys } from './plugin-keys.mjs';
+import { LOGIN_SUSPENDED } from './storage/login-suspensions.mjs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { openPluginAchievements } from './plugin-achievements.mjs';
@@ -35,7 +36,7 @@ const PLUGIN_ROUTES = new Map([['/api/plugin/v1/report', 'POST'], ['/api/plugin/
 
 /** Positions, assemblies and proposals are ephemeral. Ticks use store.command. */
 export async function openGamePlugin({ dataDir, store, world, registry, questMapping, bodyJSON, json,
-  serializeMutation, checkRequestOrigin, unauthenticated = () => {}, notify = () => {}, onActivity = () => {}, clock = Date.now, savedTasks = () => null, peekPrediction = () => null, taskCatalogue = () => [], itemsBetaAsLive = false, log = console.warn, indexKey, removeKey, authorizeKey, pickerLimits, pickerId }) {
+  serializeMutation, checkRequestOrigin, unauthenticated = () => {}, notify = () => {}, onActivity = () => {}, clock = Date.now, savedTasks = () => null, peekPrediction = () => null, taskCatalogue = () => [], itemsBetaAsLive = false, log = console.warn, indexKey, removeKey, authorizeKey, loginSuspended = () => false, pickerLimits, pickerId }) {
   const progressSource = createPluginProgressSource({ clock });
   const coordinates = createGameCoordinates(world);
   const diaryDefinitions = world.definitions?.challenges?.Diary;
@@ -626,6 +627,9 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
   }
   function credentialFor(request) {
     const credential = keys.authenticate(request);
+    // Keys issued to a suspended login are refused but kept, in shared games too.
+    const owner = keys.accountIdFor(request);
+    if (owner && loginSuspended(owner)) throw fail(403, LOGIN_SUSPENDED);
     authorizeKey?.(request, credential.player);
     return credential;
   }

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { renderSignInPage } from './signin-page.mjs';
 import { bodyJSON, json } from './picker-context-http.mjs';
 import { groupInvitePage } from './group-invite-page.mjs';
+import { LOGIN_SUSPENDED } from './storage/login-suspensions.mjs';
 
 export const SIGN_IN_ENDPOINTS = Object.freeze({
   discord: Object.freeze({ authorize: 'https://discord.com/oauth2/authorize', token: 'https://discord.com/api/oauth2/token', user: 'https://discord.com/api/users/@me' }),
@@ -384,6 +385,10 @@ export async function openSignIn({ publicOrigin, mode = 'off', accounts, invites
         await withContinuation(request, response, entry, async () => {
           const subject = await subjectFor(name, code, entry);
           await serializeMutation(async () => {
+            // A suspended login changes nothing through any callback branch, including legacy claims and linking.
+            for (const id of [pickerRegistry?.findIdentity(name, subject)?.id, accounts?.findIdentity(name, subject)?.id, entry.accountId]) {
+              if (id && pickerRegistry?.loginSuspended?.(id)) throw failure(403, LOGIN_SUSPENDED);
+            }
             if (entry.groupSecret && pickerRegistry) {
               // First-ever login still gets its solo character before review.
               const legacy = accounts.findIdentity(name, subject);

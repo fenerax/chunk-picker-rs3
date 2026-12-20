@@ -738,12 +738,17 @@ the public listener refuses it.
 - `login-suspend` records the suspension, then revokes every session as above.
   The login keeps its characters, groups, maps and plugin keys. While
   suspended it cannot sign in with any linked provider, an existing session
-  cannot be used, relink codes cannot be issued for it, and its plugin keys
-  are refused, so the game plugin cannot report. Its group's other players
-  are not affected.
+  cannot be used, relink codes cannot be issued for it or claimed into or out
+  of it, and its plugin keys are refused, so the game plugin cannot report.
+  Account changes it started before the suspension, such as creating a group
+  or invitation, joining a group, adding a character or linking a provider,
+  are refused if they have not been saved yet. Its group's other players are
+  not affected.
 - `login-unsuspend` lifts the suspension. The person signs in again as usual
   and the kept plugin keys report again. Sessions revoked by the suspension
-  stay revoked. Unsuspending a login that is not suspended changes nothing.
+  stay revoked; if the suspension was interrupted before its sessions were
+  revoked, unsuspending revokes them first. Unsuspending a login that is not
+  suspended changes nothing.
 
 A suspended person who signs in, or whose plugin reports, sees: "This login is
 suspended. Its characters and maps are kept, but it cannot sign in or report
@@ -762,10 +767,10 @@ refuse a registry directory that still holds the file; restore with the current
 release's tools, or move the file aside first and suspend those logins again
 afterwards.
 
-Suspension applies to registry logins and their owned groups' plugin keys.
-Plugin keys created in the legacy shared group belong to the group's member
-slot rather than a login and are unchanged; revoke them from that group's
-plugin settings if needed.
+Suspension applies to registry logins and to the plugin keys they created,
+including keys a login created in the legacy shared group. Older legacy keys
+that belong only to the group's member slot, not to a login, are unchanged;
+revoke them from that group's plugin settings if needed.
 
 #### Multi-picker runtime limits for beta
 

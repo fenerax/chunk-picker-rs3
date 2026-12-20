@@ -413,6 +413,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       onActivity: notePickerActivity,
       serializeMutation, checkRequestOrigin, unauthenticated: key => limits.unauthenticated(key),
       indexKey: pickerRouting?.indexKey, removeKey: pickerRouting?.removeKey, authorizeKey: pickerRouting?.authenticateKey,
+      loginSuspended: accountId => pickerRouting?.registry?.loginSuspended?.(accountId) ?? false,
       // In-game lists read the saved task result only; they never start an evaluation.
       savedTasks: memberId => { const entry = savedTaskResults.get(memberId); return entry?.playJSON ? { bytes: entry.playJSON, revision: entry.revision } : null; },
       // Read the exact prediction cache used by Chunk Info and pool ranking.

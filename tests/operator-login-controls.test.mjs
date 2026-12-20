@@ -1,12 +1,13 @@
 // @test dataset=open-f2p
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fixture } from './helpers/picker-routing-fixture.mjs';
 import { LOGIN_SUSPENSION_FILE, createLoginSuspensions } from '../app/storage/login-suspensions.mjs';
 import { runLoginCommand } from '../scripts/linux/login-operator.mjs';
+import { openRegistry } from '../app/storage/registry.mjs';
 
 const SUSPENDED = /This login is suspended\. Its characters and maps are kept/;
 const operate = (f, action, accountId) => f.private('/api/operator/logins', { body: { action, accountId } });
@@ -15,12 +16,29 @@ const signedIn = async (f, cookie) => (await f.send('/api/game-plugin', cookie))
 const sessions = f => readFile(path.join(f.root, 'legacy', 'invites.json'), 'utf8').then(text => JSON.parse(text).sessions);
 // Completes a provider sign-in and returns the callback response without asserting success.
 const signIn = async (f, subject) => (await f.begin(subject))();
+// Resolves true once an open event stream is closed by the server.
+const ends = stream => new Promise(resolve => {
+  if (stream.res.destroyed || stream.res.readableEnded) { resolve(true); return; }
+  const timer = setTimeout(() => resolve(false), 5000);
+  stream.res.once('close', () => { clearTimeout(timer); resolve(true); });
+});
+const pluginReport = seq => ({ v: 1, seq, sentAt: new Date().toISOString(), world: { id: 84, beta: false }, position: { x: 46, z: 49, floor: 0 }, skills: { ATTACK: { level: 20, xp: 4470 } } });
 
 test('suspending a login ends its sessions, refuses sign-in and plugin reports, and unsuspending restores access', async t => {
   const f = await fixture(t), cookie = await f.login('91001'), other = await f.login('91002');
   const key = (await f.send('/api/game-plugin/keys', cookie, { body: { memberId: 'owner', label: 'Player 1' } })).json().key;
   const report = () => f.send('/api/plugin/v1/status', null, { headers: { Authorization: 'Bearer ' + key } });
+  let seq = 0;
+  const send = () => f.send('/api/plugin/v1/report', null, { body: pluginReport(seq++), headers: { Authorization: 'Bearer ' + key } });
   assert.equal((await report()).status, 200);
+  const sent = await send(); assert.equal(sent.status, 200, sent.text);
+  // Open live pages, in the shared context and in the login's own picker, lose their streams.
+  const streams = [];
+  for (const route of ['/api/events', `/pickers/${await f.picker('91001')}/api/events`]) {
+    const stream = await f.send(route, cookie, { stream: true }); t.after(() => stream.req.destroy());
+    assert.equal(stream.status, 200, route); streams.push(stream);
+  }
+  const otherStream = await f.send('/api/events', other, { stream: true }); t.after(() => otherStream.req.destroy());
   const { id: accountId } = await accountFor(f, '91001'), registryBefore = await readFile(path.join(f.multiPicker.registryDir, 'registry.json'));
   assert.equal(await signedIn(f, cookie), true);
 
@@ -32,19 +50,22 @@ test('suspending a login ends its sessions, refuses sign-in and plugin reports, 
   assert.equal(await signedIn(f, cookie), false);
   assert.equal((await sessions(f)).some(s => s.accountId === accountId), false);
   assert.equal(await signedIn(f, other), true, 'Other logins keep their sessions.');
+  assert.deepEqual(await Promise.all(streams.map(ends)), [true, true], 'Open streams of the suspended login end.');
+  assert.equal(otherStream.res.destroyed, false, 'Other logins keep their streams.');
   // The plugin key is refused with the same plain message, but kept.
   const refusedReport = await report();
   assert.equal(refusedReport.status, 403); assert.match(refusedReport.text, SUSPENDED);
+  const refusedSend = await send();
+  assert.equal(refusedSend.status, 403); assert.match(refusedSend.text, SUSPENDED);
   assert.equal((await f.registry()).capabilities.filter(c => c.accountId === accountId).length, 1);
   // Signing in again is refused before any session or registry write.
   const refused = await signIn(f, '91001');
   assert.equal(refused.status, 403, refused.text); assert.match(refused.text, SUSPENDED);
   assert.equal((refused.headers['set-cookie'] ?? []).some(value => /^duo_access=[^;]/.test(value)), false);
   assert.equal((await sessions(f)).some(s => s.accountId === accountId), false);
-  // Suspension survives a restart, and relink codes are refused while it lasts.
+  // Suspension survives a restart.
   await f.restart();
   assert.equal((await signIn(f, '91001')).status, 403);
-  assert.equal((await f.private('/api/operator/relink-code', { body: { accountId } })).status, 409);
   const stored = JSON.parse(await readFile(path.join(f.multiPicker.registryDir, LOGIN_SUSPENSION_FILE), 'utf8'));
   assert.deepEqual(stored.accounts.map(a => a.accountId), [accountId]);
 
@@ -54,6 +75,7 @@ test('suspending a login ends its sessions, refuses sign-in and plugin reports, 
   const again = await f.login('91001');
   assert.equal(await signedIn(f, again), true);
   assert.equal((await report()).status, 200, 'The kept plugin key reports again.');
+  assert.equal((await send()).status, 200);
   assert.equal((await accountFor(f, '91001')).id, accountId);
 });
 
@@ -113,4 +135,39 @@ test('login commands forward one account ID and the suspension store fails close
     [{ accountId, suspendedAt: '2026-01-01T00:00:00.000Z' }, { accountId, suspendedAt: '2026-01-01T00:00:00.000Z' }]]) {
     assert.throws(() => createLoginSuspensions({ file: 'unused', document: { schemaVersion: 1, accounts }, now, poison }), /Invalid login suspension store/);
   }
+});
+
+test('relink codes cannot move access into or out of a suspended login', async t => {
+  const f = await fixture(t), cookie = await f.login('95001'), { id: accountId } = await accountFor(f, '95001');
+  assert.equal(await signedIn(f, cookie), true);
+  // The login lost its only provider, as in the operator relink procedure.
+  await f.restart(async () => {
+    const registry = await openRegistry(f.multiPicker);
+    try { await registry.unlinkIdentity(accountId, 'discord'); } finally { await registry.close(); }
+  });
+  const issued = await f.private('/api/operator/relink-code', { body: { accountId } });
+  assert.equal(issued.status, 200, issued.text);
+  assert.equal((await operate(f, 'suspend', accountId)).status, 200);
+  const refusedIssue = await f.private('/api/operator/relink-code', { body: { accountId } });
+  assert.equal(refusedIssue.status, 409); assert.match(refusedIssue.text, /suspended/);
+  // A code issued before the suspension cannot be used while it lasts.
+  const before = JSON.stringify(await f.registry());
+  const url = new URL(issued.json().claimLink), opened = await f.send(url.pathname + url.search);
+  assert.equal(opened.status, 303);
+  const claimed = await (await f.begin('95002', opened.headers['set-cookie'][0].split(';')[0]))();
+  assert.equal(claimed.status, 403, claimed.text); assert.match(claimed.text, SUSPENDED);
+  assert.equal(JSON.stringify(await f.registry()), before);
+});
+
+test('unsuspending after an interrupted suspension still ends the sessions it left behind', async t => {
+  const f = await fixture(t), cookie = await f.login('96001'), { id: accountId } = await accountFor(f, '96001');
+  // The suspension was saved, but the service stopped before revoking sessions.
+  await f.restart(() => writeFile(path.join(f.multiPicker.registryDir, LOGIN_SUSPENSION_FILE),
+    JSON.stringify({ schemaVersion: 1, accounts: [{ accountId, suspendedAt: '2026-10-21T12:00:00.000Z' }] })));
+  assert.equal((await sessions(f)).some(s => s.accountId === accountId), true);
+  assert.equal(await signedIn(f, cookie), false, 'A leftover session is refused while suspended.');
+  assert.equal((await operate(f, 'unsuspend', accountId)).status, 200);
+  assert.equal((await sessions(f)).some(s => s.accountId === accountId), false);
+  assert.equal(await signedIn(f, cookie), false, 'Unsuspending does not revive it.');
+  assert.equal(await signedIn(f, await f.login('96001')), true);
 });
