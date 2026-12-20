@@ -332,6 +332,17 @@ test('a stream that already ended does not protect its group from eviction befor
   finish.resolve();
 });
 
+test('a stream whose connection already dropped does not protect its group from eviction before its close event', async t => {
+  const f = await fixture(t, { maxOpenContexts: 3 });
+  const older = f.send('older', { route: '/api/events' }); assert.equal((await older.done).status, 200);
+  const newer = f.send('newer', { route: '/api/events' }); assert.equal((await newer.done).status, 200);
+  // A reset connection destroys the socket before the response reports it or closes.
+  newer.response.socket = { destroyed: true };
+  assert.equal(newer.response.writableEnded, false); assert.equal(newer.response.destroyed, false);
+  assert.equal((await f.send('newcomer').done).status, 200);
+  assert.deepEqual(f.events.rows.filter(row => row.event === 'close').map(row => row.pickerId), ['newer'], 'the live stream of the older group survives');
+});
+
 test('idle close drains outside residency while its picker stays fenced', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = await fixture(t), close = f.hold('close', 'a');
