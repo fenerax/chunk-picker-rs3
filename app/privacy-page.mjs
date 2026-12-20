@@ -83,7 +83,7 @@ export function renderPrivacyPage(notice) {
       <li>The RuneScape names you type when you add a character.</li>
       <li>Your maps: unlocked chunks, tasks, notes, settings and History (the list of changes and who made them).</li>
       <li>Usage counts: how many times a day each window or control was used, counted per person and as phone or desktop. Nothing you type is included. Counting is on by default. Switch it off in Settings under “Count which windows I use”. The same switch controls timings of selected actions, which are stored without your name.</li>
-      <li>Feedback you send, with your login. Unless you untick the box, it also includes what you were looking at: the open chunk, tab, player and screen size. The site operator may turn a report into a public issue on the project’s GitHub page after removing names and other personal details.</li>
+      <li>Feedback you send, with your login. Unless you untick the box, it also includes what you were looking at: the open chunk, tab, player and screen size. The site operator may copy a report into a public issue on the project’s GitHub page. Before that, the site asks them to remove player names, identities and save details.</li>
       <li>If you create a game plugin key, the plugin sends your position in the game, skills, quests, equipment, bank and coins. Your position is kept in memory for ten minutes and never saved. Other reports can tick tasks or update your map, and those changes appear in History. The site stores only a hash of the key.</li>
     </ul>
     <h2>Who can see it</h2>
