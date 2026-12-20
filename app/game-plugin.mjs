@@ -38,16 +38,11 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
   serializeMutation, checkRequestOrigin, unauthenticated = () => {}, notify = () => {}, onActivity = () => {}, clock = Date.now, savedTasks = () => null, peekPrediction = () => null, taskCatalogue = () => [], itemsBetaAsLive = false, liveWorldReports = false, log = console.warn, indexKey, removeKey, authorizeKey, pickerLimits, pickerId }) {
   const progressSource = createPluginProgressSource({ clock });
   // The plugin's world flag is a player checkbox; the server has no other signal.
-  // Until the operator says the plugin is approved for live worlds, every report,
-  // and every retained unacknowledged journal event, is beta-world data.
+  // Until the operator says the plugin is approved for live worlds, every report
+  // is beta-world data. Journal events keep their stored identity; evidence
+  // observed on "live" is routed as beta while held (see slotOf).
   const held = !liveWorldReports;
-  const heldEvent = event => held && event[3] === 'live' ? [event[0], event[1], event[2], 'beta'] : event;
-  const heldLedger = ledger => held ? { ...ledger, journals: ledger.journals.map(entry => ({ ...entry, pending: entry.pending.map(heldEvent) })) } : ledger;
-  function holdReport(report) {
-    if (!held || !report) return report;
-    return { ...report, ...(report.world ? { world: { ...report.world, beta: true } } : {}),
-      ...(report.items ? { items: { ...report.items, journal: { ...report.items.journal, events: report.items.journal.events.map(heldEvent) } } } : {}) };
-  }
+  const holdReport = report => held && report?.world ? { ...report, world: { ...report.world, beta: true } } : report;
   const coordinates = createGameCoordinates(world);
   const diaryDefinitions = world.definitions?.challenges?.Diary;
   const gameId = id => coordinates.pickerChunkToGameId(id);
@@ -398,8 +393,7 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
   async function receiveItems(player, report, includeContainers = true) {
     const value = report.items, now = new Date(clock()).toISOString(), world = itemWorld(report);
     const saved = itemRecord(player, world);
-    // Unacknowledged events saved before the hold must not keep a live label.
-    let ledger = heldLedger(journalCommits.get(player));
+    let ledger = journalCommits.get(player);
     const committed = () => journalCommits.get(player).journals.find(entry => entry.id === value.journal.id)?.committed;
     const ack = { snapshot: value.snapshot, journal: committed() === undefined ? itemAcks.get(player)?.journal ?? null : { id: value.journal.id, event: committed() } };
     // The first look needs both containers; until then only the snapshot is acknowledged.
@@ -434,7 +428,10 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
     // events carry their observation environment, whatever world delivers them.
     const slotOf = event => {
       if (event.length < 4) return 'unknown';
-      const scope = itemsBetaAsLive && event[3] === 'beta' ? 'live' : event[3];
+      // While held, live observations (including unacknowledged ones saved
+      // before the hold) are beta evidence; a scratch save then treats beta as live.
+      const observed = held && event[3] === 'live' ? 'beta' : event[3];
+      const scope = itemsBetaAsLive && observed === 'beta' ? 'live' : observed;
       return scope === 'live' ? world === 'live' ? 'delivery' : 'live' : scope;
     };
     // Persist the live record first. Partial writes remain safe for a full-prefix retry.
@@ -717,7 +714,8 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
       // promote a report that arrived while testing was enabled.
       const testingAtReceipt = testing(credential.player);
       // The one place the hold applies: every consumer below sees the held world.
-      let report = route === '/api/plugin/v1/report' ? holdReport(validatePluginReport(await bodyJSON(request, 16384))) : null;
+      const claimed = route === '/api/plugin/v1/report' ? validatePluginReport(await bodyJSON(request, 16384)) : null;
+      let report = holdReport(claimed);
       if (testingAtReceipt) rememberTestingReport(credential.player, report);
       const result = await serializeMutation(async () => {
         if (closed || serverClosed) throw fail(503, 'The picker is stopping.');
@@ -751,7 +749,9 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
             return status(credential.player);
           }
           refreshRetainedReviews(); void flushHandled();
-          const currencyReport = report.items && itemWorld(report) === 'live';
+          // A lost reply to an item report may be resent with the same seq; the
+          // hold keeps that retry admission but never writes coins.
+          const currencyReport = report.items && itemWorld(claimed) === 'live';
           if (!currencyReport && report.seq <= (sequences.get(credential.id) ?? -1)) throw fail(409, 'The report seq must increase for this key.');
           sequences.set(credential.id, Math.max(sequences.get(credential.id) ?? -1, report.seq));
           const assembly = assemblies.get(credential.player);
@@ -780,7 +780,7 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
           if (report.achievements) await receiveAchievements(credential.player, report);
           if (report.items) {
             let currencyRetry = false;
-            if (itemWorld(report) === 'live') {
+            if (itemWorld(report) === 'live' && !held) {
               const { pouch, backpack } = report.items;
               const coins = Array.isArray(pouch) && Array.isArray(backpack) ? Math.min(1e12, coinCount(pouch, true) + coinCount(backpack)) : null;
               currencyRetry = (await store.observePluginCurrency({ memberId: credential.player, keyId: credential.id, seq: report.seq, sentAt: report.sentAt, coins })).currencyRetry;
@@ -820,6 +820,8 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
       if (!review.proposal || review.proposal.preview.stateRevision !== store.getInfo().revision) review.proposal = pluginProposal(state(), player, review.report, questMapping);
       return review.proposal.preview;
     },
+    // False while reports are held: plugin progress, fresh or saved, is then no sync source.
+    liveWorlds: !held,
     progressSnapshot(owner) { refreshTestingModes(); return !held && !testing(owner.id) && hasActiveKey(owner.id) ? progressSource.snapshot(owner) : null; },
     async setTestingMode(identity, body) {
       fields(body, ['memberId', 'enabled', 'expectedRevision'], 'testing mode'); authorize(identity, body.memberId);

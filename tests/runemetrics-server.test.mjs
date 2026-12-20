@@ -172,7 +172,7 @@ test('web outages return HTTP 200 without a review token; ordinary saves continu
 
 test('plugin progress held as beta-world data never joins the shared preview', async t => {
   const now = Date.parse('2026-10-27T12:00:00Z');
-  const { api, origin } = await fixture(t, { progressSources: { clock: () => now } });
+  const { app, api, origin } = await fixture(t, { progressSources: { clock: () => now } });
   const { key } = await (await api('/api/game-plugin/keys', { memberId: 'player1', label: 'Held progress test' })).json();
   const report = await fetch(`${origin}/api/plugin/v1/report`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ v: 1, seq: 0, sentAt: new Date(now).toISOString(), world: { id: 1, beta: false }, position: { x: 46, z: 49, floor: 0 },
@@ -180,6 +180,13 @@ test('plugin progress held as beta-world data never joins the shared preview', a
   assert.equal(report.status, 200);
   const review = await (await api('/api/runemetrics/preview', { memberId: 'player1' })).json();
   assert.equal(review.source, 'platform-api'); assert.equal(review.sourceLabel, 'Platform API');
+  // A held level the player applies by hand stays saved but never overrides web progress.
+  const held = await (await api('/api/game-plugin/review?memberId=player1')).json();
+  const applied = await api('/api/game-plugin/apply', { previewId: held.previewId, expectedRevision: held.stateRevision, quests: false });
+  assert.equal(applied.status, 200, await applied.clone().text());
+  assert.equal(app.store.getState().members[0].skillProgress.Attack.source, 'game-plugin');
+  const after = await (await api('/api/runemetrics/preview', { memberId: 'player1' })).json();
+  assert.equal(after.sourceLabel, 'Platform API');
 });
 
 test('accepted live plugin progress wins the shared preview and applies with plugin provenance, then falls back when stale', async t => {

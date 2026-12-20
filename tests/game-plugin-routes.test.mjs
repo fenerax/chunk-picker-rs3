@@ -11,6 +11,7 @@ import { createServer } from '../app/server.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { prepareGameStorage } from '../app/game-profile.mjs';
 import { openStore } from '../app/storage/store.mjs';
+import { runtimeEnvironment } from '../scripts/linux/runtime.mjs';
 
 const sentAt = '2026-10-19T12:00:00Z';
 const report = (seq = 0, extra = {}) => ({ v: 1, seq, sentAt, position: { x: 46, z: 49, floor: 0 }, ...extra });
@@ -222,7 +223,9 @@ test('by default the server holds live-flagged reports as beta-world data and te
   assert.deepEqual(preview.items.map(row => [row.taskId, row.world]), [[goal, 'beta']]);
   const list = await (await f.admin('/api/game-plugin')).json();
   assert.deepEqual(list.keys[0].lastWorld, { id: 1, beta: true });
-  process.env.RS3_PLUGIN_LIVE_WORLDS = '1'; await f.restart();
+  process.env.RS3_PLUGIN_LIVE_WORLDS = '1';
+  assert.equal(runtimeEnvironment({ datasetId: 'open-f2p' }).RS3_PLUGIN_LIVE_WORLDS, '1', 'The Linux service forwards the approval');
+  await f.restart();
   assert.equal((await (await f.admin('/api/game-plugin')).json()).liveWorlds, true);
 });
 

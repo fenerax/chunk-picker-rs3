@@ -48,7 +48,7 @@ export function mergePluginProgress(member, web, live) {
 /** Adapter contract: snapshot(member) returns normalized skills (XP, not
  * tenths), quest titles/statuses and fetchedAt, or available:false + message.
  * Providers never write state. Only reviewed commands can save observations. */
-export function createProgressSources({ runeMetrics = {}, platformApi = runeMetrics, pluginSnapshot = () => null,
+export function createProgressSources({ runeMetrics = {}, platformApi = runeMetrics, pluginSnapshot = () => null, pluginProgress = () => true,
   webSource = 'platform-api', officialApi, hiscores,
   clock = platformApi.clock ?? Date.now } = {}) {
   if (!['runemetrics', 'official-api', 'platform-api'].includes(webSource)) throw new TypeError('Unknown web progress source.');
@@ -57,8 +57,9 @@ export function createProgressSources({ runeMetrics = {}, platformApi = runeMetr
   const fallback = hiscores ?? createHiscoresSource({ clock });
   return {
     async snapshot(member) {
-      const plugin = () => mergePluginProgress(member, null, pluginSnapshot(member));
-      const overlay = web => mergePluginProgress(member, web, pluginSnapshot(member));
+      // Held plugin reports are beta-world data: neither fresh nor saved plugin rows join sync.
+      const plugin = () => pluginProgress() ? mergePluginProgress(member, null, pluginSnapshot(member)) : null;
+      const overlay = web => pluginProgress() ? mergePluginProgress(member, web, pluginSnapshot(member)) : web;
       const unavailable = { available: false, source: 'platform-api', sourceLabel: 'Platform API',
         message: PROGRESS_UNAVAILABLE_MESSAGE };
       if (!member.runescapeName) return plugin() ?? {

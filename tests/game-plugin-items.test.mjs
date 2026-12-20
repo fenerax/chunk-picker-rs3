@@ -866,6 +866,7 @@ test('until the plugin is approved for live worlds, live-flagged items, journal 
   const status = await f.send({ ...items({ worn: [[4, CHAINBODY, 1, 'Synthetic held chainbody']], backpack: [[0, YEW_SHORTBOW, 1, 'Synthetic held bow'], [1, 995, 100, 'Coins']],
     events: [[1, BRONZE_DAGGER, 'Synthetic held dagger', 'live']] }), pouch: [[0, 995, 500, 'Coins']] });
   assert.deepEqual(status.items, { snapshot: '0123456789abcdef', journal: { id: journalId, event: 1 } }, 'Acknowledgements are unchanged');
+  assert.deepEqual((await f.replay(f.lastReport)).items, status.items, 'A resend after a lost reply is still accepted');
   await f.sendBank(bank(1, 1, [[NOOSE_WAND, 1], [995, 5000]]));
   assert.equal(f.commands.length, 0, 'Nothing ticks and no coins are written');
   assert.equal(coins(), undefined);
@@ -882,6 +883,14 @@ test('until the plugin is approved for live worlds, live-flagged items, journal 
   assert.ok(f.state.members[0].completedTasks.includes(goal('000dc1')));
 });
 
+test('a scratch save that treats beta items as live records no coins while reports are held', async t => {
+  const f = await fixture(t, { betaAsLive: true, liveWorldReports: false });
+  await f.send({ ...items({ backpack: [[0, 995, 100, 'Coins']] }), pouch: [[0, 995, 500, 'Coins']] });
+  assert.equal(f.state.members[0].transportFacts?.currencies?.coins, undefined);
+  await f.send({ ...items({ snapshot: '1123456789abcdef', backpack: [[0, 995, 100, 'Coins']] }), pouch: [[0, 995, 500, 'Coins']] }, true);
+  assert.equal(f.state.members[0].transportFacts?.currencies?.coins, undefined);
+});
+
 test('live evidence saved before the hold never ticks while held and ticks again once live reports are accepted', async t => {
   const f = await fixture(t);
   // Before the hold: a live tick fails, so its evidence and an unacknowledged live journal event remain.
@@ -896,8 +905,11 @@ test('live evidence saved before the hold never ticks while held and ticks again
   f.failing.command = false;
   await rm(blocked, { recursive: true });
   f.setLiveWorlds(false); await f.restart();
-  const held = await f.send(items({ snapshot: '1123456789abcdef', backpack: [[0, YEW_SHORTBOW, 1, 'Synthetic retained bow']] }));
-  assert.equal(held.items.journal.event, 2, 'The pending prefix drains');
+  // The plugin resends the unacknowledged prefix with a new event.
+  const held = await f.send(items({ snapshot: '1123456789abcdef', backpack: [[0, YEW_SHORTBOW, 1, 'Synthetic retained bow']],
+    events: [[1, BRONZE_DAGGER, 'Synthetic queued dagger', 'live'], [2, CHAINBODY, 'Synthetic legacy item'], [3, YEW_SHORTBOW, 'Synthetic new bow', 'live']] }));
+  assert.equal(held.items.journal.event, 3, 'The pending prefix and the new event drain');
+  assert.deepEqual(JSON.parse(await readFile(path.join(f.dataDir, 'plugin-item-journal-commits.json'), 'utf8')).players.a.journals[0].pending, []);
   assert.equal(f.commands.length, 0, 'Retained live evidence is review only while held');
   assert.deepEqual(f.state.members[0].completedTasks, []);
   assert.ok(f.review().items.some(row => row.taskId === goal('000dc1')));

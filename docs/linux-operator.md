@@ -393,6 +393,9 @@ The installed `scripts/linux/start-check.mjs` ExecStartPre enforces transaction
 permits and service access. It does not read picker checkpoints or reconcile
 plugin evidence. Plugin failures never veto service startup, restore or export.
 There is no plugin reconciliation refusal marker or manual lowering step.
+The frozen rollback release predates the
+[plugin hold](plugin-api.md#held-until-the-plugin-is-approved-for-live-worlds)
+and treats reports flagged live as live, whatever `RS3_PLUGIN_LIVE_WORLDS` says.
 
 The runtime and automatic operator stopped checks share the same owner protocol.
 They recover only provably stale lock/recovery markers under kernel ownership;

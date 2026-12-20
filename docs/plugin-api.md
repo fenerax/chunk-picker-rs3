@@ -116,23 +116,32 @@ game's beta client. Its `world.beta` flag is a player checkbox that starts
 unticked, and the server has no other signal of which world a report comes
 from. Each deployment therefore holds plugin reports by default: whatever a
 report claims, the server treats it as `world.beta: true` from the moment it
-is received. Journal events observed on `"live"` are held as `"beta"` too,
-including unacknowledged events saved before the hold. Every rule in this
-document then applies as for a beta world:
+is received. Journal events observed on `"live"` are routed as `"beta"`
+evidence too, including unacknowledged events saved before the hold; their
+acknowledgements are unchanged. Every rule in this document then applies as
+for a beta world:
 
 - achievement and item matches wait for review; nothing ticks automatically,
   including from live item evidence saved or imported before the hold;
 - coins are not recorded from the pouch, backpack or bank;
-- levels and quests are not offered as a progress source to sync;
+- levels and quests are not offered as a progress source to sync, and
+  plugin levels and quests already applied to the save do not override web
+  progress in the sync preview;
 - the **Game plugin** page says that reports are held as beta-world data and
   never labels a report or key as **Live world**.
 
 Players can still review a held snapshot and apply what matches their main
 account, as for any beta-world review. Picker testing mode keeps its meaning
 and still discards reports. Nothing changes on the wire: the plugin sends the
-same reports and receives the same status, and `world.beta: false` remains
-valid input. A synthetic scratch save started with `pluginItemsBetaAsLive`
-still ticks beta items, held ones included.
+same reports and receives the same status, `world.beta: false` remains
+valid input, and an item report resent with the same `seq` after a lost reply
+is still accepted. A synthetic scratch save started with
+`pluginItemsBetaAsLive` still ticks beta items, held ones included, but
+records no coins while held.
+
+The frozen rollback release `06e15939` predates the hold and ignores it: after
+an emergency rollback, reports with `world.beta: false` follow the live-world
+rules again.
 
 Once the plugin is approved for live worlds, the operator sets
 `RS3_PLUGIN_LIVE_WORLDS=1` in the server environment and restarts. Reports

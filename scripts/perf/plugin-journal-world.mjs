@@ -28,7 +28,8 @@ if (process.argv[2] === '--worker') {
     controller = await openGamePlugin({ dataDir, store, clock: () => at, world: { chunks: new Map() }, registry: { resolve: () => ({}) }, questMapping: new Map(),
       taskCatalogue: () => catalogue, serializeMutation: operation => { const next = queue.then(operation); queue = next.catch(() => {}); return next; },
       bodyJSON: async () => input, json: async (_req, _res, status, value) => { assert.equal(status, 200); output = value; },
-      checkRequestOrigin: () => {}, log: () => { throw new Error('Unexpected synthetic ingestion warning'); } });
+      // This benchmark measures live-world routing, so it describes an approved plugin.
+      checkRequestOrigin: () => {}, liveWorldReports: true, log: () => { throw new Error('Unexpected synthetic ingestion warning'); } });
   }
   const event = [1, item, 'Synthetic beta item'], worn = [[0, item, 1, 'Synthetic item']];
   async function send(beta, events = [], rows = []) {
