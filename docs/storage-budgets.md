@@ -151,7 +151,7 @@ over the map quota keeps its maps, Past maps, History and downloads, but cannot
 add retained maps. Existing maps remain writable under their group budgets.
 Deletion and completion/recovery of admitted transactions remain available after
 lowering the quota. No record is evicted or truncated to make a quota pass.
-Retired/Past map removal is not introduced here; an operator may need to raise
+Apart from Delete login, which removes that login's Past maps and retired solos, no retired/Past map removal is introduced here; an operator may need to raise
 the allowance when no suitable user-deletable map remains. Shared registry,
 non-reuse ledger, release inputs, operator snapshots/off-site backups and
 diagnostic logs remain server-level operational storage, outside this login

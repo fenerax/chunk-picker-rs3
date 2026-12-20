@@ -220,7 +220,8 @@ character IDs, source/destination picker and member slots, `left`/`removed`,
 `createdAt` and nullable `completedAt`. `pastMaps` retains UUID, controlling
 account/character, source picker/member, `left`/`removed`/`rejoined`, timestamp
 and SHA-256 digest. Both arrays have a 20,000-row defensive ceiling and no
-automatic deletion. Pending captures count against the map ceiling. Past maps
+automatic deletion. Delete login removes that login's `pastMaps` rows and
+snapshot files; its `departures` receipts stay. Pending captures count against the map ceiling. Past maps
 consume disk, not active-character quota. Existing member allowlists retain
 old IDs; returning characters always get a fresh slot. Five occupied plus
 reserved seats remains the maximum. Quota/validation refusal before intent

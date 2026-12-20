@@ -12,6 +12,7 @@ import { inviteFixture } from './helpers/owner-invite-fixture.mjs';
 import { writeOlderLifecycleFixture } from './helpers/lifecycle-format-fixture.mjs';
 import { createCharacterDeletionService } from '../app/character-deletion-service.mjs';
 import { openRegistry, registryRecoveryDocument } from '../app/storage/registry.mjs';
+import { reconcileTombstones } from '../app/storage/tombstones.mjs';
 import { DELETION_POINTS, RETIREMENT_MIGRATION_POINTS } from '../app/storage/registry-retirements.mjs';
 import { validateState } from '../app/core/state.mjs';
 
@@ -236,4 +237,75 @@ test('uncertain ledger migration publication fences the live writer until restar
   } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
   await h.restart(); assert.equal(h.f.registry.listCharacters(owner.account.id).length, 1);
   await remove(h.f, owner.account.id, selection(owner)); assert.equal(h.f.registry.listCharacters(owner.account.id).length, 0);
+});
+
+// Login deletion and the login's Past maps / retired solos. Synthetic logins only.
+async function pastMapScenario(f) {
+  const owner = await f.registry.firstLogin('google', 'owner'), leaver = await f.registry.firstLogin('google', 'leaver'), other = await f.registry.firstLogin('google', 'other');
+  // A developed solo is frozen as a Past map and retired when its character joins a group.
+  const solo = (await f.open(leaver.picker.id)).store;
+  await solo.command({ type: 'add-task', task: { id: 'custom:solo', label: 'Synthetic solo task', category: 'Custom' } }, solo.getInfo().revision);
+  for (const p of [leaver, other]) await f.join(await f.registry.createGroupInvite(owner.account.id, owner.picker.id), p.account, { characterId: p.character.id });
+  for (const p of [leaver, other]) await f.departures.depart(p.account.id, p.character.id, owner.picker.id, { requestId: randomUUID(), characterId: p.character.id, revision: (await f.open(owner.picker.id)).store.getInfo().revision });
+  return { owner, leaver, other };
+}
+const pastMapFile = (f, id) => path.join(f.options.registryDir, 'past-maps', id + '.json');
+const present = file => fs.promises.lstat(file).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e; });
+const loginInput = { kind: 'account', characterId: null, pickerId: null, deleteGroup: true };
+function purgingService(f, log = { sessions: [], accounts: [] }) {
+  return createCharacterDeletionService({ registry: f.registry, using: async (id, work) => work(await f.open(id)),
+    purge: () => reconcileTombstones({ registry: f.registry, revokeSessions: scope => { log.sessions.push(scope.pickerId); }, revokeAccount: id => { log.accounts.push(id); } }) });
+}
+async function assertLoginPurged(f, { owner, leaver, other }, leaverMaps, otherMaps) {
+  assert.deepEqual(f.registry.listPastMaps(leaver.account.id), []);
+  assert.equal((await json(path.join(f.options.registryDir, 'registry.json'))).pastMaps.filter(m => m.accountId === leaver.account.id).length, 0);
+  for (const m of leaverMaps) assert.equal(await present(pastMapFile(f, m.id)), false);
+  // Another member's Past map of the same group, its retired solo and the surviving group stay.
+  assert.deepEqual(f.registry.listPastMaps(other.account.id), otherMaps);
+  for (const m of otherMaps) assert.equal((await f.registry.readPastMap(other.account.id, m.id)).metadata.id, m.id);
+  assert.equal(f.registry.getPicker(other.picker.id).lifecycle, 'retired');
+  assert.equal(await present(path.join(f.options.pickerRoot, other.picker.id)), true);
+  assert.equal(f.registry.getPicker(owner.picker.id).lifecycle, 'active');
+  assert.ok(f.registry.getAccount(other.account.id)); assert.ok(f.registry.getAccount(owner.account.id));
+  // The leaver's retired solo is removed by the ordinary tombstone reconciliation.
+  assert.equal(f.registry.getPicker(leaver.picker.id).lifecycle, 'deleted');
+  for (const file of [path.join(f.options.pickerRoot, leaver.picker.id), path.join(f.options.pickerRoot, leaver.picker.id + '.dataset.json')]) assert.equal(await present(file), false);
+  assert.equal(f.registry.getAccount(leaver.account.id), null);
+}
+
+test('login deletion removes its Past maps and retired solo while other members keep theirs', async t => {
+  const h = await fixture(t), s = await pastMapScenario(h.f), { owner, leaver, other } = s;
+  const leaverMaps = h.f.registry.listPastMaps(leaver.account.id), otherMaps = h.f.registry.listPastMaps(other.account.id);
+  assert.deepEqual(leaverMaps.map(m => m.reason).sort(), ['left', 'rejoined']); assert.deepEqual(otherMaps.map(m => m.pickerId), [owner.picker.id]);
+  assert.equal(h.f.registry.getPicker(leaver.picker.id).lifecycle, 'retired');
+  await writeFile(path.join(h.f.options.pickerRoot, leaver.picker.id + '.dataset.json'), '{"synthetic":true}');
+  const registryFile = path.join(h.f.options.registryDir, 'registry.json'), olderRegistry = await readFile(registryFile);
+  const olderMaps = await Promise.all(leaverMaps.map(m => readFile(pastMapFile(h.f, m.id))));
+  const log = { sessions: [], accounts: [] }, service = purgingService(h.f, log), review = await service.review(leaver.account.id, loginInput);
+  assert.deepEqual(review.pastMaps, leaverMaps.map(m => m.id).sort()); assert.deepEqual(review.retiredPickers, [leaver.picker.id]);
+  const current = h.f.registry.getCharacter(leaver.character.id).placement.pickerId;
+  const result = await service.delete(leaver.account.id, { ...loginInput, requestId: randomUUID() }, review);
+  assert.deepEqual(result.groups, [current]);
+  await assertLoginPurged(h.f, s, leaverMaps, otherMaps);
+  // Sessions and account credentials are revoked as before, now for the retired solo too.
+  assert.ok(log.sessions.includes(leaver.picker.id) && log.sessions.includes(current)); assert.deepEqual(log.accounts, [leaver.account.id]);
+  assert.equal(h.f.registry.getPicker(current).lifecycle, 'deleted');
+  // Restoring an older registry and its Past map files does not bring them back.
+  await h.restart(async () => { await writeFile(registryFile, olderRegistry); await Promise.all(leaverMaps.map((m, i) => writeFile(pastMapFile(h.f, m.id), olderMaps[i]))); });
+  await purgingService(h.f).recover();
+  await assertLoginPurged(h.f, s, leaverMaps, otherMaps);
+});
+
+for (const seam of ['deletion-retired', 'deletion-complete', 'picker-purge-directory-removed', 'past-map-files-removed', 'past-maps-removed']) test(`login deletion interrupted at ${seam} finishes removing Past maps and the retired solo`, async t => {
+  const h = await fixture(t), s = await pastMapScenario(h.f), { leaver, other } = s;
+  const leaverMaps = h.f.registry.listPastMaps(leaver.account.id), otherMaps = h.f.registry.listPastMaps(other.account.id), input = { ...loginInput, requestId: randomUUID() };
+  await writeFile(path.join(h.root, 'request.json'), JSON.stringify({ accountId: leaver.account.id, input }));
+  await h.f.close();
+  const child = spawnSync(process.execPath, ['tests/helpers/deletion-crash-child.mjs', h.root, seam, 'purge'], { cwd: process.cwd(), env: process.env, encoding: 'utf8', timeout: 30000 });
+  assert.equal(child.status, 73, child.stderr + child.stdout);
+  await h.restart(); await purgingService(h.f).recover();
+  await assertLoginPurged(h.f, s, leaverMaps, otherMaps);
+  await h.restart(); await purgingService(h.f).recover();
+  await assertLoginPurged(h.f, s, leaverMaps, otherMaps);
+  assert.equal(h.f.registry.deletionTransactions().length, 1);
 });

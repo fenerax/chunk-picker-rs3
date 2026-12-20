@@ -43,7 +43,11 @@ export function deletionPlan(doc, accountId, { kind, characterId = null, pickerI
     rosters.push({ pickerId: id, ownerAccountId: p.ownerAccountId, ownerCharacterId: p.ownerCharacterId, seats: p.seats, reservations: p.reservations });
   }
   const selection = { kind, characterId, pickerId, deleteGroup };
-  return { ...selection, targets, groups, revision: deletionRevision({ account: { id: account.id, memberships: account.memberships, identities: account.identities }, targets, groups, rosters }),
+  // Login deletion also removes the login's Past maps and its retired solos.
+  const pastMaps = kind === 'account' ? (doc.pastMaps ?? []).filter(m => m.accountId === accountId).map(m => m.id).sort() : [];
+  const retiredPickers = kind === 'account' ? doc.pickers.filter(p => p.kind === 'default' && p.ownerAccountId === accountId && p.lifecycle === 'retired').map(p => p.id).sort() : [];
+  return { ...selection, targets, groups, pastMaps, retiredPickers,
+    revision: deletionRevision({ account: { id: account.id, memberships: account.memberships, identities: account.identities }, targets, groups, rosters, ...(kind === 'account' ? { pastMaps, retiredPickers } : {}) }),
     characters: targets.map(t => ({ ...t, runescapeName: doc.characters.find(c => c.id === t.characterId).runescapeName })),
     keptCharacters: own.filter(c => !ids.has(c.id)).map(c => c.id), survivingGroups: involved.filter(id => !groups.includes(id)) };
 }
