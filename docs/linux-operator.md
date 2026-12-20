@@ -683,7 +683,34 @@ Whenever `multiPicker` is configured, `multiPicker.admission` defaults to
 release configs must agree (omitted and explicit `"invite-only"` agree).
 Public sign-up still needs the owner's approval before selecting `"open"`.
 Single-picker sign-in is unchanged. Existing logins, provider linking, valid
-group invitations and operator relink codes remain usable.
+group invitations and operator relink codes remain usable. A group invitation
+admits at most one new login; a second new person who opens it is asked to get
+a new invitation from the person who invited them. The binding is kept in
+`group-invite-admissions.json` beside the registry, so the registry format and
+rollback targets are unchanged: earlier releases ignore the file. Invitations
+issued before the upgrade, or by an earlier release during a rollback, can be
+accepted by existing logins but cannot create a new one; issue a new
+invitation, or a beta link, for a new person. A sanitized restore clears the
+file together with the invitations it revokes.
+
+While a rollback target from before this rule is running, it ignores the file,
+so an invitation still pending can again create more than one new login. Group
+owners can revoke pending invitations they no longer need before a rollback.
+When `service-operator rollback` or `deploy` activates such a release, it
+deletes `group-invite-admissions.json` and reports `"groupInviteAdmissions":
+"cleared"` (or `"failed"`; then delete the file before upgrading again). After
+a later upgrade, invitations still pending admit existing logins only, so
+nobody gains a second new login through an invitation the earlier release
+already used. A rollback made without these tools, such as editing the release
+pointer by hand, keeps the file; delete it before upgrading again. Restore
+tools from those releases also refuse a registry directory that still holds
+`group-invite-admissions.json`; restore with the current release's tools, or
+move the file aside before retrying with older ones.
+
+A registry restored in place from a raw copy older than the file keeps the
+newer file. An invitation that was being admitted when the copy was taken, and
+whose new login the copy lacks, becomes usable again for one new login. Use the
+release's restore command, which clears the file, rather than raw copies.
 
 Issue a single-use beta link for each person starting a group, including a
 plugin reviewer. These synthetic commands work against the active private

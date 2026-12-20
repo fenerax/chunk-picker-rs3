@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { BETA_LINK_FILE } from '../../app/storage/beta-links.mjs';
+import { GROUP_INVITE_ADMISSION_FILE } from '../../app/storage/group-invite-admissions.mjs';
 import { chown, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { assertReleased, atomic, directory, encode, exists, headroom, inventory, json, noLinks, sha } from './files.mjs';
 import { assertSameRelease } from './runtime.mjs';
@@ -439,7 +440,7 @@ export async function restoreServiceStopped({ settings, backup, release, assertS
   if (!resuming) {
     // A credential-only leftover is invalidated before publication below.
     // Gameplay/registry payloads still require the ordinary empty target.
-    await empty(settings.multiPicker.registryDir, [BETA_LINK_FILE]);
+    await empty(settings.multiPicker.registryDir, [BETA_LINK_FILE, GROUP_INVITE_ADMISSION_FILE]);
     for (const picker of manifest.pickers.filter(p => !excludedPickerIds.has(p.id))) {
       const dir = pickerPath(settings, picker); await checkedTarget(dir); await empty(dir);
       if (await exists(dir + '.dataset.json')) throw new Error('Existing binding blocks service recovery.');
@@ -533,10 +534,12 @@ export async function restoreServiceStopped({ settings, backup, release, assertS
   progress.previousRegistrySha256 = previous; progress.registrySha256 = digest; await save('restore.registry-intent');
   // Outstanding admission credentials do not survive a sanitized restore.
   // Do this before registry publication, and on every interrupted retry.
-  const betaFile = path.join(settings.multiPicker.registryDir, BETA_LINK_FILE);
-  if (await exists(betaFile)) {
-    await noLinks(betaFile);
-    await mutate(step, 'restore.beta-links', () => rm(betaFile));
+  // Restored invitations are all revoked, so their admission records go too.
+  for (const [name, label] of [[BETA_LINK_FILE, 'restore.beta-links'], [GROUP_INVITE_ADMISSION_FILE, 'restore.group-invite-admissions']]) {
+    const credentialFile = path.join(settings.multiPicker.registryDir, name);
+    if (!await exists(credentialFile)) continue;
+    await noLinks(credentialFile);
+    await mutate(step, label, () => rm(credentialFile));
     await syncRecoveryDirectory(settings.multiPicker.registryDir);
   }
   if (previous !== digest) await mutate(step, 'restore.registry-publish', () => atomic(registryFile, bytes));

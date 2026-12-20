@@ -51,7 +51,7 @@ registry 5 and external retirement ledger 3.
 | RuneScape character | A new durable app entity with a stable, opaque `characterId`, one controlling login, an optional declared RuneScape display name, and one current placement. Every active character has exactly one placement, including a character whose RuneScape name has not yet been entered. Deleted characters have no active placement. A character is not an OAuth identity. |
 | Group/picker | One saved game and isolation boundary: roster, personal maps, shared rules, group views, history and private evidence. It retains a stable registry-issued `pickerId`. An ordinary active group has exactly one owner login represented by a designated owner character in its roster. A login may own several groups through different characters. |
 | Member slot | The gameplay position `(pickerId, memberId)`. It holds that character's map, tasks, progress, preferences and sync evidence. A live occupied slot binds exactly one character, whose controlling login supplies its access. A character binds exactly one live slot. A vacant invite reservation contains no character or playable map. A departed slot is historical and cannot be reassigned with its old progress to a newcomer. |
-| Invite | A single-use admission offer for one group and one vacant seat, issued by its owner. It has an opaque ID, a hash of its secret, issuer, group, reservation, creation/expiry times and status. Acceptance records the accepting login and character. It grants admission, never ownership, provider linking or operator privileges. |
+| Invite | A single-use admission offer for one group and one vacant seat, issued by its owner. It has an opaque ID, a hash of its secret, issuer, group, reservation, creation/expiry times and status. Acceptance records the accepting login and character. Under invite-only admission one invitation creates at most one new login: the first new person to sign in through it is bound to the invitation before their login is saved, and later new people are told it was already used. Existing logins can still open and accept it. It grants admission, never ownership, provider linking or operator privileges. |
 
 The placement invariant is `characterId -> (loginAccountId, pickerId, memberId)`. The inverse live slot binding must agree. A name edit, provider change or ownership transfer never changes the character ID. A move changes placement, not identity. A member ID is local to its picker; the same text in two pickers conveys no shared identity or authority.
 
@@ -81,7 +81,11 @@ In multi-picker mode, an unknown provider subject must first present a live
 operator beta link or valid group invitation. Admission defaults to invite-only;
 the explicit `multiPicker.admission: "open"` policy requires owner approval for
 public sign-up. Refusal persists neither a login nor the subject. Existing
-logins and provider linking remain available. The following automatic first-map
+logins and provider linking remain available. A group invitation admits one
+new login: the first new login is bound to the invitation, the binding stays if
+that login is later deleted, and any other new subject is asked to get a new
+invitation from the inviter. Invitations issued by a release before this rule
+admit existing logins only. The following automatic first-map
 rules apply after admission, including through a group invite.
 
 1. Successful Discord or Google sign-in resolves the identity to a login. For a genuinely new login, automatically provision one character, one solo picker and its occupied owner slot. Use a neutral label until the person enters a RuneScape name. Do not infer it from the provider profile.

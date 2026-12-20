@@ -54,6 +54,27 @@ do not capture the file; after a restore every login falls back to
 before a restore into the registry directory.
 Synthetic coverage: `tests/usage-login-preference.test.mjs`.
 
+## Group invitation admissions
+
+`registryDir/group-invite-admissions.json` (pending owner approval as a new
+durable file) is owned by `app/storage/group-invite-admissions.mjs` under the
+registry's writer lock and mutation queue, written with `writeRegistryJson`;
+an uncertain write poisons the registry until restart. Its JSON schemaVersion
+is 1 with `invites: [{ id, status, accountId }]`: `open` (null account),
+`admitting` or `admitted` (account UUID), unique IDs, at most 20,000 rows;
+anything else fails closed at startup. It holds no secrets. Issuing an
+invitation appends an `open` row after the invitation commits. Under
+invite-only admission a new login marks the row `admitting` before the login
+commit and `admitted` after it; startup settles `admitting` rows by whether
+the account exists. Rows of invitations that are no longer pending are dropped
+on later writes. It stays outside the registry so the registry schema,
+rollback targets and installed backup tools are unchanged; earlier releases
+ignore it, and invitations they issue cannot create logins under this rule.
+The service operator deletes it after activating a release that lacks it.
+Service captures omit it; restore removes it, like beta links, because restored
+invitations are revoked. Synthetic coverage:
+`tests/group-invite-admission.test.mjs` and `tests/linux-service-crash.test.mjs`.
+
 ## State ownership and hot command reads
 
 Serialized command replies and state snapshots use field serialization from the

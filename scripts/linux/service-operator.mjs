@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { chown, readFile, rm } from 'node:fs/promises';
 import { snapshotPath } from '../../app/storage/snapshot.mjs';
 import { openRegistry, registryRecoveryDocument } from '../../app/storage/registry.mjs';
+import { GROUP_INVITE_ADMISSION_FILE } from '../../app/storage/group-invite-admissions.mjs';
 import { lockRegistry } from '../../app/storage/registry-lock.mjs';
 import { assertReleased, atomic, directory, encode, exists, headroom, inventory, json, noLinks, sha } from './files.mjs';
 import { assertSameRelease, assertOperatorService, readRelease } from './runtime.mjs';
@@ -357,6 +358,18 @@ export async function deployServiceLiveSwap({
   }
 }
 
+// A release without group invitation admissions ignores their file and can admit
+// new logins through invitations the file still lists as unused. Once such a
+// release is active, drop the rows so a later upgrade lets those invitations
+// admit existing logins only.
+async function clearAdmissionsForOlderTarget(settings, candidate) {
+  if (await exists(path.join(candidate.config.coreRoot, 'app', 'storage', 'group-invite-admissions.mjs'))) return 'kept';
+  try {
+    await rm(path.join(settings.multiPicker.registryDir, GROUP_INVITE_ADMISSION_FILE), { force: true });
+    return 'cleared';
+  } catch { return 'failed'; }
+}
+
 export async function runServiceOperator({ settings, command, argument, evidence, release, controller, request, healthRecovery, deployStopped, serviceIdentity, supervisorCall = callSupervisor, capture = captureOnline, check = checkStoppedCompatibility }) {
   const initializeLedger = command === 'restore-clean';
   if (initializeLedger) command = 'restore';
@@ -562,6 +575,8 @@ export async function runServiceOperator({ settings, command, argument, evidence
         }
       }
       try { await recordPreviousRelease({ settings, previous: release, deployed: candidate, deployedPointer: targetPointer }); } catch {}
+      const admissions = await clearAdmissionsForOlderTarget(settings, candidate);
+      if (admissions !== 'kept') result = { ...result, groupInviteAdmissions: admissions };
       if (command === 'rollback') {
         result = {
           rolledBack: true,
