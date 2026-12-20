@@ -93,7 +93,8 @@ export async function createGuestTransport({ fetch: network = globalThis.fetch.b
     if (route === '/api/profile/preview') return (await run('profile-preview', { profile: body.profile }, signal)).profile;
     if (route === '/api/command') {
       check();
-      if (body.expectedRevision !== undefined && body.expectedRevision !== backup.state.revision) throw Object.assign(new Error('Your browser save changed. Review the change again.'), { status: 409 });
+      // An earlier save from this tab is already loaded, so the change can be reviewed again.
+      if (body.expectedRevision !== undefined && body.expectedRevision !== backup.state.revision) throw Object.assign(new Error('Your browser save changed. Review the change again.'), { status: 409, stateRevision: backup.state.revision });
       const result = await run('command', { command: body.command }, signal);
       await commit(result.backup); pool = result.pool; coordination = result.coordination;
       return envelope();

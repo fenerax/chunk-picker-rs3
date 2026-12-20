@@ -42,6 +42,9 @@ test('unlock-chunks over HTTP: viewer refusal, single-unlock permissions, atomic
 
   const before = app.store.getState();
   assert.equal((await send(unlock(['12851']), viewer)).status, 403, 'viewer refused');
+  const anonymous = await fetch(`${origin}/api/command`, { method: 'POST', redirect: 'manual',
+    headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify({ command: unlock(['12851']), expectedRevision: before.revision }) });
+  assert.equal(anonymous.status, 401, 'a request without a session is refused');
   for (const [chunkIds, message] of [[['12851', '99999'], /Chunk 99999 is outside the known surface world/], [['12851', '12855'], /pending roll/],
     [['12851', '12851'], /Chunk 12851 is listed twice/], [['12850'], /already unlocked/], [[], /List the chunks to unlock/], [['12851', 12852], /chunkIds\[1\] must be/]]) {
     const response = await send(unlock(chunkIds)), body = await response.json();

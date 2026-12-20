@@ -3,6 +3,17 @@ import { MAX_UNLOCK_CHUNKS, MAX_UNLOCK_CHUNKS_TEXT, UNLOCK_CHUNKS, reviewChunkLi
 const SHOWN = 20;
 const conflictText = 'Another save arrived first. Nothing was unlocked. The review below uses the latest map; check it and try again.';
 const plural = (count, one, many = `${one}s`) => `${count.toLocaleString()} ${count === 1 ? one : many}`;
+// A list kept in this tab across the reload a guest conflict asks for.
+const DRAFT_KEY = 'rs3:unlock-chunks-draft';
+const draftStore = () => { try { return globalThis.sessionStorage ?? null; } catch { return null; } };
+function takeDraft() {
+  const store = draftStore();
+  try { const text = store?.getItem(DRAFT_KEY) ?? ''; store?.removeItem(DRAFT_KEY); return text; } catch { return ''; }
+}
+function keepDraft(text) {
+  const store = draftStore();
+  try { if (!store) return false; store.setItem(DRAFT_KEY, text); return true; } catch { return false; }
+}
 
 // Rebuilding a map played elsewhere: paste chunk numbers, review what would
 // change, then save them as one unlock-chunks command (one History entry and
@@ -30,7 +41,9 @@ export function createUnlockChunks(c) {
     // No maxLength: a browser would silently cut a long paste. The review refuses it instead.
     const box = c.el('textarea'); box.rows = 6; box.spellcheck = false; box.autocomplete = 'off';
     box.placeholder = 'e.g. 12341, 12342, 12597';
-    if (text) box.value = String(text);
+    // A list kept for a reload is shown again but reviewed only on request.
+    const draft = text ? '' : takeDraft();
+    if (text) box.value = String(text); else if (draft) box.value = draft;
     const help = c.el('p', 'Separate chunk numbers with spaces, commas or new lines. With Advanced on in Settings, the chunk menu shows each chunk’s number.', 'field-help');
     const review = c.el('div', undefined, 'form-stack'); review.hidden = true; review.setAttribute('role', 'status'); review.setAttribute('aria-live', 'polite');
     const status = c.el('p', '', 'status-detail'); status.setAttribute('role', 'alert'); status.hidden = true;
@@ -102,7 +115,11 @@ export function createUnlockChunks(c) {
         // Without that state (a guest save changed in another tab) a reload is needed.
         if (error.status === 409 && Number.isSafeInteger(error.stateRevision)) runReview(conflictText);
         else {
-          if (error.status === 409) { reloadMessage = `Nothing was unlocked. ${error.message} Your list stays here to copy.`; clearReview(); }
+          if (error.status === 409) {
+            const kept = keepDraft(box.value);
+            reloadMessage = `Nothing was unlocked. ${error.message} ${kept ? 'Your list will be back here after the reload.' : 'Copy your list before reloading.'}`;
+            clearReview();
+          }
           status.textContent = reloadMessage ?? error.message; status.hidden = false;
         }
       } finally {
@@ -110,11 +127,15 @@ export function createUnlockChunks(c) {
       }
     }
 
-    box.addEventListener('input', () => { if (reviewed) clearReview(); });
+    box.addEventListener('input', () => { if (reviewed) clearReview(); if (reloadMessage) keepDraft(box.value); });
     const root = c.el('div', undefined, 'form-stack unlock-chunks');
     root.append(intro, c.field('Chunk numbers', box), help, review, status, actions);
     generation = c.openDialog('Unlock chunks from a list', root);
-    if (text) runReview(); else box.focus?.();
+    if (text) runReview();
+    else {
+      if (draft) { status.textContent = 'Your list from before the reload is back. Review it against this save before unlocking.'; status.hidden = false; }
+      box.focus?.();
+    }
     return generation;
   }
   return { open };

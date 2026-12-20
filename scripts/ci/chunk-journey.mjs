@@ -24,6 +24,8 @@ function game() {
     '12590': { Nickname: 'South Camp', Connect: { 12591: true } },
     '12591': { Nickname: 'Middle Camp', Connect: { 12590: true, 12592: true } },
     '12592': { Nickname: 'North Camp', Connect: { 12591: true } },
+    // Reached only from a pasted list: no neighbours, so it never enters a roll.
+    '12593': { Nickname: 'Island Camp' },
   };
   const challenges = {
     // A location task absent from the compact Group sidebar, even after unlock.
@@ -142,21 +144,22 @@ async function exercise(browser, app) {
   await click('dialog[open] button', 'Unlock chunks from a list');
   await wait('chunk list form', "one('dialog[open] .unlock-chunks textarea')");
   await evaluate(`(() => { const box = document.querySelector('dialog[open] .unlock-chunks textarea');
-    box.value = '12592, 12590 99999'; box.dispatchEvent(new Event('input')); })()`);
+    box.value = '12592, 12593 12590 99999'; box.dispatchEvent(new Event('input')); })()`);
   await click('dialog[open] button', 'Review chunks');
-  await wait('list review', `text('dialog[open]').includes('1 chunk will be unlocked for South')
+  await wait('list review', `text('dialog[open]').includes('2 chunks will be unlocked for South')
     && text('dialog[open]').includes('Already unlocked (1)') && text('dialog[open]').includes('Not recognised (1)')`);
   const listRevision = app.store.getState().revision;
-  await click('dialog[open] button.primary-action', 'Unlock 1 chunk');
-  await until(() => app.store.getState().members[0].unlocked.includes('12592'), 30000, 75, 'saved list unlock');
+  await click('dialog[open] button.primary-action', 'Unlock 2 chunks');
+  await until(() => ['12592', '12593'].every(id => app.store.getState().members[0].unlocked.includes(id)), 30000, 75, 'saved list unlock');
   assert.equal(app.store.getState().revision, listRevision + 1);
-  assert.deepEqual(app.store.getState().history.at(-1).command.chunkIds, ['12592']);
+  assert.deepEqual(app.store.getState().history.at(-1).command.chunkIds, ['12592', '12593']);
   await wait('list dialog closed', "!one('dialog[open] .unlock-chunks')");
   await wait('listed chunk task', "text('#active-tasks').includes('North goal') && text('#active-tasks').includes('South goal')");
-  await wait('list Undo ready', "!one('#undo').disabled && one('#undo').title.includes('North Camp')");
+  await wait('list Undo ready', "!one('#undo').disabled && one('#undo').title.includes('Unlocked 2 chunks from a list')");
   await evaluate("document.getElementById('undo').click()");
-  await until(() => !app.store.getState().members[0].unlocked.includes('12592'), 30000, 75, 'list unlock undone');
-  assert.ok(app.store.getState().members[0].unlocked.includes('12591'), 'Undo removes only the listed chunk');
+  await until(() => !['12592', '12593'].some(id => app.store.getState().members[0].unlocked.includes(id)), 30000, 75, 'list unlock undone');
+  assert.equal(app.store.getState().revision, listRevision + 2, 'one Undo reverses the whole list');
+  assert.ok(app.store.getState().members[0].unlocked.includes('12591'), 'Undo keeps the chunk unlocked before the list');
   await wait('listed chunk task undone', "!text('#active-tasks').includes('North goal') && text('#active-tasks').includes('South goal')");
   assert.equal(exceptions, 0);
   assert.equal(blocked, 0);

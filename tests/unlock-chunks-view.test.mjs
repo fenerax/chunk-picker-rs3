@@ -125,19 +125,36 @@ test('lists over the cap and empty lists cannot be confirmed; F2P games note mem
   assert.equal(byText(many.root(), 'Unlock').hidden, true);
 });
 
-test('a guest save changed in another tab keeps the list but offers no unlock until a reload', async () => {
+test('a guest save changed in another tab keeps the list through the reload but offers no unlock until then', async t => {
+  const values = new Map(), previous = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) } });
+  t.after(() => { if (previous) Object.defineProperty(globalThis, 'sessionStorage', previous); else delete globalThis.sessionStorage; });
   const h = harness();
   h.view.open({ text: '101 102' });
   h.fail(Object.assign(new Error('This save changed in another tab. Reload before making another change.'), { status: 409 }));
   await h.click('Unlock 2 chunks');
   assert.equal(h.commands.length, 1);
   assert.equal(h.dialogs[0].open, true);
-  assert.match(h.root().text, /Nothing was unlocked\. This save changed in another tab\. Reload before making another change\. Your list stays here to copy\./);
+  assert.match(h.root().text, /Nothing was unlocked\. This save changed in another tab\. Reload before making another change\. Your list will be back here after the reload\./);
   assert.equal(byText(h.root(), 'Unlock').hidden, true);
   assert.equal(byTag(h.root(), 'TEXTAREA').value, '101 102');
   await h.click('Review chunks');
   assert.equal(byText(h.root(), 'Unlock').hidden, true, 'reviewing again still needs a reload');
   assert.doesNotMatch(h.root().text, /will be unlocked/);
+
+  // After the reload the list is back, but nothing is offered until it is reviewed against the new save.
+  const reloaded = harness();
+  reloaded.view.open();
+  assert.equal(byTag(reloaded.root(), 'TEXTAREA').value, '101 102');
+  assert.match(reloaded.root().text, /Your list from before the reload is back\. Review it against this save before unlocking\./);
+  assert.equal(byText(reloaded.root(), 'Unlock').hidden, true);
+  assert.equal(values.size, 0, 'the kept list is used once');
+  await reloaded.click('Review chunks');
+  await reloaded.click('Unlock 2 chunks');
+  assert.deepEqual(reloaded.commands.map(entry => entry.payload.chunkIds), [['101', '102']]);
+  reloaded.view.open();
+  assert.equal(byTag(reloaded.root(), 'TEXTAREA').value, '', 'a later open starts empty');
 });
 
 test('a paste over the text limit is refused whole instead of being cut short', async () => {
