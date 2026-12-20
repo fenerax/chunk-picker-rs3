@@ -131,7 +131,7 @@ export function createAccountPanel({ el, openDialog, closeDialog = () => {}, not
       const [everywhere, everywhereError] = signOutEverywhereControls({ el, accountId: session.accountId ?? session.account.id, fetch, location, confirmAction, beforeSignOut,
         // The map has already stopped and Settings has closed before the request, so a
         // failure is also announced outside the menu with the way back.
-        onFailure: (message, button) => { notice(`${message} Reload the page to keep playing.`); if (compact && topMenu) { topMenu.open = true; button.focus(); } } });
+        onFailure: (message, button) => { notice(`${message} Reload the page to keep playing.`, true); if (compact && topMenu) { topMenu.open = true; button.focus(); } } });
       // Multi-picker logins only; single-picker account markup stays unchanged.
       if (session.multiPicker) actions.append(everywhere, everywhereError);
     } else {

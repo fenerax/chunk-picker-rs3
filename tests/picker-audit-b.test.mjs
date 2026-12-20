@@ -104,7 +104,7 @@ async function fixture(t) {
     assert.equal(joined.status, 200, joined.text);
     return login(subject, cookiePair(joined, '__Host-rs3_preauth'));
   }
-  return { send, admin, begin, login, shared, get exchanges() { return exchanges; }, masterToken: app.store.getAccessToken() };
+  return { send, admin, begin, login, shared, get exchanges() { return exchanges; }, port: () => app.loopbackAddress().port, masterToken: app.store.getAccessToken() };
 }
 class Element {
   constructor(tag, text = '') { Object.assign(this, { tag, textContent: text ?? '', children: [], listeners: {}, hidden: false, disabled: false }); }
@@ -215,7 +215,7 @@ test('sign out everywhere ends every session of the signed-in login, including t
   assert.equal((refused.headers['set-cookie'] ?? []).some(value => value.startsWith('__Host-rs3_preauth=')), false, 'The pending sign-in is kept.');
   const done = await f.send('/auth/signout-everywhere', first, { body: { accountId: firstId } });
   assert.equal(done.status, 303, done.text); assert.equal(done.headers.location, '/auth/signin');
-  assert.match(done.headers['set-cookie'].find(value => value.startsWith('duo_access=')), /Max-Age=0/);
+  assert.equal((done.headers['set-cookie'] ?? []).some(value => value.startsWith('duo_access=')), false, 'Another tab may have signed this browser in since.');
   assert.equal((await f.send('/api/session', first)).status, 401);
   assert.equal((await f.send('/api/session', second)).status, 401);
   assert.equal((await f.send('/api/session', other)).status, 200, 'Other logins keep their sessions.');
@@ -224,6 +224,30 @@ test('sign out everywhere ends every session of the signed-in login, including t
   assert.equal((await f.send('/auth/signout-everywhere', other, { body: { accountId: otherId }, headers: { Origin: 'https://evil.example' } })).status, 403);
   assert.equal((await f.send('/api/session', other)).status, 200);
   assert.equal((await f.send('/api/session', await f.login(FIRST))).status, 200, 'The login can sign in again.');
+});
+
+test('a sign out everywhere whose session ended while its body arrived leaves a later sign-in alone', async t => {
+  const f = await fixture(t), first = await f.login(FIRST), second = await f.login(FIRST);
+  const accountId = (await f.send('/api/session', first)).json().account.id;
+  const body = JSON.stringify({ accountId });
+  // The slow request is checked on arrival, then waits for its body.
+  let req;
+  const slow = new Promise((resolve, reject) => {
+    req = http.request(`http://127.0.0.1:${f.port()}/auth/signout-everywhere`, { method: 'POST', agent: false, headers: { ...proxy,
+      Cookie: first, Origin: origin, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, res => {
+      const chunks = []; res.on('data', chunk => chunks.push(chunk)); res.on('error', reject);
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString() }));
+    });
+    req.on('error', reject); req.flushHeaders();
+  });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal((await f.send('/auth/signout-everywhere', second, { body: { accountId } })).status, 303);
+  const fresh = await f.login(FIRST);
+  assert.equal((await f.send('/api/session', fresh)).status, 200);
+  req.end(body);
+  const late = await slow;
+  assert.equal(late.status, 401, late.text); assert.match(JSON.parse(late.text).message, /already ended/);
+  assert.equal((await f.send('/api/session', fresh)).status, 200, 'The sign-in made since keeps its session.');
 });
 
 test('MP12B: the public origin rejects raw and issued admin cookies and drops stale page cookies', async t => {

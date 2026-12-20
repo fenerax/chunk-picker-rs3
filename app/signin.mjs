@@ -352,10 +352,16 @@ export async function openSignIn({ publicOrigin, mode = 'off', accounts, invites
         if (Object.keys(body).length !== 1 || body.accountId !== identity.accountId) {
           throw failure(409, 'This browser is now signed in to a different login. Reload the page and try again.');
         }
-        await serializeMutation(() => invites.revokeAccountSessions(identity.accountId));
+        await serializeMutation(async () => {
+          // A sign-out finished elsewhere while this body arrived may have been followed by a fresh sign-in; leave it alone.
+          const active = invites.authenticate(request, security);
+          if (active?.kind !== 'account' || active.accountId !== identity.accountId) throw failure(401, 'This sign-in has already ended. Reload the page.');
+          await invites.revokeAccountSessions(identity.accountId);
+        });
         // Only a completed sign-out ends a sign-in or linking flow this browser had started.
         take(request, response);
-        addCookie(response, invites.cookie('', security).replace(/Max-Age=\d+/, 'Max-Age=0'));
+        // The revoked cookie stays until the next sign-in replaces it: expiring it here could
+        // remove a login another tab finished signing in to while this request was in flight.
         redirect(response, '/auth/signin'); return true;
       }
       if (request.method === 'POST' && ['/auth/invite', '/auth/claim'].includes(route)) {

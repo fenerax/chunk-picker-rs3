@@ -392,7 +392,7 @@ for (const compact of [false, true]) test(`sign out posts with same-origin crede
 for (const compact of [false, true]) test(`sign out everywhere asks first, posts once confirmed and navigates only on success (${compact ? 'top bar' : 'Settings'})`, async () => {
   const menu = accountMenu(), calls = [], destinations = [], questions = [], notices = [], shown = 'synthetic-login-a';
   let ok = false, confirmed = false, drained = 0;
-  const panel = createAccountPanel({ el, openDialog() {}, topMenu: menu.topMenu, beforeSignOut: () => { drained++; }, notice: message => notices.push(message),
+  const panel = createAccountPanel({ el, openDialog() {}, topMenu: menu.topMenu, beforeSignOut: () => { drained++; }, notice: (message, error) => notices.push([message, error]),
     confirmAction: message => { questions.push(message); return confirmed; },
     fetch: async (...args) => { calls.push(args); return { ok }; }, location: { assign: value => destinations.push(value) } });
   panel.setSession({ account: { provider: 'discord' } });
@@ -412,7 +412,7 @@ for (const compact of [false, true]) test(`sign out everywhere asks first, posts
   assert.deepEqual(destinations, []);
   if (compact) { assert.equal(menu.topMenu.open, true); assert.equal(button.focused, true); }
   // The map has stopped and Settings has closed by now, so the failure is also announced outside them.
-  assert.deepEqual(notices, ['Sign out everywhere failed. Try again. Reload the page to keep playing.']);
+  assert.deepEqual(notices, [['Sign out everywhere failed. Try again. Reload the page to keep playing.', true]], 'The way back stays on screen until dismissed.');
   ok = true;
   await button.listeners.click();
   assert.equal(error.hidden, true); assert.equal(button.disabled, true); assert.equal(drained, 2);
