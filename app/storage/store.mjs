@@ -101,6 +101,11 @@ const retainedPins = new Map();
 const RETAINED_PIN_CACHE_ENTRIES = 1024;
 const retainedFileVersion = info => [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
 export const DEFAULT_RETENTION = Object.freeze({ backupDays: 90, historyEntries: 1000 });
+// One standalone preimage per change would reach the group file ceiling long
+// before backupDays. Past half the ceiling, retention also packs the oldest
+// young standalone copies (same packs, checks and protections) until the
+// group is back near 40%. Each pass packs a bounded number and then yields.
+export const FILE_PRESSURE = Object.freeze({ start: 0.5, target: 0.4, maxSnapshotsPerPass: 256 });
 const COMPLETION_HISTORY_TYPES = new Set(['set-task-status', 'tick-active-tasks', 'complete-task', 'apply-runemetrics', 'apply-game-progress', 'sync-original']);
 function taskCompletionEvent({ revision, type, at, command, undoneRevision }) {
   if (!command || !COMPLETION_HISTORY_TYPES.has(type)) return null;
@@ -1476,29 +1481,50 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     }
     return index;
   }
+  // Returns true when file pressure remains after a pass that hit its bound
+  // and still removed standalone copies, so the caller can schedule another.
   async function pruneBackups() {
-    if (!policy) return;
+    if (!policy) return false;
     // Retention decides over the complete set, including deferred backups.
     await materializeDeferredBackups();
     const versions = new Map();
     const backups = (await standaloneBackups(versions)).sort((a, b) => b.revision - a.revision || b.at.localeCompare(a.at));
-    if (backups.length < 2) return;
+    if (backups.length < 2) return false;
     const keep = new Set([backups[0].id, backups.at(-1).id]);
     const days = new Set();
     const cutoff = Date.parse(timestamp()) - policy.backupDays * 86_400_000;
-    const candidates = [];
+    const candidates = [], young = [];
     for (const backup of backups) {
       const day = backup.at.slice(0, 10);
       const checkpoint = !days.has(day);
       days.add(day);
-      if (Date.parse(backup.at) >= cutoff || checkpoint || keep.has(backup.id)) continue;
+      if (checkpoint || keep.has(backup.id)) continue;
       const file = path.join(backupsDir, backup.id);
       if (retainedPins.get(file) === versions.get(backup.id)) continue;
-      candidates.push(backup);
+      (Date.parse(backup.at) >= cutoff ? young : candidates).push(backup);
+    }
+    // File pressure selects the oldest young copies. First/latest, daily
+    // checkpoints and known pins were excluded above; pinned documents found
+    // while reading are skipped below exactly as for age-selected copies.
+    // An open journal may republish the copies it references after a crash,
+    // so those stay standalone until compaction retires the journal.
+    let pressureRemains = false;
+    const eligible = young.filter(backup => !journal || backup.revision < journal.revision).reverse();
+    if (eligible.length > 1) {
+      const { files } = await storageUsage(directory);
+      if (files > Math.floor(storageLimits.maxFiles * FILE_PRESSURE.start)) {
+        // n packed copies remove n - ceil(n / 32) files; age candidates count too.
+        const excess = files - Math.floor(storageLimits.maxFiles * FILE_PRESSURE.target);
+        const wanted = Math.max(0, Math.ceil(excess * 32 / 31) + 1 - candidates.length);
+        const selected = eligible.slice(0, Math.min(wanted, FILE_PRESSURE.maxSnapshotsPerPass));
+        pressureRemains = wanted > selected.length && eligible.length > selected.length;
+        candidates.push(...selected);
+      }
     }
     // Selection is metadata-only. In particular, do not rebuild an archive
     // index (and parse every preserved document) just to discover no work.
-    if (!candidates.length) return;
+    if (!candidates.length) return false;
+    let removed = 0;
     let archived;
     const historyCache = { documents: new Map(), bytes: 0 };
     // Cached immutable content is checked once while resident, never inherited
@@ -1562,7 +1588,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       // that path still validates the source and rereads/compares its archive.
       if (published) archiveIndexes.set(published.id, { version: published.version,
         index: new Map(snapshots.map(snapshot => [snapshot.id, locations.get(snapshot.id)])) });
-      for (const snapshot of removable) await unlink(path.join(backupsDir, snapshot.id));
+      for (const snapshot of removable) { await unlink(path.join(backupsDir, snapshot.id)); removed++; }
     }
     let batch = [];
     let batchBytes = 0;
@@ -1596,10 +1622,14 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       batchBytes += bytes;
     }
     await archiveSnapshots(batch);
+    return pressureRemains && removed > 0;
   }
   async function maintainRetention() {
-    try { await pruneBackups(); retentionFailure = undefined; }
+    let more = false;
+    try { more = await pruneBackups(); retentionFailure = undefined; }
     catch (error) { retentionFailure = error.message; }
+    // Continue a bounded file-pressure pass behind any queued backup work.
+    if (more && !frozen && !closing) void enqueueMaintenance(maintainRetention, { defer: true }).catch(() => {});
   }
   // Backup readers share maintenance ownership so pruning cannot remove a
   // standalone file midway through a read or race archive-index initialization.
