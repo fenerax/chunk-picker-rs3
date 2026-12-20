@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { renderSignInPage } from '../app/signin-page.mjs';
 import { createAccountPanel } from '../app/web/account-panel.mjs';
 import { createAccountsPanel } from '../app/web/accounts-panel.mjs';
-import { createCharacterForm } from '../app/web/character-menu.mjs';
+import { createCharacterForm, signOutEverywhereControls } from '../app/web/character-menu.mjs';
 import { renderAcceptance, ownerInviteControls } from '../app/web/group-invites.mjs';
 import { initBetaLink } from '../app/web/beta-link.mjs';
 import { handoverControls } from '../app/web/group-handover.mjs';
@@ -390,14 +390,14 @@ for (const compact of [false, true]) test(`sign out posts with same-origin crede
 });
 
 for (const compact of [false, true]) test(`sign out everywhere asks first, posts once confirmed and navigates only on success (${compact ? 'top bar' : 'Settings'})`, async () => {
-  const menu = accountMenu(), calls = [], destinations = [], questions = [];
+  const menu = accountMenu(), calls = [], destinations = [], questions = [], notices = [], shown = 'synthetic-login-a';
   let ok = false, confirmed = false, drained = 0;
-  const panel = createAccountPanel({ el, openDialog() {}, topMenu: menu.topMenu, beforeSignOut: () => { drained++; },
+  const panel = createAccountPanel({ el, openDialog() {}, topMenu: menu.topMenu, beforeSignOut: () => { drained++; }, notice: message => notices.push(message),
     confirmAction: message => { questions.push(message); return confirmed; },
     fetch: async (...args) => { calls.push(args); return { ok }; }, location: { assign: value => destinations.push(value) } });
   panel.setSession({ account: { provider: 'discord' } });
   assert.equal(walk(compact ? menu.content : panel.rows()).some(node => node.textContent === 'Sign out everywhere'), false, 'Single-picker sign-in keeps its menu.');
-  panel.setSession({ multiPicker: true, account: { provider: 'discord' } });
+  panel.setSession({ multiPicker: true, account: { id: shown, provider: 'discord' } });
   const nodes = walk(compact ? menu.content : panel.rows()), button = nodes.find(node => node.textContent === 'Sign out everywhere');
   const error = nodes[nodes.indexOf(button) + 1];
   assert.equal(button.tag, 'button'); assert.equal(button.type, 'button'); assert.equal(button.className, 'secondary-button');
@@ -410,15 +410,34 @@ for (const compact of [false, true]) test(`sign out everywhere asks first, posts
   await button.listeners.click();
   assert.equal(error.hidden, false); assert.match(error.textContent, /Sign out everywhere failed/); assert.equal(button.disabled, false);
   assert.deepEqual(destinations, []);
-  if (compact) { assert.equal(menu.topMenu.open, true); assert.equal(button.focused, true); }
+  if (compact) { assert.equal(menu.topMenu.open, true); assert.equal(button.focused, true); assert.deepEqual(notices, []); }
+  // Settings has closed by now, so the failure is also announced outside it.
+  else assert.deepEqual(notices, ['Sign out everywhere failed. Try again.']);
   ok = true;
   await button.listeners.click();
   assert.equal(error.hidden, true); assert.equal(button.disabled, true); assert.equal(drained, 2);
   assert.deepEqual(destinations, ['/auth/signin']);
-  assert.deepEqual(calls, [
-    ['/auth/signout-everywhere', { method: 'POST', credentials: 'same-origin' }],
-    ['/auth/signout-everywhere', { method: 'POST', credentials: 'same-origin' }],
-  ]);
+  // The request names the login the panel showed, so a tab that switched logins is refused.
+  const request = ['/auth/signout-everywhere', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accountId: shown }) }];
+  assert.deepEqual(calls, [request, request]);
+});
+
+test('sign out everywhere on the characters page shows the server refusal and stays usable', async () => {
+  const destinations = [], bodies = [];
+  let reply = { ok: false, json: async () => ({ message: 'This browser is now signed in to a different login. Reload the page and try again.' }) };
+  const [button, error] = signOutEverywhereControls({ el, accountId: 'synthetic-login-b', confirmAction: () => true,
+    fetch: async (_route, init) => { bodies.push(JSON.parse(init.body)); return reply; }, location: { assign: value => destinations.push(value) } });
+  assert.equal(button.textContent, 'Sign out everywhere'); assert.equal(error.attributes.role, 'alert'); assert.equal(error.hidden, true);
+  await button.listeners.click();
+  assert.equal(error.hidden, false); assert.equal(error.textContent, 'This browser is now signed in to a different login. Reload the page and try again.');
+  assert.equal(button.disabled, false); assert.deepEqual(destinations, []);
+  reply = { ok: false, json: async () => { throw new SyntaxError('not JSON'); } };
+  await button.listeners.click();
+  assert.equal(error.textContent, 'Sign out everywhere failed. Try again.');
+  reply = { ok: true };
+  await button.listeners.click();
+  assert.deepEqual(destinations, ['/auth/signin']);
+  assert.deepEqual(bodies, Array(3).fill({ accountId: 'synthetic-login-b' }));
 });
 
 test('sign-in HTML escapes messages and headings and restricts provider links under a script-free page', () => {

@@ -200,15 +200,22 @@ test('MP12B: sessions rotate, logout revokes its token, and refused character de
 test('sign out everywhere ends every session of the signed-in login, including the current one', async t => {
   const f = await fixture(t), first = await f.login(FIRST), second = await f.login(FIRST), other = await f.login(SECOND);
   for (const cookie of [first, second, other]) assert.equal((await f.send('/api/session', cookie)).status, 200);
-  const done = await f.send('/auth/signout-everywhere', first, { body: {} });
+  const firstId = (await f.send('/api/session', first)).json().account.id, otherId = (await f.send('/api/session', other)).json().account.id;
+  // A page still showing another login cannot sign this one out; neither can a request that names none.
+  for (const body of [{ accountId: otherId }, {}, { accountId: firstId, extra: true }]) {
+    const stale = await f.send('/auth/signout-everywhere', first, { body });
+    assert.equal(stale.status, 409, stale.text); assert.match(stale.json().message, /different login\. Reload the page/);
+  }
+  for (const cookie of [first, second, other]) assert.equal((await f.send('/api/session', cookie)).status, 200);
+  const done = await f.send('/auth/signout-everywhere', first, { body: { accountId: firstId } });
   assert.equal(done.status, 303, done.text); assert.equal(done.headers.location, '/auth/signin');
   assert.match(done.headers['set-cookie'].find(value => value.startsWith('duo_access=')), /Max-Age=0/);
   assert.equal((await f.send('/api/session', first)).status, 401);
   assert.equal((await f.send('/api/session', second)).status, 401);
   assert.equal((await f.send('/api/session', other)).status, 200, 'Other logins keep their sessions.');
   // Signed-out requests and cross-site posts change nothing.
-  assert.equal((await f.send('/auth/signout-everywhere', first, { body: {} })).status, 401);
-  assert.equal((await f.send('/auth/signout-everywhere', other, { body: {}, headers: { Origin: 'https://evil.example' } })).status, 403);
+  assert.equal((await f.send('/auth/signout-everywhere', first, { body: { accountId: firstId } })).status, 401);
+  assert.equal((await f.send('/auth/signout-everywhere', other, { body: { accountId: otherId }, headers: { Origin: 'https://evil.example' } })).status, 403);
   assert.equal((await f.send('/api/session', other)).status, 200);
   assert.equal((await f.send('/api/session', await f.login(FIRST))).status, 200, 'The login can sign in again.');
 });

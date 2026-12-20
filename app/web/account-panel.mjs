@@ -1,4 +1,4 @@
-import { characterLabel, characterDetails, createCharacterForm } from './character-menu.mjs';
+import { characterLabel, characterDetails, createCharacterForm, signOutEverywhereControls } from './character-menu.mjs';
 import { ownerInviteControls } from './group-invites.mjs';
 import { handoverControls } from './group-handover.mjs';
 import { departureControls } from './group-departure.mjs';
@@ -128,20 +128,9 @@ export function createAccountPanel({ el, openDialog, closeDialog = () => {}, not
           if (compact && topMenu) { topMenu.open = true; signout.focus(); }
         }
       });
-      const everywhereError = el('p', undefined, 'field-help'); everywhereError.setAttribute('role', 'alert'); everywhereError.hidden = true;
-      const everywhere = actionButton('Sign out everywhere', async () => {
-        if (everywhere.disabled || !confirmAction('Sign out this login on every device and browser, including this one? Your characters and maps are kept. You can sign in again at any time.')) return;
-        everywhere.disabled = true; everywhereError.hidden = true;
-        try {
-          await beforeSignOut();
-          const response = await fetch('/auth/signout-everywhere', { method: 'POST', credentials: 'same-origin' });
-          if (!response.ok) throw new Error('Sign out everywhere failed. Try again.');
-          location.assign('/auth/signin');
-        } catch {
-          everywhereError.textContent = 'Sign out everywhere failed. Try again.'; everywhereError.hidden = false; everywhere.disabled = false;
-          if (compact && topMenu) { topMenu.open = true; everywhere.focus(); }
-        }
-      });
+      const [everywhere, everywhereError] = signOutEverywhereControls({ el, accountId: session.accountId ?? session.account.id, fetch, location, confirmAction, beforeSignOut,
+        // Settings closes before the request, so its failure is also announced outside the dialog.
+        onFailure: (message, button) => { if (compact && topMenu) { topMenu.open = true; button.focus(); } else notice(message); } });
       // Multi-picker logins only; single-picker account markup stays unchanged.
       if (session.multiPicker) actions.append(everywhere, everywhereError);
     } else {

@@ -3,6 +3,33 @@ import { deletionControls } from './character-deletion.mjs';
 export const characterLabel = (character, index) => `${character.runescapeName ?? 'Unnamed character'} · Character ${index + 1}`;
 export const characterDetails = character => `${character.groupLabel} · ${character.playerCount} ${character.playerCount === 1 ? 'player' : 'players'} · ${character.role ?? 'unavailable'}`;
 
+const SIGN_OUT_EVERYWHERE_FAILED = 'Sign out everywhere failed. Try again.';
+
+// Confirmed "Sign out everywhere" for the login shown on this page. The request
+// names that login, so a tab that has since switched logins cannot sign out another.
+export function signOutEverywhereControls({ el, accountId, fetch = globalThis.fetch, location = globalThis.location, confirmAction = message => globalThis.confirm(message), beforeSignOut = async () => {}, onFailure = () => {} }) {
+  const button = el('button', 'Sign out everywhere', 'secondary-button'); button.type = 'button';
+  const error = el('p', undefined, 'field-help'); error.setAttribute('role', 'alert'); error.hidden = true;
+  button.addEventListener('click', async () => {
+    if (button.disabled || !confirmAction('Sign out this login on every device and browser, including this one? Your characters and maps are kept. You can sign in again at any time.')) return;
+    button.disabled = true; error.hidden = true;
+    try {
+      await beforeSignOut();
+      const response = await fetch('/auth/signout-everywhere', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accountId }) });
+      if (!response.ok) {
+        let message; try { message = (await response.json())?.message; } catch {}
+        throw new Error(typeof message === 'string' && message ? message : SIGN_OUT_EVERYWHERE_FAILED);
+      }
+      location.assign('/auth/signin');
+    } catch (failure) {
+      error.textContent = failure?.message && failure.name === 'Error' ? failure.message : SIGN_OUT_EVERYWHERE_FAILED;
+      error.hidden = false; button.disabled = false;
+      onFailure(error.textContent, button);
+    }
+  });
+  return [button, error];
+}
+
 export function createCharacterForm({ el, accountId, onCreated, fetch = globalThis.fetch, storage = globalThis.sessionStorage, randomId = () => globalThis.crypto.randomUUID() }) {
   const key = `picker.character-creation.${accountId}`;
   let draft;
@@ -62,6 +89,7 @@ if (globalThis.document?.getElementById('characters')) {
         });
       }
       document.getElementById('add-character').append(createCharacterForm({ el, accountId: value.accountId, onCreated: character => location.assign(character.href) }));
+      rows.append(...signOutEverywhereControls({ el, accountId: value.accountId }));
       const deletion = el('details'), summary = el('summary', 'Delete login'); deletion.append(summary);
       deletion.addEventListener('toggle', () => { if (deletion.open && deletion.children.length === 1) deletion.append(deletionControls({ el, kind: 'account' })); });
       rows.append(deletion);
