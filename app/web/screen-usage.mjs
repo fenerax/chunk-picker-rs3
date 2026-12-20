@@ -22,7 +22,7 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
   }
   function settingsRow() {
     const row = c.el('div', undefined, 'rule-row settings-option'), text = c.el('div', undefined, 'field-copy');
-    text.append(c.el('strong', 'Count which windows I use'), c.el('p', 'Only the administrator can see usage counts and combined action times, failures and repeated clicks. These stay on this picker. Switch off to stop sharing them.', 'field-help'));
+    text.append(c.el('strong', 'Count which windows I use'), c.el('p', 'Only the administrator can see usage counts and combined action times, failures and repeated clicks. These stay on this picker. Switch off to stop sharing them.', 'field-help'), Object.assign(c.el('a', 'What this site stores', 'standalone-link'), { href: '/privacy', target: '_blank', rel: 'noopener noreferrer' }));
     const input = c.input('checkbox'); input.id = 'usage-enabled'; input.setAttribute('role', 'switch');
     input.setAttribute('aria-label', 'Count which windows I use'); input.checked = counter.enabled;
     input.addEventListener('change', () => counter.setEnabled(input.checked)); row.append(text, input);

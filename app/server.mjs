@@ -56,6 +56,7 @@ import { createRepresentation, createResponseCache, RESPONSE_CACHE_DEFAULTS } fr
 import { startEarlyServer, reuseEquivalentDataset } from './startup.mjs';
 import { buildXpChoiceCatalogue } from './core/xp-choices.mjs';
 import { createArtProvider } from './art-provider.mjs';
+import { siteNoticeSettings } from './privacy-page.mjs';
 
 // Operator-supplied context adapter; HTTP input cannot select it.
 export const frontDoorIngressProtocol = 1;
@@ -116,7 +117,9 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
   // Optional second listener on 127.0.0.1 for Tailscale Funnel, which can only proxy to loopback.
   loopbackPort = process.env.RS3_LOOPBACK_PORT ? Number(process.env.RS3_LOOPBACK_PORT) : undefined,
   loopbackRole = process.env.RS3_LOOPBACK_ROLE ?? 'private',
-  signIn = process.env.RS3_SIGNIN ?? 'off', signInProvider, adminAccountIds = process.env.RS3_ADMIN_ACCOUNT_IDS, multiPicker, backupRetentionMs, guestOptions,
+  signIn = process.env.RS3_SIGNIN ?? 'off', signInProvider,
+  // Shown on /privacy and the sign-in pages; plain text or an http(s) address.
+  operatorContact = process.env.RS3_OPERATOR_CONTACT, statusUrl = process.env.RS3_STATUS_URL, dataLocation = process.env.RS3_DATA_LOCATION, adminAccountIds = process.env.RS3_ADMIN_ACCOUNT_IDS, multiPicker, backupRetentionMs, guestOptions,
   httpServer, httpLoopbackServer, startupConnections, onRequestHandler, startupSignal,
   testEventTransform,
   // Operator capability only: no HTTP endpoint can acquire writer ownership.
@@ -188,6 +191,10 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
   ingressRole = normalizeIngressRole(ingressRole);
   loopbackRole = normalizeIngressRole(loopbackRole);
   if (!['off', 'optional', 'required'].includes(signIn)) throw new TypeError('RS3_SIGNIN must be off, optional or required.');
+  // Without multi-picker this option has never been checked at startup, so an
+  // unusable value only leaves the period unstated on the notice.
+  const statedRetentionMs = multiPicker || (Number.isSafeInteger(backupRetentionMs) && backupRetentionMs > 0) ? backupRetentionMs : undefined;
+  const siteNotice = siteNoticeSettings({ operatorContact, statusUrl, dataLocation, backupRetentionMs: statedRetentionMs });
   // MP7: one enabled-mode budget for the full server lifetime.
   if (multiPicker) admissionMode(multiPicker);
   const pickerLimits = multiPicker ? createPickerLimits(multiPicker) : undefined;
@@ -385,7 +392,7 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
   const usageAdmission = createUsageRateLimit({ ...(now === undefined ? {} : { now: () => typeof now === 'function' ? now() : now }), ...usageRateLimits });
   const guestModeEnabled = process.env.RS3_GUEST_MODE === '1';
   const runtime = {
-    guestModeEnabled,
+    guestModeEnabled, siteNotice,
     timings, deepProfiles, dataset, indexedWorld, ruleRegistry, taskWorker, taskWorkerOptions, parsedDefinitions,
     guestDatasetOptions: datasetOptions,
     parsedTaskMap, identityHistory, migrateState, registry, xpChoiceCatalogue, sandboxCatalogue,
@@ -484,7 +491,7 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
       revokeAccount: id => context.revokeDeletedAccount(id) });
     await syncLegacy();
     await pickerLimits.initialize(pickerRegistry);
-    pickerRouter = createPickerRouter({ registry: pickerRegistry, legacy: context, pickerLimits,
+    pickerRouter = createPickerRouter({ registry: pickerRegistry, legacy: context, pickerLimits, siteNotice,
       publicOrigin, requestContextFor, backupRetentionMs, onAdmission: multiPicker.onAdmission, admissionClock: schedulingClock,
       importBodyClock: multiPicker.importBodyClock, onImportBodyChunk: multiPicker.onImportBodyChunk, coldOpenAdmission: multiPicker.coldOpenAdmission, unauthenticated: key => limits.unauthenticated(key), maxOpenContexts: multiPicker.maxOpenContexts, idleCloseMs: multiPicker.idleCloseMs, maxConcurrentImports: multiPicker.maxConcurrentImports,
       openContext: async pickerId => {

@@ -36,6 +36,7 @@ import { openStore } from './storage/store.mjs';
 import { openInviteStore } from './storage/invites.mjs';
 import { openAccountStore } from './storage/accounts.mjs';
 import { openSignIn } from './signin.mjs';
+import { handlePrivacyRoute } from './privacy-page.mjs';
 import { openFeedbackStore } from './storage/feedback.mjs';
 import { openUsageRoute } from './usage-route.mjs';
 import { openUsageStore } from './storage/usage.mjs';
@@ -119,7 +120,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     originalSyncIntegration: configuredOriginalSync, privateAddon, appVersion, browserDataset: sharedBrowserDataset, webRoot, art,
     loadChunkSections, loadMapInfo, loadNpcShopInfo, loadArchaeology, loadInteriors,
     iconCatalogue, terrainCatalogue, trainingCatalogue, membersStartBanks,
-    limits, admitStream: legacyAdmitStream, usageAdmission, requestContextFor, pickerLimits, guestModeEnabled,
+    limits, admitStream: legacyAdmitStream, usageAdmission, requestContextFor, pickerLimits, guestModeEnabled, siteNotice,
   } = runtime;
   // Uploaded gameplay (whole-save restore, member restore and import) is never
   // authority to use the operator's source integration. Only legacy owns it.
@@ -394,7 +395,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     accounts = await openAccountStore({ dataDir });
     invites = await openInviteStore({ dataDir, masterToken: token, masterLabel: dataset.gameDefaults.masterLabel, accounts, signInMode: signIn, pickerRegistry: pickerRouting?.registry, adminAccountIds });
     if (pickerRouting?.authenticate) invites.authenticate = (request, security) => pickerRouting.authenticate(request, security, pickerId);
-    signInFlow = await openSignIn({ publicOrigin, mode: signIn, accounts, invites, provider: signInProvider, guestModeEnabled,
+    signInFlow = await openSignIn({ publicOrigin, mode: signIn, accounts, invites, provider: signInProvider, guestModeEnabled, siteNotice,
       unauthenticated: key => limits.unauthenticated(key), checkRequestOrigin, serializeMutation, webRoot, pickerRegistry: pickerLimits && pickerRouting?.registry ? pickerLimits.provisioningRegistry(pickerRouting.registry) : pickerRouting?.registry, syncLegacy: pickerRouting?.syncLegacy, reclaimIdentity: pickerRouting?.reclaimIdentity, groupInvites: pickerRouting?.groupInvites });
     feedback = sharedFeedback ? undefined : await openFeedbackStore({ dataDir });
     const usageMembers = () => store.getCalculationSnapshot().members;
@@ -1434,6 +1435,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         response.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': 'public, max-age=86400' });
         response.end(request.method === 'HEAD' ? undefined : bytes); return;
       }
+      if (handlePrivacyRoute(request, response, route, siteNotice)) return;
       if (await gamePlugin.handle(request, response, { route, security, closed })) return;
       if (await overlays.handle(request, response, { route, security, closed })) return;
       const authRoute = route.startsWith('/auth/');

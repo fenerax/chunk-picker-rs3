@@ -262,7 +262,7 @@ test('permanent native overflow gate', { timeout: 120000 }, async t => {
       const selector = entry === 'coordination' ? '.duo-catchup a,.duo-live a' : '#dialog-content a[target=_blank]';
       const links = await browser.evaluate(`(()=>{const nodes=[...document.querySelectorAll(${JSON.stringify(selector)})];nodes.forEach((n,i)=>n.id='overflow-link-'+i);return nodes.map(n=>({id:n.id,text:n.textContent}));})()`);
       assert.deepEqual(links.map(link=>link.text), entry==='coordination'?['Open History','Open History']:entry==='task-detail'?['Open RuneScape Wiki']:
-        ['Jagex Fan Content Policy','Mejrs mapping project','RuneScape Wiki mapping project','Weird Gloop','Terrain repository','Pin snapshot and labels','Wiki icon legend and file credits','Wiki licensing policy'], 'complete standalone action set');
+        ['What this site stores','Jagex Fan Content Policy','Mejrs mapping project','RuneScape Wiki mapping project','Weird Gloop','Terrain repository','Pin snapshot and labels','Wiki icon legend and file credits','Wiki licensing policy'], 'complete standalone action set');
       for (const [index,{id}] of links.entries()) {
         await browser.evaluate(`document.getElementById(${JSON.stringify(id)}).scrollIntoView({block:'center'})`);
         if(index===0){await shot(`DA2-05-${entry}__${width}x${height}`);if(entry==='coordination')await shot(`DA2-05__${width}x${height}`);}

@@ -48,4 +48,10 @@
 .account-row .form-actions{margin-top:var(--space-5);flex-wrap:wrap}
 .account-confirmation{margin-top:var(--space-5)}
 .account-danger{color:var(--danger)}
+.signin-notice{overflow-wrap:anywhere}
+.privacy-content{width:min(100%,40rem)}
+.privacy-content h2{font-family:"Palatino Linotype","Book Antiqua",Palatino,Georgia,serif;font-size:1.25rem;font-weight:600;margin:2rem 0 .5rem}
+.privacy-content ul{margin:0;padding-left:1.25rem}
+.privacy-content li{margin:.4rem 0;overflow-wrap:anywhere}
+.privacy-content p{overflow-wrap:anywhere}
 @media(max-width:500px){.signin-content{padding:2rem 1.25rem}.signin-brand{margin-bottom:2rem}.account-row .form-actions button{min-height:44px}.account-actions{align-items:flex-start;flex-direction:column}}

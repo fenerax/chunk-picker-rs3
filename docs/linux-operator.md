@@ -68,7 +68,9 @@ pointer. Restrict who can invoke the root operator commands.
 Set `RS3_OPERATOR_CONFIG=/etc/chunk-picker/operator.json` in `runtime.env`.
 The units name environment **files** only; host values and credentials belong
 in local configuration. Optional sign-in environment uses the app's existing
-`RS3_SIGNIN` and provider client ID/secret-file settings. Worker mode is always
+`RS3_SIGNIN` and provider client ID/secret-file settings, plus the optional data
+notice settings `RS3_OPERATOR_CONTACT`, `RS3_STATUS_URL` and `RS3_DATA_LOCATION`
+(see [sharing](sharing.md#data-notice-and-operator-contact)). Worker mode is always
 `process`, matching the current Windows model rather than Linux's thread default.
 
 An operator settings file has this shape. Replace placeholders locally:

@@ -212,6 +212,39 @@ restart after changing them. Keep secrets out of URLs, command arguments, logs,
 screenshots and receipts. The public proxy must preserve the public Host and HTTPS
 scheme. Keep master-token operator calls on the separate private listener.
 
+### Data notice and operator contact
+
+`/privacy` is a short page that tells visitors what the site stores, who can
+see it, how long it is kept and how to delete it. It is served without a session
+in every sign-in mode, including invite-only multi-picker hosting. The sign-in
+page, the beta landing page, group invitations shown before sign-in, Your
+characters, About, the Feedback form and the usage setting link to it. Its text
+lives in `app/privacy-page.mjs`; review it before inviting testers.
+
+Three optional settings fill in deployment facts. Markup (`<` or `>`) and
+control characters refuse startup. `RS3_OPERATOR_CONTACT` and
+`RS3_DATA_LOCATION` allow at most 200 characters; `RS3_STATUS_URL` allows 300.
+
+```text
+RS3_OPERATOR_CONTACT=<how testers reach the operator, or an http(s) address>
+RS3_STATUS_URL=<http(s) address of a status or announcement page>
+RS3_DATA_LOCATION=<where the server and its backups are kept>
+```
+
+`RS3_STATUS_URL` must be an `http` or `https` address without credentials, at
+most 300 characters. A contact that is a single word starting with a scheme
+(`name:`) must be such an address and is shown as a link; other contacts are
+shown as text. A contact or data location that contains any address with
+sign-in details, in any spelling a browser accepts, refuses startup. The contact and status link also appear
+on the sign-in and beta landing pages. Without a contact, pages say "Contact the
+person who invited you or who runs this site." The backup period shown on
+`/privacy` is the configured `backupRetentionMs` that deletion review also
+discloses, presented as the operator's stated policy: the picker does not
+enforce it. It is shown in days, hours, minutes, seconds or milliseconds. Without it, the page says no period has been stated. Without multi-picker,
+a value that is not a positive whole number of milliseconds is treated the same
+way instead of refusing startup. The page
+inlines the sign-in styles, so it looks the same with sign-in off.
+
 ### Accounts and recovery
 
 The signed-in provider appears at the right of the top bar. Open it to link another
