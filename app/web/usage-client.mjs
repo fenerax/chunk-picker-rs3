@@ -1,42 +1,59 @@
 import { usageById } from './usage-catalogue.mjs';
 
 export const USAGE_STORAGE_KEY = 'picker.usage-enabled';
+// Counting is on unless the person switches it off. Changing this one value
+// changes the default for new logins and browsers; explicit choices stay.
+export const USAGE_COUNTING_DEFAULT = true;
+// A login choice that the server has not confirmed yet. Picker teardown never clears it.
+export const usageLoginKey = accountId => `${USAGE_STORAGE_KEY}.login.${accountId}`;
+// Logins whose opt-out an earlier release kept under a character scope, noted before
+// startup clears that scope.
+export const USAGE_LEGACY_OFF_KEY = `${USAGE_STORAGE_KEY}.legacy-off`;
 export const usageDevice = width => width < 768 ? 'phone' : 'desktop';
+const storedChoice = value => value === 'false' ? false : value === 'true' ? true : USAGE_COUNTING_DEFAULT;
 
 // The buffer contains only daily totals. Neither DOM values nor event objects enter it.
-export function createUsageCounter({ storage, actor, width, onDisable, now = () => new Date(),
+// With waitForPreference, nothing is counted or sent until usePreference or useStorage
+// says where the person's choice lives.
+export function createUsageCounter({ storage, actor, width, onDisable, now = () => new Date(), waitForPreference = false, beforeFlush, deferFlush,
   fetch = globalThis.fetch, beacon, schedule = globalThis.setInterval, cancel = globalThis.clearInterval }) {
-  let enabled = true, timer, sending = false, epoch = 0, localOnly = false;
+  let enabled = USAGE_COUNTING_DEFAULT, timer, sending = false, epoch = 0, localOnly = false, ready = !waitForPreference, save;
   const pending = new Map();
-  try { enabled = storage?.getItem(USAGE_STORAGE_KEY) !== 'false'; } catch {}
+  try { enabled = storedChoice(storage?.getItem(USAGE_STORAGE_KEY)); } catch {}
   const add = row => {
     const key = JSON.stringify([row.id, row.actor, row.device, row.day]);
     if (!pending.has(key) && pending.size >= 200) return;
     const previous = pending.get(key)?.count ?? 0;
     pending.set(key, { ...row, count: Math.min(1000, previous + row.count) });
   };
+  function apply(next) {
+    if (next === enabled) return;
+    enabled = next; epoch++;
+    if (!enabled) { pending.clear(); onDisable?.(); }
+  }
   function count(id) {
-    if (!enabled || !usageById.has(id)) return;
+    if (!ready || !enabled || !usageById.has(id)) return;
     const person = actor(); if (!person) return;
     add({ id, actor: person, device: usageDevice(width()), day: now().toISOString().slice(0, 10), count: 1 });
   }
   function setEnabled(value) {
     enabled = value === true; epoch++;
     if (!enabled) { pending.clear(); onDisable?.(); }
+    if (save) { void save(enabled); return; }
     try { storage?.setItem(USAGE_STORAGE_KEY, String(enabled)); localOnly = false; } catch { localOnly = true; }
   }
   function refreshPreference() {
-    if (!storage || localOnly) return;
-    try {
-      const next = storage?.getItem(USAGE_STORAGE_KEY) !== 'false';
-      if (next !== enabled) {
-        enabled = next; epoch++;
-        if (!enabled) { pending.clear(); onDisable?.(); }
-      }
-    } catch {}
+    if (save || !storage || localOnly) return;
+    try { apply(storedChoice(storage?.getItem(USAGE_STORAGE_KEY))); } catch {}
   }
+  // The login's choice is kept by the server; the browser only mirrors it.
+  function usePreference({ enabled: value, save: store }) { save = store; localOnly = false; apply(value === true); ready = true; }
+  function useStorage(next) { storage = next; save = undefined; localOnly = false; refreshPreference(); ready = true; }
   async function flush(onHide = false) {
+    if (!ready) return;
+    beforeFlush?.();
     refreshPreference();
+    if (deferFlush?.()) return;
     if (!enabled || !pending.size || (!onHide && sending)) return;
     const rows = [...pending.values()], body = JSON.stringify({ counts: rows }), version = epoch;
     if (onHide && beacon) {
@@ -47,10 +64,16 @@ export function createUsageCounter({ storage, actor, width, onDisable, now = () 
       const result = await fetch('/api/usage', { method: 'POST', credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' }, body, keepalive: true });
       if (!result.ok && enabled && epoch === version && (result.status >= 500 || result.status === 429)) rows.forEach(add);
+      // Another device of the same login switched counting off.
+      if (result.ok && save && typeof result.json === 'function') {
+        try { const off = (await result.json())?.usageCounting?.enabled === false; if (off && epoch === version) apply(false); } catch {}
+      }
     } catch { if (enabled && epoch === version) rows.forEach(add); }
     finally { sending = false; }
   }
-  return { count, flush, setEnabled, refreshPreference, get enabled() { return enabled; },
+  // Until the choice is known, everything that asks (including action timings) sees counting off.
+  return { count, flush, setEnabled, refreshPreference, usePreference, useStorage, apply, get enabled() { return ready && enabled; },
+    get scope() { return save ? 'login' : 'browser'; },
     start() { if (!timer) timer = schedule(() => { void flush(); }, 60000); },
     stop() { if (timer) cancel(timer); timer = undefined; },
   };

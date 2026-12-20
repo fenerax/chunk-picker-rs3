@@ -102,7 +102,7 @@ export function createScreenStartup(c) {
       for (const pending of [preloadedState, preloadedDefinitions, preloadedRules, preloadedDisplayWorld]) pending.catch(() => {});
       if (/^[a-f0-9]{64}$/.test(pinnedCatalogue) && c.taskCatalogue && !c.taskCatalogue.ready()) void c.taskCatalogue.load();
     }
-    const viewerSession = invites.loadSession(read).then(session => { setStartupSession(session); if (session.multiPicker) c.panelContext?.pickerSession.initialize(session); c.applySession(session); account.setSession(session); accounts.setSession(session); if (c.$('overlays-open')) c.$('overlays-open').hidden = !c.sessionAdmin; feedbackSessionReady = true; feedbackPanel.setSession(session); return session; });
+    const viewerSession = invites.loadSession(read).then(session => { setStartupSession(session); c.usage?.stageLegacy?.(); if (session.multiPicker) c.panelContext?.pickerSession.initialize(session); c.usage?.applySession?.(session); c.applySession(session); account.setSession(session); accounts.setSession(session); if (c.$('overlays-open')) c.$('overlays-open').hidden = !c.sessionAdmin; feedbackSessionReady = true; feedbackPanel.setSession(session); return session; });
     globalThis.addEventListener?.('pagehide', event => {
       feedbackPanel.pause();
       if (!event.persisted) { startup.abort(); c.taskController?.abort(); }

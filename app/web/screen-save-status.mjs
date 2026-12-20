@@ -126,6 +126,7 @@ export function createScreenPickerSession(c, { fetch = (...args) => globalThis.f
     if (accountAction) throw new Error('An account change is in progress. Try again after it finishes.');
     if (!checking) checking = withStartupTimeout(async (signal, readJSON) => {
       verifiedAt = -Infinity;
+      const choiceVersion = c.usage?.choiceVersion;
       const response = await fetch('/api/session', { credentials: 'same-origin', cache: 'no-store', signal, headers: scopeHeaders() });
       active();
       if ([401, 403].includes(response.status)) { reload(); throw abandoned(); }
@@ -138,6 +139,7 @@ export function createScreenPickerSession(c, { fetch = (...args) => globalThis.f
       const next = await readJSON(response); active();
       if (!next.multiPicker || identity(next) !== signature) { reload(); throw abandoned(); }
       verifiedAt = now();
+      c.usage?.sessionChecked?.(next, choiceVersion);
     }).finally(() => { checking = undefined; });
     return checking;
   }

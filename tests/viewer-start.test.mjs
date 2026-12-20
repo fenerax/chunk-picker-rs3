@@ -27,9 +27,11 @@ test('feedback context stays usable before map data and personal settings have l
 });
 
 function launch({ remembered = null, session = { admin: false, memberId: 'reed' }, storageBlocked = false, loadSession = async () => session } = {}) {
-  const errors = [], controls = new Map(), overlays = { opens: 0 };
+  const errors = [], controls = new Map(), overlays = { opens: 0 }, usageCalls = [];
   const context = vm.createContext({
     backupStatus: { start() {} },
+    // Usage counting has its own tests; startup only tells it which session loaded.
+    usage: { stageLegacy() { usageCalls.push('stage'); }, applySession(session) { usageCalls.push(session); } },
     streamSafe: { sessionReady() {}, refreshFromStorage() {} }, feedbackPanel: { setSession() {}, start() {}, pause() {}, stop() {} },
     feedbackSessionReady: false,
     dataset: undefined, taskCatalogue: undefined, bindTaskViewPreferences() {}, savedTaskPath: undefined, startupTaskPrefetch: undefined,
@@ -51,7 +53,7 @@ function launch({ remembered = null, session = { admin: false, memberId: 'reed' 
   });
   vm.runInContext(screenFunctionSource(graph,'applySession'),context);
   const pending = vm.runInContext(`(async () => { ${bootstrap}\nreturn { selected: memberId, admin: sessionAdmin, linked: sessionMember }; })()`, context);
-  return { context, pending, errors, controls, overlays };
+  return { context, pending, errors, controls, overlays, usageCalls };
 }
 
 test('OBS link management is visible and opens only for an administrator session', async () => {
@@ -70,9 +72,11 @@ test('fresh player-linked invite opens its own map after waiting for the viewer 
   await new Promise(done => setImmediate(done));
   assert.equal(h.context.memberId, undefined, 'a quick state response cannot select the first player early');
   assert.equal(h.context.feedbackSessionReady, false, 'feedback controls wait for session permissions');
+  assert.deepEqual(h.usageCalls, [], 'usage counting waits for the session too');
   resolve({ admin: false, memberId: 'reed' });
   assert.equal((await h.pending).selected, 'reed');
   assert.equal(h.context.feedbackSessionReady, true);
+  assert.deepEqual(h.usageCalls, ['stage', { admin: false, memberId: 'reed' }], 'the loaded session reaches usage counting once');
 });
 
 test('valid remembered selection takes precedence over the linked player', async () => {

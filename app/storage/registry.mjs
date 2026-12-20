@@ -13,6 +13,7 @@ import { validateRetirements, migrateRetirements, registryV5, slotKey, reservedR
 import { deletionPlan, requireLoginDeletionReady } from './character-deletions.mjs';
 import { createLoginStorageBudget, loginStorageBudget } from './login-storage-budget.mjs';
 import { admissionMode, BETA_LINK_FILE, createBetaLinks } from './beta-links.mjs';
+import { createUsagePreferences, USAGE_PREFERENCE_FILE } from './usage-preferences.mjs';
 
 const PICKER = /^p_[0-9a-f]{32}$/;
 const HASH = /^[0-9a-f]{64}$/;
@@ -221,7 +222,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
   }
   const releases = [];
   let current, ledger, queue = Promise.resolve(), closed = false, failed = false, closing;
-  let lifecycleCapture = false, retained, betaLinks;
+  let lifecycleCapture = false, retained, betaLinks, usagePreferences;
   let providerIndex, capabilityIndex, accountIndex, pickerIndex, memberAccounts, tombstoneIndex, retiredAccounts, issuedIds, capCounts, characterIndex;
   const file = path.join(registryDir, 'registry.json'), ledgerFile = path.join(tombstoneDir, 'ledger.json');
   const timestamp = () => new Date(now()).toISOString();
@@ -662,6 +663,9 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       const betaFile = path.join(registryDir, BETA_LINK_FILE);
       betaLinks = createBetaLinks({ file: betaFile, document: await load(betaFile), now, poison: () => { failed = true; } });
       await betaLinks.recover(id => current.accounts.some(a => a.id === id));
+      const preferenceFile = path.join(registryDir, USAGE_PREFERENCE_FILE);
+      usagePreferences = createUsagePreferences({ file: preferenceFile, document: await load(preferenceFile), poison: () => { failed = true; } });
+      await usagePreferences.prune(id => current.accounts.some(a => a.id === id));
     }
     if (!recoveryOnly) {
       for (const account of [...current.accounts]) if (account.pendingCreation && !loginDeleting(account.id)) await createCharacter(account.id, { requestId: account.pendingCreation.requestId, runescapeName: account.pendingCreation.runescapeName, acknowledgeDuplicate: true });
@@ -677,6 +681,12 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     listBetaLinks() { return enqueue(() => betaLinks.list()); },
     issueBetaLink(input) { return enqueue(() => betaLinks.issue(input)); },
     revokeBetaLink(id) { return enqueue(() => betaLinks.revoke(id)); },
+    usageCounting(accountId) { usable(); return usagePreferences.get(accountId); },
+    setUsageCounting(accountId, enabled) { return enqueue(async () => {
+      requireAccount(current, accountId);
+      await usagePreferences.set(accountId, enabled, id => current.accounts.some(a => a.id === id));
+      return enabled;
+    }); },
     deletionPlan(accountId, input) { usable(); return copy(deletionPlan(current, accountId, input)); },
     deletionTransactions() { usable(); return copy(ledger.deletions ?? []); },
     getDeletion(id) { usable(); return copy(ledger.deletions?.find(d => d.id === id)); },
@@ -1052,6 +1062,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       const next = copy(ledger);
       retireAccount(next, accountId, runtimePurge);
       await saveLedger(next); onTombstone?.(); await point('account-tombstoned', account?.defaultPickerId ?? null); await applyTombstones();
+      await usagePreferences?.prune(id => current.accounts.some(a => a.id === id));
       return { accountId };
     }); },
     isAccountDeleted(id) { usable(); return retiredAccounts.has(id); },
@@ -1066,7 +1077,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       entry.purgeProgress = purgeProgress; await saveLedger(next);
       await point(`${kind}-purge-${purgeProgress}`, kind === 'picker' ? id : null);
     }); },
-    reconcileTombstones() { return enqueue(applyTombstones); },
+    reconcileTombstones() { return enqueue(async () => { const result = await applyTombstones(); await usagePreferences?.prune(id => current.accounts.some(a => a.id === id)); return result; }); },
     close() { return closing ??= (async () => {
       closed = true; await queue;
       const results = await Promise.allSettled(releases.reverse().map(release => release()));

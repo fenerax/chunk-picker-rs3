@@ -22,12 +22,27 @@ export function createUsageRateLimit({ now = Date.now, perIdentity = 12, global 
   };
 }
 
-export async function openUsageRoute({ dataDir, members, authenticate, bodyJSON, json, now = Date.now, rateLimits, readOnly = false, storage, admission } = {}) {
+// `logins().enabled(accountId)` is the registry login's choice, or undefined without a registry login.
+export async function openUsageRoute({ dataDir, members, authenticate, bodyJSON, json, now = Date.now, rateLimits, readOnly = false, storage, admission, logins = () => undefined } = {}) {
   const actors = () => (typeof members === 'function' ? members() : members).map(member => member.id);
   storage ??= await openUsageStore({ dataDir, actors, now, readOnly });
   admission ??= createUsageRateLimit({ now, ...rateLimits });
   return {
     async handle(request, response, { route, security, identity, closed, checkRequestOrigin } = {}) {
+      if (route === '/api/usage/preference') {
+        if (request.method !== 'POST') throw failure(405, 'Method not allowed.');
+        checkRequestOrigin(request, security);
+        admission(identity.accountId ? `account:${identity.accountId}` : identity.inviteId ? `invite:${identity.inviteId}` : identity.kind);
+        const body = await bodyJSON(request, 256);
+        if (!body || typeof body !== 'object' || Object.keys(body).length !== 1 || typeof body.enabled !== 'boolean') throw failure(400, 'Choose whether to count windows.');
+        if (closed()) throw failure(503, 'The picker is stopping. Retry after it restarts.');
+        const fresh = authenticate(request, security);
+        if (!fresh) throw failure(401, 'Access required.');
+        const choices = logins();
+        if (fresh.kind !== 'account' || choices?.enabled(fresh.accountId) === undefined) throw failure(404, 'This browser keeps the usage choice for this link.');
+        await choices.set(fresh.accountId, body.enabled);
+        await json(request, response, 200, { usageCounting: { scope: 'login', enabled: body.enabled } }); return true;
+      }
       if (route !== '/api/usage') return false;
       if (!['GET', 'HEAD', 'POST'].includes(request.method)) throw failure(405, 'Method not allowed.');
       if (request.method !== 'POST') {
@@ -47,6 +62,10 @@ export async function openUsageRoute({ dataDir, members, authenticate, bodyJSON,
       if (!fresh) throw failure(401, 'Access required.');
       // The master link belongs to the first player; unlinked invitations stay separate.
       const actor = fresh.readOnly ? 'viewer' : fresh.memberId ?? (fresh.kind === 'master' ? actors()[0] : 'unlinked');
+      // A login that switched counting off contributes nothing, whatever its browsers still send.
+      if (fresh.kind === 'account' && logins()?.enabled(fresh.accountId) === false) {
+        await json(request, response, 200, { accepted: false, usageCounting: { scope: 'login', enabled: false } }); return true;
+      }
       await storage.add(body, actor);
       await json(request, response, 200, { accepted: true }); return true;
     },

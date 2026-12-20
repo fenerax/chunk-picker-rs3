@@ -140,7 +140,7 @@ test('every dispatched API route and gameplay command has an explicit permission
     for (const [route, permission] of Object.entries(routePermissions[method])) {
       assert.ok(['read', 'admin', 'write', 'saved-tasks', 'usage', 'plugin'].includes(permission), `${method} ${route} has a recognized permission`);
       if (permission === 'plugin') assert.ok(['GET /api/plugin/v1/status', 'GET /api/plugin/v1/tasks', 'POST /api/plugin/v1/report'].includes(`${method} ${route}`), 'plugin authentication has exactly three routes');
-      if (permission === 'usage') assert.equal(`${method} ${route}`, 'POST /api/usage', 'viewer telemetry has one exact route');
+      if (permission === 'usage') assert.ok(['POST /api/usage', 'POST /api/usage/preference'].includes(`${method} ${route}`), 'viewer usage has two exact routes: counts and the person\'s own choice');
       assert.equal(apiPermission(method, concrete(route)), permission);
     }
   }
@@ -201,7 +201,7 @@ test('view-only Funnel sessions deny gameplay writes and accept only private usa
   const stateBefore = JSON.stringify(f.application.store.getState());
   const invitesBefore = await readFile(path.join(f.dataDir, 'invites.json'), 'utf8');
   const countRoutes = Object.entries(routePermissions.POST).filter(([, permission]) => permission === 'usage');
-  assert.deepEqual(countRoutes, [['/api/usage', 'usage']], 'usage is the sole viewer POST exception');
+  assert.deepEqual(countRoutes, [['/api/usage', 'usage'], ['/api/usage/preference', 'usage']], 'usage counts and the counting choice are the only viewer POST exceptions');
   for (const [route, permission] of Object.entries(routePermissions.POST)) {
     if (permission === 'usage') continue;
     const response = await f.viewer(concrete(route), {}, { malformed: true });

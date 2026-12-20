@@ -37,6 +37,23 @@ Synthetic coverage: `tests/beta-links.test.mjs`,
 `tests/linux-service-crash.test.mjs`. These are implementation evidence, not a
 live deployment or abuse-load result.
 
+## Usage-count choices
+
+`registryDir/usage-preferences.json` is a proposed new durable file, owned by
+`app/storage/usage-preferences.mjs` under the registry's lifetime writer lock
+and mutation queue. Its JSON schemaVersion is 1 with one `choices` array of
+`{ accountId, enabled }` rows: an explicit usage-count choice per registry
+login, at most 100,000 rows. It holds no provider subject, name or count.
+It sits beside `registry.json` so that the registry and ledger schemas, and
+rollback to an earlier release, are unchanged; an earlier release ignores the
+file. Writes use `writeRegistryJson` and an uncertain write poisons the registry
+until restart. Opening the registry, login deletion and tombstone
+reconciliation drop rows for logins that no longer exist. Service checkpoints
+do not capture the file; after a restore every login falls back to
+`USAGE_COUNTING_DEFAULT`. Like any other leftover, the file must be moved aside
+before a restore into the registry directory.
+Synthetic coverage: `tests/usage-login-preference.test.mjs`.
+
 ## State ownership and hot command reads
 
 Serialized command replies and state snapshots use field serialization from the

@@ -1334,9 +1334,10 @@ Unscoped preferences are not imported into enabled picker scopes.
 
 | Scope | Browser state |
 | --- | --- |
-| Picker | Remembered member; task-view, task-list, group personal and activity filters; completed-review date choice; hide-obtained choice; map activity layers, pin filters, travel lines and membership overlay; recent stickers; viewer preferences (including the theme/IDs record); usage opt-in. |
+| Picker | Remembered member; task-view, task-list, group personal and activity filters; completed-review date choice; hide-obtained choice; map activity layers, pin filters, travel lines and membership overlay; recent stickers; viewer preferences (including the theme/IDs record). |
 | Picker/document | Saved views, task/planning/prediction/inspection caches, drafts, previews, sandbox and review controllers, queued commands, durable recovery, save retry controls, SSE and reconnect/reconciliation timers. A retired document clears its visible game and caches, rejects late responses and cannot bind another picker. |
 | Site UI | Map display sizes/count/place-label visibility; phone/dock layout; settings-section navigation; group-goal disclosure layout; map-control discovery; stream-safe display controls; update/roadmap read position. Saved member preferences remain in their existing server-side game state. |
+| Login or browser | The usage-count switch: kept per registry login on the server (`usage-preferences.json`), otherwise in one browser-wide key; an unconfirmed login choice waits in a browser key that teardown leaves alone. See `docs/usage-counts.md`. |
 | Session coordination | A per-tab active-scope/retirement marker and a site sign-out change notification. These carry coordination metadata, never commands or cached game views. |
 
 Retirement blocks sending first, cancels durable retries and queued writes,

@@ -6,6 +6,7 @@ import { createDeepProfiles } from './deep-profiles.mjs';
 const PROFILE_ENABLED = process.env.RS3_PROFILE === '1';
 const profile = PROFILE_ENABLED ? await import('./profile-spans.mjs') : undefined;
 import { createUsageRateLimit } from './usage-route.mjs';
+import { USAGE_COUNTING_DEFAULT } from './web/usage-client.mjs';
 import { bodyJSON, json } from './picker-context-http.mjs';
 import { httpError, redactInviteTokens, serverReadyMessage, cachedJSON } from './picker-context-http.mjs';
 export { routePermissions, commandPermissions, apiPermission, redactInviteTokens, serverReadyMessage, gzipSavedTaskResult, coordinationView } from './picker-context-http.mjs';
@@ -461,6 +462,12 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
     await pickerRegistry.registerLegacy(plan);
     await pickerRegistry.updateCharacterNames('legacy', context.store.getCalculationSnapshot().readState.members);
   }
+  // Usage counting follows a registry login across characters, devices and releases.
+  // undefined means the session has no registry login, so the browser keeps the choice.
+  const loginUsageCounting = {
+    enabled: accountId => pickerRegistry?.getAccount(accountId) ? pickerRegistry.usageCounting(accountId) ?? USAGE_COUNTING_DEFAULT : undefined,
+    set: (accountId, enabled) => pickerRegistry.setUsageCounting(accountId, enabled),
+  };
   // A single additive, enabled-only field describes the session's own controls.
   function ownerSessionView(identity, security, request) {
     const view = context.sessionView(identity, security);
@@ -469,7 +476,8 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
       : pickerRegistry.listPickers().find(item => item.kind === 'legacy-shared');
     const account = pickerRegistry.getAccount(identity.accountId);
     const membership = account?.memberships.find(item => item.pickerId === picker?.id && item.memberId === (identity.memberId ?? null));
-    return { ...view, ownerControls: { role: membership?.role ?? null, shared: picker?.kind === 'legacy-shared',
+    const counting = identity.kind === 'account' ? loginUsageCounting.enabled(identity.accountId) : undefined;
+    return { ...view, ...(counting === undefined ? {} : { usageCounting: { scope: 'login', enabled: counting } }), ownerControls: { role: membership?.role ?? null, shared: picker?.kind === 'legacy-shared',
       ownsDefaultPicker: pickerRegistry.listPickers().some(item => item.kind === 'default' && item.ownerAccountId === identity.accountId && item.lifecycle === 'active'),
       deletionPaused: picker?.kind === 'legacy-shared',
       backups: backupDeletionDisclosure(backupRetentionMs) }, characterId: identity.characterId ?? null,
@@ -482,7 +490,7 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
       revokeMemberPluginKeys: memberId => pickerRegistry.revokeMemberPluginKeys('legacy', memberId),
       syncCharacterNames: members => pickerRegistry.updateCharacterNames('legacy', members),
       hasDuplicateCharacterName: (accountId, characterId, name) => pickerRegistry.hasDuplicateCharacterName(accountId, characterId, name),
-      sessionView: ownerSessionView,
+      sessionView: ownerSessionView, usageCounting: loginUsageCounting,
       reclaimIdentity: (...args) => pickerRouter.reclaimIdentity(...args),
     };
   }
@@ -528,7 +536,7 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
             }, { operations: beforeCommit ? undefined : Object.freeze(['replace', 'roster', 'departure']) }), retention, runeMetrics, progressSources, originalSync,
             prepareState: prepareOwnedPickerState(pickerDataset, pickerRegistry, pickerId),
             idleMemoryOptions, predictionPrewarm, schedulingClock, commandTaskBudgetMs, publicOrigin, sharedFeedback: () => context.feedback,
-            pickerRouting: { historicalMemberIds: () => pickerRegistry.getPicker(pickerId)?.memberIds, groupOperationPoint: name => pickerRegistry.groupInvitePoint(name, pickerId), writeBlocked: () => pickerRegistry.getPicker(pickerId)?.lifecycle !== 'active' || pickerRegistry.pickerAdmissionPending(pickerId), revokeMemberPluginKeys: memberId => pickerRegistry.revokeMemberPluginKeys(pickerId, memberId), syncCharacterNames: members => pickerRegistry.updateCharacterNames(pickerId, members), hasDuplicateCharacterName: (accountId, characterId, name) => pickerRegistry.hasDuplicateCharacterName(accountId, characterId, name), requiredMemberIds: () => pickerRegistry.listAccounts().flatMap(a => a.memberships.filter(m => m.pickerId === pickerId && m.role !== 'viewer').map(m => m.memberId)), sessionView: ownerSessionView, authenticate: pickerRouter.authenticate, indexKey: pickerRouter.indexKey, removeKey: pickerRouter.removeKey,
+            pickerRouting: { historicalMemberIds: () => pickerRegistry.getPicker(pickerId)?.memberIds, groupOperationPoint: name => pickerRegistry.groupInvitePoint(name, pickerId), writeBlocked: () => pickerRegistry.getPicker(pickerId)?.lifecycle !== 'active' || pickerRegistry.pickerAdmissionPending(pickerId), revokeMemberPluginKeys: memberId => pickerRegistry.revokeMemberPluginKeys(pickerId, memberId), syncCharacterNames: members => pickerRegistry.updateCharacterNames(pickerId, members), hasDuplicateCharacterName: (accountId, characterId, name) => pickerRegistry.hasDuplicateCharacterName(accountId, characterId, name), requiredMemberIds: () => pickerRegistry.listAccounts().flatMap(a => a.memberships.filter(m => m.pickerId === pickerId && m.role !== 'viewer').map(m => m.memberId)), sessionView: ownerSessionView, usageCounting: loginUsageCounting, authenticate: pickerRouter.authenticate, indexKey: pickerRouter.indexKey, removeKey: pickerRouter.removeKey,
               authenticateKey: (request, memberId) => pickerRouter.authenticateKey(request, pickerId, memberId) },
             transport: { savingConnections: transport.savingConnections, requestClose: transport.requestClose } });
           const actual = opened.store.getCalculationSnapshot().members.map(member => member.id);

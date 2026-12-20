@@ -1,8 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { bodyJSON, json, httpError } from './picker-context-http.mjs';
 import { checkRequestOrigin } from './security/request.mjs';
-import { CLIENT_TIMING_MAX_BYTES } from './live-timings.mjs';
+import { CLIENT_TIMING_MAX_BYTES, CLIENT_TIMING_MAX_SAMPLES } from './live-timings.mjs';
 import { createUsageRateLimit } from './usage-route.mjs';
+import { interactionLabels } from './web/usage-catalogue.mjs';
 
 const assets = new Map([['/admin/live-timings', ['live-timings.html', 'text/html']], ['/admin/live-timings.mjs', ['live-timings.mjs', 'text/javascript']], ['/admin/live-timings.css', ['live-timings.css', 'text/css']]]);
 export const isLiveTimingsRoute = route => assets.has(route) || ['/api/admin/live-timings', '/api/admin/cpu-profiles'].includes(route);
@@ -12,7 +13,9 @@ function clientTimingAdmission(timings) {
   if (!limit) { limit = createUsageRateLimit({ perIdentity: 30, global: 1200, windowMs: 60000, maxIdentities: 1000 }); clientTimingLimits.set(timings, limit); }
   return limit;
 }
-export async function serveClientTimings(request, response, { route, identity, security, timings }) {
+// interactionsAllowed: false when the login switched usage counting off; player-action
+// timings from any of its tabs are then dropped, while technical timings are kept.
+export async function serveClientTimings(request, response, { route, identity, security, timings, interactionsAllowed = () => true }) {
   if (route !== '/api/client-timings') return false;
   if (request.method !== 'POST') throw httpError(405, 'Method not allowed.');
   if (!identity || identity.kind === 'plugin') throw httpError(403, 'Access denied.');
@@ -20,7 +23,14 @@ export async function serveClientTimings(request, response, { route, identity, s
   checkRequestOrigin(request, security);
   clientTimingAdmission(timings)(identity.accountId ? `account:${identity.accountId}` : identity.inviteId ? `invite:${identity.inviteId}` : identity.kind);
   const body = await bodyJSON(request, CLIENT_TIMING_MAX_BYTES);
+  let dropped = 0;
+  // An oversized batch is left whole so the usual validation still refuses it.
+  if (Array.isArray(body?.samples) && body.samples.length <= CLIENT_TIMING_MAX_SAMPLES && body.samples.some(sample => Object.hasOwn(interactionLabels, sample?.action)) && !interactionsAllowed(identity)) {
+    const kept = body.samples.filter(sample => !Object.hasOwn(interactionLabels, sample?.action));
+    dropped = body.samples.length - kept.length; body.samples = kept;
+  }
   const result = timings.recordClientBatch(body);
+  if (dropped) result.dropped = dropped;
   await json(request, response, 200, result);
   return true;
 }

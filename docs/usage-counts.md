@@ -49,7 +49,9 @@ metrics for browser loads and server requests continue to work.
 The browser sends batches to the same picker via `POST /api/client-timings`
 about every 30 seconds, when the buffer nears capacity or when the tab hides.
 Busy or offline browsers can lose samples. The server retains only hourly
-aggregates in `live-timings.json` for up to 168 hours. Player actions never
+aggregates in `live-timings.json` for up to 168 hours. For a signed-in login that
+switched counting off, the server also drops player-action samples from any of
+its tabs; technical timings are kept. Player actions never
 enter the timestamped recent-event list or the Usage JSON export. The report
 is server-wide, so it can combine multiple pickers. To clear these reports,
 stop the server and remove `live-timings.json` from its data directory.
@@ -88,14 +90,50 @@ the current partial day.
 ## Turn counting off
 
 Open **More → Settings → Panels** and switch off **Count which windows I use**.
-You can also find it by searching Settings for “count”. It is on by default and
-remembered separately in each browser/device. View-only users have the same
-switch under **More → Usage settings**, without gameplay editing controls.
+You can also find it by searching Settings for “count”. View-only users have the
+same switch under **More → Usage settings**, without gameplay editing controls.
+
+Counting is on by default. The default is the single constant
+`USAGE_COUNTING_DEFAULT` in `app/web/usage-client.mjs`, shared by the browser
+and the server. Changing it affects people who never chose; saved choices stay.
+
+Where the choice is kept depends on how the person signed in:
+
+- **Signed-in logins on a multi-picker site** keep the choice on the server,
+  per login. It follows the person to every character and group, to other
+  browsers and devices, through sign-out, session expiry and new releases.
+  The server discards counts that a browser still sends for a login that
+  switched counting off. Until a page has loaded the login's choice it counts
+  nothing and sends nothing.
+- **Invitation links, the single-picker site and other sessions without such a
+  login** keep the choice in one browser-wide key outside any picker's storage
+  scope. Signing out, switching character or group, and clearing a picker's
+  stored data leave it in place. Clearing the browser's site data removes it,
+  and the default applies again.
 
 Turning it off immediately stops collection and discards unsent counts; it does
 not remove counts already delivered. A request already in flight can still finish.
 Turning it on resumes from that point. The choice also applies to other tabs on
-the same origin. If browser storage is blocked or cleared, the default is on again.
+the same origin.
+
+If the server cannot be reached when a signed-in person switches counting off,
+the browser keeps the unsent “off” under a key that sign-out does not clear,
+applies it on the next page load and retries the save about once a minute.
+An unsent “on” is not kept past the page: the login's choice on the server may
+be a newer “off” from another device, so the next load follows the server.
+While a choice is being saved, counts wait, so a reply about the previous choice
+cannot switch counting off again; a save that stalls gives up after 15 seconds.
+An open page, including an open Settings switch, also follows a choice made on
+another device at its next session check.
+
+Earlier releases kept the choice under each character's storage scope. Before a
+page clears an old scope it notes which logins had switched counting off there.
+The first load signed in as one of those logins saves that “off” to the server,
+then removes the old copies. Only character scopes, which name their login, are
+carried; an “on” is not copied. An old “off” under a scope without a login, such
+as an invitation link, is copied to the browser-wide key before that scope is
+cleared. Sessions without a login copy an old “off” to the browser-wide key once, then remove the old copies, so switching counting
+back on later sticks.
 
 ## View and export
 
@@ -121,7 +159,14 @@ the save revision, History, Undo, live gameplay sync or gameplay backups.
 To delete all counts, stop the picker, delete only `usage.json` in its save
 directory, then restart. Leave `state.json` and the other save files in place.
 A new usage file is created when an enabled device next sends counts. Turn the
-switch off on each device first if you want counting to stay off. Delete any
+switch off first if you want counting to stay off: once per login, or on each
+browser for invitation links.
+
+Signed-in choices live in `usage-preferences.json` in the multi-picker registry
+directory. Each row holds only the internal login ID and on/off. Rows for
+deleted logins are removed when the login is deleted, when deletions are
+reconciled and when the server starts. The file is not part of service
+checkpoints, so a restore from a checkpoint returns everyone to the default. Delete any
 downloaded usage JSON exports separately if you want to remove those copies too.
 
 ## Delivery and limits
@@ -132,6 +177,11 @@ about every 60 seconds and uses `sendBeacon` on `pagehide`, falling back to a
 keepalive request if the beacon cannot be queued. The existing CSP is
 unchanged. The endpoint requires a valid picker session; only administrators can
 read `GET /api/usage`. Its viewer POST exception grants no gameplay permissions.
+Signed-in logins save the switch with `POST /api/usage/preference` and a body of
+exactly `{ "enabled": true }` or `{ "enabled": false }`. It is the only other
+viewer POST exception, changes only the caller's own login and answers 404 for
+sessions without a registry login. The page reads the saved value from
+`usageCounting` in `GET /api/session`.
 
 The server accepts only catalogue ids, known member/viewer actors, phone/desktop,
 valid retained UTC days and integer increments from 1 to 1,000. Payloads allow at
