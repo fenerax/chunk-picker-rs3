@@ -22,7 +22,10 @@ const text = node => all(node).map(node => node.textContent).join(' ');
 const button = (root, label) => all(root).find(node => node.tag === 'button' && node.textContent === label);
 const settle = async () => { for (let index = 0; index < 30; index++) await Promise.resolve(); };
 
-function fixture(t, { viewer = false } = {}) {
+// liveWorlds is the server's deployment switch; most cases describe an approved plugin.
+// An explicit undefined stands for an older server that omits the field.
+function fixture(t, { viewer = false, ...options } = {}) {
+  const liveWorlds = 'liveWorlds' in options ? options.liveWorlds : true;
   const original = Object.fromEntries(['document', 'navigator', 'addEventListener'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   const dialog = new Node('dialog'), document = Object.assign(new Node('document'), { hidden: true });
   const copied = [], posts = [];
@@ -50,7 +53,7 @@ function fixture(t, { viewer = false } = {}) {
     iconLink: (href, label) => Object.assign(new Node('a'), { href, className: 'icon-button', attributes: { 'aria-label': label } }),
     api: async (path, body) => {
       if (body) posts.push({ path, body });
-      if (path === '/api/game-plugin') return { keys: structuredClone(keys), testingModes: { ...testingModes }, positions: [], active: false };
+      if (path === '/api/game-plugin') return { liveWorlds, keys: structuredClone(keys), testingModes: { ...testingModes }, positions: [], active: false };
       if (path === '/api/game-plugin/testing-mode') { testingModes[body.memberId] = body.enabled; return { enabled: body.enabled }; }
       if (path.startsWith('/api/game-plugin/review')) {
         if (nextFailure) { nextFailure = false; throw new Error('Connection interrupted. Retry.'); }
@@ -359,6 +362,31 @@ test('world labels distinguish channel-only id 1 from numbered worlds', async t 
   assert.match(text(root), /· Beta world/);
   assert.match(text(root), /· World 201 \(beta\)/);
   assert.doesNotMatch(text(root), /· World 1\b/);
+});
+
+test('until the plugin is approved for live worlds, the page says reports are held and never shows Live world', async t => {
+  for (const response of [false, undefined]) {
+    const f = fixture(t, { liveWorlds: response });
+    f.setKeys([{ id: 'held-ch', player: 'one', label: 'Held key', createdAt: '2026-10-19T12:00:00Z', lastUsedAt: '2026-10-19T12:05:00Z', lastWorld: { id: 1, beta: false } }]);
+    const preview = f.proposal('review-held', { id: 1, beta: true });
+    preview.achievements = [{ achievementId: 1, title: 'Held achievement', reason: 'beta', world: 'beta', candidates: [{ taskId: 'task-1', label: 'Task 1' }] }];
+    f.setPreview(preview);
+    const root = await f.open();
+    assert.doesNotMatch(text(root), /Live world/);
+    assert.doesNotMatch(text(root), /tick tasks automatically/);
+    assert.match(text(root), /not yet approved for live worlds, so this site holds its reports as beta-world data: nothing is ticked automatically and coins are not recorded/);
+    assert.match(text(root), /Last used [^·]+· Held as beta-world data/);
+    assert.match(text(root), /Received [^·]+· Held as beta-world data/);
+    assert.deepEqual(all(root).filter(node => node.className === 'warning').map(node => node.textContent), [
+      'Held as beta-world data. This site holds every plugin report this way until the game plugin is approved for live worlds. Beta progress may differ from your main account. Check before applying.']);
+    assert.ok(button(root, 'Apply selected'), 'A held review can still be applied after checking it');
+  }
+  const live = fixture(t);
+  live.setKeys([{ id: 'live-ch', player: 'one', label: 'Live key', createdAt: '2026-10-19T12:00:00Z', lastUsedAt: '2026-10-19T12:05:00Z', lastWorld: { id: 1, beta: false } }]);
+  const root = await live.open();
+  assert.match(text(root), /· Live world/);
+  assert.match(text(root), /Live achievement and item matches can tick tasks automatically/);
+  assert.doesNotMatch(text(root), /Held as beta-world data/);
 });
 
 test('an interrupted review can retry the same unchanged preview', async t => {

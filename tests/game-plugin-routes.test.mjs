@@ -11,6 +11,7 @@ import { createServer } from '../app/server.mjs';
 import { createGroupState } from '../app/core/state.mjs';
 import { prepareGameStorage } from '../app/game-profile.mjs';
 import { openStore } from '../app/storage/store.mjs';
+import { runtimeEnvironment } from '../scripts/linux/runtime.mjs';
 
 const sentAt = '2026-10-19T12:00:00Z';
 const report = (seq = 0, extra = {}) => ({ v: 1, seq, sentAt, position: { x: 46, z: 49, floor: 0 }, ...extra });
@@ -19,6 +20,7 @@ const cookieFrom = response => response.headers.get('set-cookie')?.split(';')[0]
 
 async function fixture(t, options = {}) {
   const dataDir = await mkdtemp(path.join(tmpdir(), 'picker-plugin-test-'));
+  // Live-world treatment is a deployment switch; most cases describe an approved plugin.
   const { tokenRandomBytes, ...serverOptions } = options;
   const initialState = createGroupState([{ id: 'actor1', name: 'Player', unlocked: ['11825'], journal: 'Private journal' }, { id: 'reed', name: 'Reed', unlocked: ['11569'] }]);
   if (tokenRandomBytes) {
@@ -28,7 +30,7 @@ async function fixture(t, options = {}) {
   }
   let app, origin;
   async function start(initialState) {
-    app = await createServer({ dataset: fixtureDataset, dataDir, definitions, taskMap: {}, initialState, host: '127.0.0.1', port: 0, publicOrigin: undefined, loopbackPort: undefined, predictionPrewarm: false, ...serverOptions });
+    app = await createServer({ dataset: fixtureDataset, dataDir, definitions, taskMap: {}, initialState, host: '127.0.0.1', port: 0, publicOrigin: undefined, loopbackPort: undefined, predictionPrewarm: false, pluginLiveWorlds: true, ...serverOptions });
     await app.listen(); origin = `http://127.0.0.1:${app.address().port}`;
   }
   await start(initialState);
@@ -85,7 +87,7 @@ test('a reserved-prefix access token draw is retried and the saved token opens p
 test('plugin keys allow self/admin management, enforce three active keys per player, and persist only hashes and revocation', async t => {
   const f = await fixture(t), owner = await f.invite({ label: 'Player', memberId: 'actor1' }), viewer = await f.invite({ label: 'Viewer', viewer: true });
   const self = (route, body) => f.request(route, { body, headers: { Cookie: owner.cookie } });
-  assert.deepEqual(await (await f.admin('/api/game-plugin')).json(), { keys: [], positions: [], active: false });
+  assert.deepEqual(await (await f.admin('/api/game-plugin')).json(), { liveWorlds: true, keys: [], positions: [], active: false });
   assert.equal((await f.request('/api/game-plugin/keys', { body: {}, headers: { 'Content-Type': 'invalid' } })).status, 401);
   for (const body of [{ memberId: 'actor1', label: '' }, { memberId: 'actor1', label: 'x'.repeat(81) }, { memberId: 'actor1', label: 'Bad\nlabel' }, { memberId: 'missing', label: 'Plugin' }, { memberId: 'actor1', label: 'Plugin', token: 1 }]) {
     assert.ok([400, 403].includes((await f.admin('/api/game-plugin/keys', body)).status));
@@ -195,6 +197,36 @@ test('position stays ephemeral, optional progress deltas wait for explicit revie
   assert.deepEqual(persistedKey.lastWorld, { id: 84, beta: false }); assert.ok(Number.isFinite(Date.parse(persistedKey.lastUsedAt)));
   assert.deepEqual(await (await f.admin('/api/game-plugin/review?memberId=actor1')).json(), { preview: null });
   assert.equal(f.app.store.getState().members[0].skillProgress.Attack.xp, 4470.5);
+});
+
+test('by default the server holds live-flagged reports as beta-world data and tells the page', async t => {
+  const goal = 'rs3:goal:equipment:000597', item = 34830;
+  const initialState = createGroupState([{ id: 'actor1', name: 'Synthetic player', unlocked: ['11825'] }]);
+  initialState.tasks.push({ id: goal, category: 'BiS', label: 'Synthetic Obtain goal' });
+  // The default comes from RS3_PLUGIN_LIVE_WORLDS; only the value 1 accepts live-world reports.
+  const previous = process.env.RS3_PLUGIN_LIVE_WORLDS;
+  process.env.RS3_PLUGIN_LIVE_WORLDS = 'yes';
+  t.after(() => { if (previous === undefined) delete process.env.RS3_PLUGIN_LIVE_WORLDS; else process.env.RS3_PLUGIN_LIVE_WORLDS = previous; });
+  const f = await fixture(t, { initialState, pluginLiveWorlds: undefined }), created = await f.create();
+  assert.equal((await (await f.admin('/api/game-plugin')).json()).liveWorlds, false);
+  const world = { id: 1, beta: false };
+  const skills = await f.plugin('/api/plugin/v1/report', created.key, report(0, { world, skills: { ATTACK: { level: 20, xp: 4470 } } }));
+  assert.equal(skills.status, 200, await skills.clone().text());
+  const sent = await f.plugin('/api/plugin/v1/report', created.key, report(1, { world,
+    items: { snapshot: '0123456789abcdef', worn: [], backpack: [[0, item, 1, 'Synthetic held item'], [1, 995, 100, 'Coins']], pouch: [[0, 995, 500, 'Coins']], journal: { id: 'aaaaaaaaaaaaaaaa', events: [] } } }));
+  assert.equal(sent.status, 200, await sent.clone().text());
+  const state = f.app.store.getState();
+  assert.equal(state.revision, 0, 'No tick and no coin write');
+  assert.equal(state.members[0].transportFacts?.currencies?.coins, undefined);
+  const preview = await (await f.admin('/api/game-plugin/review?memberId=actor1')).json();
+  assert.deepEqual(preview.world, { id: 1, beta: true });
+  assert.deepEqual(preview.items.map(row => [row.taskId, row.world]), [[goal, 'beta']]);
+  const list = await (await f.admin('/api/game-plugin')).json();
+  assert.deepEqual(list.keys[0].lastWorld, { id: 1, beta: true });
+  process.env.RS3_PLUGIN_LIVE_WORLDS = '1';
+  assert.equal(runtimeEnvironment({ datasetId: 'open-f2p' }).RS3_PLUGIN_LIVE_WORLDS, '1', 'The Linux service forwards the approval');
+  await f.restart();
+  assert.equal((await (await f.admin('/api/game-plugin')).json()).liveWorlds, true);
 });
 
 test('review apply can skip skill levels or quests, and refuses an apply that selects nothing', async t => {

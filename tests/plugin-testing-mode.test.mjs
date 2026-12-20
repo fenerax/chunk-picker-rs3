@@ -45,6 +45,8 @@ async function fixture(t, { betaAsLive = false, beforeBody = async () => {}, bef
     controller = await openGamePlugin({ dataDir, store, world: { chunks: new Map() }, registry: { resolve: () => ({}) },
       questMapping: new Map([['synthetic quest', [{ taskId: 'synthetic-quest', label: 'Synthetic quest' }]]]),
       taskCatalogue: () => tasks, clock: () => now, itemsBetaAsLive: betaAsLive,
+      // Testing mode is described for a deployment that accepts live-world reports.
+      liveWorldReports: true,
       serializeMutation: async operation => { await beforeMutation(); return operation(); },
       bodyJSON: async () => { await beforeBody(); return input; },
       json: async (_request, _response, status, value) => { assert.equal(status, 200); await beforeReply(); output = value; },

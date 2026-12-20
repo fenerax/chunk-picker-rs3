@@ -72,6 +72,9 @@ in local configuration. Optional sign-in environment uses the app's existing
 notice settings `RS3_OPERATOR_CONTACT`, `RS3_STATUS_URL` and `RS3_DATA_LOCATION`
 (see [sharing](sharing.md#data-notice-and-operator-contact)). Worker mode is always
 `process`, matching the current Windows model rather than Linux's thread default.
+Game plugin reports stay held as beta-world data unless `runtime.env` sets
+`RS3_PLUGIN_LIVE_WORLDS=1`. Set it only once the plugin is approved for live
+worlds; see [Held until the plugin is approved for live worlds](plugin-api.md#held-until-the-plugin-is-approved-for-live-worlds).
 
 An operator settings file has this shape. Replace placeholders locally:
 
@@ -392,6 +395,9 @@ The installed `scripts/linux/start-check.mjs` ExecStartPre enforces transaction
 permits and service access. It does not read picker checkpoints or reconcile
 plugin evidence. Plugin failures never veto service startup, restore or export.
 There is no plugin reconciliation refusal marker or manual lowering step.
+The frozen rollback release predates the
+[plugin hold](plugin-api.md#held-until-the-plugin-is-approved-for-live-worlds)
+and treats reports flagged live as live, whatever `RS3_PLUGIN_LIVE_WORLDS` says.
 
 The runtime and automatic operator stopped checks share the same owner protocol.
 They recover only provably stale lock/recovery markers under kernel ownership;

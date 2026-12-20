@@ -109,6 +109,48 @@ History and Undo remain compatible. Optional plugin metadata never gates
 startup, restore or export; plugin decisions may be offered again after an
 emergency rollback. See [the frozen save contract](save-surface.md).
 
+### Held until the plugin is approved for live worlds
+
+The game plugin is not yet approved for live worlds, so it runs only in the
+game's beta client. Its `world.beta` flag is a player checkbox that starts
+unticked, and the server has no other signal of which world a report comes
+from. Each deployment therefore holds plugin reports by default: whatever a
+report claims, the server treats it as `world.beta: true` from the moment it
+is received. Unacknowledged journal events observed on `"live"`, including
+ones saved before the hold, are stored and routed as `"beta"` evidence, so
+approval later never promotes them; acknowledgements are unchanged. Every rule in this document then applies as
+for a beta world:
+
+- achievement and item matches wait for review; nothing ticks automatically,
+  including from live item evidence saved or imported before the hold;
+- coins are not recorded from the pouch, backpack or bank;
+- levels and quests are not offered as a progress source to sync, and saved
+  plugin rows are not merged into the sync preview. Levels and quests that
+  plugin reports already applied to the save keep their existing precedence: a
+  web level for a skill last set by the plugin is still left out of the
+  preview and Apply;
+- the **Game plugin** page says that reports are held as beta-world data and
+  never labels a report or key as **Live world**.
+
+Players can still review a held snapshot and apply what matches their main
+account, as for any beta-world review. Picker testing mode keeps its meaning
+and still discards reports. Nothing changes on the wire: the plugin sends the
+same reports and receives the same status, `world.beta: false` remains
+valid input, and an item report flagged live and resent with the same `seq`
+after a lost reply is still accepted. A synthetic scratch save started with
+`pluginItemsBetaAsLive` still ticks beta items, held ones included, but
+records no coins while held.
+
+The frozen rollback release `06e15939` predates the hold and ignores it: after
+an emergency rollback, reports with `world.beta: false` follow the live-world
+rules again.
+
+Once the plugin is approved for live worlds, the operator sets
+`RS3_PLUGIN_LIVE_WORLDS=1` in the server environment and restarts. Reports
+with `world.beta: false` then follow the live-world rules in this document.
+Any other value, or none, keeps the hold. A later release should make live
+treatment the default once the plugin is approved.
+
 All three routes require `Authorization: Bearer gpk_…` with a dedicated plugin key.
 Cookies, picker master/invite credentials and overlay keys cannot authorize
 them. A plugin key cannot authorize any other route, even alongside a valid

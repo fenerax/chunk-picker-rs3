@@ -111,7 +111,8 @@ async function fixture(t, { runtimeOptions = {}, ...options } = {}) {
     initialState.tasks = [{ id: taskId, category: 'Custom', label: id }];
     initialState.legacy = { contextFixture: id };
     const context = await createPickerContext({ pickerId: id, dataDir: path.join(root, id), runtime,
-      initialState, predictionPrewarm: false,
+      // These contexts exercise live plugin evidence, so they accept live reports explicitly.
+      initialState, predictionPrewarm: false, pluginLiveWorlds: true,
       progressSources: { clock, hiscores: { snapshot() { assert.fail('Unexpected Hiscores fallback'); } } }, ...options, ...extra });
     contexts.push(context); return context;
   }

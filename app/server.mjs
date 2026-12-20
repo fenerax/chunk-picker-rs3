@@ -127,6 +127,9 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
   liveSwap,
   // Synthetic scratch saves only: game plugin items from beta worlds tick like live ones.
   pluginItemsBetaAsLive = false,
+  // Off until the game plugin is approved for live worlds: every plugin report
+  // is then held as beta-world data (review only). Set RS3_PLUGIN_LIVE_WORLDS=1 after approval.
+  pluginLiveWorlds = process.env.RS3_PLUGIN_LIVE_WORLDS === '1',
   ownedFormat2 = false,
 } = {}) {
   // Custom calculator fixtures retain their established lane contract. Native
@@ -535,7 +538,7 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
               if (change.operation === 'replace') await pickerRegistry.reserveTransferMembers(pickerId, change.state.members.map(m => m.id));
             }, { operations: beforeCommit ? undefined : Object.freeze(['replace', 'roster', 'departure']) }), retention, runeMetrics, progressSources, originalSync,
             prepareState: prepareOwnedPickerState(pickerDataset, pickerRegistry, pickerId),
-            idleMemoryOptions, predictionPrewarm, schedulingClock, commandTaskBudgetMs, publicOrigin, sharedFeedback: () => context.feedback,
+            idleMemoryOptions, predictionPrewarm, schedulingClock, commandTaskBudgetMs, publicOrigin, pluginLiveWorlds, sharedFeedback: () => context.feedback,
             pickerRouting: { historicalMemberIds: () => pickerRegistry.getPicker(pickerId)?.memberIds, groupOperationPoint: name => pickerRegistry.groupInvitePoint(name, pickerId), writeBlocked: () => pickerRegistry.getPicker(pickerId)?.lifecycle !== 'active' || pickerRegistry.pickerAdmissionPending(pickerId), revokeMemberPluginKeys: memberId => pickerRegistry.revokeMemberPluginKeys(pickerId, memberId), syncCharacterNames: members => pickerRegistry.updateCharacterNames(pickerId, members), hasDuplicateCharacterName: (accountId, characterId, name) => pickerRegistry.hasDuplicateCharacterName(accountId, characterId, name), requiredMemberIds: () => pickerRegistry.listAccounts().flatMap(a => a.memberships.filter(m => m.pickerId === pickerId && m.role !== 'viewer').map(m => m.memberId)), sessionView: ownerSessionView, usageCounting: loginUsageCounting, authenticate: pickerRouter.authenticate, indexKey: pickerRouter.indexKey, removeKey: pickerRouter.removeKey,
               authenticateKey: (request, memberId) => pickerRouter.authenticateKey(request, pickerId, memberId) },
             transport: { savingConnections: transport.savingConnections, requestClose: transport.requestClose } });
@@ -587,7 +590,7 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
     context = await createPickerContext({ pickerId: 'legacy', dataDir, runtime, testEventTransform,
       initialState, prepareState, beforeCommit, now, random, retention, initialImport,
       runeMetrics, progressSources, originalSync, idleMemoryOptions, predictionPrewarm,
-      schedulingClock, commandTaskBudgetMs, publicOrigin, signIn, signInProvider, adminAccountIds, liveSwap, pluginItemsBetaAsLive,
+      schedulingClock, commandTaskBudgetMs, publicOrigin, signIn, signInProvider, adminAccountIds, liveSwap, pluginItemsBetaAsLive, pluginLiveWorlds,
       startupSignal, startupTimingMs, transport,
       pickerRouting: pickerRegistry ? buildLegacyPickerRouting() : undefined });
     if (pickerRegistry) await attachMultiPickerRouter();

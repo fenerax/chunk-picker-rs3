@@ -108,7 +108,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   idleMemoryOptions, predictionPrewarm = true, prepareStateResponse = true,
   schedulingClock = { now: () => performance.now(), setTimeout, clearTimeout },
   commandTaskBudgetMs = COMMAND_TASK_BUDGET_MS,
-  publicOrigin, signIn = 'off', signInProvider, adminAccountIds, pickerRouting, liveSwap, pluginItemsBetaAsLive = false, sharedFeedback,
+  publicOrigin, signIn = 'off', signInProvider, adminAccountIds, pickerRouting, liveSwap, pluginItemsBetaAsLive = false, pluginLiveWorlds = false, sharedFeedback,
   startupSignal, startupTimingMs = {}, openDiagnostics, testEventTransform,
   backupStatusDir = pickerId === 'legacy' ? path.dirname(path.resolve(dataDir)) : path.resolve(dataDir),
   transport = {},
@@ -424,7 +424,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         return taskWorker.peekPrediction(captured.state, memberId, chunkId, captured.input);
       },
       ...(progressSources.clock ? { clock: progressSources.clock } : {}),
-      itemsBetaAsLive: pluginItemsBetaAsLive,
+      itemsBetaAsLive: pluginItemsBetaAsLive, liveWorldReports: pluginLiveWorlds,
       // Item evidence may propose generated Obtain goals, which live in the catalogue until ticked.
       taskCatalogue: () => [...(taskWorker?.catalogue ?? []), ...(taskWorker?.dynamicCatalogue ?? [])],
       notify: () => broadcast('event: game-plugin\ndata: {}\n\n') });
@@ -445,7 +445,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
     void store.getCalculationSnapshot().taskInputKey;
   }
   if (openDiagnostics) openDiagnostics.timingMs.fingerprintsMs = performance.now() - fingerprintStarted;
-  const progressClient = createProgressSources({ ...progressSources, runeMetrics, pluginSnapshot: owner => gamePlugin.progressSnapshot(owner) });
+  const progressClient = createProgressSources({ ...progressSources, runeMetrics, pluginSnapshot: owner => gamePlugin.progressSnapshot(owner),
+    pluginProgress: () => gamePlugin.liveWorlds });
   const runeMetricsPreviews = new Map();
   const nameGenerations = new Map();
   renameHandler = async changes => {
@@ -2330,7 +2331,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
               const current = store.getState(), latest = current.members.find(member => member.id === owner.id);
               if (!latest || latest.runescapeName !== owner.runescapeName || nameGeneration !== nameGenerations.get(owner.id)) throw Object.assign(httpError(409, 'The RuneScape name changed while fetching. Review a new sync.'), { code: 'REVISION_CONFLICT', state: current });
               // A plugin report arriving during a web fetch wins too.
-              snapshot = mergePluginProgress(latest, snapshot, gamePlugin.progressSnapshot(latest));
+              if (gamePlugin.liveWorlds) snapshot = mergePluginProgress(latest, snapshot, gamePlugin.progressSnapshot(latest));
               if (snapshot.available === false) { await json(request, response, 200, { ...snapshot, memberId: owner.id, runescapeName: owner.runescapeName ?? '' }); return; }
               const proposal = previewProgress(current, owner.id, snapshot, questMapping);
               const previewId = randomUUID(), createdAt = Date.now();

@@ -57,14 +57,31 @@ export function validateJournalCommits(record) {
   return record;
 }
 
+/** While plugin reports are held, unacknowledged events observed on "live" are
+ * beta evidence. Relabelling every merge input keeps the durable ledger, and
+ * any retry compared with it, on one identity. */
+export function holdLiveJournalEvents(input) {
+  if (!Array.isArray(input?.journals)) return input;
+  return { ...input, journals: input.journals.map(entry => !Array.isArray(entry?.pending) ? entry
+    : { ...entry, pending: entry.pending.map(event => Array.isArray(event) && event[3] === 'live' ? [event[0], event[1], event[2], 'beta'] : event) }) };
+}
+
+const heldCopy = (a, b) => a.length === 4 && b.length === 4 && a[1] === b[1] && a[2] === b[2]
+  && [a[3], b[3]].sort().join() === 'beta,live';
+
 export function mergeJournalCommits(...inputs) {
   const journals = new Map();
   for (const input of inputs.filter(Boolean)) for (const entry of validateJournalCommits(input).journals) {
     const prior = journals.get(entry.id) ?? { id: entry.id, committed: 0, pending: [] };
     const committed = Math.max(prior.committed, entry.committed), events = new Map();
     for (const event of [...prior.pending, ...entry.pending]) if (event[0] > committed) {
-      if (events.has(event[0]) && JSON.stringify(events.get(event[0])) !== JSON.stringify(event)) throw new TypeError('Journal event identity changed.');
-      events.set(event[0], event);
+      const seen = events.get(event[0]);
+      if (seen && JSON.stringify(seen) !== JSON.stringify(event)) {
+        // A copy held as beta while reports were not approved for live worlds
+        // stays beta wherever it meets its original "live" label.
+        if (!heldCopy(seen, event)) throw new TypeError('Journal event identity changed.');
+        events.set(event[0], [event[0], event[1], event[2], 'beta']);
+      } else events.set(event[0], event);
     }
     journals.set(entry.id, { id: entry.id, committed, pending: [...events.values()].sort((a, b) => a[0] - b[0]) });
   }

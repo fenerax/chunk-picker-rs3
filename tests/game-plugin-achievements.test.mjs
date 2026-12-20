@@ -22,7 +22,7 @@ async function handledIds(f, ids) {
 
 // No HTTP server or live save. The controller uses a real revision-checked core
 // command against synthetic state. All sidecars stay inside this worktree.
-async function fixture(t, tasks = [task('diary:one', 'First Task'), task('diary:two', 'Second Task')], questMapping = new Map(), { durable = false } = {}) {
+async function fixture(t, tasks = [task('diary:one', 'First Task'), task('diary:two', 'Second Task')], questMapping = new Map(), { durable = false, liveWorldReports = true } = {}) {
   const dataDir = await mkdtemp(fileURLToPath(new URL('../.plugin-achievement-test-', import.meta.url)));
   let at = Date.parse('2026-10-19T12:00:00Z'), input, output, seq = 0, controller, failCommand = false;
   const warnings = [];
@@ -37,11 +37,12 @@ async function fixture(t, tasks = [task('diary:one', 'First Task'), task('diary:
       commands.push(structuredClone(command)); return state;
     },
   };
-  let queue = Promise.resolve();
+  let queue = Promise.resolve(), liveWorlds = liveWorldReports;
   async function start() {
     if (durable) store = await openStore({ dataDir, initialState: state, retention: false, now: () => new Date(at).toISOString() });
+    // Live-world treatment is a deployment switch; these cases describe an approved plugin.
     controller = await openGamePlugin({ dataDir, store, clock: () => at, world: { chunks: new Map() },
-      registry: { resolve: () => ({}) }, questMapping,
+      registry: { resolve: () => ({}) }, questMapping, liveWorldReports: liveWorlds,
       serializeMutation: operation => { const next = queue.then(operation); queue = next.catch(() => {}); return next; },
       bodyJSON: async (_request, limit) => { assert.equal(limit, 16384); return input; },
       json: async (_request, _response, status, value) => { assert.equal(status, 200); output = value; }, checkRequestOrigin: () => {}, log: message => warnings.push(message),
@@ -62,7 +63,7 @@ async function fixture(t, tasks = [task('diary:one', 'First Task'), task('diary:
     await controller.handle(request, {}, { route: request.url, security: {} }); return output;
   }
   return { get controller() { return controller; }, get state() { return durable ? store.getState() : state; }, get store() { return store; }, commands, key, send, status, dataDir, warnings,
-    setFailure: value => { failCommand = value; },
+    setFailure: value => { failCommand = value; }, setLiveWorlds: value => { liveWorlds = value; },
     advance: ms => { at += ms; },
     restart: async beforeStart => { await controller.close(); if (durable) await store.close(); await beforeStart?.(); await start(); },
   };
@@ -133,6 +134,36 @@ test('beta, absent world and mixed-copy assemblies only propose their matches', 
     assert.equal(review.achievements[0].world, worlds.some(world => world?.beta) ? 'beta' : 'unknown');
     assert.equal((await f.status()).pendingProgress, true);
   }
+});
+
+test('until the plugin is approved for live worlds, a set reported live is held for review as beta-world data', async t => {
+  const f = await fixture(t, undefined, undefined, { liveWorldReports: false });
+  assert.equal(f.controller.list(identity).liveWorlds, false);
+  await f.send(part(1, 2, [[1, 'First Task', 0, 0]]));
+  const complete = await f.send(part(2, 2, [[2, 'Second Task', 0, 0]]));
+  assert.deepEqual(complete.achievements, { snapshot, received: 2, parts: 2 }, 'Status and acknowledgement are unchanged');
+  assert.equal(complete.pendingProgress, true);
+  assert.equal(f.commands.length, 0); assert.equal(f.state.history.length, 0);
+  const review = f.controller.review(identity, 'a');
+  assert.deepEqual(review.achievements.map(row => [row.achievementId, row.reason, row.world]), [[1, 'beta', 'beta'], [2, 'beta', 'beta']]);
+  assert.deepEqual(review.world, { id: 1, beta: true });
+  assert.deepEqual(f.controller.list(identity).keys[0].lastWorld, { id: 1, beta: true }, 'The key never records a held report as live');
+  // An ordinary live-flagged report cannot turn the completed set live either.
+  assert.equal((await f.send(undefined)).achievements.received, 2);
+  assert.equal(f.commands.length, 0);
+  await assert.rejects(readFile(path.join(f.dataDir, 'plugin-achievements.json')), { code: 'ENOENT' }, 'Held rows are never handled automatically');
+  // Held levels wait for review and never become a progress source to sync.
+  const skills = { ATTACK: { level: 50, xp: 101333 } };
+  await f.send(undefined, { skills });
+  assert.equal(f.controller.progressSnapshot(f.state.members[0]), null);
+  assert.equal(f.controller.review(identity, 'a').skills.length, 1);
+  // The same set ticks once the deployment accepts live-world reports.
+  f.setLiveWorlds(true); await f.restart();
+  assert.equal(f.controller.list(identity).liveWorlds, true);
+  await f.send(part(1, 1, [[1, 'First Task', 0, 0], [2, 'Second Task', 0, 0]], secondSnapshot));
+  assert.equal(f.commands.length, 1); assert.deepEqual(f.state.members[0].completedTasks, ['diary:one', 'diary:two']);
+  await f.send(undefined, { skills });
+  assert.equal(f.controller.progressSnapshot(f.state.members[0]).skills.length, 1);
 });
 
 test('unclear matches require a reviewed selection and apply through the checked batch command', async t => {
