@@ -751,8 +751,10 @@ export const EVALUATE_CANCELLED_GRACE_MS = 3000;
 // Restart allowance. A calculator that crashes, misses a deadline or fails to
 // start spends one of maxRestarts automatic restarts; with none left the lane
 // stops in restart-required until an operator restarts it. The allowance
-// refills when a calculation completes successfully at least restartRefillMs
-// after the most recent counted failure. That separates two cases: occasional
+// refills once a calculation has completed successfully since the most recent
+// counted failure and at least restartRefillMs has passed since that failure,
+// checked on each success and again before the next failure spends a restart.
+// A cancelled reply is not a success. That separates two cases: occasional
 // failures hours apart on a calculator that otherwise works, which must not
 // accumulate into an outage for every group, and a calculator that cannot start
 // or keeps failing, which never completes a calculation in between (or does so
@@ -785,7 +787,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
   let workerBookkeepingPending = false;
   let receivedCatalogue = false, recovering = false;
   let supported = new Set();
-  let status = 'starting', restarts = 0, failures = 0, nextRetryAt = null, compileMs = 0, lastFailure = null, lastFailureAt;
+  let status = 'starting', restarts = 0, failures = 0, nextRetryAt = null, compileMs = 0, lastFailure = null, lastFailureAt, succeededSinceFailure = false;
   let sentSnapshots = new Map();
   const installedOwnedBases = new Set();
   const queue = [], warmQueue = [], pending = new Map(), cache = new Map(), terminating = new Set(), listeners = new Set();
@@ -1209,6 +1211,9 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     if (queue.length || warmQueue.length) wake();
     return true;
   }
+  function refillRestarts() {
+    if (restarts && succeededSinceFailure && restartClock.now() - lastFailureAt >= restartRefillMs) restarts = 0;
+  }
   function failure(kind, error) {
     if (closed || status === 'restarting' || status === 'restart-required') return;
     observeLifecycle('failure', kind.includes('deadline') ? 'deadline' : kind === 'worker-memory' ? 'memory-ceiling'
@@ -1219,7 +1224,12 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     workerBookkeepingPending = false;
     const profiling = kind === 'profile-retired';
     if (!profiling) failures++;
-    if (!profiling) { lastFailure = { kind, at: new Date().toISOString() }; lastFailureAt = restartClock.now(); }
+    if (!profiling) {
+      // A calculator that worked after the previous failure and then ran past
+      // the window earns its allowance back before this failure spends it.
+      refillRestarts();
+      lastFailure = { kind, at: new Date().toISOString() }; lastFailureAt = restartClock.now(); succeededSinceFailure = false;
+    }
     clearTimeout(startupTimer);
     idleClock.clearTimeout(sleepTimer); sleepTimer = undefined;
     const old = worker; worker = undefined; generation++; terminate(old);
@@ -1585,8 +1595,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         settle(entry, error);
       } else {
         counts.completed++;
-        // Healthy running long after the last failure refills the allowance.
-        if (restarts && restartClock.now() - lastFailureAt >= restartRefillMs) restarts = 0;
+        if (!(message.cancelled || message.result?.cancelled)) { succeededSinceFailure = true; refillRestarts(); }
         const value = workerEvaluation(message, entry);
         if (!entry.discarded && (entry.waiters.size || entry.warm || entry.previewValue)) {
           onEvaluation?.(message, entry);

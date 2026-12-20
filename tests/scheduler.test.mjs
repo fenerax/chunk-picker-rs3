@@ -232,6 +232,34 @@ test('the restart allowance refills after healthy running, so failures far apart
   assert.equal(scheduler.getHealth().restartRequired, false);
 });
 
+test('a calculator that works right after recovery and then runs quietly past the window earns the allowance back before the next failure', async t => {
+  let now = 0;
+  const { workers, scheduler, evaluate } = await fixture(t, { maxRestarts: 3, restartClock: { now: () => now } });
+  for (let failure = 1; failure <= 6; failure++) {
+    // The success comes immediately (inside the window); the next failure an hour later.
+    assert.equal(await crashThenServe(workers, scheduler, evaluate, `quiet-${failure}`), true, `failure ${failure} kept the calculator available`);
+    now += 60 * 60 * 1000;
+  }
+  assert.equal(scheduler.getHealth().restartRequired, false);
+  assert.equal(scheduler.getHealth().restarts, 1, 'only the latest failure is still counted');
+});
+
+for (const [form, cancel] of [
+  ['result.cancelled', worker => worker.finish({ cancelled: true })],
+  ['cancelled play reply', worker => finishJSON(worker, '{}', '{"format":"play-v1"}', true)],
+]) test(`a cancelled reply (${form}) does not refill the allowance`, async t => {
+  let now = 0;
+  const { workers, scheduler, evaluate } = await fixture(t, { maxRestarts: 1, restartClock: { now: () => now } });
+  workers.at(-1).emit('exit', 2);
+  await until(() => scheduler.getHealth().ready);
+  now += 10 * 60 * 1000;
+  const cancelled = evaluate('cancelled'); cancel(workers.at(-1)); await Promise.allSettled([cancelled]);
+  now += 10 * 60 * 1000;
+  assert.equal(scheduler.getHealth().restarts, 1, 'the allowance stays spent');
+  workers.at(-1).emit('exit', 2);
+  assert.equal(scheduler.getHealth().restartRequired, true);
+});
+
 test('failures in quick succession still exhaust the allowance even with successful calculations between them', async t => {
   let now = 0;
   const { workers, scheduler, evaluate } = await fixture(t, { maxRestarts: 3, restartClock: { now: () => now } });
