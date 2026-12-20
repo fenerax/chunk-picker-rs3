@@ -210,6 +210,54 @@ test('a worker crash recovers with backoff; exhaustion reports restart-required 
   assert.ok(!JSON.stringify(scheduler.getDiagnostics()).includes('private task data'));
 });
 
+// Crash the current calculator, wait for its replacement, then complete one
+// calculation on the replacement.
+async function crashThenServe(workers, scheduler, evaluate, key, beforeSuccess = () => {}) {
+  workers.at(-1).emit('exit', 2);
+  if (scheduler.getHealth().restartRequired) return false;
+  await until(() => scheduler.getHealth().ready);
+  beforeSuccess();
+  const served = evaluate(key); workers.at(-1).finish(); await served;
+  return true;
+}
+
+test('the restart allowance refills after healthy running, so failures far apart never stop the calculator', async t => {
+  let now = 0;
+  const { workers, scheduler, evaluate } = await fixture(t, { maxRestarts: 3, restartClock: { now: () => now } });
+  for (let failure = 1; failure <= 6; failure++) {
+    assert.equal(await crashThenServe(workers, scheduler, evaluate, `spaced-${failure}`, () => { now += 10 * 60 * 1000; }), true, `failure ${failure} kept the calculator available`);
+    assert.equal(scheduler.getHealth().restarts, 0, 'a successful calculation after the window refills the allowance');
+  }
+  assert.equal(scheduler.getHealth().failures, 6);
+  assert.equal(scheduler.getHealth().restartRequired, false);
+});
+
+test('failures in quick succession still exhaust the allowance even with successful calculations between them', async t => {
+  let now = 0;
+  const { workers, scheduler, evaluate } = await fixture(t, { maxRestarts: 3, restartClock: { now: () => now } });
+  for (let failure = 1; failure <= 3; failure++) {
+    assert.equal(await crashThenServe(workers, scheduler, evaluate, `rapid-${failure}`, () => { now += 60 * 1000; }), true);
+    assert.equal(scheduler.getHealth().restarts, failure, 'a success inside the window does not refill');
+  }
+  workers.at(-1).emit('exit', 2);
+  assert.equal(scheduler.getHealth().restartRequired, true);
+  await assert.rejects(evaluate('after-exhaustion'), /server restart/);
+
+  // Operator recovery still clears the stop and restores the full allowance.
+  assert.deepEqual((await scheduler.restartUnhealthy()).restarted, ['foreground']);
+  await until(() => scheduler.getHealth().ready);
+  assert.equal(scheduler.getHealth().restarts, 0);
+  const recovered = evaluate('recovered'); workers.at(-1).finish(); await recovered;
+  assert.equal(scheduler.getHealth().restartRequired, false);
+});
+
+test('a calculator that never starts exhausts the allowance however much time passes', async () => {
+  let attempts = 0, now = 0;
+  await assert.rejects(createTaskScheduler({ workerFactory: () => { attempts++; throw new Error('bad boot'); }, backoffMs: 5, maxRestarts: 2,
+    restartClock: { now: () => (now += 60 * 60 * 1000) } }), /server restart/);
+  assert.equal(attempts, 3);
+});
+
 test('startup failures and startup hangs exhaust a bounded restart budget', async () => {
   let attempts = 0;
   await assert.rejects(createTaskScheduler({ workerFactory: () => { attempts++; throw new Error('bad boot'); }, backoffMs: 5, maxRestarts: 2 }), /server restart/);
