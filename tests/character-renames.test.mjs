@@ -118,7 +118,8 @@ test('HTTP refuses partner rename/Undo and owner restore of another name; self r
 });
 
 test('formatting changes keep keys but expire web/plugin reviews, and normalized changes require new pairing', async t => {
-  const h = await setup(t), { f, owner, os } = h;
+  // The web review includes accepted live plugin progress, so this deployment accepts live-world reports.
+  const h = await setup(t, { pluginLiveWorlds: true }), { f, owner, os } = h;
   assert.equal((await h.rename(owner, os, 'owner', 'First_Name')).status, 200);
   const keyResponse = await f.send('/api/game-plugin/keys', owner.cookie, { memberId: 'owner', label: 'Synthetic plugin' }, os);
   const key = keyResponse.json().key, auth = { Authorization: 'Bearer ' + key };
