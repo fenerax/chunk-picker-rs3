@@ -15,6 +15,7 @@ import { deletionPlan, requireLoginDeletionReady } from './character-deletions.m
 import { createLoginStorageBudget, loginStorageBudget } from './login-storage-budget.mjs';
 import { admissionMode, BETA_LINK_FILE, createBetaLinks } from './beta-links.mjs';
 import { createUsagePreferences, USAGE_PREFERENCE_FILE } from './usage-preferences.mjs';
+import { createLoginSuspensions, LOGIN_SUSPENDED, LOGIN_SUSPENSION_FILE } from './login-suspensions.mjs';
 
 const PICKER = /^p_[0-9a-f]{32}$/;
 const HASH = /^[0-9a-f]{64}$/;
@@ -223,7 +224,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
   }
   const releases = [];
   let current, ledger, queue = Promise.resolve(), closed = false, failed = false, closing;
-  let lifecycleCapture = false, retained, betaLinks, usagePreferences, inviteAdmissions;
+  let lifecycleCapture = false, retained, betaLinks, usagePreferences, inviteAdmissions, loginSuspensions;
   let providerIndex, capabilityIndex, accountIndex, pickerIndex, memberAccounts, tombstoneIndex, retiredAccounts, issuedIds, capCounts, characterIndex;
   const file = path.join(registryDir, 'registry.json'), ledgerFile = path.join(tombstoneDir, 'ledger.json');
   const timestamp = () => new Date(now()).toISOString();
@@ -559,6 +560,9 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     if (!picker) return null;
     return { ...copy(picker), lifecycle: blockedPicker(picker.id)?.lifecycle ?? picker.lifecycle };
   }
+  // User-initiated writes refuse a suspended login inside the write queue, so a
+  // request that started before the suspension cannot commit after it.
+  function activeLogin(accountId) { if (accountId && loginSuspensions?.has(accountId)) throw error(403, LOGIN_SUSPENDED); }
   function relinkTarget(accountId) {
     const account = visibleAccount(accountId);
     // An explicitly emptied login is still a reclaimable account. Recovery
@@ -586,6 +590,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     if (!entry || Date.parse(entry.expiresAt) <= now()) refuse();
     const target = relinkTarget(entry.accountId), source = accountForIdentity(current, provider, subject);
     if (!target) refuse();
+    activeLogin(target.id); if (source) activeLogin(source.id);
     if (source) {
       requireLoginDeletionReady(current, source.id);
       const picker = current.pickers.find(p => p.id === source.defaultPickerId);
@@ -671,6 +676,8 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       const admissionFile = path.join(registryDir, GROUP_INVITE_ADMISSION_FILE);
       inviteAdmissions = createGroupInviteAdmissions({ file: admissionFile, document: await load(admissionFile), poison: () => { failed = true; } });
       await inviteAdmissions.recover(id => current.accounts.some(a => a.id === id), pendingInvite);
+      const suspensionFile = path.join(registryDir, LOGIN_SUSPENSION_FILE);
+      loginSuspensions = createLoginSuspensions({ file: suspensionFile, document: await load(suspensionFile), now, poison: () => { failed = true; } });
     }
     if (!recoveryOnly) {
       for (const account of [...current.accounts]) if (account.pendingCreation && !loginDeleting(account.id)) await createCharacter(account.id, { requestId: account.pendingCreation.requestId, runescapeName: account.pendingCreation.runescapeName, acknowledgeDuplicate: true });
@@ -684,6 +691,15 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
   const api = {
     previewBetaLink(secret) { usable(); return betaLinks.preview(secret); },
     listBetaLinks() { return enqueue(() => betaLinks.list()); },
+    loginSuspended(accountId) { usable(); return loginSuspensions?.has(accountId) ?? false; },
+    suspendLogin(accountId) { return enqueue(async () => {
+      requireAccount(current, accountId);
+      return { accountId, suspended: true, suspendedAt: (await loginSuspensions.suspend(accountId)).suspendedAt };
+    }); },
+    unsuspendLogin(accountId) { return enqueue(async () => {
+      if (!REGISTRY_ACCOUNT.test(accountId)) throw error(400, 'Use a registry account ID.');
+      await loginSuspensions.unsuspend(accountId); return { accountId, suspended: false };
+    }); },
     issueBetaLink(input) { return enqueue(() => betaLinks.issue(input)); },
     revokeBetaLink(id) { return enqueue(() => betaLinks.revoke(id)); },
     usageCounting(accountId) { usable(); return usagePreferences.get(accountId); },
@@ -696,6 +712,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     deletionTransactions() { usable(); return copy(ledger.deletions ?? []); },
     getDeletion(id) { usable(); return copy(ledger.deletions?.find(d => d.id === id)); },
     beginCharacterDeletion(accountId, input, recheck = () => {}) { return enqueue(async () => {
+      activeLogin(accountId);
       await recheck();
       if (lifecycleCapture) throw error(409, 'A service backup is in progress. Retry deletion after it finishes.');
       if (!REGISTRY_ACCOUNT.test(input.requestId)) throw error(400, 'A deletion request ID is required.');
@@ -734,7 +751,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       await save(next, changes); await point('deletion-complete'); return d;
     }); },
     deletionCleanupMemberIds(pickerId) { return [...new Set((ledger.deletions ?? []).flatMap(d => d.targets.filter(t => t.pickerId === pickerId && !d.groups.includes(pickerId)).map(t => t.memberId)))]; },
-    beginDeparture(accountId, characterId, pickerId, input) { return enqueue(() => { requireAllocation(accountId); requireAllocation(characterIndex.get(input?.characterId)?.accountId); if (lifecycleCapture) throw error(409, 'A service backup is in progress. Retry departure after it finishes.'); return departures.begin(accountId, characterId, pickerId, input); }); },
+    beginDeparture(accountId, characterId, pickerId, input) { return enqueue(() => { activeLogin(accountId); requireAllocation(accountId); requireAllocation(characterIndex.get(input?.characterId)?.accountId); if (lifecycleCapture) throw error(409, 'A service backup is in progress. Retry departure after it finishes.'); return departures.begin(accountId, characterId, pickerId, input); }); },
     prepareDeparture(id) { return enqueue(() => { requireAllocation(departures.get(id)?.accountId); return departures.prepare(id); }); },
     finishDeparture(id) { return enqueue(() => departures.finish(id)); },
     departureTransactions() { usable(); return departures.pending(); },
@@ -762,11 +779,11 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     readPastMap(accountId, id) { usable(); return departures.readMap(accountId, id); },
     rejoinEligible(accountId, characterId) { usable(); return departureSoloEligible(current, accountId, characterId); },
     listGroupHandovers(accountId, characterId, pickerId) { usable(); return handovers.list(accountId, characterId, pickerId); },
-    proposeGroupHandover(accountId, characterId, pickerId, input) { return enqueue(() => handovers.propose(accountId, characterId, pickerId, input)); },
-    resolveGroupHandover(accountId, characterId, pickerId, id, action) { return enqueue(() => handovers.resolve(accountId, characterId, pickerId, id, action)); },
+    proposeGroupHandover(accountId, characterId, pickerId, input) { return enqueue(() => { activeLogin(accountId); return handovers.propose(accountId, characterId, pickerId, input); }); },
+    resolveGroupHandover(accountId, characterId, pickerId, id, action) { return enqueue(() => { activeLogin(accountId); return handovers.resolve(accountId, characterId, pickerId, id, action); }); },
     groupInvitePoint(name, pickerId) { return point(name, pickerId); },
     createGroupInvite(accountId, pickerId, replaceId, characterId) { return enqueue(async () => {
-      requireAllocation(accountId);
+      activeLogin(accountId); requireAllocation(accountId);
       if (characterId && pickerIndex.get(pickerId)?.ownerCharacterId !== characterId) throw error(403, 'Select the current designated owner to manage invitations.');
       const created = await groupInvites.create(accountId, pickerId, replaceId);
       // Recorded after the invitation commits: a crash in between only leaves
@@ -777,10 +794,11 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     listGroupInvites(accountId, pickerId) { usable(); return groupInvites.list(accountId, pickerId); },
     previewGroupInvite(secret) { usable(); return groupInvites.preview(secret); },
     revokeGroupInvite(accountId, pickerId, id, characterId) { return enqueue(() => {
+      activeLogin(accountId);
       if (characterId && pickerIndex.get(pickerId)?.ownerCharacterId !== characterId) throw error(403, 'Select the current designated owner to manage invitations.');
       return groupInvites.revoke(accountId, pickerId, id);
     }); },
-    beginGroupJoin(secret, accountId, input) { return enqueue(() => { requireAllocation(accountId); if (lifecycleCapture) throw error(409, 'A service backup is in progress. Retry joining after it finishes.'); return groupInvites.begin(secret, accountId, input); }); },
+    beginGroupJoin(secret, accountId, input) { return enqueue(() => { activeLogin(accountId); requireAllocation(accountId); if (lifecycleCapture) throw error(409, 'A service backup is in progress. Retry joining after it finishes.'); return groupInvites.begin(secret, accountId, input); }); },
     finishGroupJoin(id) { return enqueue(async () => {
       requireAllocation(groupInvites.transactions().find(i => i.id === id)?.acceptingAccountId);
       if (groupInvites.transactions().some(i => i.id === id && i.transaction.source)) await retirementVersion();
@@ -837,7 +855,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       const next = copy(current), account = requireAccount(next, accountId); account.lastCharacterId = characterId;
       await save(next, { accounts: [account] });
     }); },
-    addCharacter(accountId, input) { return enqueue(() => createCharacter(accountId, input)); },
+    addCharacter(accountId, input) { return enqueue(() => { activeLogin(accountId); return createCharacter(accountId, input); }); },
     // Names project authorized schema-1 gameplay. Publish after gameplay, retry
     // before replies and on open; metadata never grants rename authority.
     updateCharacterNames(pickerId, members) { return enqueue(async () => {
@@ -871,6 +889,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     issueRelinkCode(accountId, { expiresInMs = 24 * 60 * 60 * 1000 } = {}) { return enqueue(async () => {
       const account = relinkTarget(accountId);
       if (!account) throw error(409, 'This account cannot be reclaimed.');
+      if (loginSuspensions?.has(account.id)) throw error(409, 'This login is suspended. Unsuspend it before issuing a relink code.');
       if (!Number.isSafeInteger(expiresInMs) || expiresInMs <= 0 || expiresInMs > 24 * 60 * 60 * 1000) throw error(400, 'Invalid claim lifetime.');
       const code = generateToken(), next = copy(current);
       const expiresAt = new Date(now() + expiresInMs).toISOString();
@@ -898,8 +917,8 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       } catch (failure) { failed = true; throw failure; }
       return requireAccount(current, target.id);
     }); },
-    ensureIdentity(provider, subject) { return enqueue(async () => { const next = copy(current), account = ensureIdentity(next, provider, subject); await save(next, { accounts: [account] }); return account; }); },
-    linkIdentity(accountId, provider, subject) { return enqueue(async () => { const next = copy(current), account = requireAccount(next, accountId); addIdentity(next, account, provider, subject); await save(next, { accounts: [account] }); return account; }); },
+    ensureIdentity(provider, subject) { return enqueue(async () => { activeLogin(accountForIdentity(current, provider, subject)?.id); const next = copy(current), account = ensureIdentity(next, provider, subject); await save(next, { accounts: [account] }); return account; }); },
+    linkIdentity(accountId, provider, subject) { return enqueue(async () => { activeLogin(accountId); activeLogin(accountForIdentity(current, provider, subject)?.id); const next = copy(current), account = requireAccount(next, accountId); addIdentity(next, account, provider, subject); await save(next, { accounts: [account] }); return account; }); },
     unlinkIdentity(accountId, provider) { return enqueue(async () => {
       if (!['discord', 'google'].includes(provider)) throw error(400, 'Invalid sign-in provider.');
       const next = copy(current), account = requireAccount(next, accountId); account.identities = account.identities.filter(i => i.provider !== provider); await save(next, { accounts: [account] }); return account;
@@ -908,6 +927,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       registryIdentity(provider, subject);
       // Refuse admission before persisting a new login or consuming an ID.
       const existing = accountForIdentity(current, provider, subject);
+      if (existing && loginSuspensions?.has(existing.id)) throw error(403, LOGIN_SUSPENDED);
       if (!existing && admission === 'invite-only') {
         if (groupSecret) {
           const invite = groupInvites.preview(groupSecret);

@@ -414,6 +414,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       onActivity: notePickerActivity,
       serializeMutation, checkRequestOrigin, unauthenticated: key => limits.unauthenticated(key),
       indexKey: pickerRouting?.indexKey, removeKey: pickerRouting?.removeKey, authorizeKey: pickerRouting?.authenticateKey,
+      loginSuspended: accountId => pickerRouting?.registry?.loginSuspended?.(accountId) ?? false,
       // In-game lists read the saved task result only; they never start an evaluation.
       savedTasks: memberId => { const entry = savedTaskResults.get(memberId); return entry?.playJSON ? { bytes: entry.playJSON, revision: entry.revision } : null; },
       // Read the exact prediction cache used by Chunk Info and pool ranking.
@@ -2844,6 +2845,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       });
     },
     withGroupAdmission(work) { return serializeMutation(() => work(store), { groupAdmission: true }); },
+    // Sign-in callbacks run in this queue, so work here never lands in the middle of one.
+    withSignInsHeld(work) { return serializeMutation(() => work(), { groupAdmission: true }); },
     async revokeDepartedMember(memberId) {
       endInactiveClients();
       await gamePlugin.revokeMember(memberId);
@@ -2865,6 +2868,10 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       return store.getInfo().revision === 0 && state.members.length === 1 && state.members[0].id === 'owner' && !state.history?.length;
     },
     fenceRevokedSessions: () => endInactiveClients(),
+    async revokeAccountSessions(accountId) {
+      await invites.revokeAccountSessions(accountId);
+      endInactiveClients();
+    },
     revokeDeletionSessions: scope => invites.revokeDeletion(scope),
     async revokeDeletedAccount(accountId) {
       endInactiveClients();

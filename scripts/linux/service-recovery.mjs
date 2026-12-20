@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { BETA_LINK_FILE } from '../../app/storage/beta-links.mjs';
 import { GROUP_INVITE_ADMISSION_FILE } from '../../app/storage/group-invite-admissions.mjs';
+import { LOGIN_SUSPENSION_FILE } from '../../app/storage/login-suspensions.mjs';
 import { chown, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { assertReleased, atomic, directory, encode, exists, headroom, inventory, json, noLinks, sha } from './files.mjs';
 import { assertSameRelease } from './runtime.mjs';
@@ -439,8 +440,9 @@ export async function restoreServiceStopped({ settings, backup, release, assertS
   await mutate(step, 'restore.directories', () => directory(settings.multiPicker.pickerRoot)); await mutate(step, 'restore.directories', () => directory(settings.multiPicker.registryDir));
   if (!resuming) {
     // A credential-only leftover is invalidated before publication below.
+    // Operator suspensions name stable account IDs and stay in force.
     // Gameplay/registry payloads still require the ordinary empty target.
-    await empty(settings.multiPicker.registryDir, [BETA_LINK_FILE, GROUP_INVITE_ADMISSION_FILE]);
+    await empty(settings.multiPicker.registryDir, [BETA_LINK_FILE, GROUP_INVITE_ADMISSION_FILE, LOGIN_SUSPENSION_FILE]);
     for (const picker of manifest.pickers.filter(p => !excludedPickerIds.has(p.id))) {
       const dir = pickerPath(settings, picker); await checkedTarget(dir); await empty(dir);
       if (await exists(dir + '.dataset.json')) throw new Error('Existing binding blocks service recovery.');

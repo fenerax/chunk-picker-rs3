@@ -52,6 +52,11 @@ export async function openPluginKeys({ dataDir, clock = Date.now, maxActiveKeysP
   }
   return {
     isCredential(request) { return /^Bearer gpk_/i.test(request.headers.authorization ?? '') || !!bearerHash(request); },
+    // The login a key was issued to, if any; legacy slot-only keys have none.
+    accountIdFor(request) {
+      const digest = bearerHash(request);
+      return (digest && current.keys.find(record => !record.revoked && same(record.tokenHash, digest)))?.accountId ?? null;
+    },
     authenticate(request) {
       // Cookies and every other credential are irrelevant here, even if supplied alongside the key.
       const digest = bearerHash(request);

@@ -1,4 +1,5 @@
 import { withStoreWrite } from './snapshot.mjs';
+import { LOGIN_SUSPENDED } from './login-suspensions.mjs';
 import { open, readFile, rm } from 'node:fs/promises';
 import { publishFile, warnDurability } from './publication.mjs';
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
@@ -112,7 +113,8 @@ export async function openInviteStore({ dataDir, masterToken, masterLabel, now =
       actor: { kind: 'invite', inviteId, label: safeText(invite.label), ...(invite.memberId ? { memberId: invite.memberId } : {}) } } : null;
   }
   function accountPrincipal(session, request) {
-    if (pickerRegistry?.isAccountDeleted(session.accountId)) return null;
+    // Suspension also refuses any session that outlived its revocation.
+    if (pickerRegistry?.isAccountDeleted(session.accountId) || pickerRegistry?.loginSuspended?.(session.accountId)) return null;
     if (session.accountScope || session.pickerId) {
       const account = pickerRegistry?.getAccount(session.accountId);
       if (!account?.identities.some(item => item.provider === session.provider)) return null;
@@ -228,14 +230,14 @@ export async function openInviteStore({ dataDir, masterToken, masterLabel, now =
     issuePickerSession(accountId, pickerId, provider) {
       return mutate(next => {
         const source = { accountId, pickerId, provider, inviteId: null };
-        if (!accountPrincipal(source)) throw error(403, 'Account access required.');
+        if (!accountPrincipal(source)) throw error(403, pickerRegistry?.loginSuspended?.(accountId) ? LOGIN_SUSPENDED : 'Account access required.');
         return addSession(next, source);
       });
     },
     issueRegistrySession(accountId, provider) {
       return mutate(next => {
         const source = { accountId, provider, inviteId: null, accountScope: true };
-        if (!accountPrincipal(source)) throw error(403, 'Account access required.');
+        if (!accountPrincipal(source)) throw error(403, pickerRegistry?.loginSuspended?.(accountId) ? LOGIN_SUSPENDED : 'Account access required.');
         return addSession(next, source);
       });
     },
@@ -243,7 +245,7 @@ export async function openInviteStore({ dataDir, masterToken, masterLabel, now =
       return mutate(next => {
         const membership = accounts?.get(accountId)?.memberships.find(item => item.id === membershipId);
         const source = { accountId, membershipId, provider, inviteId: membership?.inviteId };
-        if (!accountPrincipal(source)) throw error(403, 'Account access required.');
+        if (!accountPrincipal(source)) throw error(403, pickerRegistry?.loginSuspended?.(accountId) ? LOGIN_SUSPENDED : 'Account access required.');
         const invite = next.invites.find(item => item.id === source.inviteId);
         if (!invite || invite.revoked || invite.claimedAccountId !== accountId) throw error(403, 'Account access required.');
         invite.lastUsedAt = new Date(now()).toISOString();

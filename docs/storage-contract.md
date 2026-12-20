@@ -75,6 +75,19 @@ Service captures omit it; restore removes it, like beta links, because restored
 invitations are revoked. Synthetic coverage:
 `tests/group-invite-admission.test.mjs` and `tests/linux-service-crash.test.mjs`.
 
+## Login suspensions
+
+`registryDir/login-suspensions.json` (pending owner approval as a new durable
+file) is owned by `app/storage/login-suspensions.mjs` under the registry's
+writer lock and mutation queue, written with `writeRegistryJson`. Its JSON
+schemaVersion is 1 with `accounts: [{ accountId, suspendedAt }]`, unique
+account IDs, at most 100,000 rows; anything else fails closed at startup. It
+holds no credentials. It stays outside the registry so the registry schema,
+rollback targets and installed backup tools are unchanged; earlier releases
+ignore it. Service captures omit it; an in-place restore keeps it through the
+empty-target check. Synthetic coverage: `tests/operator-login-controls.test.mjs`
+and `tests/linux-service-crash.test.mjs`.
+
 ## State ownership and hot command reads
 
 Serialized command replies and state snapshots use field serialization from the

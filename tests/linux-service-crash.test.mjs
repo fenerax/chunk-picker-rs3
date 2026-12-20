@@ -530,6 +530,17 @@ test('sanitized restore clears group invitation admission records with the revok
   await intact(f);
 });
 
+test('sanitized restore keeps operator login suspensions in force', async t => {
+  const f = await fixture(t), settings = await f.target();
+  await mkdir(settings.multiPicker.registryDir, { recursive: true });
+  const suspensionFile = path.join(settings.multiPicker.registryDir, 'login-suspensions.json');
+  await writeFile(suspensionFile, JSON.stringify({ schemaVersion: 1, accounts: [{ accountId: randomUUID(), suspendedAt: '2026-01-01T00:00:00.000Z' }] }));
+  const before = await readFile(suspensionFile);
+  await restoreServiceStopped(f.restore(settings));
+  assert.deepEqual(await readFile(suspensionFile), before);
+  await intact(f);
+});
+
 test('every crash-table label is exercised by a fault sweep', async () => {
   const contract = await readFile(new URL('../docs/multi-picker-contract.md', import.meta.url), 'utf8');
   const section = contract.slice(contract.indexOf('### MP8 crash points'));

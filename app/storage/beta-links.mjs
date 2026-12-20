@@ -49,7 +49,8 @@ export function createBetaLinks({ file, document = { schemaVersion: 1, links: []
   const view = ({ secretHash, accountId, ...i }) => structuredClone(i);
   return {
     preview(secret) { return view(bySecret(secret)); },
-    list() { return current.links.map(i => view(i.status === 'pending' && Date.parse(i.expiresAt) <= now() ? { ...i, status: 'expired', terminalAt: i.expiresAt } : i)); },
+    // Operator-only listing: it also names the login each used link admitted.
+    list() { return current.links.map(i => ({ ...view(i.status === 'pending' && Date.parse(i.expiresAt) <= now() ? { ...i, status: 'expired', terminalAt: i.expiresAt } : i), accountId: i.accountId })); },
     async issue({ label = null, expiresInMs = 14 * DAY } = {}) {
       const issuedAt = now();
       if (!(label === null || typeof label === 'string' && label.length <= 120 && !/[\u0000-\u001f\u007f]/.test(label)) || !Number.isSafeInteger(expiresInMs) || expiresInMs < 1 || !Number.isFinite(new Date(issuedAt + expiresInMs).getTime())) throw new TypeError('Use a short label and a positive expiry in milliseconds.');
