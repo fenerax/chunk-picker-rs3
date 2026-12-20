@@ -116,9 +116,9 @@ game's beta client. Its `world.beta` flag is a player checkbox that starts
 unticked, and the server has no other signal of which world a report comes
 from. Each deployment therefore holds plugin reports by default: whatever a
 report claims, the server treats it as `world.beta: true` from the moment it
-is received. Journal events observed on `"live"` are routed as `"beta"`
-evidence too, including unacknowledged events saved before the hold; their
-acknowledgements are unchanged. Every rule in this document then applies as
+is received. Unacknowledged journal events observed on `"live"`, including
+ones saved before the hold, are stored and routed as `"beta"` evidence, so
+approval later never promotes them; acknowledgements are unchanged. Every rule in this document then applies as
 for a beta world:
 
 - achievement and item matches wait for review; nothing ticks automatically,
@@ -134,8 +134,8 @@ Players can still review a held snapshot and apply what matches their main
 account, as for any beta-world review. Picker testing mode keeps its meaning
 and still discards reports. Nothing changes on the wire: the plugin sends the
 same reports and receives the same status, `world.beta: false` remains
-valid input, and an item report resent with the same `seq` after a lost reply
-is still accepted. A synthetic scratch save started with
+valid input, and an item report flagged live and resent with the same `seq`
+after a lost reply is still accepted. A synthetic scratch save started with
 `pluginItemsBetaAsLive` still ticks beta items, held ones included, but
 records no coins while held.
 

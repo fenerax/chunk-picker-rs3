@@ -914,11 +914,37 @@ test('live evidence saved before the hold never ticks while held and ticks again
   assert.deepEqual(f.state.members[0].completedTasks, []);
   assert.ok(f.review().items.some(row => row.taskId === goal('000dc1')));
   assert.ok(JSON.parse(await readFile(path.join(f.dataDir, 'plugin-item-journal-beta.json'), 'utf8')).players.a.items[BRONZE_DAGGER], 'The saved live event is held as beta evidence');
+  // A held bank snapshot keeps the retained live row in review.
+  await f.sendBank(bank(1, 1, [[995, 5000]]));
+  assert.ok(f.review().items.some(row => row.taskId === goal('000dc1')), 'A bank-only report does not hide retained evidence');
+  assert.equal(f.commands.length, 0);
   // Approval restores the live rules for the evidence received before the hold.
   f.setLiveWorlds(true); await f.restart();
   await f.send(items({ snapshot: '2223456789abcdef' }));
   assert.equal(f.commands.length, 1);
   assert.ok(f.state.members[0].completedTasks.includes(goal('000dc1')));
+});
+
+test('a live journal event received while held stays beta evidence after approval', async t => {
+  const f = await fixture(t, { liveWorldReports: false });
+  // The beta journal store cannot be written, so the held event stays pending.
+  const blocked = path.join(f.dataDir, 'plugin-item-journal-beta.json');
+  await mkdir(blocked);
+  const first = await f.send(items({ events: [[1, YEW_SHORTBOW, 'Synthetic held bow', 'live']] }));
+  assert.notEqual(first.items.journal?.event, 1, 'The event stays unacknowledged');
+  const ledger = async () => JSON.parse(await readFile(path.join(f.dataDir, 'plugin-item-journal-commits.json'), 'utf8')).players.a.journals[0];
+  assert.deepEqual((await ledger()).pending, [[1, YEW_SHORTBOW, 'Synthetic held bow', 'beta']], 'The durable ledger keeps the held classification');
+  // A retry during the hold matches the stored identity.
+  await f.send(items({ snapshot: '0223456789abcdef', events: [[1, YEW_SHORTBOW, 'Synthetic held bow', 'live']] }));
+  assert.deepEqual((await ledger()).pending, [[1, YEW_SHORTBOW, 'Synthetic held bow', 'beta']]);
+  assert.equal(f.warnings.some(line => /pending item journal/.test(line)), false, 'No identity conflict');
+  await rm(blocked, { recursive: true });
+  f.setLiveWorlds(true); await f.restart();
+  const drained = await f.send(items({ snapshot: '1123456789abcdef' }));
+  assert.equal(drained.items.journal.event, 1, 'The held event drains after approval');
+  assert.equal(f.commands.length, 0, 'Approval does not promote evidence received while held');
+  assert.equal(f.state.members[0].completedTasks.includes(goal('000dc1')), false);
+  assert.ok(JSON.parse(await readFile(path.join(f.dataDir, 'plugin-item-journal-beta.json'), 'utf8')).players.a.items[YEW_SHORTBOW]);
 });
 
 test('a first look with an unreadable container records nothing and keeps the journal unacknowledged', async t => {

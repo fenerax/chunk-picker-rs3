@@ -15,7 +15,7 @@ export { capturePluginItemFiles, pluginItemFiles } from './storage/plugin-item-s
 // the first snapshot's time, item tasks the player already handled, and the
 // newest processed plugin journal event, and when the bank was last seen with its
 // coins. Non-live journals use separate files with the same bounded record shape.
-import { validateItemRecord, validateJournalCommits, mergeItemHandled, mergeItemRecords, mergeJournalCommits, mergePluginItemEvidence, portablePluginItemEvidence } from './core/plugin-item-evidence.mjs';
+import { validateItemRecord, validateJournalCommits, mergeItemHandled, mergeItemRecords, mergeJournalCommits, holdLiveJournalEvents, mergePluginItemEvidence, portablePluginItemEvidence } from './core/plugin-item-evidence.mjs';
 export { validateItemRecord } from './core/plugin-item-evidence.mjs';
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exactKeys = (value, keys) => object(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -255,8 +255,9 @@ export async function stagePluginItemDecisions(dataDir, evidence, { checkOnly = 
     async cancel() { await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); } };
 }
 
-export function openPluginJournalCommits(options) {
-  return openPluginRecords({ ...options, filename: commitFile, validateRecord: validateJournalCommits, merge: mergeJournalCommits });
+export function openPluginJournalCommits({ holdLive = false, ...options }) {
+  const merge = holdLive ? (...inputs) => mergeJournalCommits(...inputs.map(holdLiveJournalEvents)) : mergeJournalCommits;
+  return openPluginRecords({ ...options, filename: commitFile, validateRecord: validateJournalCommits, merge });
 }
 
 /** Sidecar only: the caller owns the save directory's existing lock. */

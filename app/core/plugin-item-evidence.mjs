@@ -57,6 +57,15 @@ export function validateJournalCommits(record) {
   return record;
 }
 
+/** While plugin reports are held, unacknowledged events observed on "live" are
+ * beta evidence. Relabelling every merge input keeps the durable ledger, and
+ * any retry compared with it, on one identity. */
+export function holdLiveJournalEvents(input) {
+  if (!Array.isArray(input?.journals)) return input;
+  return { ...input, journals: input.journals.map(entry => !Array.isArray(entry?.pending) ? entry
+    : { ...entry, pending: entry.pending.map(event => Array.isArray(event) && event[3] === 'live' ? [event[0], event[1], event[2], 'beta'] : event) }) };
+}
+
 export function mergeJournalCommits(...inputs) {
   const journals = new Map();
   for (const input of inputs.filter(Boolean)) for (const entry of validateJournalCommits(input).journals) {

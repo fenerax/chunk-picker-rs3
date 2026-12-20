@@ -43,6 +43,8 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
   // observed on "live" is routed as beta while held (see slotOf).
   const held = !liveWorldReports;
   const holdReport = report => held && report?.world ? { ...report, world: { ...report.world, beta: true } } : report;
+  // The pending label for an incoming journal event; it matches the held ledger.
+  const journalLabel = label => held ? label === 'live' ? 'beta' : label : itemsBetaAsLive && label === 'beta' ? 'live' : label;
   const coordinates = createGameCoordinates(world);
   const diaryDefinitions = world.definitions?.challenges?.Diary;
   const gameId = id => coordinates.pickerChunkToGameId(id);
@@ -62,7 +64,8 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
   const journalStores = new Map();
   for (const journalWorld of ['beta', 'unknown']) journalStores.set(journalWorld,
     await openPluginItems({ dataDir, members: () => state().members, clock, log, journalWorld, inherited: inherited(journalWorld) }));
-  const journalCommits = await openPluginJournalCommits({ dataDir, members: () => state().members, clock, log,
+  // Held: pending live journal events are stored as beta, so approval never promotes them.
+  const journalCommits = await openPluginJournalCommits({ holdLive: held, dataDir, members: () => state().members, clock, log,
     inherited: player => importedEvidence().players[player]?.commits });
   const itemRetentionIssues = new Map();
   // Non-live containers remain ephemeral; acknowledged journals are durable and separate.
@@ -404,7 +407,7 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
     let events = ledger.journals.flatMap(entry => entry.pending);
     try {
       const next = mergeJournalCommits(ledger, { journals: [{ id: value.journal.id, committed: 0,
-        pending: value.journal.events.map(event => [event[0], event[1], event[2], itemsBetaAsLive && event[3] === 'beta' ? 'live' : event[3] ?? 'unknown']) }] });
+        pending: value.journal.events.map(event => [event[0], event[1], event[2], journalLabel(event[3] ?? 'unknown')]) }] });
       intentValidated = true;
       // A failed write can still retain valid live evidence independently. A
       // conflicting retry must never replace the original event's provenance.
@@ -499,7 +502,9 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
     record.bank = { snapshot: part.snapshot, seenAt, coins: Math.min(1e12, coinCount(assembly.rows.map(([id, count]) => [0, id, count]))) };
     if (!await keepItemRecord(player, world, record)) return;
     bankAcks.set(player, { snapshot: part.snapshot, world, seenAt });
-    await matchItems(player, report, record, world, null);
+    // Held: retained live evidence stays in the review (review only) instead of being hidden.
+    const live = held && world !== 'live' ? itemRecord(player, 'live') : null;
+    await matchItems(player, report, record, world, null, live ? [{ record: live, world: 'live' }] : []);
   }
   async function rememberItemsHandled(player, rows, unmapped = []) {
     const dismissed = itemHandled.get(player) ?? new Set();
