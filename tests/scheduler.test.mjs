@@ -210,6 +210,155 @@ test('a worker crash recovers with backoff; exhaustion reports restart-required 
   assert.ok(!JSON.stringify(scheduler.getDiagnostics()).includes('private task data'));
 });
 
+// Crash the current calculator, wait for its replacement, then complete one
+// calculation on the replacement.
+async function crashThenServe(workers, scheduler, evaluate, key, beforeSuccess = () => {}) {
+  workers.at(-1).emit('exit', 2);
+  if (scheduler.getHealth().restartRequired) return false;
+  await until(() => scheduler.getHealth().ready);
+  beforeSuccess();
+  const served = evaluate(key); workers.at(-1).finish(); await served;
+  return true;
+}
+
+test('the restart allowance refills after healthy running, so failures far apart never stop the calculator', async t => {
+  let now = 0;
+  const { workers, scheduler, evaluate } = await fixture(t, { maxRestarts: 3, restartClock: { now: () => now } });
+  for (let failure = 1; failure <= 6; failure++) {
+    assert.equal(await crashThenServe(workers, scheduler, evaluate, `spaced-${failure}`, () => { now += 10 * 60 * 1000; }), true, `failure ${failure} kept the calculator available`);
+    assert.equal(scheduler.getHealth().restarts, 0, 'a successful calculation after the window refills the allowance');
+  }
+  assert.equal(scheduler.getHealth().failures, 6);
+  assert.equal(scheduler.getHealth().restartRequired, false);
+});
+
+test('a calculator that works right after recovery and then runs quietly past the window earns the allowance back before the next failure', async t => {
+  let now = 0;
+  const { workers, scheduler, evaluate } = await fixture(t, { maxRestarts: 3, restartClock: { now: () => now } });
+  for (let failure = 1; failure <= 6; failure++) {
+    // The success comes immediately (inside the window); the next failure an hour later.
+    assert.equal(await crashThenServe(workers, scheduler, evaluate, `quiet-${failure}`), true, `failure ${failure} kept the calculator available`);
+    now += 60 * 60 * 1000;
+  }
+  assert.equal(scheduler.getHealth().restartRequired, false);
+  assert.equal(scheduler.getHealth().restarts, 1, 'only the latest failure is still counted');
+});
+
+for (const [form, cancel] of [
+  ['result.cancelled', worker => worker.finish({ cancelled: true })],
+  ['cancelled play reply', worker => finishJSON(worker, '{}', '{"format":"play-v1"}', true)],
+]) test(`a cancelled reply (${form}) does not refill the allowance`, async t => {
+  let now = 0;
+  const { workers, scheduler, evaluate } = await fixture(t, { maxRestarts: 1, restartClock: { now: () => now } });
+  workers.at(-1).emit('exit', 2);
+  await until(() => scheduler.getHealth().ready);
+  now += 10 * 60 * 1000;
+  const cancelled = evaluate('cancelled'); cancel(workers.at(-1)); await Promise.allSettled([cancelled]);
+  now += 10 * 60 * 1000;
+  assert.equal(scheduler.getHealth().restarts, 1, 'the allowance stays spent');
+  workers.at(-1).emit('exit', 2);
+  assert.equal(scheduler.getHealth().restartRequired, true);
+});
+
+test('a Why lookup miss is not healthy running, so failures with only misses between them still exhaust the allowance', async t => {
+  let now = 0;
+  const { workers, scheduler } = await fixture(t, { supports: ['evaluate', 'why-task'], maxRestarts: 1, restartClock: { now: () => now } });
+  workers.at(-1).emit('exit', 2);
+  await until(() => scheduler.getHealth().ready);
+  now += 60 * 60 * 1000;
+  const miss = scheduler.evaluate({ revision: 0 }, 'actor1', 'why-task', 'cold', 'why:cold', 'same-input');
+  await until(() => workers.at(-1).messages.some(message => message.type === 'why-task'));
+  workers.at(-1).finish({ unavailable: true });
+  assert.deepEqual((await miss).result, { unavailable: true });
+  now += 60 * 60 * 1000;
+  workers.at(-1).emit('exit', 2);
+  assert.equal(scheduler.getHealth().restartRequired, true, 'a lookup miss did no calculation and earns nothing back');
+});
+
+test('a proof export from a recovered calculator is not healthy running, so its next failure still exhausts the allowance', async t => {
+  let now = 0;
+  const sources = [];
+  const create = source => () => {
+    const worker = new EventEmitter(); worker.messages = [];
+    worker.postMessage = message => {
+      worker.messages.push(message);
+      // The source has no proof for this Preview: an export miss with no result.
+      if (message.type === 'eligibility-proof-export') queueMicrotask(() => worker.emit('message', { id: message.id, result: undefined }));
+      if (message.type === 'predict') queueMicrotask(() => worker.emit('message', { id: message.id, type: 'progress', eligibilitySeedRequest: { namespace: 'fixture', key: 'exact', maxBytes: 100 } }));
+      if (message.type === 'eligibility-seed') queueMicrotask(() => worker.emit('message', { id: message.id, result: { delta: { tasksAdded: [] } }, timingMs: {} }));
+    };
+    worker.terminate = async () => { worker.emit('exit', 0); };
+    if (source) sources.push(worker);
+    queueMicrotask(() => worker.emit('message', { type: 'ready', catalogue: [], supports: ['evaluate', 'predict', 'eligibility-proof-export'] }));
+    return worker;
+  };
+  const scheduler = await createTaskScheduler({ workerFactory: create(true), predictionWorkerFactory: create(false),
+    maxRestarts: 1, backoffMs: 5, maxBackoffMs: 10, restartClock: { now: () => now } });
+  t.after(() => scheduler.close());
+  sources.at(-1).emit('exit', 2);
+  await until(() => scheduler.getHealth().ready && sources.length === 2);
+  now += 60 * 60 * 1000;
+  const state = { revision: 0, members: [{ id: 'one', unlocked: [], selected: [], pendingRoll: [] }], rules: {} };
+  await scheduler.evaluate(state, 'one', 'predict', '12598', undefined, 'same');
+  assert.equal(sources[1].messages.filter(message => message.type === 'eligibility-proof-export').length, 1, 'the recovered source answered an export');
+  now += 60 * 60 * 1000;
+  sources[1].emit('exit', 2);
+  assert.equal(scheduler.getHealth().restartRequired, true, 'an export did no calculation and earns nothing back');
+});
+
+test('a served Preview counts as healthy running when its optional partner work then fails', async t => {
+  let now = 0, dispatch;
+  const scheduler = await createTaskScheduler({ eligibilityProofSeeding: false, maxRestarts: 1, backoffMs: 5, maxBackoffMs: 10, restartClock: { now: () => now },
+    workerFactory() {
+      const worker = new EventEmitter();
+      worker.postMessage = message => { if (message.type === 'predict') dispatch.resolve({ worker, message }); };
+      worker.terminate = async () => { worker.emit('exit', 0); };
+      queueMicrotask(() => worker.emit('message', { type: 'ready', catalogue: [], supports: ['evaluate', 'predict'] }));
+      return worker;
+    },
+  });
+  t.after(() => scheduler.close());
+  const state = { revision: 0, rules: {}, members: [{ id: 'actor1', unlocked: [], selected: [], pendingRoll: [] }] };
+  for (let round = 1; round <= 4; round++) {
+    await until(() => !scheduler.getHealth().recovering);
+    dispatch = Promise.withResolvers();
+    const key = `preview-${round}`, pending = scheduler.evaluate(state, 'actor1', 'predict', key, undefined, key);
+    const { worker, message } = await dispatch.promise;
+    worker.emit('message', { id: message.id, type: 'prediction-prepared', result: { delta: { tasksAdded: [] } }, evaluationMs: 2, timingMs: { engineMs: 1, totalMs: 2 } });
+    await pending;
+    // The owner's Preview was served; the calculator then fails during partner work.
+    worker.emit('exit', 2);
+    assert.equal(scheduler.getHealth().restartRequired, false, `partner failure ${round}, an hour after the last, keeps Preview available`);
+    now += 60 * 60 * 1000;
+  }
+});
+
+test('failures in quick succession still exhaust the allowance even with successful calculations between them', async t => {
+  let now = 0;
+  const { workers, scheduler, evaluate } = await fixture(t, { maxRestarts: 3, restartClock: { now: () => now } });
+  for (let failure = 1; failure <= 3; failure++) {
+    assert.equal(await crashThenServe(workers, scheduler, evaluate, `rapid-${failure}`, () => { now += 60 * 1000; }), true);
+    assert.equal(scheduler.getHealth().restarts, failure, 'a success inside the window does not refill');
+  }
+  workers.at(-1).emit('exit', 2);
+  assert.equal(scheduler.getHealth().restartRequired, true);
+  await assert.rejects(evaluate('after-exhaustion'), /server restart/);
+
+  // Operator recovery still clears the stop and restores the full allowance.
+  assert.deepEqual((await scheduler.restartUnhealthy()).restarted, ['foreground']);
+  await until(() => scheduler.getHealth().ready);
+  assert.equal(scheduler.getHealth().restarts, 0);
+  const recovered = evaluate('recovered'); workers.at(-1).finish(); await recovered;
+  assert.equal(scheduler.getHealth().restartRequired, false);
+});
+
+test('a calculator that never starts exhausts the allowance however much time passes', async () => {
+  let attempts = 0, now = 0;
+  await assert.rejects(createTaskScheduler({ workerFactory: () => { attempts++; throw new Error('bad boot'); }, backoffMs: 5, maxRestarts: 2,
+    restartClock: { now: () => (now += 60 * 60 * 1000) } }), /server restart/);
+  assert.equal(attempts, 3);
+});
+
 test('startup failures and startup hangs exhaust a bounded restart budget', async () => {
   let attempts = 0;
   await assert.rejects(createTaskScheduler({ workerFactory: () => { attempts++; throw new Error('bad boot'); }, backoffMs: 5, maxRestarts: 2 }), /server restart/);

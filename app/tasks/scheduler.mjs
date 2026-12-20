@@ -748,10 +748,26 @@ export const RESIDENT_CANCELLED_GRACE_MS = 25;
 export const PREDICT_CANCELLED_GRACE_MS = 4000;
 export const EVALUATE_CANCELLED_GRACE_MS = 3000;
 
-/** One worker, bounded snapshots, and a bounded lifetime restart budget. */
+// Restart allowance. A calculator that crashes, misses a deadline or fails to
+// start spends one of maxRestarts automatic restarts; with none left the lane
+// stops in restart-required until an operator restarts it. The allowance
+// refills once a calculation has completed successfully since the most recent
+// counted failure and at least restartRefillMs has passed since that failure,
+// checked on each success and again before the next failure spends a restart.
+// A served Preview or saved-unlock result counts; a cancelled reply, a lookup
+// miss or a proof export does not. That separates two cases: occasional failures hours
+// apart on a calculator that otherwise works, which must not accumulate into an
+// outage for every group, and a calculator that cannot start or keeps failing,
+// which never completes a calculation in between (or does so only within the
+// window) and still reaches the hard stop. Ten minutes matches
+// the default idle sleep and is far longer than the worst automatic retry chain
+// (startup deadline plus capped backoff per attempt).
+export const RESTART_REFILL_MS = 10 * 60 * 1000;
+
+/** One worker, bounded snapshots, and a restart budget that refills after healthy running. */
 async function createWorkerLane({ workerData, workerPreparation, workerFactory = nativeWorker, includeReadyCatalogue = true, onCreated, onEvaluation, onSleep, onEligibilitySeedRequest, onTaskCatalogue, onBiSPrepared,
   maxQueue = 128, waitDeadlineMs = 240000, maxQueuedInputBytes = 64 * 1024 * 1024, coalesceQueued = true,
-  deadlineMs = 30000, firstCalculationDeadlineMs = Math.max(120000, deadlineMs), startupDeadlineMs = 30000, maxRestarts = 3, backoffMs = 250, maxBackoffMs = 5000, cacheLimit = 8,
+  deadlineMs = 30000, firstCalculationDeadlineMs = Math.max(120000, deadlineMs), startupDeadlineMs = 30000, maxRestarts = 3, restartRefillMs = RESTART_REFILL_MS, restartClock, backoffMs = 250, maxBackoffMs = 5000, cacheLimit = 8,
   cacheByteLimit = 128 * 1024 * 1024, maxPrewarmQueue = 256, strictRevision = false, shareSnapshots = false, duoResults = false,
   idleMs = Number(process.env.RS3_WORKER_IDLE_MS ?? 600000), idleClock = { now: () => performance.now(), setTimeout, clearTimeout }, retainActivePrediction = false,
   cancelledGraceMs = CANCELLED_GRACE_MS, residentCancelledGraceMs = RESIDENT_CANCELLED_GRACE_MS, predictCancelledGraceMs = PREDICT_CANCELLED_GRACE_MS,
@@ -760,6 +776,8 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
 } = {}) {
   for (const [name, value] of Object.entries({ maxQueue, waitDeadlineMs, maxQueuedInputBytes, deadlineMs, firstCalculationDeadlineMs, startupDeadlineMs, backoffMs, maxBackoffMs, cacheLimit })) positive(value, name);
   positive(maxRestarts, 'maxRestarts', 0);
+  positive(restartRefillMs, 'restartRefillMs', 0);
+  restartClock ??= idleClock;
   positive(idleMs, 'idleMs');
   positive(stuckMs, 'stuckMs');
   let worker, generation = 0, sequence = 0, active, closed = false, restartTimer, startupTimer, initialResolve, initialReject, closePromise, idleTimer;
@@ -770,7 +788,7 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
   let workerBookkeepingPending = false;
   let receivedCatalogue = false, recovering = false;
   let supported = new Set();
-  let status = 'starting', restarts = 0, failures = 0, nextRetryAt = null, compileMs = 0, lastFailure = null;
+  let status = 'starting', restarts = 0, failures = 0, nextRetryAt = null, compileMs = 0, lastFailure = null, lastFailureAt, succeededSinceFailure = false;
   let sentSnapshots = new Map();
   const installedOwnedBases = new Set();
   const queue = [], warmQueue = [], pending = new Map(), cache = new Map(), terminating = new Set(), listeners = new Set();
@@ -1194,6 +1212,9 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     if (queue.length || warmQueue.length) wake();
     return true;
   }
+  function refillRestarts() {
+    if (restarts && succeededSinceFailure && restartClock.now() - lastFailureAt >= restartRefillMs) restarts = 0;
+  }
   function failure(kind, error) {
     if (closed || status === 'restarting' || status === 'restart-required') return;
     observeLifecycle('failure', kind.includes('deadline') ? 'deadline' : kind === 'worker-memory' ? 'memory-ceiling'
@@ -1204,7 +1225,12 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
     workerBookkeepingPending = false;
     const profiling = kind === 'profile-retired';
     if (!profiling) failures++;
-    if (!profiling) lastFailure = { kind, at: new Date().toISOString() };
+    if (!profiling) {
+      // A calculator that worked after the previous failure and then ran past
+      // the window earns its allowance back before this failure spends it.
+      refillRestarts();
+      lastFailure = { kind, at: new Date().toISOString() }; lastFailureAt = restartClock.now(); succeededSinceFailure = false;
+    }
     clearTimeout(startupTimer);
     idleClock.clearTimeout(sleepTimer); sleepTimer = undefined;
     const old = worker; worker = undefined; generation++; terminate(old);
@@ -1527,12 +1553,18 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
           if (message.unlockReuse) { active.preparedReuse = message.unlockReuse; active.partnerStartedAt = idleClock.now(); }
           onEvaluation?.(message, active);
           if (active.reuseRevision) settleReuse(active, null, message.unlockReuse, true);
+          // A validated owner result serves saved task lists even after a save
+          // superseded its Preview, so it is completed work too.
+          if (message.unlockReuse && !message.result?.cancelled) { succeededSinceFailure = true; refillRestarts(); }
           if (!active.discarded && active.type === 'predict' && !active.previewValue
             && Array.isArray(message.result?.delta?.tasksAdded) && !message.result.cancelled) {
             // The owner's immutable Preview is complete. Keep the pending entry,
             // deadline and calculator lease until its partner preparation ends.
             const value = active.previewValue = workerEvaluation(message, active);
             storeEvaluation(active.key, active.revision, active.type, value, active.pickerId);
+            // A served Preview is a completed calculation: later partner work
+            // that fails is charged, but the calculator did work after recovery.
+            succeededSinceFailure = true; refillRestarts();
             for (const waiter of active.waiters) {
               waiter.releaseFair?.();
               waiter.signal?.removeEventListener('abort', waiter.abort);
@@ -1570,6 +1602,11 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         settle(entry, error);
       } else {
         counts.completed++;
+        // A cancelled reply, a snapshot lookup miss or a proof export (a read of
+        // existing calculator state) did no calculation.
+        if (entry.type !== 'eligibility-proof-export' && !(message.cancelled || message.result?.cancelled || message.result?.unavailable)) {
+          succeededSinceFailure = true; refillRestarts();
+        }
         const value = workerEvaluation(message, entry);
         if (!entry.discarded && (entry.waiters.size || entry.warm || entry.previewValue)) {
           onEvaluation?.(message, entry);
