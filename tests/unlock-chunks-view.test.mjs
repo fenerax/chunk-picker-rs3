@@ -136,12 +136,22 @@ test('a guest save changed in another tab keeps the list through the reload but 
   await h.click('Unlock 2 chunks');
   assert.equal(h.commands.length, 1);
   assert.equal(h.dialogs[0].open, true);
-  assert.match(h.root().text, /Nothing was unlocked\. This save changed in another tab\. Reload before making another change\. Your list will be back here after the reload\./);
+  assert.match(h.root().text, /Nothing was unlocked\. This save changed in another tab\. Reload before making another change\. After the reload, Unlock chunks from a list shows your list again\./);
   assert.equal(byText(h.root(), 'Unlock').hidden, true);
   assert.equal(byTag(h.root(), 'TEXTAREA').value, '101 102');
   await h.click('Review chunks');
   assert.equal(byText(h.root(), 'Unlock').hidden, true, 'reviewing again still needs a reload');
   assert.doesNotMatch(h.root().text, /will be unlocked/);
+  // Reopening before the reload still refuses, and keeps the stored list for the reload.
+  h.c.closeDialog(h.dialogs.length);
+  h.view.open();
+  assert.equal(byTag(h.root(), 'TEXTAREA').value, '101 102');
+  assert.match(h.root().text, /Reload before making another change/);
+  assert.equal(byText(h.root(), 'Unlock').hidden, true);
+  assert.equal(values.size, 1, 'reopening before the reload keeps the list stored');
+  // Edits made while waiting for the reload are what comes back.
+  byTag(h.root(), 'TEXTAREA').value = '101 102 103'; byTag(h.root(), 'TEXTAREA').listeners.get('input')();
+  byTag(h.root(), 'TEXTAREA').value = '101 102'; byTag(h.root(), 'TEXTAREA').listeners.get('input')();
 
   // After the reload the list is back, but nothing is offered until it is reviewed against the new save.
   const reloaded = harness();
@@ -155,6 +165,26 @@ test('a guest save changed in another tab keeps the list through the reload but 
   assert.deepEqual(reloaded.commands.map(entry => entry.payload.chunkIds), [['101', '102']]);
   reloaded.view.open();
   assert.equal(byTag(reloaded.root(), 'TEXTAREA').value, '', 'a later open starts empty');
+});
+
+test('a cross-tab refusal after the dialog was closed still keeps the list for the reload', async t => {
+  const values = new Map(), previous = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) } });
+  t.after(() => { if (previous) Object.defineProperty(globalThis, 'sessionStorage', previous); else delete globalThis.sessionStorage; });
+  const h = harness();
+  h.view.open({ text: '101 102' });
+  h.c.command = async () => {
+    h.c.closeDialog(h.dialogs.length);
+    throw Object.assign(new Error('This save changed in another tab. Reload before making another change.'), { status: 409 });
+  };
+  await h.click('Unlock 2 chunks');
+  assert.equal(h.dialogs[0].open, false);
+  assert.match(h.notices.at(-1), /Nothing was unlocked\. .*After the reload, Unlock chunks from a list shows your list again\./);
+  assert.deepEqual([...values.values()], ['101 102']);
+  h.view.open();
+  assert.match(h.root().text, /Reload before making another change/, 'the page still needs a reload');
+  assert.equal(byText(h.root(), 'Unlock').hidden, true);
 });
 
 test('a paste over the text limit is refused whole instead of being cut short', async () => {

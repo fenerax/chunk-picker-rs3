@@ -6,9 +6,9 @@ const plural = (count, one, many = `${one}s`) => `${count.toLocaleString()} ${co
 // A list kept in this tab across the reload a guest conflict asks for.
 const DRAFT_KEY = 'rs3:unlock-chunks-draft';
 const draftStore = () => { try { return globalThis.sessionStorage ?? null; } catch { return null; } };
-function takeDraft() {
+function readDraft({ take = false } = {}) {
   const store = draftStore();
-  try { const text = store?.getItem(DRAFT_KEY) ?? ''; store?.removeItem(DRAFT_KEY); return text; } catch { return ''; }
+  try { const text = store?.getItem(DRAFT_KEY) ?? ''; if (take) store?.removeItem(DRAFT_KEY); return text; } catch { return ''; }
 }
 function keepDraft(text) {
   const store = draftStore();
@@ -27,6 +27,9 @@ export function createUnlockChunks(c) {
     const shown = values.slice(0, SHOWN).map(label).join(', ');
     return values.length > SHOWN ? `${shown} and ${(values.length - SHOWN).toLocaleString()} more` : shown;
   }
+  // A guest save changed in another tab: until this page reloads, no list can
+  // be reviewed, and the kept list waits for the fresh page.
+  let reloadMessage;
 
   /** Opens the dialog for the player whose map is shown. `text` prefills and reviews a list. */
   function open({ text } = {}) {
@@ -42,14 +45,14 @@ export function createUnlockChunks(c) {
     const box = c.el('textarea'); box.rows = 6; box.spellcheck = false; box.autocomplete = 'off';
     box.placeholder = 'e.g. 12341, 12342, 12597';
     // A list kept for a reload is shown again but reviewed only on request.
-    const draft = text ? '' : takeDraft();
+    // Before the reload it stays stored, so reopening the dialog does not use it up.
+    const draft = text ? '' : readDraft({ take: !reloadMessage });
     if (text) box.value = String(text); else if (draft) box.value = draft;
     const help = c.el('p', 'Separate chunk numbers with spaces, commas or new lines. With Advanced on in Settings, the chunk menu shows each chunk’s number.', 'field-help');
     const review = c.el('div', undefined, 'form-stack'); review.hidden = true; review.setAttribute('role', 'status'); review.setAttribute('aria-live', 'polite');
     const status = c.el('p', '', 'status-detail'); status.setAttribute('role', 'alert'); status.hidden = true;
     const actions = c.el('div', undefined, 'form-actions');
-    // A guest save changed in another tab cannot be reviewed again until a reload.
-    let generation, reviewed, busy = false, reloadMessage;
+    let generation, reviewed, busy = false;
     const reviewButton = c.button('Review chunks', () => runReview());
     const confirm = c.button('Unlock', () => apply(), 'primary-action'); confirm.hidden = true;
     const cancel = c.button('Cancel', () => c.closeDialog(generation));
@@ -102,7 +105,7 @@ export function createUnlockChunks(c) {
         runReview(reviewed.text !== box.value ? 'The list changed. Check this review before unlocking.' : 'The map changed. Check this review before unlocking.');
         return;
       }
-      const { ids, revision } = reviewed;
+      const { ids, revision, text: submitted } = reviewed;
       busy = true; confirm.disabled = reviewButton.disabled = cancel.disabled = box.disabled = true;
       status.textContent = 'Saving…'; status.hidden = false;
       try {
@@ -110,17 +113,19 @@ export function createUnlockChunks(c) {
         c.closeDialog(generation);
         c.notice(`Unlocked ${plural(ids.length, 'chunk')} for ${name}. Undo reverses this.`);
       } catch (error) {
-        if (!c.dialogCurrent(generation)) { c.showError(error); return; }
         // A server conflict loads the latest map, so the list is reviewed again.
-        // Without that state (a guest save changed in another tab) a reload is needed.
-        if (error.status === 409 && Number.isSafeInteger(error.stateRevision)) runReview(conflictText);
+        // Without that state (a guest save changed in another tab) a reload is
+        // needed; the list is kept for it even if the dialog was closed meanwhile.
+        const reload = error.status === 409 && !Number.isSafeInteger(error.stateRevision);
+        if (reload) {
+          const kept = keepDraft(submitted);
+          reloadMessage = `Nothing was unlocked. ${error.message} ${kept ? 'After the reload, Unlock chunks from a list shows your list again.' : 'Copy your list before reloading.'}`;
+        }
+        if (!c.dialogCurrent(generation)) { c.showError(reload ? Object.assign(error, { message: reloadMessage }) : error); return; }
+        if (error.status === 409 && !reload) runReview(conflictText);
         else {
-          if (error.status === 409) {
-            const kept = keepDraft(box.value);
-            reloadMessage = `Nothing was unlocked. ${error.message} ${kept ? 'Your list will be back here after the reload.' : 'Copy your list before reloading.'}`;
-            clearReview();
-          }
-          status.textContent = reloadMessage ?? error.message; status.hidden = false;
+          if (reload) clearReview();
+          status.textContent = reload ? reloadMessage : error.message; status.hidden = false;
         }
       } finally {
         busy = false; confirm.disabled = reviewButton.disabled = cancel.disabled = box.disabled = false;
@@ -131,7 +136,7 @@ export function createUnlockChunks(c) {
     const root = c.el('div', undefined, 'form-stack unlock-chunks');
     root.append(intro, c.field('Chunk numbers', box), help, review, status, actions);
     generation = c.openDialog('Unlock chunks from a list', root);
-    if (text) runReview();
+    if (text || reloadMessage) runReview();
     else {
       if (draft) { status.textContent = 'Your list from before the reload is back. Review it against this save before unlocking.'; status.hidden = false; }
       box.focus?.();
