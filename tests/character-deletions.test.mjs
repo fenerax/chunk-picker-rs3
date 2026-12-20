@@ -309,3 +309,42 @@ for (const seam of ['deletion-retired', 'deletion-complete', 'picker-purge-direc
   await assertLoginPurged(h.f, s, leaverMaps, otherMaps);
   assert.equal(h.f.registry.deletionTransactions().length, 1);
 });
+
+test('a running backup keeps Past map rows and files together; the login purge runs after it', async t => {
+  const h = await fixture(t), s = await pastMapScenario(h.f), { leaver, other } = s;
+  const leaverMaps = h.f.registry.listPastMaps(leaver.account.id), otherMaps = h.f.registry.listPastMaps(other.account.id);
+  const registryFile = path.join(h.f.options.registryDir, 'registry.json'), olderRegistry = await readFile(registryFile);
+  const olderMaps = await Promise.all(leaverMaps.map(m => readFile(pastMapFile(h.f, m.id))));
+  const service = purgingService(h.f), review = await service.review(leaver.account.id, loginInput);
+  await service.delete(leaver.account.id, { ...loginInput, requestId: randomUUID() }, review);
+  // A restored checkpoint brings the rows and files back; a backup is running when tombstones are reapplied.
+  await h.restart(async () => { await writeFile(registryFile, olderRegistry); await Promise.all(leaverMaps.map((m, i) => writeFile(pastMapFile(h.f, m.id), olderMaps[i]))); });
+  await h.f.registry.withLifecycleCapture(async () => {
+    await h.f.registry.reconcileTombstones();
+    assert.deepEqual(h.f.registry.listPastMaps(leaver.account.id), leaverMaps);
+    for (const m of leaverMaps) assert.equal(await present(pastMapFile(h.f, m.id)), true);
+  });
+  // The deferred purge is queued when the backup ends, before any later registry work.
+  await h.f.registry.withRecoveryCheckpoint(() => {});
+  assert.deepEqual(h.f.registry.listPastMaps(leaver.account.id), []);
+  for (const m of leaverMaps) assert.equal(await present(pastMapFile(h.f, m.id)), false);
+  await purgingService(h.f).recover();
+  await assertLoginPurged(h.f, s, leaverMaps, otherMaps);
+});
+
+test('retrying a login deletion whose cleanup failed finishes it before reporting success', async t => {
+  const h = await fixture(t), s = await pastMapScenario(h.f), { leaver, other } = s;
+  const leaverMaps = h.f.registry.listPastMaps(leaver.account.id), otherMaps = h.f.registry.listPastMaps(other.account.id);
+  let interrupted = false;
+  const service = createCharacterDeletionService({ registry: h.f.registry, using: async (id, work) => work(await h.f.open(id)), purge: async () => {
+    if (!interrupted) { interrupted = true; throw new Error('Synthetic purge interruption'); }
+    return reconcileTombstones({ registry: h.f.registry, revokeSessions: () => {}, revokeAccount: () => {} });
+  } });
+  const review = await service.review(leaver.account.id, loginInput), input = { ...loginInput, requestId: randomUUID() };
+  await assert.rejects(service.delete(leaver.account.id, input, review), /Synthetic purge interruption/);
+  assert.ok(h.f.registry.getDeletion(input.requestId).completedAt);
+  assert.deepEqual(h.f.registry.listPastMaps(leaver.account.id), leaverMaps);
+  const result = await service.delete(leaver.account.id, input, review);
+  assert.equal(result.requestId, input.requestId);
+  await assertLoginPurged(h.f, s, leaverMaps, otherMaps);
+});

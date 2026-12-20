@@ -36,7 +36,8 @@ export function createCharacterDeletionService({ registry, using, purge, fenceSe
       // residency cap. The registry intent fences every target before the
       // final per-group drain; accepted writes remain accounted for.
       const d = await registry.beginCharacterDeletion(accountId, { ...input, revision: review.revision }, recheck);
-      if (d.completedAt) return receipt(d);
+      // A completed receipt reports success only after its cleanup has finished.
+      if (d.completedAt) { await purge(); return receipt(d); }
       const result = await finish(d);
       await purge(); return result;
     }); },
@@ -49,6 +50,7 @@ export function createCharacterDeletionService({ registry, using, purge, fenceSe
       }
       await purge();
     }); },
+    cleanup: () => serialized(purge),
     close: () => queue,
   };
 }

@@ -491,9 +491,17 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     const next = reconcile(current, ledger, changes);
     // Retired IDs can exist only in the external ledger after restoring an older checkpoint.
     if (changes.accounts.length || changes.pickers.length || changes.removedCapabilities.length || changes.characters) await save(next, changes);
-    // Reapplied like other tombstones: a restored checkpoint can bring them back.
-    if (ledger.schemaVersion === 3 && current.pastMaps?.length) await departures.purge(new Set(ledger.deletions.filter(d => d.kind === 'account' && d.completedAt && retiredAccounts.has(d.accountId)).map(d => d.accountId)));
+    await purgeDeletedLoginPastMaps();
     return { blockedPickerIds: ledger.pickers.map(t => t.pickerId), deletedAccountIds: ledger.accounts.map(t => t.accountId) };
+  }
+  // Reapplied like other tombstones: a restored checkpoint can bring them back.
+  // A running backup copies Past map files after reading their rows, so the
+  // purge waits for it and then runs once.
+  let pastMapPurgeDeferred = false;
+  async function purgeDeletedLoginPastMaps() {
+    if (ledger.schemaVersion !== 3 || !current.pastMaps?.length) return;
+    if (lifecycleCapture) { pastMapPurgeDeferred = true; return; }
+    await departures.purge(new Set(ledger.deletions.filter(d => d.kind === 'account' && d.completedAt && retiredAccounts.has(d.accountId)).map(d => d.accountId)));
   }
   const blockedPicker = id => tombstoneIndex.get(id);
   const groupInvites = createGroupInvites({ read: () => current, now, caps, point,
@@ -792,7 +800,10 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     withRecoveryCheckpoint(work) { return enqueue(() => work(registryRecoveryDocument(current, caps, { allowPendingDeletion: recoveryOnly }))); },
     async withLifecycleCapture(work) {
       usable(); if (lifecycleCapture) throw error(503, 'A service backup is already running.'); lifecycleCapture = true;
-      try { return await work(); } finally { lifecycleCapture = false; }
+      try { return await work(); } finally {
+        lifecycleCapture = false;
+        if (pastMapPurgeDeferred) { pastMapPurgeDeferred = false; enqueue(purgeDeletedLoginPastMaps).catch(() => {}); }
+      }
     },
     getAccount(id) { usable(); return visibleAccount(id); },
     listAccounts() { usable(); return [...accountIndex.keys()].map(visibleAccount).filter(Boolean); },
