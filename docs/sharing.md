@@ -240,7 +240,9 @@ on the sign-in and beta landing pages. Without a contact, pages say "Contact the
 person who invited you or who runs this site." The backup period shown on
 `/privacy` is the configured `backupRetentionMs` that deletion review also
 discloses, presented as the operator's stated policy: the picker does not
-enforce it. It is shown in days, hours, minutes, seconds or milliseconds. Without it, the page says no period has been stated. The page
+enforce it. It is shown in days, hours, minutes, seconds or milliseconds. Without it, the page says no period has been stated. Without multi-picker,
+a value that is not a positive whole number of milliseconds is treated the same
+way instead of refusing startup. The page
 inlines the sign-in styles, so it looks the same with sign-in off.
 
 ### Accounts and recovery

@@ -36,11 +36,11 @@ function withNoticeEnv(t, values) {
   Object.assign(process.env, values);
   t.after(() => { for (const [i, key] of noticeKeys.entries()) { if (saved[i] === undefined) delete process.env[key]; else process.env[key] = saved[i]; } });
 }
-async function singlePicker(t, signIn) {
+async function singlePicker(t, signIn, settings = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'privacy-notice-'));
   const app = await createServer({ dataDir: path.join(root, 'game'), dataset: selectedDataset, definitions, taskMap: {},
     initialState: createGroupState([{ id: 'one', name: 'Player 1' }]), port: 0, loopbackPort: 0, loopbackRole: 'public',
-    publicOrigin: origin, signIn, predictionPrewarm: false, shutdownDeadlineMs: 500 });
+    publicOrigin: origin, signIn, predictionPrewarm: false, shutdownDeadlineMs: 500, ...settings });
   await app.listen();
   t.after(async () => { await app.close(); assert.match(path.basename(root), /^privacy-notice-/); await rm(root, { recursive: true }); });
   return app.loopbackAddress().port;
@@ -140,6 +140,15 @@ for (const signIn of ['off', 'optional', 'required']) test(`single picker with s
     assert.match(signin.text, /Service status/);
   }
 });
+
+for (const [backupRetentionMs, expected] of [[30 * 86400000, /stated policy is to keep backup copies for about 30 days\./], [-1, /this site has not stated a period/]]) {
+  test(`single picker with backup retention ${backupRetentionMs} starts and states only a usable period`, async t => {
+    withNoticeEnv(t, {});
+    const privacy = await get(await singlePicker(t, 'off', { backupRetentionMs }), '/privacy');
+    assertPrivacyPage(privacy);
+    assert.match(privacy.text, expected);
+  });
+}
 
 test('invite-only multi-picker serves the notice to visitors and links it from entry pages', async t => {
   withNoticeEnv(t, {});

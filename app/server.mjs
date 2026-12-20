@@ -191,7 +191,10 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
   ingressRole = normalizeIngressRole(ingressRole);
   loopbackRole = normalizeIngressRole(loopbackRole);
   if (!['off', 'optional', 'required'].includes(signIn)) throw new TypeError('RS3_SIGNIN must be off, optional or required.');
-  const siteNotice = siteNoticeSettings({ operatorContact, statusUrl, dataLocation, backupRetentionMs });
+  // Without multi-picker this option has never been checked at startup, so an
+  // unusable value only leaves the period unstated on the notice.
+  const statedRetentionMs = multiPicker || (Number.isSafeInteger(backupRetentionMs) && backupRetentionMs > 0) ? backupRetentionMs : undefined;
+  const siteNotice = siteNoticeSettings({ operatorContact, statusUrl, dataLocation, backupRetentionMs: statedRetentionMs });
   // MP7: one enabled-mode budget for the full server lifetime.
   if (multiPicker) admissionMode(multiPicker);
   const pickerLimits = multiPicker ? createPickerLimits(multiPicker) : undefined;
