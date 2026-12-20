@@ -106,9 +106,12 @@ async function fixture(t, { coldStartsGlobal = 4, maxOpenContexts = 8, observeAd
             owners.delete(id); events.push({ event: 'closed', pickerId: id });
           })();
         },
-        async handle(_request, response) {
+        async handle(request, response) {
           assert.equal(fenced, false, 'fenced contexts cannot deliver or write');
-          events.push({ event: 'handle', pickerId: id }); response.writeHead(200); response.end('{}');
+          events.push({ event: 'handle', pickerId: id }); response.writeHead(200);
+          // A synthetic event stream: the response stays open after handle returns.
+          if (request.url === '/api/events') { response.write('event: ready\n\n'); return; }
+          response.end('{}');
         },
       };
       contexts.push(context); return context;
@@ -286,6 +289,33 @@ test('a held eviction close fences its picker while unrelated warm reads and oth
   assert.equal(f.calls.filter(id => id === 'a').length, 1); assert.equal(f.owners.has('a'), true);
   close.resolve(); assert.equal((await replacement.done).status, 200);
   assert.equal((await f.send('a').done).status, 200); assert.equal(f.calls.filter(id => id === 'a').length, 2);
+});
+
+test('capacity eviction prefers the least recently used group with no open event stream', async t => {
+  const f = await fixture(t, { maxOpenContexts: 4 });
+  // Oldest first: a group with its page open, then two groups nobody is watching.
+  const watched = f.send('watched', { route: '/api/events' }); assert.equal((await watched.done).status, 200);
+  for (const id of ['idle-old', 'idle-new']) assert.equal((await f.send(id).done).status, 200);
+  // Using idle-old again makes idle-new the least recently used idle group.
+  assert.equal((await f.send('idle-old').done).status, 200);
+  assert.equal((await f.send('newcomer').done).status, 200);
+  const closed = f.events.rows.filter(row => row.event === 'close').map(row => row.pickerId);
+  assert.deepEqual(closed, ['idle-new'], 'the watched group keeps its stream and calculator work');
+  assert.equal(f.calls.filter(id => id === 'watched').length, 1);
+  assert.equal((await f.send('watched').done).status, 200);
+  assert.equal(f.calls.filter(id => id === 'watched').length, 1, 'the watched group stayed resident');
+});
+
+test('capacity eviction falls back to the least recently used streaming group only when every evictable group has streams', async t => {
+  const f = await fixture(t, { maxOpenContexts: 4 });
+  for (const id of ['w1', 'w2', 'w3']) assert.equal((await f.send(id, { route: '/api/events' }).done).status, 200);
+  // w1 is used again, so w2 becomes the least recently used streaming group.
+  assert.equal((await f.send('w1').done).status, 200);
+  assert.equal((await f.send('newcomer').done).status, 200);
+  assert.deepEqual(f.events.rows.filter(row => row.event === 'close').map(row => row.pickerId), ['w2']);
+  // The newcomer has no stream, so it goes next even though w3 is older.
+  assert.equal((await f.send('another').done).status, 200);
+  assert.deepEqual(f.events.rows.filter(row => row.event === 'close').map(row => row.pickerId), ['w2', 'newcomer']);
 });
 
 test('idle close drains outside residency while its picker stays fenced', async t => {

@@ -14,7 +14,7 @@ import { checkStoreInitialization } from './storage/initialization.mjs';
 import { createGuestMode, isGuestRoute } from './guest.mjs';
 import { prepareOwnedServingRelease, verifyOwnedServingConfiguration, verifyOwnedRuntimeRelease, selectOwnedServingPicker } from './storage/owned-serving.mjs';
 import { createPinnedOwnedMigration } from './owned-preparation.mjs';
-import { createPickerLimits, multiPickerRuntimeWarnings } from './security/picker-limits.mjs';
+import { createPickerLimits, multiPickerRuntimeWarnings, multiPickerEffectiveLimits } from './security/picker-limits.mjs';
 import { createPickerRouter } from './picker-router.mjs';
 import { reconcileTombstones, backupDeletionDisclosure } from './storage/tombstones.mjs';
 import { openRegistry } from './storage/registry.mjs';
@@ -192,6 +192,7 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
   if (multiPicker) admissionMode(multiPicker);
   const pickerLimits = multiPicker ? createPickerLimits(multiPicker) : undefined;
   const runtimeWarnings = multiPicker ? multiPickerRuntimeWarnings(multiPicker) : [];
+  const effectiveLimits = multiPicker ? multiPickerEffectiveLimits(multiPicker) : undefined;
   if (runtimeWarnings.length) {
     const notifyWarning = typeof multiPicker.onRuntimeWarning === 'function'
       ? multiPicker.onRuntimeWarning
@@ -593,7 +594,8 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
         const service = pickerRouter.checkpoint.counts();
         await json(request, response, 200, { ready: !closed && !service.checkpoint && worker.ready && !worker.stuck && !worker.restartRequired,
           status: closed ? 'stopping' : service.checkpoint ? 'checkpoint' : worker.stuck ? 'stuck' : worker.restartRequired ? 'restart-required' : worker.ready ? 'ready' : ['sleeping', 'waking'].includes(worker.status) ? worker.status : 'degraded',
-          savesReady: !closed && !service.checkpoint, standby: false, worker, service, checkpointTiming: pickerRouter.checkpoint.timings(), local: true,
+          savesReady: !closed && !service.checkpoint, standby: false, worker, service,
+          limits: effectiveLimits, limitWarnings: runtimeWarnings.map(warning => warning.code), checkpointTiming: pickerRouter.checkpoint.timings(), local: true,
           revision: context.store.getInfo().revision, version: appVersion, schemaVersion: 1,
           liveSwapProtocol: 2, actionReceiptFormat: 2, saveSchemaVersion: context.store.getInfo().schemaVersion });
         return;

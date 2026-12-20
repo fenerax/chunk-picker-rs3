@@ -338,14 +338,30 @@ test('refused character deletion preserves key quotas; operator retirement relea
   assert.equal((await create(await f.login('103'))).status, 201);
 });
 
-test('server emits runtime warnings when betaPickerCap exceeds maxOpenContexts and stays silent once raised', async t => {
+test('server emits runtime warnings on compiled defaults or an oversized beta cap, stays silent once sized, and private health prints the limits', async t => {
+  const defaultWarnings = [];
+  const defaults = await fixture(t, { onRuntimeWarning: warning => defaultWarnings.push(warning) });
+  assert.deepEqual(defaultWarnings.map(w => w.code), ['compiled-defaults'], 'compiled defaults warn without betaPickerCap');
+  const defaultHealth = await defaults.private('/api/health');
+  assert.equal(defaultHealth.status, 200);
+  assert.deepEqual(defaultHealth.json().limits, { maxOpenContexts: 7, coldStartsGlobal: 1, streamsGlobal: 64, pluginRequestsGlobal: 128, coldOpenDeadlineMs: COLD_OPEN_ADMISSION.deadlineMs, betaPickerCap: null });
+  assert.deepEqual(defaultHealth.json().limitWarnings, ['compiled-defaults']);
+  const player = await defaults.login('301');
+  const playerHealth = await defaults.send('/api/health', player);
+  assert.equal(playerHealth.json().limits, undefined, 'players never see the service-wide limits');
+
   const warnings = [];
   const tight = await fixture(t, { betaPickerCap: 25, onRuntimeWarning: warning => warnings.push(warning) });
-  assert.deepEqual(warnings.map(w => w.code), ['beta-cap-exceeds-residency', 'beta-defaults-tight']);
-  assert.deepEqual(tight.app().getRuntimeWarnings().map(w => w.code), ['beta-cap-exceeds-residency', 'beta-defaults-tight']);
+  assert.deepEqual(warnings.map(w => w.code), ['compiled-defaults', 'beta-cap-exceeds-residency', 'beta-defaults-tight']);
+  assert.deepEqual(tight.app().getRuntimeWarnings().map(w => w.code), ['compiled-defaults', 'beta-cap-exceeds-residency', 'beta-defaults-tight']);
+  assert.equal((await tight.private('/api/health')).json().limits.betaPickerCap, 25);
 
   const cleanWarnings = [];
-  const sized = await fixture(t, { betaPickerCap: 25, maxOpenContexts: 32, coldStartsGlobal: 4, streamsGlobal: 256, onRuntimeWarning: warning => cleanWarnings.push(warning) });
+  const sized = await fixture(t, { betaPickerCap: 25, maxOpenContexts: 32, coldStartsGlobal: 4, streamsGlobal: 256, pluginRequestsGlobal: 256,
+    coldOpenAdmission: { deadlineMs: 30000 }, onRuntimeWarning: warning => cleanWarnings.push(warning) });
   assert.deepEqual(cleanWarnings, []);
   assert.deepEqual(sized.app().getRuntimeWarnings(), []);
+  const sizedHealth = (await sized.private('/api/health')).json();
+  assert.deepEqual(sizedHealth.limits, { maxOpenContexts: 32, coldStartsGlobal: 4, streamsGlobal: 256, pluginRequestsGlobal: 256, coldOpenDeadlineMs: 30000, betaPickerCap: 25 });
+  assert.deepEqual(sizedHealth.limitWarnings, []);
 });
