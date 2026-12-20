@@ -688,9 +688,21 @@ file together with the invitations it revokes.
 While a rollback target from before this rule is running, it ignores the file,
 so an invitation still pending can again create more than one new login. Group
 owners can revoke pending invitations they no longer need before a rollback.
-Restore tools from those releases also refuse a registry directory that still
-holds `group-invite-admissions.json`; restore with the current release's tools,
-or move the file aside before retrying with older ones.
+When `service-operator rollback` or `deploy` activates such a release, it
+deletes `group-invite-admissions.json` and reports `"groupInviteAdmissions":
+"cleared"` (or `"failed"`; then delete the file before upgrading again). After
+a later upgrade, invitations still pending admit existing logins only, so
+nobody gains a second new login through an invitation the earlier release
+already used. A rollback made without these tools, such as editing the release
+pointer by hand, keeps the file; delete it before upgrading again. Restore
+tools from those releases also refuse a registry directory that still holds
+`group-invite-admissions.json`; restore with the current release's tools, or
+move the file aside before retrying with older ones.
+
+A registry restored in place from a raw copy older than the file keeps the
+newer file. An invitation that was being admitted when the copy was taken, and
+whose new login the copy lacks, becomes usable again for one new login. Use the
+release's restore command, which clears the file, rather than raw copies.
 
 Issue a single-use beta link for each person starting a group, including a
 plugin reviewer. These synthetic commands work against the active private

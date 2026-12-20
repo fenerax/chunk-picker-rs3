@@ -53,6 +53,7 @@ the account exists. Rows of invitations that are no longer pending are dropped
 on later writes. It stays outside the registry so the registry schema,
 rollback targets and installed backup tools are unchanged; earlier releases
 ignore it, and invitations they issue cannot create logins under this rule.
+The service operator deletes it after activating a release that lacks it.
 Service captures omit it; restore removes it, like beta links, because restored
 invitations are revoked. Synthetic coverage:
 `tests/group-invite-admission.test.mjs` and `tests/linux-service-crash.test.mjs`.

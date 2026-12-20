@@ -866,6 +866,12 @@ test('rollback falls back to stopped deploy for pre-hot-swap targets and crashed
     backupDir: path.join(dir, 'backups'), minFreeBytes: 0, liveSwap: true, multiPicker,
   };
 
+  // A target without group invitation admissions would ignore their rows, so
+  // rolling back to it drops them; a target that reads them keeps them.
+  const admissionFile = path.join(multiPicker.registryDir, 'group-invite-admissions.json');
+  const admissionBytes = encode({ schemaVersion: 1, invites: [] });
+  await writeFile(admissionFile, admissionBytes);
+
   // Case 1: Service is stopped/crashed (wasActive === false) -> rollback runs stopped deploy directly with restartOnFailure=false.
   const deployCalls = [];
   const stoppedResult = await runServiceOperator({
@@ -887,6 +893,11 @@ test('rollback falls back to stopped deploy for pre-hot-swap targets and crashed
   assert.equal(stoppedResult.toReleaseId, 'rel-legacy');
   assert.deepEqual(deployCalls, [{ restartOnFailure: false, to: 'rel-legacy' }]);
   assert.equal((await json(path.join(controlDir, 'previous-release.json'))).previousReleaseId, 'rel-modern');
+  assert.equal(stoppedResult.groupInviteAdmissions, 'cleared');
+  assert.equal(await exists(admissionFile), false);
+  await mkdir(path.join(dir, 'rel-legacy', 'core', 'app', 'storage'), { recursive: true });
+  await writeFile(path.join(dir, 'rel-legacy', 'core', 'app', 'storage', 'group-invite-admissions.mjs'), 'export {};\n');
+  await writeFile(admissionFile, admissionBytes);
 
   // Case 2: Service is active on rel-modern, rolling back to pre-hot-swap rel-legacy -> skips hot-swap and uses online-prechecked deployStopped!
   await writeFile(currentPointer, await readFile(modern.pointerPath));
@@ -914,6 +925,8 @@ test('rollback falls back to stopped deploy for pre-hot-swap targets and crashed
   assert.equal(supervisorCalled, false);
   assert.equal(activeFallback.rolledBack, true);
   assert.equal(activeFallback.toReleaseId, 'rel-legacy');
+  assert.equal(activeFallback.groupInviteAdmissions, undefined);
+  assert.equal(await readFile(admissionFile, 'utf8'), admissionBytes);
   assert.deepEqual(deployCalls, [{ restartOnFailure: true, to: 'rel-legacy', hasTimings: true }]);
   assert.equal(await exists(path.join(controlDir, 'release-window.json')), false, 'planned release window must be cleaned up after stopped rollback');
 });
