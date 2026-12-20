@@ -112,7 +112,8 @@ export async function openInviteStore({ dataDir, masterToken, masterLabel, now =
       actor: { kind: 'invite', inviteId, label: safeText(invite.label), ...(invite.memberId ? { memberId: invite.memberId } : {}) } } : null;
   }
   function accountPrincipal(session, request) {
-    if (pickerRegistry?.isAccountDeleted(session.accountId)) return null;
+    // Suspension also refuses any session that outlived its revocation.
+    if (pickerRegistry?.isAccountDeleted(session.accountId) || pickerRegistry?.loginSuspended?.(session.accountId)) return null;
     if (session.accountScope || session.pickerId) {
       const account = pickerRegistry?.getAccount(session.accountId);
       if (!account?.identities.some(item => item.provider === session.provider)) return null;

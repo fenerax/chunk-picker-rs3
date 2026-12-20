@@ -711,6 +711,59 @@ restored registry, including on interrupted retries. Reissue links afterward;
 restored logins use the existing relink-code procedure. This does not change
 the credential-bearing legacy single-store backup format.
 
+`beta-link-list` also shows `accountId` for a consumed link: the registry
+account that link admitted. It is operator-only output; previews, issue and
+revoke responses never include it. Use it with the login controls below.
+
+#### Login controls
+
+These synthetic commands act on one registry login by its account ID (from
+`beta-link-list`, `list` or `inspect`). They need the running service, because
+they revoke live sessions; with the service stopped they refuse and change
+nothing. Each prints JSON.
+
+```sh
+node scripts/linux/operator.mjs login-revoke-sessions 00000000-0000-4000-8000-000000000001
+node scripts/linux/operator.mjs login-suspend 00000000-0000-4000-8000-000000000001
+node scripts/linux/operator.mjs login-unsuspend 00000000-0000-4000-8000-000000000001
+```
+
+They forward to `POST /api/operator/logins` on the private operator listener
+with `{ "action": "revoke-sessions" | "suspend" | "unsuspend", "accountId" }`;
+the public listener refuses it.
+
+- `login-revoke-sessions` signs the login out everywhere: every browser
+  session of that login ends, and open map pages stop receiving updates. The
+  person can sign in again straight away. Plugin keys are not affected.
+- `login-suspend` records the suspension, then revokes every session as above.
+  The login keeps its characters, groups, maps and plugin keys. While
+  suspended it cannot sign in with any linked provider, an existing session
+  cannot be used, relink codes cannot be issued for it, and its plugin keys
+  are refused, so the game plugin cannot report. Its group's other players
+  are not affected.
+- `login-unsuspend` lifts the suspension. The person signs in again as usual
+  and the kept plugin keys report again. Sessions revoked by the suspension
+  stay revoked. Unsuspending a login that is not suspended changes nothing.
+
+A suspended person who signs in, or whose plugin reports, sees: "This login is
+suspended. Its characters and maps are kept, but it cannot sign in or report
+from the game plugin. Contact the person who runs this beta if you think this
+is a mistake." An open page loses its live connection and shows the signed-out
+state on the next request.
+
+Suspensions are kept in `registryDir/login-suspensions.json`, beside the
+registry rather than inside it, so the registry format and rollback targets
+are unchanged. Releases before this control ignore the file: rolling back to
+one lifts every suspension until the newer release runs again. An in-place
+service restore keeps the file and its suspensions. Service checkpoints and
+off-host backups do not include it, so after `restore-clean` on a new host,
+suspend those logins again.
+
+Suspension applies to registry logins and their owned groups' plugin keys.
+Plugin keys created in the legacy shared group belong to the group's member
+slot rather than a login and are unchanged; revoke them from that group's
+plugin settings if needed.
+
 #### Multi-picker runtime limits for beta
 
 Compiled defaults in `app/picker-router.mjs` and `app/security/picker-limits.mjs`

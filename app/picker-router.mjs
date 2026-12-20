@@ -11,6 +11,7 @@ import { isImportRoute, readBackupRequest, receiveBackupRequest } from './backup
 import { reserveImportUser } from './import-jobs.mjs';
 import { routedBody, rememberRoutedBody, httpError, json, bodyJSON } from './picker-context-http.mjs';
 import { characterMenuPage } from './character-menu.mjs';
+import { LOGIN_SUSPENDED } from './storage/login-suspensions.mjs';
 import { createGroupInviteService } from './group-invite-service.mjs';
 import { createGroupHandoverHandler } from './group-handover-http.mjs';
 import { createGroupDepartureService } from './group-departure-service.mjs';
@@ -50,13 +51,15 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
     try { if (closed) throw retry(); return await work(entry.context); }
     finally { entry.active--; if (entries.get(entry.id) === entry) idle(entry); }
   }
+  // Ends live clients, in every open picker, whose sessions were revoked.
+  const fenceSessions = () => {
+    legacy.fenceRevokedSessions();
+    for (const entry of entries.values()) if (!entry.closing) entry.context?.fenceRevokedSessions();
+  };
   const deletion = createPickerDeletion({ registry, legacy, backupRetentionMs, afterPurge: () => pickerLimits?.forgetDeleted(),
     using,
     fencePicker: id => { const pending = receiving.get(id); if (pending && !pending.complete) pending.destroy(); const entry = entries.get(id); if (entry) { entry.deleting = true; if (!entry.closing) entry.context?.fenceDeletion(); } },
-    fenceSessions: () => {
-      legacy.fenceRevokedSessions();
-      for (const entry of entries.values()) if (!entry.closing) entry.context?.fenceRevokedSessions();
-    },
+    fenceSessions,
     drainPicker: (id, phase) => drainPicker(id, phase),
   });
   function drainPicker(id, phase) {
@@ -413,11 +416,14 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
       return account;
     },
     authenticate,
+    fenceRevokedSessions: fenceSessions,
     authenticateKey(request, pickerId, memberId) {
       const key = /^Bearer (gpk_[A-Za-z0-9_-]{43})$/i.exec(request.headers.authorization ?? '')?.[1];
       const capability = key && registry.resolveCapability('plugin-key', digest(key));
       const picker = capability && registry.getPicker(capability.pickerId);
       const membership = capability && registry.getAccount(capability.accountId)?.memberships.find(m => m.pickerId === pickerId && m.memberId === memberId && m.role !== 'viewer');
+      // Keys are kept while suspended, so unsuspending restores reporting.
+      if (capability && registry.loginSuspended(capability.accountId)) throw httpError(403, LOGIN_SUSPENDED);
       if (!capability || registry.pickerAdmissionPending(pickerId) || capability.pickerId !== pickerId || capability.memberId !== memberId || !membership
         || picker.lifecycle !== 'active' || picker.provisioning !== 'ready') throw httpError(401, 'A game plugin key is required.');
     },

@@ -1,0 +1,116 @@
+// @test dataset=open-f2p
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { fixture } from './helpers/picker-routing-fixture.mjs';
+import { LOGIN_SUSPENSION_FILE, createLoginSuspensions } from '../app/storage/login-suspensions.mjs';
+import { runLoginCommand } from '../scripts/linux/login-operator.mjs';
+
+const SUSPENDED = /This login is suspended\. Its characters and maps are kept/;
+const operate = (f, action, accountId) => f.private('/api/operator/logins', { body: { action, accountId } });
+const accountFor = async (f, subject) => (await f.registry()).accounts.find(a => a.identities.some(i => i.subject === subject));
+const signedIn = async (f, cookie) => (await f.send('/api/game-plugin', cookie)).status === 200;
+const sessions = f => readFile(path.join(f.root, 'legacy', 'invites.json'), 'utf8').then(text => JSON.parse(text).sessions);
+// Completes a provider sign-in and returns the callback response without asserting success.
+const signIn = async (f, subject) => (await f.begin(subject))();
+
+test('suspending a login ends its sessions, refuses sign-in and plugin reports, and unsuspending restores access', async t => {
+  const f = await fixture(t), cookie = await f.login('91001'), other = await f.login('91002');
+  const key = (await f.send('/api/game-plugin/keys', cookie, { body: { memberId: 'owner', label: 'Player 1' } })).json().key;
+  const report = () => f.send('/api/plugin/v1/status', null, { headers: { Authorization: 'Bearer ' + key } });
+  assert.equal((await report()).status, 200);
+  const { id: accountId } = await accountFor(f, '91001'), registryBefore = await readFile(path.join(f.multiPicker.registryDir, 'registry.json'));
+  assert.equal(await signedIn(f, cookie), true);
+
+  const suspended = await operate(f, 'suspend', accountId);
+  assert.equal(suspended.status, 200, suspended.text);
+  assert.equal(suspended.json().suspended, true); assert.equal(suspended.json().sessionsRevoked, true);
+  assert.ok(Number.isFinite(Date.parse(suspended.json().suspendedAt)));
+  assert.deepEqual(await readFile(path.join(f.multiPicker.registryDir, 'registry.json')), registryBefore, 'Suspension leaves the registry format alone.');
+  assert.equal(await signedIn(f, cookie), false);
+  assert.equal((await sessions(f)).some(s => s.accountId === accountId), false);
+  assert.equal(await signedIn(f, other), true, 'Other logins keep their sessions.');
+  // The plugin key is refused with the same plain message, but kept.
+  const refusedReport = await report();
+  assert.equal(refusedReport.status, 403); assert.match(refusedReport.text, SUSPENDED);
+  assert.equal((await f.registry()).capabilities.filter(c => c.accountId === accountId).length, 1);
+  // Signing in again is refused before any session or registry write.
+  const refused = await signIn(f, '91001');
+  assert.equal(refused.status, 403, refused.text); assert.match(refused.text, SUSPENDED);
+  assert.equal((refused.headers['set-cookie'] ?? []).some(value => /^duo_access=[^;]/.test(value)), false);
+  assert.equal((await sessions(f)).some(s => s.accountId === accountId), false);
+  // Suspension survives a restart, and relink codes are refused while it lasts.
+  await f.restart();
+  assert.equal((await signIn(f, '91001')).status, 403);
+  assert.equal((await f.private('/api/operator/relink-code', { body: { accountId } })).status, 409);
+  const stored = JSON.parse(await readFile(path.join(f.multiPicker.registryDir, LOGIN_SUSPENSION_FILE), 'utf8'));
+  assert.deepEqual(stored.accounts.map(a => a.accountId), [accountId]);
+
+  const restored = await operate(f, 'unsuspend', accountId);
+  assert.equal(restored.status, 200, restored.text); assert.deepEqual(restored.json(), { accountId, suspended: false });
+  assert.equal(await signedIn(f, cookie), false, 'Unsuspending does not revive revoked sessions.');
+  const again = await f.login('91001');
+  assert.equal(await signedIn(f, again), true);
+  assert.equal((await report()).status, 200, 'The kept plugin key reports again.');
+  assert.equal((await accountFor(f, '91001')).id, accountId);
+});
+
+test('revoking sessions signs a login out everywhere without suspending it', async t => {
+  const f = await fixture(t), first = await f.login('92001'), second = await f.login('92001'), other = await f.login('92002');
+  const { id: accountId } = await accountFor(f, '92001');
+  assert.equal(await signedIn(f, first), true); assert.equal(await signedIn(f, second), true);
+  const revoked = await operate(f, 'revoke-sessions', accountId);
+  assert.equal(revoked.status, 200, revoked.text); assert.deepEqual(revoked.json(), { accountId, suspended: false, sessionsRevoked: true });
+  assert.equal(await signedIn(f, first), false); assert.equal(await signedIn(f, second), false);
+  assert.equal(await signedIn(f, other), true);
+  assert.equal(await signedIn(f, await f.login('92001')), true, 'The login can sign in again straight away.');
+});
+
+test('login controls are private, bounded and refuse unknown logins', async t => {
+  const f = await fixture(t), cookie = await f.login('93001'), { id: accountId } = await accountFor(f, '93001');
+  assert.equal((await f.send('/api/operator/logins', cookie, { body: { action: 'suspend', accountId } })).status, 403);
+  assert.equal((await f.send('/api/operator/logins', null, { body: { action: 'suspend', accountId } })).status, 403);
+  assert.equal(await signedIn(f, cookie), true);
+  for (const body of [{ action: 'delete', accountId }, { action: 'suspend' }, { action: 'suspend', accountId, extra: true }, { action: 'suspend', accountId: 7 }]) {
+    assert.equal((await f.private('/api/operator/logins', { body })).status, 400, JSON.stringify(body));
+  }
+  assert.equal((await operate(f, 'suspend', randomUUID())).status, 404);
+  assert.equal((await operate(f, 'revoke-sessions', randomUUID())).status, 404);
+  assert.equal((await operate(f, 'unsuspend', 'not-an-account')).status, 400);
+  assert.equal((await operate(f, 'unsuspend', randomUUID())).status, 200, 'Unsuspending a login that is not suspended changes nothing.');
+  assert.equal(await signedIn(f, cookie), true);
+});
+
+test('the operator beta-link list names the login each used link admitted', async t => {
+  const f = await fixture(t, { admission: undefined });
+  const issued = await f.private('/api/operator/beta-links', { body: { action: 'issue', label: 'Synthetic tester' } });
+  assert.equal(issued.status, 200, issued.text);
+  const unused = (await f.private('/api/operator/beta-links', { body: { action: 'list' } })).json();
+  assert.equal(unused[0].accountId, null);
+  const secret = new URL(issued.json().link).hash.slice(1);
+  const exchanged = await f.send('/auth/beta', null, { body: { secret } });
+  const continuation = exchanged.headers['set-cookie'].filter(s => s.startsWith('__Host-rs3_preauth=')).at(-1).split(';')[0];
+  await f.login('94001', continuation);
+  const listed = (await f.private('/api/operator/beta-links', { body: { action: 'list' } })).json();
+  assert.equal(listed[0].status, 'consumed'); assert.equal(listed[0].accountId, (await accountFor(f, '94001')).id);
+  assert.equal(JSON.stringify(listed).includes(secret), false); assert.equal(JSON.stringify(listed).includes('secretHash'), false);
+});
+
+test('login commands forward one account ID and the suspension store fails closed', async t => {
+  const calls = [], target = randomUUID();
+  for (const [command, action] of [['login-revoke-sessions', 'revoke-sessions'], ['login-suspend', 'suspend'], ['login-unsuspend', 'unsuspend']]) {
+    await runLoginCommand({ command, argument: target, perform: async body => { calls.push(body); } });
+    assert.deepEqual(calls.at(-1), { action, accountId: target });
+    await assert.rejects(runLoginCommand({ command, perform: async () => {} }), /one registry account ID/);
+    await assert.rejects(runLoginCommand({ command, argument: 'x', extra: 'y', perform: async () => {} }), /one registry account ID/);
+  }
+  await assert.rejects(runLoginCommand({ command: 'login-delete', argument: 'x', perform: async () => {} }), /Unknown login command/);
+  const accountId = randomUUID(), now = () => 0, poison = () => {};
+  createLoginSuspensions({ file: 'unused', document: { schemaVersion: 1, accounts: [{ accountId, suspendedAt: '2026-01-01T00:00:00.000Z' }] }, now, poison });
+  for (const accounts of [[{ accountId: 'x', suspendedAt: '2026-01-01T00:00:00.000Z' }], [{ accountId, suspendedAt: 'later' }], [{ accountId, suspendedAt: '2026-01-01T00:00:00.000Z', note: 1 }],
+    [{ accountId, suspendedAt: '2026-01-01T00:00:00.000Z' }, { accountId, suspendedAt: '2026-01-01T00:00:00.000Z' }]]) {
+    assert.throws(() => createLoginSuspensions({ file: 'unused', document: { schemaVersion: 1, accounts }, now, poison }), /Invalid login suspension store/);
+  }
+});

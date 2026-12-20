@@ -13,6 +13,7 @@ import { validateRetirements, migrateRetirements, registryV5, slotKey, reservedR
 import { deletionPlan, requireLoginDeletionReady } from './character-deletions.mjs';
 import { createLoginStorageBudget, loginStorageBudget } from './login-storage-budget.mjs';
 import { admissionMode, BETA_LINK_FILE, createBetaLinks } from './beta-links.mjs';
+import { createLoginSuspensions, LOGIN_SUSPENDED, LOGIN_SUSPENSION_FILE } from './login-suspensions.mjs';
 
 const PICKER = /^p_[0-9a-f]{32}$/;
 const HASH = /^[0-9a-f]{64}$/;
@@ -221,7 +222,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
   }
   const releases = [];
   let current, ledger, queue = Promise.resolve(), closed = false, failed = false, closing;
-  let lifecycleCapture = false, retained, betaLinks;
+  let lifecycleCapture = false, retained, betaLinks, loginSuspensions;
   let providerIndex, capabilityIndex, accountIndex, pickerIndex, memberAccounts, tombstoneIndex, retiredAccounts, issuedIds, capCounts, characterIndex;
   const file = path.join(registryDir, 'registry.json'), ledgerFile = path.join(tombstoneDir, 'ledger.json');
   const timestamp = () => new Date(now()).toISOString();
@@ -662,6 +663,8 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       const betaFile = path.join(registryDir, BETA_LINK_FILE);
       betaLinks = createBetaLinks({ file: betaFile, document: await load(betaFile), now, poison: () => { failed = true; } });
       await betaLinks.recover(id => current.accounts.some(a => a.id === id));
+      const suspensionFile = path.join(registryDir, LOGIN_SUSPENSION_FILE);
+      loginSuspensions = createLoginSuspensions({ file: suspensionFile, document: await load(suspensionFile), now, poison: () => { failed = true; } });
     }
     if (!recoveryOnly) {
       for (const account of [...current.accounts]) if (account.pendingCreation && !loginDeleting(account.id)) await createCharacter(account.id, { requestId: account.pendingCreation.requestId, runescapeName: account.pendingCreation.runescapeName, acknowledgeDuplicate: true });
@@ -675,6 +678,15 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
   const api = {
     previewBetaLink(secret) { usable(); return betaLinks.preview(secret); },
     listBetaLinks() { return enqueue(() => betaLinks.list()); },
+    loginSuspended(accountId) { usable(); return loginSuspensions?.has(accountId) ?? false; },
+    suspendLogin(accountId) { return enqueue(async () => {
+      requireAccount(current, accountId);
+      return { accountId, suspended: true, suspendedAt: (await loginSuspensions.suspend(accountId)).suspendedAt };
+    }); },
+    unsuspendLogin(accountId) { return enqueue(async () => {
+      if (!REGISTRY_ACCOUNT.test(accountId)) throw error(400, 'Use a registry account ID.');
+      await loginSuspensions.unsuspend(accountId); return { accountId, suspended: false };
+    }); },
     issueBetaLink(input) { return enqueue(() => betaLinks.issue(input)); },
     revokeBetaLink(id) { return enqueue(() => betaLinks.revoke(id)); },
     deletionPlan(accountId, input) { usable(); return copy(deletionPlan(current, accountId, input)); },
@@ -852,6 +864,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     issueRelinkCode(accountId, { expiresInMs = 24 * 60 * 60 * 1000 } = {}) { return enqueue(async () => {
       const account = relinkTarget(accountId);
       if (!account) throw error(409, 'This account cannot be reclaimed.');
+      if (loginSuspensions?.has(account.id)) throw error(409, 'This login is suspended. Unsuspend it before issuing a relink code.');
       if (!Number.isSafeInteger(expiresInMs) || expiresInMs <= 0 || expiresInMs > 24 * 60 * 60 * 1000) throw error(400, 'Invalid claim lifetime.');
       const code = generateToken(), next = copy(current);
       const expiresAt = new Date(now() + expiresInMs).toISOString();
@@ -889,6 +902,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       registryIdentity(provider, subject);
       // Refuse admission before persisting a new login or consuming an ID.
       const existing = accountForIdentity(current, provider, subject);
+      if (existing && loginSuspensions?.has(existing.id)) throw error(403, LOGIN_SUSPENDED);
       if (!existing && admission === 'invite-only') {
         if (groupSecret) {
           if (groupInvites.preview(groupSecret).status !== 'pending') throw error(403, 'This group invitation is no longer available. Ask the group owner for a new invitation.');

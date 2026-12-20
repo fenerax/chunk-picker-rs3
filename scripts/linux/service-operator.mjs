@@ -7,6 +7,7 @@ import { lockRegistry } from '../../app/storage/registry-lock.mjs';
 import { assertReleased, atomic, directory, encode, exists, headroom, inventory, json, noLinks, sha } from './files.mjs';
 import { assertSameRelease, assertOperatorService, readRelease } from './runtime.mjs';
 import { runBetaLinkCommand } from './beta-link-operator.mjs';
+import { LOGIN_COMMANDS, runLoginCommand } from './login-operator.mjs';
 import { captureServiceCheckpoint, gameplayRoots, pickerPath, publishServiceBackup, validateServicePaths } from './service-checkpoint.mjs';
 import { listServicePickers, releaseServiceQuarantine, restoreServiceStopped, reconcileServiceRecoveryTombstones } from './service-recovery.mjs';
 import { recordStatus } from './ops-status.mjs';
@@ -405,6 +406,10 @@ export async function runServiceOperator({ settings, command, argument, evidence
         finally { await repairServiceOwnership({ settings, ...identity }); }
       }
     }
+    if (Object.hasOwn(LOGIN_COMMANDS, command)) {
+      if (!(await controller.state()).active) throw new Error('Login commands need the running service. Start it, then rerun.');
+      return runLoginCommand({ command, argument, extra: evidence, perform: body => request(release, '/api/operator/logins', 'POST', body) });
+    }
     if (command === 'relink-code') {
       if (!argument) throw new Error('Relink-code requires an account ID.');
       if ((await controller.state()).active) return request(release, '/api/operator/relink-code', 'POST', { accountId: argument });
@@ -428,7 +433,7 @@ export async function runServiceOperator({ settings, command, argument, evidence
       await serviceBackupWarnings(settings);
       return healthRecovery({ settings, release, controller, request, assertStopped: stopped });
     }
-    if (!rollback && !['backup', 'restore', 'quarantine-release', 'deploy'].includes(command)) throw new Error('Use health, backup, restore, deploy, prepare-rollback, rollback, list, inspect, relink-code or quarantine-release.');
+    if (!rollback && !['backup', 'restore', 'quarantine-release', 'deploy'].includes(command)) throw new Error('Use health, backup, restore, deploy, prepare-rollback, rollback, list, inspect, relink-code, login-revoke-sessions, login-suspend, login-unsuspend or quarantine-release.');
     if (rollback) {
       const resolved = await resolveRollbackTarget({ settings, current: release, explicitPointer: argument });
       candidate = resolved.candidate;

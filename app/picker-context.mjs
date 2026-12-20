@@ -2861,6 +2861,10 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       return store.getInfo().revision === 0 && state.members.length === 1 && state.members[0].id === 'owner' && !state.history?.length;
     },
     fenceRevokedSessions: () => endInactiveClients(),
+    async revokeAccountSessions(accountId) {
+      await invites.revokeAccountSessions(accountId);
+      endInactiveClients();
+    },
     revokeDeletionSessions: scope => invites.revokeDeletion(scope),
     async revokeDeletedAccount(accountId) {
       endInactiveClients();

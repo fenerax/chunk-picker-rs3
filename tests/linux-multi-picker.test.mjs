@@ -1227,6 +1227,22 @@ test('beta-link operator issue/list/revoke work stopped and forward only bounded
   assert.equal(calls.length, 3);
 });
 
+test('login operator commands forward one account ID online and refuse a stopped service', async t => {
+  const f = await fixture(t, 1); await f.close();
+  const accountId = f.pickers[1].ownerAccountId, options = { settings: f.settings, release: f.release };
+  const calls = [];
+  for (const [command, action] of [['login-revoke-sessions', 'revoke-sessions'], ['login-suspend', 'suspend'], ['login-unsuspend', 'unsuspend']]) {
+    const result = await runServiceOperator({ ...options, command, argument: accountId, controller: { state: async () => ({ active: true }) },
+      request: async (release, route, method, body) => {
+        calls.push(body); assert.equal(route, '/api/operator/logins'); assert.equal(method, 'POST'); assert.deepEqual(body, { action, accountId }); return { synthetic: true };
+      } });
+    assert.deepEqual(result, { synthetic: true });
+    await assert.rejects(runServiceOperator({ ...options, command, argument: accountId, controller: { state: async () => ({ active: false, stopped: true }) },
+      request: async () => assert.fail('A stopped service is not contacted.') }), /need the running service/);
+  }
+  assert.equal(calls.length, 3);
+});
+
 test('MP15 refused stopped issuance repairs registry and ledger ownership', async t => {
   const f = await fixture(t, 1), accountId = f.pickers[1].ownerAccountId;
   // Keep the target linked so issuance refuses after openRegistry replaces both files.
