@@ -1323,6 +1323,11 @@ Account, picker, member or permission changes and expired sessions retire the
 old document and reload. There is no in-place transfer of caches to a new game.
 The account panel retains its existing layout, adds the active account and picker
 IDs in enabled mode, and runs cleanup before its existing sign-out POST.
+Beside it, "Sign out everywhere" asks for confirmation, runs the same cleanup,
+then POSTs `/auth/signout-everywhere`. That revokes every session of the
+signed-in login, including the current one, and clears this browser's cookie;
+other tabs and devices fall back to the signed-out state on their next session
+check or live-update heartbeat. Characters, maps and plugin keys are unchanged.
 
 Game preference keys use `picker.scope.<pickerId>.` in local storage. Durable
 outboxes use that prefix in session storage, and command ownership qualifies the

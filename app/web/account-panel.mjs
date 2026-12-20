@@ -6,7 +6,7 @@ import { deletionControls } from './character-deletion.mjs';
 const providerNames = { discord: 'Discord', google: 'Google' };
 const providersFor = account => [...new Set([...(account?.providers ?? []), ...(account?.identities ?? []).map(identity => identity.provider), account?.provider].filter(provider => Object.hasOwn(providerNames, provider)))];
 
-export function createAccountPanel({ el, openDialog, closeDialog = () => {}, notice = () => {}, menuButton, topMenu, fetch = globalThis.fetch, location = globalThis.location, beforeSignOut = () => {}, beforeSwitch = beforeSignOut, beforeDeparture = async () => () => {}, beginAccountAction = async () => () => {}, dialogCurrent = () => true, ownerActions = {}, renameCharacter = null }) {
+export function createAccountPanel({ el, openDialog, closeDialog = () => {}, notice = () => {}, menuButton, topMenu, fetch = globalThis.fetch, location = globalThis.location, confirmAction = message => globalThis.confirm(message), beforeSignOut = () => {}, beforeSwitch = beforeSignOut, beforeDeparture = async () => () => {}, beginAccountAction = async () => () => {}, dialogCurrent = () => true, ownerActions = {}, renameCharacter = null }) {
   let session = {}, departurePanel, deletionPanels = {}, deletionGenerations = {};
   const deletionBinding = value => JSON.stringify([value.accountId ?? value.account?.id, value.pickerId, value.characterId, value.memberId, value.ownerControls?.role, value.ownerControls?.shared]);
   const available = () => Boolean(session.account) || (session.signIn?.providers?.length ?? 0) > 0;
@@ -128,6 +128,22 @@ export function createAccountPanel({ el, openDialog, closeDialog = () => {}, not
           if (compact && topMenu) { topMenu.open = true; signout.focus(); }
         }
       });
+      const everywhereError = el('p', undefined, 'field-help'); everywhereError.setAttribute('role', 'alert'); everywhereError.hidden = true;
+      const everywhere = actionButton('Sign out everywhere', async () => {
+        if (everywhere.disabled || !confirmAction('Sign out this login on every device and browser, including this one? Your characters and maps are kept. You can sign in again at any time.')) return;
+        everywhere.disabled = true; everywhereError.hidden = true;
+        try {
+          await beforeSignOut();
+          const response = await fetch('/auth/signout-everywhere', { method: 'POST', credentials: 'same-origin' });
+          if (!response.ok) throw new Error('Sign out everywhere failed. Try again.');
+          location.assign('/auth/signin');
+        } catch {
+          everywhereError.textContent = 'Sign out everywhere failed. Try again.'; everywhereError.hidden = false; everywhere.disabled = false;
+          if (compact && topMenu) { topMenu.open = true; everywhere.focus(); }
+        }
+      });
+      // Multi-picker logins only; single-picker account markup stays unchanged.
+      if (session.multiPicker) actions.append(everywhere, everywhereError);
     } else {
       content.append(el('p', 'Using an invite link.', 'section-intro'));
       const unassigned = session.kind === 'invite' && !session.admin && !session.readOnly && !session.memberId;

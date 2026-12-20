@@ -389,6 +389,38 @@ for (const compact of [false, true]) test(`sign out posts with same-origin crede
   ]);
 });
 
+for (const compact of [false, true]) test(`sign out everywhere asks first, posts once confirmed and navigates only on success (${compact ? 'top bar' : 'Settings'})`, async () => {
+  const menu = accountMenu(), calls = [], destinations = [], questions = [];
+  let ok = false, confirmed = false, drained = 0;
+  const panel = createAccountPanel({ el, openDialog() {}, topMenu: menu.topMenu, beforeSignOut: () => { drained++; },
+    confirmAction: message => { questions.push(message); return confirmed; },
+    fetch: async (...args) => { calls.push(args); return { ok }; }, location: { assign: value => destinations.push(value) } });
+  panel.setSession({ account: { provider: 'discord' } });
+  assert.equal(walk(compact ? menu.content : panel.rows()).some(node => node.textContent === 'Sign out everywhere'), false, 'Single-picker sign-in keeps its menu.');
+  panel.setSession({ multiPicker: true, account: { provider: 'discord' } });
+  const nodes = walk(compact ? menu.content : panel.rows()), button = nodes.find(node => node.textContent === 'Sign out everywhere');
+  const error = nodes[nodes.indexOf(button) + 1];
+  assert.equal(button.tag, 'button'); assert.equal(button.type, 'button'); assert.equal(button.className, 'secondary-button');
+  assert.equal(error.attributes.role, 'alert'); assert.equal(error.hidden, true);
+  // Cancelling the confirmation changes nothing.
+  await button.listeners.click();
+  assert.equal(questions.length, 1); assert.match(questions[0], /every device and browser, including this one/); assert.match(questions[0], /characters and maps are kept/);
+  assert.deepEqual(calls, []); assert.equal(drained, 0); assert.equal(button.disabled, false);
+  confirmed = true;
+  await button.listeners.click();
+  assert.equal(error.hidden, false); assert.match(error.textContent, /Sign out everywhere failed/); assert.equal(button.disabled, false);
+  assert.deepEqual(destinations, []);
+  if (compact) { assert.equal(menu.topMenu.open, true); assert.equal(button.focused, true); }
+  ok = true;
+  await button.listeners.click();
+  assert.equal(error.hidden, true); assert.equal(button.disabled, true); assert.equal(drained, 2);
+  assert.deepEqual(destinations, ['/auth/signin']);
+  assert.deepEqual(calls, [
+    ['/auth/signout-everywhere', { method: 'POST', credentials: 'same-origin' }],
+    ['/auth/signout-everywhere', { method: 'POST', credentials: 'same-origin' }],
+  ]);
+});
+
 test('sign-in HTML escapes messages and headings and restricts provider links under a script-free page', () => {
   const html = renderSignInPage({ heading: '<script>alert(1)</script>', message: '<img src=x onerror="bad()"> & denied', providers: ['discord', { id: 'google', label: '<bad>', href: 'https://evil.invalid' }, 'javascript:bad', 'toString', 'discord'], continueInvite: true, claim: true });
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);

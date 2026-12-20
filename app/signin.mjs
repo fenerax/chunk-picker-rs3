@@ -344,6 +344,14 @@ export async function openSignIn({ publicOrigin, mode = 'off', accounts, invites
         addCookie(response, invites.cookie('', security).replace(/Max-Age=\d+/, 'Max-Age=0'));
         redirect(response, '/auth/signin'); return true;
       }
+      // Ends every session of the signed-in login, including this one.
+      if (request.method === 'POST' && route === '/auth/signout-everywhere') {
+        take(request, response); request.resume();
+        if (identity?.kind !== 'account' || !identity.accountId) throw failure(401, 'Sign in to sign out everywhere.');
+        await serializeMutation(() => invites.revokeAccountSessions(identity.accountId));
+        addCookie(response, invites.cookie('', security).replace(/Max-Age=\d+/, 'Max-Age=0'));
+        redirect(response, '/auth/signin'); return true;
+      }
       if (request.method === 'POST' && ['/auth/invite', '/auth/claim'].includes(route)) {
         const entry = take(request, response); request.resume();
         if (!entry?.inviteId || entry.provider) throw failure(400, 'This invitation has expired. Open the invite link again.');
