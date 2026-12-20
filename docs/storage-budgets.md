@@ -57,6 +57,35 @@ may temporarily exceed the group allowance to reduce file pressure, but still
 reserves shared headroom for the extra durable copy. Gameplay waits only for
 an overlapping publication's accounting, not full archive validation.
 
+Every change keeps one standalone copy of the previous save, so age alone would
+let an active group reach the file ceiling well before `backupDays` (about
+3,570 changes at the defaults). Packing therefore also responds to file
+pressure. When a maintenance pass counts more than half of `maxFiles` (1,792 at
+the default), it packs the oldest standalone copies regardless of age until the
+group is back near 40% (1,433), continuing across passes until it gets there. A
+full pack of 32 copies removes 31 files; very large saves make smaller packs,
+so another pass follows only after a pass actually reduced the count. The same
+packs, source validation, reread and verification apply, so a copy packed under
+pressure is listed, downloaded and restored exactly like one packed by age. The
+first and latest copies, each UTC day's newest copy and pinned copies stay
+standalone, as before. With the optional save journal, copies its open records
+still reference stay standalone until the journal is folded back into
+`state.json` by a durable checkpoint (a journal fold or a full save), which
+then queues the deferred pass. Before any standalone copy is removed, the
+directory entries of its pack and of the archives folder are synchronized,
+including on a retry that finds a pack an interrupted pass left behind. Pinned
+copies discovered while packing are skipped in later passes; a few passes that
+only discover pins may follow each other, then packing waits for the next
+scheduled pass. A pass packs at most 256 copies under pressure. When more are
+needed it queues another pass behind any pending backup publication, rather
+than holding the maintenance queue. Passes run after every 50 changes (more
+often under a ceiling below 400 files: every eighth of the ceiling), on open
+and close and before snapshots. At the defaults this keeps an active group far
+below the ceiling, whatever its daily change rate. `retention: false` disables
+pressure packing too. The ceiling, `backupDays` and one copy per change are
+unchanged. Packs themselves still accumulate, one per 32 changes, and are never
+discarded.
+
 The existing five-minute monitor inventories the legacy store and every
 `p_<32 hex digits>` directory under the configured multi-picker root, without
 opening registry or gameplay writers. It obtains roots through
@@ -73,10 +102,25 @@ defaults, the file warning begins at 2,868 files, well before 4,096. No group
 names, save contents or paths enter external alerts; repeat warnings are silent.
 
 On an alert, inspect the per-group counts and any
-`getInfo().retention.failure`, provision space or raise the byte allowance
-within server capacity, and check whether existing age-based packing can help.
-Preserve pinned and historical inputs. Raising the file ceiling above its safe
-bound or deleting retained copies is not an automatic recovery action.
+`getInfo().retention.failure`. For a **file** alert, pressure packing should
+already have run: a group above about 50% of its file ceiling means packing is
+failing or has nothing it may pack. A retention failure names the copy or pack
+that stopped it; packing retries on the next pass, and every source stays in
+place until its packed copy has been reread and matched. A group that was full
+needs a pass to run: reopen it (restart the writer), because a refused save
+does not trigger maintenance. Opening first folds any save journal into
+`state.json`. That fold is admitted like a save: it needs the current count
+plus eight reserved slots within `RS3_STORE_MAX_FILES`, and when refused the
+store still opens but keeps its journal active, and the copies it references
+stay standalone. Do not lower the ceiling to within eight files of a group's
+count; if that has happened, restore the earlier ceiling so the fold and the
+packing pass can run. If the count stays high after a successful pass, pinned
+copies, daily checkpoints, packs or History segments make up the files; report
+it as a capacity issue rather than deleting anything. For a **byte** alert,
+provision space or raise the byte allowance within server capacity; packing
+reduces files, not necessarily bytes. Preserve pinned and historical inputs.
+Raising the file ceiling above its safe bound or deleting retained copies is
+not an automatic recovery action.
 
 `tests/storage-budget.test.mjs` uses synthetic stores only. Its minimal
 two-member case executes 450 committed changes with 100 active History
@@ -84,7 +128,15 @@ entries, producing 455 files and approximately 566 KB: over seven times below
 the file ceiling and over 1,000 times below the byte ceiling. This measures
 retained-file accumulation, not the contents or size of any private game.
 Other cases independently exercise oversized publications, reservations across
-groups, import refusals, preserved downloads and packing under pressure.
+groups, import refusals, preserved downloads and packing under pressure. The
+file-pressure cases lower the ceiling to a few dozen files: young copies are
+packed below the threshold with protections kept and byte-identical restores;
+330 changes succeed under a 120-file ceiling that would otherwise refuse after
+about 110; an interrupted pass leaves only duplicates that the next pass
+removes; copies an open save journal references stay standalone, and its fold
+resumes packing; and a backlog above one pass's bound is packed down to the target
+by follow-up passes. Below the threshold, young copies stay standalone and
+age-based packing is unchanged.
 
 ## Retained storage per login
 

@@ -101,6 +101,11 @@ const retainedPins = new Map();
 const RETAINED_PIN_CACHE_ENTRIES = 1024;
 const retainedFileVersion = info => [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
 export const DEFAULT_RETENTION = Object.freeze({ backupDays: 90, historyEntries: 1000 });
+// One standalone preimage per change would reach the group file ceiling long
+// before backupDays. Past half the ceiling, retention also packs the oldest
+// young standalone copies (same packs, checks and protections) until the
+// group is back near 40%. Each pass packs a bounded number and then yields.
+export const FILE_PRESSURE = Object.freeze({ start: 0.5, target: 0.4, maxSnapshotsPerPass: 256 });
 const COMPLETION_HISTORY_TYPES = new Set(['set-task-status', 'tick-active-tasks', 'complete-task', 'apply-runemetrics', 'apply-game-progress', 'sync-original']);
 function taskCompletionEvent({ revision, type, at, command, undoneRevision }) {
   if (!command || !COMPLETION_HISTORY_TYPES.has(type)) return null;
@@ -151,6 +156,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
   }
   const directory = path.resolve(dataDir);
   const storageLimits = storageBudget();
+  const maintenanceInterval = Math.max(1, Math.min(50, Math.floor(storageLimits.maxFiles / 8)));
   const budgeted = (rows, work, options) => withStorageBudget(directory, rows, storageLimits, work, options);
   await checkStoreInitialization(directory);
   const ownedStorage = ownedFormat2 === false ? undefined : createOwnedStorage(ownedFormat2, directory, { readOnly });
@@ -271,6 +277,11 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
   // hooks or randomness. Every reader replays it, whether or not it writes.
   const journalFile = path.join(directory, JOURNAL_FILE);
   // `journal` is the open append target; its header is already durable.
+  // Lowest revision a retired but not yet durably superseded journal references.
+  let journalFloor;
+  // File-pressure packing continues down to its target across passes, and is
+  // resumed by a durable checkpoint when the journal held its only candidates.
+  let pressureActive = false, pressureWaitsForJournal = false, pressureStalls = 0;
   let journal, journalOnDisk = false, journalDisabled = false, journalFailure, journalTimer, compactionQueued = false;
   // Exact parts of currentDiskSerialized, and of the latest serialization.
   let durableParts, lastParts;
@@ -585,12 +596,19 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
   }
   async function retireJournal(publication) {
     clearTimeout(journalTimer); journalTimer = undefined;
-    if (journal) { const { handle } = journal; journal = undefined; await handle.close().catch(() => {}); }
+    if (journal) { const { handle } = journal; journalFloor = journal.revision; journal = undefined; await handle.close().catch(() => {}); }
     // A checkpoint whose rename may not survive a crash must not anchor new
     // records. Full writes continue until one is durable; the journal (now
     // ending with this checkpoint's marker) stays until then.
     if (publication?.durable === false) { journalDisabled = true; return; }
     journalDisabled = false;
+    // Its records can no longer be replayed: their copies are ordinary young
+    // copies, so resume a pressure pass that waited for them.
+    journalFloor = undefined;
+    if (pressureWaitsForJournal) {
+      pressureWaitsForJournal = false;
+      queueRetentionPass();
+    }
     if (!journalOnDisk) return;
     // A remaining file is stale (superseded by this checkpoint) either way.
     try { await unlink(journalFile); journalOnDisk = false; }
@@ -1476,29 +1494,52 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     }
     return index;
   }
+  // Returns true when a file-pressure pass made net progress and left eligible
+  // copies unselected; the next pass re-measures and stops at the target.
   async function pruneBackups() {
-    if (!policy) return;
+    if (!policy) return false;
     // Retention decides over the complete set, including deferred backups.
     await materializeDeferredBackups();
     const versions = new Map();
     const backups = (await standaloneBackups(versions)).sort((a, b) => b.revision - a.revision || b.at.localeCompare(a.at));
-    if (backups.length < 2) return;
+    if (backups.length < 2) return false;
     const keep = new Set([backups[0].id, backups.at(-1).id]);
     const days = new Set();
     const cutoff = Date.parse(timestamp()) - policy.backupDays * 86_400_000;
-    const candidates = [];
+    const candidates = [], young = [];
     for (const backup of backups) {
       const day = backup.at.slice(0, 10);
       const checkpoint = !days.has(day);
       days.add(day);
-      if (Date.parse(backup.at) >= cutoff || checkpoint || keep.has(backup.id)) continue;
+      if (checkpoint || keep.has(backup.id)) continue;
       const file = path.join(backupsDir, backup.id);
       if (retainedPins.get(file) === versions.get(backup.id)) continue;
-      candidates.push(backup);
+      (Date.parse(backup.at) >= cutoff ? young : candidates).push(backup);
+    }
+    // File pressure selects the oldest young copies. First/latest, daily
+    // checkpoints and known pins were excluded above; pinned documents found
+    // while reading are skipped below exactly as for age-selected copies.
+    // An open journal may republish the copies it references after a crash,
+    // so those stay standalone until compaction retires the journal.
+    let pressureWork = false;
+    const floor = journal?.revision ?? journalFloor;
+    const eligible = young.filter(backup => floor === undefined || backup.revision < floor).reverse();
+    if (eligible.length > 1 || eligible.length < young.length) {
+      const { files } = await storageUsage(directory), target = Math.floor(storageLimits.maxFiles * FILE_PRESSURE.target);
+      pressureActive = files > Math.floor(storageLimits.maxFiles * FILE_PRESSURE.start) || pressureActive && files > target;
+      if (pressureActive && eligible.length < young.length) pressureWaitsForJournal = true;
+      if (pressureActive && eligible.length > 1) {
+        // n packed copies remove n - ceil(n / 32) files; age candidates count too.
+        const wanted = Math.max(0, Math.ceil((files - target) * 32 / 31) + 1 - candidates.length);
+        const selected = eligible.slice(0, Math.min(wanted, FILE_PRESSURE.maxSnapshotsPerPass));
+        pressureWork = eligible.length > selected.length;
+        candidates.push(...selected);
+      }
     }
     // Selection is metadata-only. In particular, do not rebuild an archive
     // index (and parse every preserved document) just to discover no work.
-    if (!candidates.length) return;
+    if (!candidates.length) return false;
+    let removed = 0, packs = 0, pinned = 0;
     let archived;
     const historyCache = { documents: new Map(), bytes: 0 };
     // Cached immutable content is checked once while resident, never inherited
@@ -1524,6 +1565,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
         await mkdir(archivesDir, { recursive: true });
         const output = path.join(archivesDir, packId);
         reportDurability(await budgeted([{ file: output, bytes }], () => atomicWrite(output, bytes), { maintenance: true }));
+        packs++;
         const file = path.join(archivesDir, packId), version = retainedFileVersion(await stat(file, { bigint: true }));
         const reread = await decodeStoredBytes(await readFile(file), true);
         if (!reread.equals(Buffer.from(json))) throw new TypeError('Retained archive bytes differ after publication.');
@@ -1562,7 +1604,11 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       // that path still validates the source and rereads/compares its archive.
       if (published) archiveIndexes.set(published.id, { version: published.version,
         index: new Map(snapshots.map(snapshot => [snapshot.id, locations.get(snapshot.id)])) });
-      for (const snapshot of removable) await unlink(path.join(backupsDir, snapshot.id));
+      // A pack or archives directory found by a retry may follow a failed
+      // directory sync: confirm both entries are durable before any removal.
+      await syncDirectory(archivesDir);
+      await syncDirectory(backupsDir);
+      for (const snapshot of removable) { await unlink(path.join(backupsDir, snapshot.id)); removed++; }
     }
     let batch = [];
     let batchBytes = 0;
@@ -1576,6 +1622,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
         if (version === retainedFileVersion(await stat(file, { bigint: true }))) {
           if (retainedPins.size >= RETAINED_PIN_CACHE_ENTRIES) retainedPins.delete(retainedPins.keys().next().value);
           retainedPins.set(file, version);
+          pinned++;
         }
         continue;
       }
@@ -1596,10 +1643,23 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       batchBytes += bytes;
     }
     await archiveSnapshots(batch);
+    // Another pass only after real net progress, with candidates left over.
+    // Newly found pins are excluded next time, so a few passes that only
+    // discovered pins may continue; the stall bound keeps rescheduling finite.
+    if (!pressureWork) return false;
+    if (removed - packs > 0) { pressureStalls = 0; return true; }
+    return pinned > 0 && ++pressureStalls <= 4;
   }
   async function maintainRetention() {
-    try { await pruneBackups(); retentionFailure = undefined; }
+    let more = false;
+    try { more = await pruneBackups(); retentionFailure = undefined; }
     catch (error) { retentionFailure = error.message; }
+    // Continue a bounded file-pressure pass behind any queued backup work,
+    // once this pass has left the queue, so a freeze can take its turn first.
+    if (more) setImmediate(queueRetentionPass);
+  }
+  function queueRetentionPass() {
+    if (!frozen && !closing) enqueueMaintenance(maintainRetention, { defer: true }).catch(() => {});
   }
   // Backup readers share maintenance ownership so pruning cannot remove a
   // standalone file midway through a read or race archive-index initialization.
@@ -1991,7 +2051,9 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     await ownedStorage?.crash?.('memory-published');
     reportDurability(publication);
     await syncRosterProjection();
-    if (!cleanup && ++maintenanceWrites >= 50 && !frozen && !closing) { maintenanceWrites = 0; void enqueueMaintenance(maintainRetention); }
+    // A lowered file ceiling gets proportionally more frequent passes, so
+    // pressure packing runs before the eight reserved slots are reached.
+    if (!cleanup && ++maintenanceWrites >= maintenanceInterval && !frozen && !closing) { maintenanceWrites = 0; void enqueueMaintenance(maintainRetention); }
     const renamedMemberIds = memberNameChanges(previous, current).map(change => change.memberId);
     for (const listener of listeners) {
       try { listener({ revision: current.revision, ...(renamedMemberIds.length ? { renamedMemberIds } : {}), ...(operation === 'replace' ? { restored: true } : {}), ...(ownershipChanged ? { ownershipChanged: true } : {}), ...(noteEdit ? { noteEdit: true } : {}), ...(choicesChanged ? { choicesChanged: true } : {}) }); } catch { /* A subscriber cannot roll back a committed write. */ }

@@ -32,11 +32,12 @@ mutex between arbitrary filesystem writers.
 | Other group files | Invitations, access credentials, plugin observations/journals, action acknowledgements and other sidecars have separate lifecycles. They are not one cross-file gameplay transaction. The probe has no plugin input. | `app/storage/store.mjs:133`, `app/storage/invites.mjs`, `app/storage/plugin-currency.mjs`, `docs/save-surface.json` |
 | Progress timeline tuples | Daily counters in state, at most 3,660 days. These are not durable restore-point copies. | `app/core/progress-timeline.mjs:66`, `app/core/progress-snapshots.mjs:2` |
 
-Retention keeps all recent standalone copies for 90 days. Beyond that it keeps
+Retention keeps recent standalone copies for 90 days. Beyond that it keeps
 the latest standalone copy for each UTC day, plus the first and latest copies.
-Pinned copies stay standalone. Other old copies move into archives. **No
-restore point expires under this policy.** `backupDays` is a packing threshold,
-not a deletion age. See `app/storage/store.mjs:798` and `:853`.
+Pinned copies stay standalone. Other old copies move into archives. Above half
+the group file ceiling, the oldest recent copies are packed early under the
+same protections (`docs/storage-budgets.md`). **No restore point expires under
+this policy.** `backupDays` is a packing threshold, not a deletion age. See `app/storage/store.mjs:798` and `:853`.
 
 An already packed snapshot is excluded from a new pack at
 `app/storage/store.mjs:815`. An unchanged pass does not recompress old packs.
