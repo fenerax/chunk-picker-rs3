@@ -88,14 +88,38 @@ the current partial day.
 ## Turn counting off
 
 Open **More → Settings → Panels** and switch off **Count which windows I use**.
-You can also find it by searching Settings for “count”. It is on by default and
-remembered separately in each browser/device. View-only users have the same
-switch under **More → Usage settings**, without gameplay editing controls.
+You can also find it by searching Settings for “count”. View-only users have the
+same switch under **More → Usage settings**, without gameplay editing controls.
+
+Counting is on by default. The default is the single constant
+`USAGE_COUNTING_DEFAULT` in `app/web/usage-client.mjs`, shared by the browser
+and the server. Changing it affects people who never chose; saved choices stay.
+
+Where the choice is kept depends on how the person signed in:
+
+- **Signed-in logins on a multi-picker site** keep the choice on the server,
+  per login. It follows the person to every character and group, to other
+  browsers and devices, through sign-out, session expiry and new releases.
+  The server discards counts that a browser still sends for a login that
+  switched counting off. Until a page has loaded the login's choice it counts
+  nothing and sends nothing.
+- **Invitation links, the single-picker site and other sessions without such a
+  login** keep the choice in one browser-wide key outside any picker's storage
+  scope. Signing out, switching character or group, and clearing a picker's
+  stored data leave it in place. Clearing the browser's site data removes it,
+  and the default applies again.
 
 Turning it off immediately stops collection and discards unsent counts; it does
 not remove counts already delivered. A request already in flight can still finish.
 Turning it on resumes from that point. The choice also applies to other tabs on
-the same origin. If browser storage is blocked or cleared, the default is on again.
+the same origin.
+
+If the server cannot be reached when a signed-in person changes the switch,
+the browser keeps the unsent choice under a key that sign-out does not clear,
+applies it on the next page load and retries the save about once a minute.
+Earlier releases kept the choice under each character's storage scope. The
+first page load after this release copies an “off” found there for the same
+login to the server, then removes the old copies. An “on” is not copied.
 
 ## View and export
 
@@ -121,7 +145,14 @@ the save revision, History, Undo, live gameplay sync or gameplay backups.
 To delete all counts, stop the picker, delete only `usage.json` in its save
 directory, then restart. Leave `state.json` and the other save files in place.
 A new usage file is created when an enabled device next sends counts. Turn the
-switch off on each device first if you want counting to stay off. Delete any
+switch off first if you want counting to stay off: once per login, or on each
+browser for invitation links.
+
+Signed-in choices live in `usage-preferences.json` in the multi-picker registry
+directory. Each row holds only the internal login ID and on/off. Rows for
+deleted logins are removed when the login is deleted, when deletions are
+reconciled and when the server starts. The file is not part of service
+checkpoints, so a restore from a checkpoint returns everyone to the default. Delete any
 downloaded usage JSON exports separately if you want to remove those copies too.
 
 ## Delivery and limits
@@ -132,6 +163,11 @@ about every 60 seconds and uses `sendBeacon` on `pagehide`, falling back to a
 keepalive request if the beacon cannot be queued. The existing CSP is
 unchanged. The endpoint requires a valid picker session; only administrators can
 read `GET /api/usage`. Its viewer POST exception grants no gameplay permissions.
+Signed-in logins save the switch with `POST /api/usage/preference` and a body of
+exactly `{ "enabled": true }` or `{ "enabled": false }`. It is the only other
+viewer POST exception, changes only the caller's own login and answers 404 for
+sessions without a registry login. The page reads the saved value from
+`usageCounting` in `GET /api/session`.
 
 The server accepts only catalogue ids, known member/viewer actors, phone/desktop,
 valid retained UTC days and integer increments from 1 to 1,000. Payloads allow at

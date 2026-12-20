@@ -1,18 +1,77 @@
 import { gameStorage } from './screen-save-status.mjs';
-import { createUsageCounter, dialogUsageId, handleUsageControl } from './usage-client.mjs';
+import { createUsageCounter, dialogUsageId, handleUsageControl, USAGE_STORAGE_KEY, usageLoginKey } from './usage-client.mjs';
 import { usageSummary } from './usage-model.mjs';
 
 const observedPanels = ['chunk-info', 'map-display-panel', 'map-pins-panel', 'pending-panel', 'pool-ranking-panel', 'phone-task-panel', 'phone-more'];
 
-export function createScreenUsage(c, { storage: providedStorage, now = () => new Date() } = {}) {
+const scopedKey = /^picker\.scope\.(.+)\.picker\.usage-enabled$/;
+const keys = storage => { const list = []; for (let i = 0; i < (storage?.length ?? 0); i++) list.push(storage.key(i)); return list; };
+const scopeOwner = encoded => { try { const scope = JSON.parse(decodeURIComponent(encoded)); return Array.isArray(scope) ? scope[0] : undefined; } catch { return undefined; } };
+
+// waitForSession: count nothing until applySession has found where the choice lives.
+export function createScreenUsage(c, { storage: providedStorage, now = () => new Date(), waitForSession = false,
+  localStorage: browserStorage = () => globalThis.localStorage } = {}) {
   const storage = providedStorage ?? (() => { try { return gameStorage(); } catch { return undefined; } })();
-  const counter = createUsageCounter({ storage, now,
+  let loginKey, saving = Promise.resolve();
+  const local = () => { try { return browserStorage(); } catch { return undefined; } };
+  const sessionFetch = (...args) => c.panelContext?.pickerSession ? c.panelContext?.pickerSession.fetch(...args) : globalThis.fetch(...args);
+  // The browser remembers an unconfirmed choice, so a failed save is retried and never lost.
+  function saveLogin(key, value) {
+    try { local()?.setItem(key, String(value)); } catch {}
+    saving = saving.then(async () => {
+      const response = await sessionFetch('/api/usage/preference', { method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: value }) });
+      if (response.ok && local()?.getItem(key) === String(value)) local().removeItem(key);
+    }).catch(() => {});
+    return saving;
+  }
+  function retryLogin() {
+    if (!loginKey) return;
+    let value; try { value = local()?.getItem(loginKey); } catch {}
+    if (value === 'true' || value === 'false') void saveLogin(loginKey, value === 'true');
+  }
+  const counter = createUsageCounter({ storage, now, waitForPreference: waitForSession, beforeFlush: retryLogin,
     onDisable: () => c.perfHud?.discardInteractions?.(),
-    fetch: (...args) => c.panelContext?.pickerSession ? c.panelContext?.pickerSession.fetch(...args) : globalThis.fetch(...args),
+    fetch: sessionFetch,
     actor: () => c.state ? c.sessionReadOnly ? 'viewer' : c.sessionMember ?? c.state.members[0]?.id : undefined,
     width: () => globalThis.innerWidth ?? 1024,
     beacon: (url, body) => c.panelContext?.pickerSession?.enabled ? false : globalThis.navigator?.sendBeacon?.(url, body),
   });
+  // Registry logins keep the choice on the server. Other sessions keep one browser-wide
+  // key outside the picker scope, which sign-out and character switches leave alone.
+  function applySession(session) {
+    const storageNow = local(), accountId = session?.account?.id ?? session?.accountId;
+    if (session?.usageCounting?.scope === 'login' && typeof accountId === 'string') {
+      loginKey = usageLoginKey(accountId);
+      // Earlier releases kept an opt-out under this login's character scopes. Carry it over;
+      // the old copies go only once the login key holds it.
+      let carried = false, unsaved;
+      const legacy = [];
+      try {
+        if (storage?.getItem(USAGE_STORAGE_KEY) === 'false') carried = true;
+        for (const key of keys(storageNow)) {
+          const match = scopedKey.exec(key ?? '');
+          if (!match || scopeOwner(match[1]) !== accountId) continue;
+          if (storageNow.getItem(key) === 'false') carried = true;
+          legacy.push(key);
+        }
+      } catch {}
+      try {
+        if (carried && storageNow?.getItem(loginKey) == null) storageNow.setItem(loginKey, 'false');
+        unsaved = storageNow?.getItem(loginKey);
+        if (!carried || unsaved != null) { for (const key of legacy) storageNow.removeItem(key); storage?.removeItem?.(USAGE_STORAGE_KEY); }
+      } catch {}
+      const enabled = unsaved === 'false' ? false : unsaved === 'true' ? true : carried ? false : session.usageCounting.enabled === true;
+      counter.usePreference({ enabled, save: value => saveLogin(loginKey, value) });
+      if (unsaved === 'true' || unsaved === 'false') retryLogin(); else if (carried) void saveLogin(loginKey, false);
+      return;
+    }
+    if (!storageNow) { counter.useStorage(storage); return; }
+    const device = { getItem: key => storageNow.getItem(key), setItem: (key, value) => storageNow.setItem(key, value) };
+    // An opt-out saved under this picker's scope by an earlier release becomes browser-wide.
+    try { if (storage?.getItem(USAGE_STORAGE_KEY) === 'false') device.setItem(USAGE_STORAGE_KEY, 'false'); } catch {}
+    counter.useStorage(device);
+  }
   let started = false, currentDialog;
   const visibility = new Map();
   function panelOpened(id) {
@@ -25,6 +84,7 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
     text.append(c.el('strong', 'Count which windows I use'), c.el('p', 'Only the administrator can see usage counts and combined action times, failures and repeated clicks. These stay on this picker. Switch off to stop sharing them.', 'field-help'));
     const input = c.input('checkbox'); input.id = 'usage-enabled'; input.setAttribute('role', 'switch');
     input.setAttribute('aria-label', 'Count which windows I use'); input.checked = counter.enabled;
+    if (counter.scope === 'login') text.append(c.el('p', 'Your choice follows your login to every character and device.', 'field-help'));
     input.addEventListener('change', () => counter.setEnabled(input.checked)); row.append(text, input);
     return row;
   }
@@ -65,7 +125,7 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
     for (const control of [person, period, device]) control.addEventListener('change', render);
     render();
   }
-  c.usage = { ...counter, settingsRow, panelOpened, openSettings, openView,
+  c.usage = { ...counter, settingsRow, panelOpened, openSettings, openView, applySession,
     dialogOpened(title, nodes, wasOpen) {
       const id = dialogUsageId(title, nodes);
       if (!wasOpen || currentDialog !== id) counter.count(id);
@@ -73,6 +133,7 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
     },
     pageOpened(id) { counter.count(id); },
     get enabled() { return counter.enabled; },
+    get scope() { return counter.scope; },
     start() {
       if (started || !c.state) return; counter.refreshPreference(); started = true;
       const button = c.$('usage-open'); if (button) { button.hidden = !c.sessionAdmin; button.addEventListener('click', () => { void openView().catch(c.showError); }); }
@@ -93,7 +154,10 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
       }
       globalThis.addEventListener?.('pagehide', () => { counter.stop(); void counter.flush(true); });
       globalThis.addEventListener?.('pageshow', () => { counter.refreshPreference(); counter.start(); });
-      globalThis.addEventListener?.('storage', event => { if (event.key === 'picker.usage-enabled') counter.refreshPreference(); });
+      globalThis.addEventListener?.('storage', event => {
+        if (event.key === USAGE_STORAGE_KEY) counter.refreshPreference();
+        else if (loginKey && event.key === loginKey && ['true', 'false'].includes(event.newValue)) counter.apply(event.newValue === 'true');
+      });
       counter.count('region:application'); counter.start();
     },
   };

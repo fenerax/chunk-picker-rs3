@@ -41,7 +41,7 @@ screen.applyDatasetCopy();
 createScreenUi(screen);
 createScreenPickerSession(screen);
 createScreenSettings(screen);
-createScreenUsage(screen);
+createScreenUsage(screen, { waitForSession: true });
 createScreenPerfHud(screen);
 const transport = configureTransport(screen);
 createScreenCommands(screen, transport);

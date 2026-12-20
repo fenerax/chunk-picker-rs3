@@ -405,7 +405,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       historicalActors: () => [...new Set([...usageMembers().map(m => m.id),
         ...(pickerRouting?.historicalMemberIds?.() ?? pickerRouting?.registry?.getPicker(pickerId)?.memberIds ?? departedMemberIds(store.getReadState()))])] });
     usage = await openUsageRoute({ members: usageMembers, storage: usageStorage, admission: usageAdmission,
-      authenticate: (request, security) => invites.authenticate(request, security), bodyJSON, json });
+      authenticate: (request, security) => invites.authenticate(request, security), bodyJSON, json, logins: () => pickerRouting?.usageCounting });
     overlays = await openOverlays({ dataDir, store, world: indexedWorld, webRoot, publicOrigin,
       authenticateAdmin: (request, security) => invites.authenticate(request, security), checkRequestOrigin, serializeMutation,
       unauthenticated: key => limits.unauthenticated(key), admitStream });
@@ -1500,8 +1500,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       // private success bytes into the previous character placement.
       const writeHead = response.writeHead;
       response.writeHead = function (status, ...args) { if (status < 400 || status === 409) currentScope(); return writeHead.call(this, status, ...args); };
-      // Aggregate usage is the sole viewer POST exception; gameplay stays read only.
-      const usageWrite = route === '/api/usage' && request.method === 'POST';
+      // Aggregate usage and the person's own counting choice are the only viewer POST exceptions; gameplay stays read only.
+      const usageWrite = (route === '/api/usage' || route === '/api/usage/preference') && request.method === 'POST';
       if (identity.readOnly && !['GET', 'HEAD'].includes(request.method) && !usageWrite) throw httpError(403, 'This link is view only.');
       function requireAdmin() {
         if (security.publicRequest && !identity.publicAdmin) throw httpError(403, 'Administrator access requires a private connection.');
@@ -1510,7 +1510,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       function requirePermission() {
         const permission = apiPermission(request.method, route);
         if (!permission) {
-          const methodRejected = route === '/api/chunk-sections' || route === '/api/usage' || route === '/api/client-timings';
+          const methodRejected = route === '/api/chunk-sections' || route === '/api/usage' || route === '/api/usage/preference' || route === '/api/client-timings';
           throw httpError(methodRejected ? 405 : 404, methodRejected ? 'Method not allowed.' : 'API route not found.');
         }
         if (identity.readOnly && !usageWrite && (!['GET', 'HEAD'].includes(request.method) || !['read', 'saved-tasks'].includes(permission))) throw httpError(403, 'This link is view only.');
