@@ -161,7 +161,7 @@ test('plugin status needs no engine or pool calculation; expired positions prese
   assert.equal(output.nearby, null);
   assert.equal(output.unlockedChunkCount, 1); assert.equal(output.activeTaskCount, null);
   const preview = controller.review({ readOnly: true }, 'a'); assert.equal(preview.skills[0].after.level, 15);
-  assert.deepEqual(controller.list({ readOnly: true }), { keys: [], positions: [], active: false });
+  assert.deepEqual(controller.list({ readOnly: true }), { liveWorlds: false, keys: [], positions: [], active: false });
   assert.equal(JSON.stringify(state), before, 'No command, save or History was touched');
 });
 
@@ -169,7 +169,8 @@ test('world hops preserve pending skills; switching beta/live copies starts a ne
   const dataDir = await mkdtemp(path.join(tmpdir(), 'picker-plugin-world-'));
   let at = Date.now(), input;
   const state = { revision: 0, rules: {}, tasks: [], members: [{ id: 'a', name: 'Explorer', unlocked: [], completedTasks: [] }] };
-  const controller = await openGamePlugin({ dataDir, clock: () => at,
+  // Distinguishing beta from live copies needs a deployment that accepts live-world reports.
+  const controller = await openGamePlugin({ dataDir, clock: () => at, liveWorldReports: true,
     store: { getInfo: () => ({ revision: 0 }), getCalculationSnapshot: () => ({ state, members: state.members }), peekRollPool: () => null },
     world: { chunks: new Map() }, registry: { resolve: () => ({}) }, questMapping: new Map(),
     serializeMutation: operation => operation(), bodyJSON: async () => input, json: async () => {}, checkRequestOrigin: () => {},

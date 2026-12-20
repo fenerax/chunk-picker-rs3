@@ -70,6 +70,9 @@ The units name environment **files** only; host values and credentials belong
 in local configuration. Optional sign-in environment uses the app's existing
 `RS3_SIGNIN` and provider client ID/secret-file settings. Worker mode is always
 `process`, matching the current Windows model rather than Linux's thread default.
+Game plugin reports stay held as beta-world data unless `runtime.env` sets
+`RS3_PLUGIN_LIVE_WORLDS=1`. Set it only once the plugin is approved for live
+worlds; see [Held until the plugin is approved for live worlds](plugin-api.md#held-until-the-plugin-is-approved-for-live-worlds).
 
 An operator settings file has this shape. Replace placeholders locally:
 

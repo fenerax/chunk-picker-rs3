@@ -62,7 +62,7 @@ test('frozen whole-save provenance archives rebuild imported journal reviews wit
   assert.equal((await resumed.send(items())).items.journal.event, 1);
 });
 
-async function fixture(t, { betaAsLive = false, durable = false, legacyCoins, externalLegacy = false } = {}) {
+async function fixture(t, { betaAsLive = false, durable = false, legacyCoins, externalLegacy = false, liveWorldReports = true } = {}) {
   const dataDir = await mkdtemp(fileURLToPath(new URL('../.plugin-items-test-', import.meta.url)));
   let at = Date.parse('2026-10-22T12:00:00Z'), input, output, seq = 0, controller;
   const warnings = [], commands = [], taskCatalogue = new Map(catalogue.map(row => [row.id, row])), failing = { command: false, tickPublication: false, publication: false };
@@ -92,14 +92,16 @@ async function fixture(t, { betaAsLive = false, durable = false, legacyCoins, ex
       return state;
     },
   };
-  let queue = Promise.resolve();
+  let queue = Promise.resolve(), liveWorlds = liveWorldReports;
   async function start(runtime = { openStore, openGamePlugin }) {
     if (durable) store = await runtime.openStore({ dataDir, initialState: state, taskCatalogue, retention: false, now: () => new Date(at).toISOString(),
       beforeCommit: async context => { if (failing.command || failing.tickPublication && context.operation === 'command') throw new Error('Synthetic write failure'); if (failing.publication) throw new Error('Synthetic publication failure'); await failing.onCommit?.(context); } });
     controller = await runtime.openGamePlugin({ dataDir, store, clock: () => at, world: { chunks: new Map() }, registry: { resolve: () => ({}) }, questMapping: new Map(),
       serializeMutation: operation => { const next = queue.then(operation); queue = next.catch(() => {}); return next; },
       bodyJSON: async () => input, json: async (_request, _response, status, value) => { assert.equal(status, 200); output = value; },
-      checkRequestOrigin: () => {}, taskCatalogue: () => catalogue, itemsBetaAsLive: betaAsLive, log: message => warnings.push(message) });
+      checkRequestOrigin: () => {}, taskCatalogue: () => catalogue, itemsBetaAsLive: betaAsLive,
+      // Live-world treatment is a deployment switch; most cases describe an approved plugin.
+      liveWorldReports: liveWorlds, log: message => warnings.push(message) });
   }
   await start();
   const { key } = await controller.create(identity, { memberId: 'a', label: 'Synthetic plugin' });
@@ -139,7 +141,7 @@ async function fixture(t, { betaAsLive = false, durable = false, legacyCoins, ex
         world: { chunks: new Map() }, route: '/api/member-restore/preview' });
       await store.applyTransfer(preview.ticket, store.getInfo().revision);
     },
-    sendBank: (value, beta = false) => send(value, beta, 'bank'),
+    sendBank: (value, beta = false) => send(value, beta, 'bank'), setLiveWorlds: value => { liveWorlds = value; },
     review: () => controller.review(identity, 'a'), restart: async runtime => { await controller.close(); if (durable) await store.close(); await start(runtime); } };
 }
 
@@ -856,6 +858,55 @@ test('a scratch picker can let beta items tick as live ones would', async t => {
   assert.deepEqual(f.commands[0].items.map(row => row.taskId), [goal('0002ae'), goal('000597')]);
   assert.deepEqual(f.review().items.map(row => [row.taskId, row.world]), [[WEAR_TASK, 'live']]);
   assert.ok(JSON.parse(await readFile(path.join(f.dataDir, 'plugin-items.json'), 'utf8')).players.a.items[CHAINBODY]);
+});
+
+test('until the plugin is approved for live worlds, live-flagged items, journal events, bank and coins only wait for review', async t => {
+  const f = await fixture(t, { liveWorldReports: false });
+  const coins = () => f.state.members[0].transportFacts?.currencies?.coins;
+  const status = await f.send({ ...items({ worn: [[4, CHAINBODY, 1, 'Synthetic held chainbody']], backpack: [[0, YEW_SHORTBOW, 1, 'Synthetic held bow'], [1, 995, 100, 'Coins']],
+    events: [[1, BRONZE_DAGGER, 'Synthetic held dagger', 'live']] }), pouch: [[0, 995, 500, 'Coins']] });
+  assert.deepEqual(status.items, { snapshot: '0123456789abcdef', journal: { id: journalId, event: 1 } }, 'Acknowledgements are unchanged');
+  await f.sendBank(bank(1, 1, [[NOOSE_WAND, 1], [995, 5000]]));
+  assert.equal(f.commands.length, 0, 'Nothing ticks and no coins are written');
+  assert.equal(coins(), undefined);
+  assert.deepEqual(f.state.history, []);
+  const preview = f.review();
+  assert.deepEqual(preview.world, { id: 1, beta: true });
+  assert.ok(preview.items.length >= 4);
+  assert.ok(preview.items.every(row => row.world === 'beta'), 'Every row is held as beta-world evidence');
+  for (const taskId of [goal('000597'), goal('000dc1'), goal('0002ae'), WEAR_TASK]) assert.ok(preview.items.some(row => row.taskId === taskId), taskId);
+  await assert.rejects(readFile(path.join(f.dataDir, 'plugin-items.json'), 'utf8'), { code: 'ENOENT' }, 'No live item evidence is retained');
+  assert.ok(JSON.parse(await readFile(path.join(f.dataDir, 'plugin-item-journal-beta.json'), 'utf8')).players.a.items[BRONZE_DAGGER], 'The live-tagged event is beta journal evidence');
+  // A player can still apply a held row after checking it.
+  await f.apply([goal('000dc1')]);
+  assert.ok(f.state.members[0].completedTasks.includes(goal('000dc1')));
+});
+
+test('live evidence saved before the hold never ticks while held and ticks again once live reports are accepted', async t => {
+  const f = await fixture(t);
+  // Before the hold: a live tick fails, so its evidence and an unacknowledged live journal event remain.
+  f.failing.command = true;
+  const blocked = path.join(f.dataDir, 'plugin-item-journal-unknown.json');
+  await mkdir(blocked);
+  await f.send(items({ backpack: [[0, YEW_SHORTBOW, 1, 'Synthetic retained bow']],
+    events: [[1, BRONZE_DAGGER, 'Synthetic queued dagger', 'live'], [2, CHAINBODY, 'Synthetic legacy item']] }));
+  assert.deepEqual(f.state.members[0].completedTasks, []);
+  const ledger = JSON.parse(await readFile(path.join(f.dataDir, 'plugin-item-journal-commits.json'), 'utf8')).players.a;
+  assert.deepEqual(ledger.journals[0].pending.map(event => event[3]), ['live', 'unknown']);
+  f.failing.command = false;
+  await rm(blocked, { recursive: true });
+  f.setLiveWorlds(false); await f.restart();
+  const held = await f.send(items({ snapshot: '1123456789abcdef', backpack: [[0, YEW_SHORTBOW, 1, 'Synthetic retained bow']] }));
+  assert.equal(held.items.journal.event, 2, 'The pending prefix drains');
+  assert.equal(f.commands.length, 0, 'Retained live evidence is review only while held');
+  assert.deepEqual(f.state.members[0].completedTasks, []);
+  assert.ok(f.review().items.some(row => row.taskId === goal('000dc1')));
+  assert.ok(JSON.parse(await readFile(path.join(f.dataDir, 'plugin-item-journal-beta.json'), 'utf8')).players.a.items[BRONZE_DAGGER], 'The saved live event is held as beta evidence');
+  // Approval restores the live rules for the evidence received before the hold.
+  f.setLiveWorlds(true); await f.restart();
+  await f.send(items({ snapshot: '2223456789abcdef' }));
+  assert.equal(f.commands.length, 1);
+  assert.ok(f.state.members[0].completedTasks.includes(goal('000dc1')));
 });
 
 test('a first look with an unreadable container records nothing and keeps the journal unacknowledged', async t => {

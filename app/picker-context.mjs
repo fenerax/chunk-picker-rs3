@@ -107,7 +107,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
   idleMemoryOptions, predictionPrewarm = true, prepareStateResponse = true,
   schedulingClock = { now: () => performance.now(), setTimeout, clearTimeout },
   commandTaskBudgetMs = COMMAND_TASK_BUDGET_MS,
-  publicOrigin, signIn = 'off', signInProvider, adminAccountIds, pickerRouting, liveSwap, pluginItemsBetaAsLive = false, sharedFeedback,
+  publicOrigin, signIn = 'off', signInProvider, adminAccountIds, pickerRouting, liveSwap, pluginItemsBetaAsLive = false, pluginLiveWorlds = false, sharedFeedback,
   startupSignal, startupTimingMs = {}, openDiagnostics, testEventTransform,
   backupStatusDir = pickerId === 'legacy' ? path.dirname(path.resolve(dataDir)) : path.resolve(dataDir),
   transport = {},
@@ -423,7 +423,7 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         return taskWorker.peekPrediction(captured.state, memberId, chunkId, captured.input);
       },
       ...(progressSources.clock ? { clock: progressSources.clock } : {}),
-      itemsBetaAsLive: pluginItemsBetaAsLive,
+      itemsBetaAsLive: pluginItemsBetaAsLive, liveWorldReports: pluginLiveWorlds,
       // Item evidence may propose generated Obtain goals, which live in the catalogue until ticked.
       taskCatalogue: () => [...(taskWorker?.catalogue ?? []), ...(taskWorker?.dynamicCatalogue ?? [])],
       notify: () => broadcast('event: game-plugin\ndata: {}\n\n') });

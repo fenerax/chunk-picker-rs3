@@ -53,6 +53,12 @@ unset or any value other than `1`, `/guest` and `/guest/*` return 404, no
 guest limits or workers are created, and sign-in has no guest link. See
 [Guest mode](docs/guest-mode.md) for the calculation and admission limits.
 
+Game plugin reports are held as beta-world data by default, because the plugin
+is not yet approved for live worlds: they wait for review and never tick tasks
+or record coins automatically. Once the plugin is approved, operators can set
+`RS3_PLUGIN_LIVE_WORLDS=1` before starting the server to apply the live-world
+rules. See [Held until the plugin is approved for live worlds](docs/plugin-api.md#held-until-the-plugin-is-approved-for-live-worlds).
+
 The bare address requires authentication on a fresh browser. Open
 `var/open-f2p/access-token` locally in a text editor and copy its single token,
 without trailing whitespace. In your browser's address bar, replace `<token>`

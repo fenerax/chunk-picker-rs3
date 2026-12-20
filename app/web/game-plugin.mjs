@@ -10,7 +10,8 @@ const reviewText = (value, limit = 160) => String(value ?? '').replace(/[\u0000-
 const taskText = (title, label) => { const text = String(label ?? '').trim(), name = String(title ?? '').trim(); return reviewText(name && text.endsWith(name) && text.length > name.length ? text.slice(0, -name.length).trim() : text); };
 const count = value => Number(value).toLocaleString('en-US');
 const plural = (n, one, many = `${one}s`) => `${count(n)} ${n === 1 ? one : many}`;
-const worldNotes = { beta: 'This snapshot came from a beta world. Beta progress may differ from your main account. Check before applying.', unknown: 'World type was not reported for some achievements. Check before applying.' };
+const worldNotes = { beta: 'This snapshot came from a beta world. Beta progress may differ from your main account. Check before applying.',
+  held: 'Held as beta-world data. This site holds every plugin report this way until the game plugin is approved for live worlds. Beta progress may differ from your main account. Check before applying.', unknown: 'World type was not reported for some achievements. Check before applying.' };
 const worldTags = { beta: 'Beta', unknown: 'World unknown' };
 
 // One achievement choice per row: single matches start selected, several
@@ -81,8 +82,16 @@ export function createGamePlugin(c) {
     testingNotice.setAttribute('role', 'status'); testingNotice.hidden = true;
     status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
     // The dialog title or the Activity Info section already names it.
-    root.append(el('p', 'Send levels, completed quests, achievements, items and your recent position from the game. Live achievement and item matches can tick tasks automatically, with Undo. Turn on plugin testing mode before testing the plugin, even if it says live.', 'field-help'), testingNotice, status, content);
+    const intro = el('p', undefined, 'field-help');
+    root.append(intro, testingNotice, status, content);
     const testing = () => snapshot.testingModes?.[memberId] === true;
+    // The server says whether it accepts live-world reports. Until it does, every
+    // report is held as beta-world data, so nothing may be presented as live.
+    const held = () => snapshot.liveWorlds !== true;
+    const introText = () => held()
+      ? 'Send levels, completed quests, achievements, items and your recent position from the game. The game plugin is not yet approved for live worlds, so this site holds its reports as beta-world data: nothing is ticked automatically and coins are not recorded. Review each snapshot and apply only what matches your main account. Plugin testing mode discards reports without review.'
+      : 'Send levels, completed quests, achievements, items and your recent position from the game. Live achievement and item matches can tick tasks automatically, with Undo. Turn on plugin testing mode before testing the plugin, even if it says live.';
+    intro.textContent = introText();
     const current = () => isCurrent() && root.isConnected && c.state.members.some(item => item.id === memberId);
     let busy = false, disposed = false, reviewRequest = 0, renderedSignature, draftLabel = '', secret = '', secretInput, secretHost;
     const openDiagnostics = new Set();
@@ -101,6 +110,7 @@ export function createGamePlugin(c) {
     if (dialog) observer?.observe(dialog, { childList: true, subtree: true });
     function worldLabel(world) {
       if (!world) return '';
+      if (held()) return ' · Held as beta-world data';
       const id = typeof world === 'object' ? world.id : world;
       const beta = typeof world === 'object' && world.beta === true;
       if (id === 1) return beta ? ' · Beta world' : ' · Live world';
@@ -136,7 +146,9 @@ export function createGamePlugin(c) {
     }
     function keyForm() {
       const section = el('section', undefined, 'form-stack');
-      section.append(el('h4', `Plugin keys for ${owner.name}`), el('p', 'Anyone with this key can report game data for this player. Uniquely matched achievements and live owned BiS item goals from live worlds tick tasks automatically, with Undo. Levels, quests, wear tasks and other matches wait for review. Keep the key private. You can copy a new key once; create another if you lose it.', 'field-help'), keyRows());
+      section.append(el('h4', `Plugin keys for ${owner.name}`), el('p', held()
+        ? 'Anyone with this key can report game data for this player. Until the game plugin is approved for live worlds, every report waits here for review as beta-world data and nothing ticks automatically. Keep the key private. You can copy a new key once; create another if you lose it.'
+        : 'Anyone with this key can report game data for this player. Uniquely matched achievements and live owned BiS item goals from live worlds tick tasks automatically, with Undo. Levels, quests, wear tasks and other matches wait for review. Keep the key private. You can copy a new key once; create another if you lose it.', 'field-help'), keyRows());
       if (!writable(memberId)) return section;
       const toggle = button(testing() ? 'Turn testing mode off' : 'Turn testing mode on', async () => {
         if (!current() || busy || !writable(memberId)) return;
@@ -190,7 +202,8 @@ export function createGamePlugin(c) {
       // World warnings appear once. Rows carry a short tag only when worlds are mixed.
       const worlds = new Set(achievements.map(row => row.world).filter(world => world === 'beta' || world === 'unknown'));
       const mixed = new Set(achievements.map(row => row.world)).size > 1;
-      if (value.world?.beta) section.append(el('p', worldNotes.beta, 'warning'));
+      if (held()) section.append(el('p', worldNotes.held, 'warning'));
+      else if (value.world?.beta) section.append(el('p', worldNotes.beta, 'warning'));
       else if (worlds.has('beta')) section.append(el('p', `${mixed ? 'Achievements tagged Beta' : 'These achievements'} came from a beta world. Beta progress may differ from your main account. Check before applying.`, 'warning'));
       if (worlds.has('unknown')) section.append(el('p', mixed ? 'Achievements tagged World unknown were reported without a world type. Check before applying.' : worldNotes.unknown, 'warning'));
       const summary = el('p', undefined, 'game-plugin-summary'), syncs = [];
@@ -353,6 +366,7 @@ export function createGamePlugin(c) {
     }
     async function update() {
       if (!current()) { dispose(); return; }
+      intro.textContent = introText();
       testingNotice.hidden = !testing();
       testingNotice.className = testing() ? 'warning' : 'info-meta';
       testingNotice.textContent = testing() ? 'Plugin testing mode is on: nothing from the plugin will tick tasks. Levels, equipment, bank and coins are not applied.' : '';
@@ -364,7 +378,7 @@ export function createGamePlugin(c) {
         const preview = Object.hasOwn(value, 'preview') ? value.preview : value;
         if (preview && preview.memberId !== memberId) throw new Error('This snapshot belongs to another player. Refresh the review.');
         const assembly = snapshot.keys?.find(row => (row.memberId ?? row.player?.id ?? row.player) === memberId && row.achievements)?.achievements;
-        const signature = JSON.stringify([preview, c.state.revision, assembly, keys ? snapshot.keys : null, writable(memberId), snapshot.active, testing()]);
+        const signature = JSON.stringify([preview, c.state.revision, assembly, keys ? snapshot.keys : null, writable(memberId), snapshot.active, testing(), held()]);
         if (renderedSignature === signature) return;
         renderedSignature = signature;
         content.replaceChildren(...(preview ? [review(preview)] : [el('p', 'No plugin snapshot waiting for review. Send one from the game plugin.', 'info-meta')]), ...(keys && c.canWrite() ? [keyForm()] : []));

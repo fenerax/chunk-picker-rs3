@@ -21,11 +21,11 @@ const definitions = { chunks: { '12341': {} }, walkableChunks: ['12341'], walkab
   '~|Broken Home|~ 1': {BaseQuest:'Broken Home'}, '~|Broken Home|~ Complete the quest': {BaseQuest:'Broken Home',QuestPoints:1}, 'Necromancy!': {QuestPoints:1},
 } } };
 const response = platformResponse;
-async function fixture(t, {fetchImpl = async url => response(url), timeoutMs, initialState, progressSources = {}} = {}) {
+async function fixture(t, {fetchImpl = async url => response(url), timeoutMs, initialState, progressSources = {}, pluginLiveWorlds = false} = {}) {
   initialState ??= createGroupState([{ id: 'player1', name: 'Player 1' }, { id: 'player2', name: 'Player 2' }]);
   for (const [index, member] of initialState.members.entries()) member.runescapeName ??= ['exampleGIMab', 'twosamplegim'][index];
   const directory = await mkdtemp(path.join(tmpdir(),'runemetrics-test-'));
-  const options = { dataDir:path.join(directory,'data'), definitions, taskMap:{}, port:0, predictionPrewarm:false, shutdownDeadlineMs:500, progressSources: { hiscores: { async snapshot() { throw new Error('Synthetic hiscores unavailable'); } }, ...progressSources }, runeMetrics:{clock:()=>Date.parse('2026-10-27T12:00:00Z'),fetchImpl,...(timeoutMs?{timeoutMs}:{})} };
+  const options = { dataDir:path.join(directory,'data'), definitions, taskMap:{}, port:0, predictionPrewarm:false, pluginLiveWorlds, shutdownDeadlineMs:500, progressSources: { hiscores: { async snapshot() { throw new Error('Synthetic hiscores unavailable'); } }, ...progressSources }, runeMetrics:{clock:()=>Date.parse('2026-10-27T12:00:00Z'),fetchImpl,...(timeoutMs?{timeoutMs}:{})} };
   const applications=[];
   let app;
   t.after(async()=>{
@@ -170,9 +170,21 @@ test('web outages return HTTP 200 without a review token; ordinary saves continu
   }
 });
 
+test('plugin progress held as beta-world data never joins the shared preview', async t => {
+  const now = Date.parse('2026-10-27T12:00:00Z');
+  const { api, origin } = await fixture(t, { progressSources: { clock: () => now } });
+  const { key } = await (await api('/api/game-plugin/keys', { memberId: 'player1', label: 'Held progress test' })).json();
+  const report = await fetch(`${origin}/api/plugin/v1/report`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ v: 1, seq: 0, sentAt: new Date(now).toISOString(), world: { id: 1, beta: false }, position: { x: 46, z: 49, floor: 0 },
+      skills: { ATTACK: { level: 5, xp: 400 } }, quests: { finished: ['Broken_Home'], started: [] } }) });
+  assert.equal(report.status, 200);
+  const review = await (await api('/api/runemetrics/preview', { memberId: 'player1' })).json();
+  assert.equal(review.source, 'platform-api'); assert.equal(review.sourceLabel, 'Platform API');
+});
+
 test('accepted live plugin progress wins the shared preview and applies with plugin provenance, then falls back when stale', async t => {
   let now = Date.parse('2026-10-27T12:00:00Z'), calls = 0;
-  const { api, origin } = await fixture(t, { progressSources: { clock: () => now }, fetchImpl: async url => { calls++; return response(url); } });
+  const { api, origin } = await fixture(t, { pluginLiveWorlds: true, progressSources: { clock: () => now }, fetchImpl: async url => { calls++; return response(url); } });
   const created = await api('/api/game-plugin/keys', { memberId: 'player1', label: 'Progress test' });
   assert.equal(created.status, 201);
   const { key } = await created.json();

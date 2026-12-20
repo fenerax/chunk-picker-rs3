@@ -39,6 +39,8 @@ test('server shutdown drains an accepted achievement command before flushing and
   app = await createServer({ dataDir, dataset: selectedDataset, initialState,
     definitions: { chunks: { '12850': {} }, walkableChunks: ['12850'], walkableChunksF2P: ['12850'] }, taskMap: {},
     predictionPrewarm: false, privateAddonOptions: { addonPath: '', addonSha256: '' },
+    // The automatic tick under test needs a deployment that accepts live-world reports.
+    pluginLiveWorlds: true,
     // Explicit isolated roots prevent optional metadata from reading .local.
     mapAssetsDir: path.join(dataDir, 'absent-map'), terrainAssetsDir: path.join(dataDir, 'absent-terrain'),
     iconAssetsDir: path.join(dataDir, 'absent-icons'), gameDataDir: path.join(dataDir, 'absent-game'),

@@ -53,7 +53,7 @@ async function failedSidecarWindow(t, kind, { directory, legacy = false, atomic 
   await writeFile(file, JSON.stringify({ v: 1, players: { owner: previous } }));
   async function openController(open) {
     controller = await open({ dataDir: activeDir, store, clock: () => Date.parse(now), world: { chunks: new Map() },
-      registry: { resolve: () => ({}) }, questMapping: new Map(), taskCatalogue: () => tasks,
+      registry: { resolve: () => ({}) }, questMapping: new Map(), taskCatalogue: () => tasks, liveWorldReports: true,
       serializeMutation: operation => operation(), bodyJSON: async () => input,
       json: async (_request, _response, status) => assert.equal(status, 200), checkRequestOrigin: () => {}, log: () => {} });
     return (await controller.create(identity, { memberId: activeMember, label: 'Synthetic plugin' })).key;

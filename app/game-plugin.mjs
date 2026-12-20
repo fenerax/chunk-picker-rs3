@@ -35,8 +35,19 @@ const PLUGIN_ROUTES = new Map([['/api/plugin/v1/report', 'POST'], ['/api/plugin/
 
 /** Positions, assemblies and proposals are ephemeral. Ticks use store.command. */
 export async function openGamePlugin({ dataDir, store, world, registry, questMapping, bodyJSON, json,
-  serializeMutation, checkRequestOrigin, unauthenticated = () => {}, notify = () => {}, onActivity = () => {}, clock = Date.now, savedTasks = () => null, peekPrediction = () => null, taskCatalogue = () => [], itemsBetaAsLive = false, log = console.warn, indexKey, removeKey, authorizeKey, pickerLimits, pickerId }) {
+  serializeMutation, checkRequestOrigin, unauthenticated = () => {}, notify = () => {}, onActivity = () => {}, clock = Date.now, savedTasks = () => null, peekPrediction = () => null, taskCatalogue = () => [], itemsBetaAsLive = false, liveWorldReports = false, log = console.warn, indexKey, removeKey, authorizeKey, pickerLimits, pickerId }) {
   const progressSource = createPluginProgressSource({ clock });
+  // The plugin's world flag is a player checkbox; the server has no other signal.
+  // Until the operator says the plugin is approved for live worlds, every report,
+  // and every retained unacknowledged journal event, is beta-world data.
+  const held = !liveWorldReports;
+  const heldEvent = event => held && event[3] === 'live' ? [event[0], event[1], event[2], 'beta'] : event;
+  const heldLedger = ledger => held ? { ...ledger, journals: ledger.journals.map(entry => ({ ...entry, pending: entry.pending.map(heldEvent) })) } : ledger;
+  function holdReport(report) {
+    if (!held || !report) return report;
+    return { ...report, ...(report.world ? { world: { ...report.world, beta: true } } : {}),
+      ...(report.items ? { items: { ...report.items, journal: { ...report.items.journal, events: report.items.journal.events.map(heldEvent) } } } : {}) };
+  }
   const coordinates = createGameCoordinates(world);
   const diaryDefinitions = world.definitions?.challenges?.Diary;
   const gameId = id => coordinates.pickerChunkToGameId(id);
@@ -347,7 +358,10 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
     const results = [{ record, world }, ...others, ...retained.filter(row => row.world !== 'live')].sort((a, b) =>
       ['live', 'beta', 'unknown'].indexOf(a.world) - ['live', 'beta', 'unknown'].indexOf(b.world)).map(({ record, world }) =>
       matchGameItems({ evidence: new Map(Object.entries(record.items).map(([id, fact]) => [Number(id), fact])),
-        task: itemTask, completed: new Set(owner.completedTasks), world, autoTick: autoTick && world === 'live' && !testing(player),
+        task: itemTask, completed: new Set(owner.completedTasks), world,
+        // Held: live evidence retained from before the hold, or imported, is review only.
+        // A synthetic scratch save that ticks beta items keeps doing so.
+        autoTick: autoTick && world === 'live' && !testing(player) && (!held || itemsBetaAsLive),
         // Fresh container and bank records do not carry retained decisions.
         // Literal handled IDs and committed automatic decisions remain authoritative.
         handled: id => record.handled.includes(id) || !!handledByWorld.get(world)?.has(id) || !!dismissed?.has(id)
@@ -384,7 +398,8 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
   async function receiveItems(player, report, includeContainers = true) {
     const value = report.items, now = new Date(clock()).toISOString(), world = itemWorld(report);
     const saved = itemRecord(player, world);
-    let ledger = journalCommits.get(player);
+    // Unacknowledged events saved before the hold must not keep a live label.
+    let ledger = heldLedger(journalCommits.get(player));
     const committed = () => journalCommits.get(player).journals.find(entry => entry.id === value.journal.id)?.committed;
     const ack = { snapshot: value.snapshot, journal: committed() === undefined ? itemAcks.get(player)?.journal ?? null : { id: value.journal.id, event: committed() } };
     // The first look needs both containers; until then only the snapshot is acknowledged.
@@ -701,7 +716,8 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
       // Parsing and the mutation queue both yield: a later off-toggle must not
       // promote a report that arrived while testing was enabled.
       const testingAtReceipt = testing(credential.player);
-      let report = route === '/api/plugin/v1/report' ? validatePluginReport(await bodyJSON(request, 16384)) : null;
+      // The one place the hold applies: every consumer below sees the held world.
+      let report = route === '/api/plugin/v1/report' ? holdReport(validatePluginReport(await bodyJSON(request, 16384))) : null;
       if (testingAtReceipt) rememberTestingReport(credential.player, report);
       const result = await serializeMutation(async () => {
         if (closed || serverClosed) throw fail(503, 'The picker is stopping.');
@@ -794,7 +810,7 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
       const latest = [...positions.values()].filter(position => clock() - Date.parse(position.seenAt) < LIFETIME && testingModes.has(position.memberId));
       const visible = identity.readOnly || !identity.admin && !identity.memberId ? [] : keys.list(identity.admin ? undefined : identity.memberId);
       const modes = Object.fromEntries(testingModes);
-      return { ...(Object.values(modes).some(Boolean) ? { testingModes: modes } : {}), keys: visible.map(record => ({ ...record, diagnostics: diagnostics.get(record.id) ?? null, bankSeenAt: bankSeenAt(record.player),
+      return { liveWorlds: !held, ...(Object.values(modes).some(Boolean) ? { testingModes: modes } : {}), keys: visible.map(record => ({ ...record, diagnostics: diagnostics.get(record.id) ?? null, bankSeenAt: bankSeenAt(record.player),
         achievements: assemblies.has(record.player) ? { ...achievementStatus(record.player), completeCount: null, matchedTaskCount: null, lastTickedCount: 0, lastTickedAt: null, ...achievementSummaries.get(record.player) } : null })), positions: latest, active: latest.length > 0 };
     },
     review(identity, player) {
@@ -804,7 +820,7 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
       if (!review.proposal || review.proposal.preview.stateRevision !== store.getInfo().revision) review.proposal = pluginProposal(state(), player, review.report, questMapping);
       return review.proposal.preview;
     },
-    progressSnapshot(owner) { refreshTestingModes(); return !testing(owner.id) && hasActiveKey(owner.id) ? progressSource.snapshot(owner) : null; },
+    progressSnapshot(owner) { refreshTestingModes(); return !held && !testing(owner.id) && hasActiveKey(owner.id) ? progressSource.snapshot(owner) : null; },
     async setTestingMode(identity, body) {
       fields(body, ['memberId', 'enabled', 'expectedRevision'], 'testing mode'); authorize(identity, body.memberId);
       if (typeof body.enabled !== 'boolean') throw fail(400, 'Turn plugin testing mode on or off.');
