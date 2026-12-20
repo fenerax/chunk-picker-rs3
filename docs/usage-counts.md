@@ -122,7 +122,8 @@ applies it on the next page load and retries the save about once a minute.
 An unsent “on” is not kept past the page: the login's choice on the server may
 be a newer “off” from another device, so the next load follows the server.
 While a choice is being saved, counts wait, so a reply about the previous choice
-cannot switch counting off again. An open page also follows a choice made on
+cannot switch counting off again; a save that stalls gives up after 15 seconds.
+An open page, including an open Settings switch, also follows a choice made on
 another device at its next session check.
 
 Earlier releases kept the choice under each character's storage scope. Before a

@@ -13,17 +13,21 @@ const readList = value => { try { const list = JSON.parse(value ?? '[]'); return
 export function createScreenUsage(c, { storage: providedStorage, now = () => new Date(), waitForSession = false,
   localStorage: browserStorage = () => globalThis.localStorage } = {}) {
   const storage = providedStorage ?? (() => { try { return gameStorage(); } catch { return undefined; } })();
-  let loginKey, saving = Promise.resolve(), inflight = 0, choiceVersion = 0;
+  let loginKey, saving = Promise.resolve(), inflight = 0, choiceVersion = 0, lastSwitch;
+  const syncSwitch = () => { if (lastSwitch?.isConnected) lastSwitch.checked = counter.enabled; };
   const local = () => { try { return browserStorage(); } catch { return undefined; } };
   const sessionFetch = (...args) => c.panelContext?.pickerSession ? c.panelContext?.pickerSession.fetch(...args) : globalThis.fetch(...args);
-  // The browser remembers an unconfirmed choice, so a failed save is retried and never lost.
+  // The browser remembers an unconfirmed "off", so a failed save is retried and never lost.
+  // An "on" clears it and is never replayed. Only the latest save may clear the marker.
   function saveLogin(key, value) {
-    try { local()?.setItem(key, String(value)); } catch {}
-    inflight++; choiceVersion++;
+    const mine = ++choiceVersion; inflight++;
+    try { if (value) local()?.removeItem(key); else local()?.setItem(key, 'false'); } catch {}
+    // A stalled save must not hold counts back for ever.
+    const signal = typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(15000) : undefined;
     saving = saving.then(async () => {
-      const response = await sessionFetch('/api/usage/preference', { method: 'POST', credentials: 'same-origin',
+      const response = await sessionFetch('/api/usage/preference', { method: 'POST', credentials: 'same-origin', signal,
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: value }) });
-      if (response.ok && local()?.getItem(key) === String(value)) local().removeItem(key);
+      if (response.ok && mine === choiceVersion && local()?.getItem(key) === String(value)) local().removeItem(key);
     }).catch(() => {}).finally(() => { inflight--; });
     return saving;
   }
@@ -43,7 +47,8 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
         if (!match || storageNow.getItem(key) !== 'false') continue;
         if (owner) owners.add(owner);
         // A scope without a login (an invitation link) keeps its choice browser-wide.
-        else if (storageNow.getItem(USAGE_STORAGE_KEY) == null) storageNow.setItem(USAGE_STORAGE_KEY, 'false');
+        // Nothing writes these scoped keys any more, so an old "off" wins over the browser-wide key.
+        else storageNow.setItem(USAGE_STORAGE_KEY, 'false');
       }
       if (owners.size) storageNow.setItem(USAGE_LEGACY_OFF_KEY, JSON.stringify([...owners]));
     } catch {}
@@ -53,11 +58,11 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
   function sessionChecked(next, version) {
     if (!loginKey || inflight || version !== choiceVersion || next?.usageCounting?.scope !== 'login' || usageLoginKey(next.accountId) !== loginKey) return;
     let unsent; try { unsent = local()?.getItem(loginKey); } catch {}
-    if (unsent == null) counter.apply(next.usageCounting.enabled === true);
+    if (unsent == null) { counter.apply(next.usageCounting.enabled === true); syncSwitch(); }
   }
   // While a choice is being saved, counts wait: the server's answer to them may predate it.
   const counter = createUsageCounter({ storage, now, waitForPreference: waitForSession, beforeFlush: retryLogin, deferFlush: () => inflight > 0,
-    onDisable: () => c.perfHud?.discardInteractions?.(),
+    onDisable: () => { c.perfHud?.discardInteractions?.(); syncSwitch(); },
     fetch: sessionFetch,
     actor: () => c.state ? c.sessionReadOnly ? 'viewer' : c.sessionMember ?? c.state.members[0]?.id : undefined,
     width: () => globalThis.innerWidth ?? 1024,
@@ -107,7 +112,7 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
     // opt-in is not undone on reload.
     try {
       const scoped = keys(storageNow).filter(key => scopedKey.test(key ?? ''));
-      if (scoped.some(key => storageNow.getItem(key) === 'false') && device.getItem(USAGE_STORAGE_KEY) == null) device.setItem(USAGE_STORAGE_KEY, 'false');
+      if (scoped.some(key => storageNow.getItem(key) === 'false')) device.setItem(USAGE_STORAGE_KEY, 'false');
       if (device.getItem(USAGE_STORAGE_KEY) != null) for (const key of scoped) storageNow.removeItem(key);
     } catch {}
     counter.useStorage(device);
@@ -126,6 +131,7 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
     input.setAttribute('aria-label', 'Count which windows I use'); input.checked = counter.enabled;
     if (counter.scope === 'login') text.append(c.el('p', 'Your choice follows your login to every character and device.', 'field-help'));
     input.addEventListener('change', () => counter.setEnabled(input.checked)); row.append(text, input);
+    lastSwitch = input;
     return row;
   }
   const openSettings = () => c.openDialog('Settings', settingsRow());

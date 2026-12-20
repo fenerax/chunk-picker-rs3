@@ -282,3 +282,46 @@ test('an open page follows an opt-in made on another device at its next session 
   p.c.usage.sessionChecked(loginSession(true), before);
   assert.equal(p.c.usage.enabled, false);
 });
+
+test('an earlier save never clears a later unsent opt-out', async t => {
+  let release, calls = 0; const held = new Promise(resolve => { release = resolve; });
+  const local = memoryStorage(), p = page(t, local, characterScope('c1'), { respond: url => {
+    if (url !== '/api/usage/preference') return undefined;
+    calls++; if (calls === 1) return held; if (calls === 3) throw new Error('offline');
+  } });
+  p.c.usage.applySession(loginSession(true));
+  p.c.usage.setEnabled(false); p.c.usage.setEnabled(true); p.c.usage.setEnabled(false);
+  release(); for (let i = 0; i < 5; i++) await p.settle();
+  assert.equal(calls, 3);
+  assert.equal(local.getItem(usageLoginKey(loginId)), 'false', 'the last choice stays until it is saved');
+});
+
+test('a failed opt-in leaves nothing behind, so the page still follows the server', async t => {
+  const local = memoryStorage(), p = page(t, local, characterScope('c1'), { respond: url => { if (url === '/api/usage/preference') throw new Error('offline'); } });
+  p.c.usage.applySession(loginSession(false));
+  p.c.usage.setEnabled(true); await p.settle(); await p.settle();
+  assert.equal(local.getItem(usageLoginKey(loginId)), null);
+  p.c.usage.apply(false); // a count reply reports the saved "off"
+  p.c.usage.sessionChecked(loginSession(true), p.c.usage.choiceVersion); // another device opts in
+  assert.equal(p.c.usage.enabled, true);
+});
+
+test('an old invitation opt-out wins over an older browser-wide opt-in', async t => {
+  const previous = 'p_' + '6'.repeat(32), next = 'p_' + '7'.repeat(32);
+  const local = memoryStorage([[USAGE_STORAGE_KEY, 'true'], [pickerStoragePrefix(previous) + USAGE_STORAGE_KEY, 'false']]);
+  const p = page(t, local, next); p.c.usage.stageLegacy(); signOut(local, previous);
+  p.c.usage.applySession({ multiPicker: true, pickerId: next });
+  assert.equal(p.c.usage.enabled, false);
+});
+
+test('an open Settings switch follows choices that arrive from the server', async t => {
+  const local = memoryStorage(), p = page(t, local, characterScope('c1'));
+  let input; p.c.el = () => ({ append() {} });
+  p.c.input = () => (input = { setAttribute() {}, addEventListener() {}, isConnected: true, checked: false });
+  p.c.usage.applySession(loginSession(false)); p.c.usage.settingsRow();
+  assert.equal(input.checked, false);
+  p.c.usage.sessionChecked(loginSession(true), p.c.usage.choiceVersion);
+  assert.equal(input.checked, true);
+  p.c.usage.apply(false);
+  assert.equal(input.checked, false);
+});
