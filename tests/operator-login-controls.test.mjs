@@ -182,14 +182,16 @@ test('an unsuspend sent during a suspension waits until its sessions are revoked
     async unsuspendLogin(id) { events.push('unsuspend'); suspended.delete(id); return { accountId: id, suspended: false }; },
   };
   const revokeSessions = async () => { events.push('revoke:start'); await gate; events.push('revoke:end'); };
-  const suspending = loginOperation({ registry, revokeSessions }, { action: 'suspend', accountId: target });
-  const unsuspending = loginOperation({ registry, revokeSessions }, { action: 'unsuspend', accountId: target });
+  // The suspension flag is set while sign-in callbacks are held off.
+  const holdSignIns = async work => { events.push('hold'); const value = await work(); events.push('release'); return value; };
+  const suspending = loginOperation({ registry, revokeSessions, holdSignIns }, { action: 'suspend', accountId: target });
+  const unsuspending = loginOperation({ registry, revokeSessions, holdSignIns }, { action: 'unsuspend', accountId: target });
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(events, ['suspend', 'revoke:start'], 'The unsuspend has not started while sessions are being revoked.');
+  assert.deepEqual(events, ['hold', 'suspend', 'release', 'revoke:start'], 'The unsuspend has not started while sessions are being revoked.');
   release();
   assert.equal((await suspending).sessionsRevoked, true);
   assert.equal((await unsuspending).suspended, false);
-  assert.deepEqual(events, ['suspend', 'revoke:start', 'revoke:end', 'revoke:start', 'revoke:end', 'unsuspend']);
+  assert.deepEqual(events, ['hold', 'suspend', 'release', 'revoke:start', 'revoke:end', 'revoke:start', 'revoke:end', 'unsuspend']);
   // A refused request does not block the next one.
   await assert.rejects(loginOperation({ registry, revokeSessions }, { action: 'suspend' }), { status: 400 });
   assert.equal((await loginOperation({ registry, revokeSessions }, { action: 'revoke-sessions', accountId: target })).sessionsRevoked, true);

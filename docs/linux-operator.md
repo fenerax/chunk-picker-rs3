@@ -737,6 +737,8 @@ so an unsuspend sent while a suspension is still revoking sessions waits for it.
   session of that login ends, and open map pages stop receiving updates. The
   person can sign in again straight away. Plugin keys are not affected.
 - `login-suspend` records the suspension, then revokes every session as above.
+  A sign-in already in progress finishes first and its new session is then
+  revoked; a later one is refused before it changes anything.
   The login keeps its characters, groups, maps and plugin keys. While
   suspended it cannot sign in with any linked provider, an existing session
   cannot be used, relink codes cannot be issued for it or claimed into or out

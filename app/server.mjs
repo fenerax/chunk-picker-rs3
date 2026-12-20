@@ -607,7 +607,7 @@ export async function createServer({ dataDir, host = '127.0.0.1', port = 8788,
         await json(request, response, 200, result); return;
       }
       if (request.url.split('?')[0] === '/api/operator/logins') {
-        const result = await loginOperation({ registry: pickerRegistry,
+        const result = await loginOperation({ registry: pickerRegistry, holdSignIns: work => context.withSignInsHeld(work),
           revokeSessions: async accountId => { await context.revokeAccountSessions(accountId); pickerRouter.fenceRevokedSessions(); } }, body);
         await json(request, response, 200, result); return;
       }

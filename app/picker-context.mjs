@@ -2841,6 +2841,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
       });
     },
     withGroupAdmission(work) { return serializeMutation(() => work(store), { groupAdmission: true }); },
+    // Sign-in callbacks run in this queue, so work here never lands in the middle of one.
+    withSignInsHeld(work) { return serializeMutation(() => work(), { groupAdmission: true }); },
     async revokeDepartedMember(memberId) {
       endInactiveClients();
       await gamePlugin.revokeMember(memberId);

@@ -21,15 +21,17 @@ export function loginOperation(context, body) {
   return run;
 }
 
-async function performLoginOperation({ registry, revokeSessions }, body) {
+async function performLoginOperation({ registry, revokeSessions, holdSignIns = work => work() }, body) {
   if (body.action === 'unsuspend') {
     // An interrupted suspension may have left sessions on disk; end them before the suspension stops refusing them.
     if (registry.loginSuspended(body.accountId)) await revokeSessions(body.accountId);
     return registry.unsuspendLogin(body.accountId);
   }
   let result;
-  // Suspend first, so no new session can start while the old ones are revoked.
-  if (body.action === 'suspend') result = await registry.suspendLogin(body.accountId);
+  // Suspend first, so no new session can start while the old ones are revoked. Sign-ins
+  // already in progress finish before the flag is set, and their sessions are revoked
+  // below; later ones see the flag before they change anything.
+  if (body.action === 'suspend') result = await holdSignIns(() => registry.suspendLogin(body.accountId));
   else if (registry.getAccount(body.accountId)) result = { accountId: body.accountId, suspended: registry.loginSuspended(body.accountId) };
   else throw Object.assign(new Error('Account not found.'), { status: 404 });
   await revokeSessions(body.accountId);
