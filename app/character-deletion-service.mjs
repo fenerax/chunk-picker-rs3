@@ -2,6 +2,11 @@ const fail = message => { throw Object.assign(new Error(message), { status: 409 
 export function createCharacterDeletionService({ registry, using, purge, fenceSessions, point = async () => {} }) {
   let queue = Promise.resolve();
   const serialized = work => { const result = queue.then(work); queue = result.catch(() => {}); return result; };
+  // The receipt is withheld until the login's Past maps are gone; a running
+  // backup postpones that removal, so the same confirmation is retried.
+  const cleaned = d => { if (d.kind === 'account' && registry.deletedLoginPastMapsPending(d.accountId)) {
+    throw Object.assign(new Error('Your deletion is saved. Its cleanup finishes after a service backup.'), { status: 503 });
+  } };
   const receipt = d => ({ status: 'deleted', requestId: d.id, kind: d.kind, characters: d.targets.map(t => t.characterId), groups: d.groups,
     href: d.kind === 'account' ? '/auth/signin' : '/characters' });
   async function finish(d) {
@@ -36,9 +41,10 @@ export function createCharacterDeletionService({ registry, using, purge, fenceSe
       // residency cap. The registry intent fences every target before the
       // final per-group drain; accepted writes remain accounted for.
       const d = await registry.beginCharacterDeletion(accountId, { ...input, revision: review.revision }, recheck);
-      if (d.completedAt) return receipt(d);
+      // A completed receipt reports success only after its cleanup has finished.
+      if (d.completedAt) { await purge(); cleaned(d); return receipt(d); }
       const result = await finish(d);
-      await purge(); return result;
+      await purge(); cleaned(d); return result;
     }); },
     recover() { return serialized(async () => {
       // Reapply completed receipts too: restored gameplay/sidecars can be older
@@ -49,6 +55,7 @@ export function createCharacterDeletionService({ registry, using, purge, fenceSe
       }
       await purge();
     }); },
+    cleanup: d => serialized(async () => { await purge(); cleaned(d); }),
     close: () => queue,
   };
 }

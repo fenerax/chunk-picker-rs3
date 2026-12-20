@@ -491,7 +491,17 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     const next = reconcile(current, ledger, changes);
     // Retired IDs can exist only in the external ledger after restoring an older checkpoint.
     if (changes.accounts.length || changes.pickers.length || changes.removedCapabilities.length || changes.characters) await save(next, changes);
+    await purgeDeletedLoginPastMaps();
     return { blockedPickerIds: ledger.pickers.map(t => t.pickerId), deletedAccountIds: ledger.accounts.map(t => t.accountId) };
+  }
+  // Reapplied like other tombstones: a restored checkpoint can bring them back.
+  // A running backup copies Past map files after reading their rows, so the
+  // purge waits for it and then runs once.
+  let pastMapPurgeDeferred = false;
+  async function purgeDeletedLoginPastMaps() {
+    if (ledger.schemaVersion !== 3 || !current.pastMaps?.length) return;
+    if (lifecycleCapture) { pastMapPurgeDeferred = true; return; }
+    await departures.purge(new Set(ledger.deletions.filter(d => d.kind === 'account' && d.completedAt && retiredAccounts.has(d.accountId)).map(d => d.accountId)));
   }
   const blockedPicker = id => tombstoneIndex.get(id);
   const groupInvites = createGroupInvites({ read: () => current, now, caps, point,
@@ -680,6 +690,11 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     deletionPlan(accountId, input) { usable(); return copy(deletionPlan(current, accountId, input)); },
     deletionTransactions() { usable(); return copy(ledger.deletions ?? []); },
     getDeletion(id) { usable(); return copy(ledger.deletions?.find(d => d.id === id)); },
+    // True while a completed Delete login still has Past maps, for example during a backup.
+    deletedLoginPastMapsPending(accountId) {
+      usable(); return retiredAccounts.has(accountId) && (current.pastMaps ?? []).some(m => m.accountId === accountId)
+        && (ledger.deletions ?? []).some(d => d.kind === 'account' && d.completedAt && d.accountId === accountId);
+    },
     beginCharacterDeletion(accountId, input, recheck = () => {}) { return enqueue(async () => {
       await recheck();
       if (lifecycleCapture) throw error(409, 'A service backup is in progress. Retry deletion after it finishes.');
@@ -697,6 +712,9 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       const d = { id: input.requestId, kind: plan.kind, accountId, characterId: plan.characterId, pickerId: plan.pickerId, deleteGroup: plan.deleteGroup,
         targets: plan.targets, groups: plan.groups, createdAt: timestamp(), completedAt: null, receiptProof: input.receiptProof ?? null };
       const nextLedger = copy(ledger); nextLedger.deletions.push(d);
+      // The reviewed retired solos are tombstoned with the intent, so recovery
+      // from a registry restored to before they were retired still removes them.
+      if (plan.kind === 'account') for (const id of plan.retiredPickers) deletion(nextLedger, id);
       for (const t of d.targets) {
         if (!nextLedger.characters.some(c => c.characterId === t.characterId)) nextLedger.characters.push({ characterId: t.characterId, deletedAt: d.createdAt });
         if (!nextLedger.slots.some(s => slotKey(s) === slotKey(t))) nextLedger.slots.push({ pickerId: t.pickerId, memberId: t.memberId, characterId: t.characterId, retiredAt: d.createdAt });
@@ -709,6 +727,8 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       if (!d) throw error(409, 'Deletion intent required.');
       if (!d.completedAt) d.completedAt = timestamp();
       for (const pickerId of d.groups) deletion(nextLedger, pickerId);
+      // Solos frozen when a character joined a group belong to the deleted login only.
+      if (d.kind === 'account') for (const p of current.pickers) if (p.kind === 'default' && p.ownerAccountId === d.accountId && p.lifecycle === 'retired') deletion(nextLedger, p.id);
       if (d.kind === 'account' && !nextLedger.accounts.some(a => a.accountId === d.accountId)) nextLedger.accounts.push({ accountId: d.accountId, deletedAt: d.completedAt, purgeProgress: 'pending' });
       await saveLedger(nextLedger); await point('deletion-retired');
       const changes = { accounts: [], pickers: [], removedCapabilities: [] }, next = reconcile(current, ledger, changes);
@@ -788,7 +808,10 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     withRecoveryCheckpoint(work) { return enqueue(() => work(registryRecoveryDocument(current, caps, { allowPendingDeletion: recoveryOnly }))); },
     async withLifecycleCapture(work) {
       usable(); if (lifecycleCapture) throw error(503, 'A service backup is already running.'); lifecycleCapture = true;
-      try { return await work(); } finally { lifecycleCapture = false; }
+      try { return await work(); } finally {
+        lifecycleCapture = false;
+        if (pastMapPurgeDeferred) { pastMapPurgeDeferred = false; enqueue(purgeDeletedLoginPastMaps).catch(() => {}); }
+      }
     },
     getAccount(id) { usable(); return visibleAccount(id); },
     listAccounts() { usable(); return [...accountIndex.keys()].map(visibleAccount).filter(Boolean); },

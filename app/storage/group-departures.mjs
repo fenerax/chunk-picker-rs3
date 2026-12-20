@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, lstat } from 'node:fs/promises';
+import { mkdir, readFile, lstat, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { durableDirectory, writeRegistryJson, syncDirectory } from './registry-lock.mjs';
 import { assertPastMapFits } from './login-storage-budget.mjs';
@@ -49,7 +49,9 @@ export function validateDepartures(doc) {
   }
   for (const d of doc.departures) {
     const m = maps.get(d.id);
-    if (d.completedAt && !m || m && (m.accountId !== d.accountId || m.characterId !== d.characterId || m.pickerId !== d.source.pickerId || m.memberId !== d.source.memberId || m.reason !== d.reason || m.createdAt !== d.createdAt)) bad();
+    // Login deletion removes that login's Past maps but keeps the small departure
+    // receipt, whose source slot stays retired for the surviving group.
+    if (d.completedAt && !m && doc.accounts.some(a => a.id === d.accountId) || m && (m.accountId !== d.accountId || m.characterId !== d.characterId || m.pickerId !== d.source.pickerId || m.memberId !== d.source.memberId || m.reason !== d.reason || m.createdAt !== d.createdAt)) bad();
   }
 }
 
@@ -129,6 +131,20 @@ export function createGroupDepartures({ read, save, saveLedgerId, allocate, vers
       const m = { ...meta, digest: pastMapDigest(bytes) };
       await point('departure-snapshot-file', meta.pickerId);
       const doc = structuredClone(read()); doc.pastMaps.push(m); await save(doc); await point('departure-snapshot', meta.pickerId); return structuredClone(m);
+    },
+    /** Deleted logins only. One map at a time, file before record: a failed
+     * removal leaves that map whole, and only a crash can leave one record
+     * without its file, which the next reconciliation removes. */
+    async purge(accountIds) {
+      const removed = (read().pastMaps ?? []).filter(m => accountIds.has(m.accountId));
+      for (const m of removed) {
+        await rm(snapshotFile(m.id), { force: true });
+        try { await syncDirectory(path.join(registryDir, 'past-maps')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+        await point('past-map-files-removed');
+        const doc = structuredClone(read()); doc.pastMaps = doc.pastMaps.filter(row => row.id !== m.id);
+        await save(doc); await point('past-maps-removed');
+      }
+      return removed.length;
     },
     list(accountId) { return structuredClone((read().pastMaps ?? []).filter(m => m.accountId === accountId)); },
     async readMap(accountId, id) {

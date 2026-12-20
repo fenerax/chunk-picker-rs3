@@ -28,7 +28,12 @@ export function deletionControls({ el, fetch = globalThis.fetch, kind, character
     if (!review.characters.length) rows.append(el('p', 'No characters. This deletes the empty login and its sign-in access.'));
     if (kind === 'account') rows.append(el('p', 'Your login, linked sign-ins, sessions and issued access will also be deleted. Other logins keep their characters and surviving group maps.'));
     else rows.append(el('p', `Your login remains available with ${review.keptCharacters.length} other character(s). An empty login stays empty until you choose Add character.`));
-    rows.append(el('p', 'The deleted characters stop contributing access, supplies and task completion. Their exact keys, links, streams and pending reviews are revoked. Surviving groups keep their maps and historical attribution. Past maps and retained backups follow the existing retention policy.'));
+    rows.append(el('p', 'The deleted characters stop contributing access, supplies and task completion. Their exact keys, links, streams and pending reviews are revoked. Surviving groups keep their maps and historical attribution.'));
+    if (kind === 'account') {
+      const pastMaps = review.pastMaps?.length ?? 0, solos = review.retiredPickers?.length ?? 0;
+      rows.append(el('p', `Also deleted: this login's ${pastMaps} Past map(s) and ${solos} earlier solo map(s) set aside when one of its characters joined a group.`));
+      rows.append(el('p', 'Other players keep their own Past maps of groups you shared. Those copies can show your former characters and their progress.'));
+    } else rows.append(el('p', 'Your login keeps its Past maps.'));
     rows.append(el('p', review.backups.message, 'field-help'));
     const confirm = el('input'); confirm.type = 'checkbox';
     const label = el('label'); label.append(confirm, el('span', 'I reviewed the complete character and login deletion list.')); rows.append(label);
@@ -41,7 +46,7 @@ export function deletionControls({ el, fetch = globalThis.fetch, kind, character
       const activeGeneration = generation();
       if (!isCurrent() || completed) return;
       if (!confirm.checked || review.groups.length && !final.checked) throw new Error('Confirm every reviewed deletion first.');
-      attempt ??= { requestId: randomId(), reviewToken: review.reviewToken, confirmed: true, finalGroupConfirmed: final.checked };
+      attempt ??= { requestId: randomId(), reviewToken: review.reviewToken, confirmed: true, finalGroupConfirmed: final.checked, ...(kind === 'account' ? { pastMapsReviewed: true } : {}) };
       release ??= await beforeDeparture();
       if (!isCurrent() || generation() !== activeGeneration) { release(); release = undefined; return; }
       try {
