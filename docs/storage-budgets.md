@@ -78,7 +78,8 @@ copies discovered while packing are skipped in later passes; a few passes that
 only discover pins may follow each other, then packing waits for the next
 scheduled pass. A pass packs at most 256 copies under pressure. When more are
 needed it queues another pass behind any pending backup publication, rather
-than holding the maintenance queue. Passes run after every 50 changes, on open
+than holding the maintenance queue. Passes run after every 50 changes (more
+often under a ceiling below 400 files: every eighth of the ceiling), on open
 and close and before snapshots. At the defaults this keeps an active group far
 below the ceiling, whatever its daily change rate. `retention: false` disables
 pressure packing too. The ceiling, `backupDays` and one copy per change are
@@ -106,17 +107,20 @@ already have run: a group above about 50% of its file ceiling means packing is
 failing or has nothing it may pack. A retention failure names the copy or pack
 that stopped it; packing retries on the next pass, and every source stays in
 place until its packed copy has been reread and matched. A group that was full
-needs a pass to run: reopen it (restart the writer), because a refused save does
-not trigger maintenance. Opening first folds any save journal into `state.json`,
-which needs file room of its own beyond the eight reserved slots; do not lower `RS3_STORE_MAX_FILES` below a
-group's current count, and if that has happened, restore the earlier ceiling so
-the fold and the packing pass can run. If the count stays high after a successful pass,
-pinned copies, daily checkpoints, packs or History segments make up the files;
-report it as a capacity issue rather than deleting anything. For a **byte**
-alert, provision space or raise the byte allowance within server capacity;
-packing reduces files, not necessarily bytes. Preserve pinned and historical
-inputs. Raising the file ceiling above its safe bound or deleting retained
-copies is not an automatic recovery action.
+needs a pass to run: reopen it (restart the writer), because a refused save
+does not trigger maintenance. Opening first folds any save journal into
+`state.json`. That fold is admitted like a save: it needs the current count
+plus eight reserved slots within `RS3_STORE_MAX_FILES`, and when refused the
+store still opens but keeps its journal active, and the copies it references
+stay standalone. Do not lower the ceiling to within eight files of a group's
+count; if that has happened, restore the earlier ceiling so the fold and the
+packing pass can run. If the count stays high after a successful pass, pinned
+copies, daily checkpoints, packs or History segments make up the files; report
+it as a capacity issue rather than deleting anything. For a **byte** alert,
+provision space or raise the byte allowance within server capacity; packing
+reduces files, not necessarily bytes. Preserve pinned and historical inputs.
+Raising the file ceiling above its safe bound or deleting retained copies is
+not an automatic recovery action.
 
 `tests/storage-budget.test.mjs` uses synthetic stores only. Its minimal
 two-member case executes 450 committed changes with 100 active History

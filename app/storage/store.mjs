@@ -156,6 +156,7 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
   }
   const directory = path.resolve(dataDir);
   const storageLimits = storageBudget();
+  const maintenanceInterval = Math.max(1, Math.min(50, Math.floor(storageLimits.maxFiles / 8)));
   const budgeted = (rows, work, options) => withStorageBudget(directory, rows, storageLimits, work, options);
   await checkStoreInitialization(directory);
   const ownedStorage = ownedFormat2 === false ? undefined : createOwnedStorage(ownedFormat2, directory, { readOnly });
@@ -1653,8 +1654,9 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     let more = false;
     try { more = await pruneBackups(); retentionFailure = undefined; }
     catch (error) { retentionFailure = error.message; }
-    // Continue a bounded file-pressure pass behind any queued backup work.
-    if (more && !frozen && !closing) void enqueueMaintenance(maintainRetention, { defer: true }).catch(() => {});
+    // Continue a bounded file-pressure pass behind any queued backup work,
+    // once this pass has left the queue, so a freeze can take its turn first.
+    if (more) setImmediate(() => { if (!frozen && !closing) void enqueueMaintenance(maintainRetention, { defer: true }).catch(() => {}); });
   }
   // Backup readers share maintenance ownership so pruning cannot remove a
   // standalone file midway through a read or race archive-index initialization.
@@ -2046,7 +2048,9 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     await ownedStorage?.crash?.('memory-published');
     reportDurability(publication);
     await syncRosterProjection();
-    if (!cleanup && ++maintenanceWrites >= 50 && !frozen && !closing) { maintenanceWrites = 0; void enqueueMaintenance(maintainRetention); }
+    // A lowered file ceiling gets proportionally more frequent passes, so
+    // pressure packing runs before the eight reserved slots are reached.
+    if (!cleanup && ++maintenanceWrites >= maintenanceInterval && !frozen && !closing) { maintenanceWrites = 0; void enqueueMaintenance(maintainRetention); }
     const renamedMemberIds = memberNameChanges(previous, current).map(change => change.memberId);
     for (const listener of listeners) {
       try { listener({ revision: current.revision, ...(renamedMemberIds.length ? { renamedMemberIds } : {}), ...(operation === 'replace' ? { restored: true } : {}), ...(ownershipChanged ? { ownershipChanged: true } : {}), ...(noteEdit ? { noteEdit: true } : {}), ...(choicesChanged ? { choicesChanged: true } : {}) }); } catch { /* A subscriber cannot roll back a committed write. */ }

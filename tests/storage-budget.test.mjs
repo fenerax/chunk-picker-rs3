@@ -278,6 +278,22 @@ test('saving continues far past the old file limit as routine maintenance packs 
   await store.close();
 });
 
+test('a lowered file ceiling schedules passes often enough to keep saving', async t => {
+  const root = await fixture(t), dataDir = path.join(root, 'group');
+  environment(t, { RS3_STORE_MAX_FILES: 40 });
+  const store = await openStore({ dataDir, initialState: state(), now: fixed });
+  t.after(() => store.close());
+  // Every 50 changes would be too late: 32 counted files fill this ceiling.
+  for (let revision = 0; revision < 80; revision++) {
+    await store.command(command(revision), revision);
+    if ((revision + 1) % 5 === 0) await store.listBackups();
+  }
+  assert.equal(store.getInfo().retention.failure, undefined);
+  assert((await storageUsage(dataDir)).files <= 32);
+  assert.equal((await store.listBackups()).length, 80);
+  await store.close();
+});
+
 test('an interrupted pressure pack leaves duplicates only and the next pass finishes it', async t => {
   const root = await fixture(t), dataDir = path.join(root, 'group');
   const before = await youngStore(t, dataDir);
@@ -347,8 +363,12 @@ test('a backlog larger than one pass is packed down to the target by follow-up p
   assert(before.files - Math.floor(maxFiles * 0.4) > 256);
   store = await openStore({ dataDir, now: fixed });
   await store.prepareSnapshot();
-  // Browsing waits for the follow-up passes the first one queued.
-  await store.listBackups(); await store.listBackups();
+  // A follow-up pass is queued once its predecessor leaves the queue (on the
+  // next turn of the event loop); browsing then waits for it.
+  for (let pass = 0; pass < 10 && (await storageUsage(dataDir)).files > Math.floor(maxFiles * 0.4); pass++) {
+    await new Promise(resolve => setImmediate(resolve));
+    await store.listBackups();
+  }
   assert.equal(store.getInfo().retention.failure, undefined);
   const after = await storageUsage(dataDir);
   assert(after.files <= Math.floor(maxFiles * 0.4), `${after.files} files after follow-up passes`);
