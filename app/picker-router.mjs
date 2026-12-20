@@ -237,9 +237,12 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
               // group nobody is watching: evicting one with open event streams ends
               // them and cancels its calculator work. Fall back to the least recently
               // used streaming group only when every evictable group has streams.
+              // A response that already ended is finishing, not watched, even
+              // before its close event removes it from the set.
               const evictable = candidate => available(candidate) && !candidate.active && !waiting(candidate) && !checkpointBlocked(candidate);
+              const watched = candidate => [...candidate.streams].some(response => !response.writableEnded && !response.destroyed);
               const resident = [...entries.values()];
-              const victim = resident.find(candidate => !candidate.streams.size && evictable(candidate)) ?? resident.find(evictable);
+              const victim = resident.find(candidate => !watched(candidate) && evictable(candidate)) ?? resident.find(evictable);
               if (victim) { victim.closing = true; return { victim }; }
               return {};
             }

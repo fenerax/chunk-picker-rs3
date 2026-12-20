@@ -347,8 +347,12 @@ test('server emits runtime warnings on compiled defaults or an oversized beta ca
   assert.deepEqual(defaultHealth.json().limits, { maxOpenContexts: 7, coldStartsGlobal: 1, streamsGlobal: 64, pluginRequestsGlobal: 128, coldOpenDeadlineMs: COLD_OPEN_ADMISSION.deadlineMs, betaPickerCap: null });
   assert.deepEqual(defaultHealth.json().limitWarnings, ['compiled-defaults']);
   const player = await defaults.login('301');
-  const playerHealth = await defaults.send('/api/health', player);
-  assert.equal(playerHealth.json().limits, undefined, 'players never see the service-wide limits');
+  const privateBase = `http://127.0.0.1:${defaults.app().address().port}`;
+  for (const playerHealth of [await defaults.send('/api/health', player),
+    await request(privateBase, '/api/health', { headers: { Cookie: player, Origin: privateBase } })]) {
+    assert.equal(playerHealth.status, 200, playerHealth.text);
+    for (const key of ['limits', 'limitWarnings', 'service']) assert.equal(Object.hasOwn(playerHealth.json(), key), false, `players never see ${key}`);
+  }
 
   const warnings = [];
   const tight = await fixture(t, { betaPickerCap: 25, onRuntimeWarning: warning => warnings.push(warning) });
