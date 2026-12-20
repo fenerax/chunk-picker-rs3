@@ -8,10 +8,20 @@ export async function runLoginCommand({ command, argument, extra, perform }) {
   return perform({ action: LOGIN_COMMANDS[command], accountId: argument });
 }
 
-export async function loginOperation({ registry, revokeSessions }, body) {
+// One operator action per registry at a time, so an unsuspend cannot clear a
+// suspension whose sessions are still being revoked.
+const operatorQueues = new WeakMap();
+
+export function loginOperation(context, body) {
   if (!body || Object.keys(body).length !== 2 || !Object.values(LOGIN_COMMANDS).includes(body.action) || typeof body.accountId !== 'string') {
-    throw Object.assign(new Error('Use an action (revoke-sessions, suspend or unsuspend) and a registry account ID.'), { status: 400 });
+    return Promise.reject(Object.assign(new Error('Use an action (revoke-sessions, suspend or unsuspend) and a registry account ID.'), { status: 400 }));
   }
+  const run = (operatorQueues.get(context.registry) ?? Promise.resolve()).then(() => performLoginOperation(context, body));
+  operatorQueues.set(context.registry, run.catch(() => {}));
+  return run;
+}
+
+async function performLoginOperation({ registry, revokeSessions }, body) {
   if (body.action === 'unsuspend') {
     // An interrupted suspension may have left sessions on disk; end them before the suspension stops refusing them.
     if (registry.loginSuspended(body.accountId)) await revokeSessions(body.accountId);

@@ -730,7 +730,8 @@ node scripts/linux/operator.mjs login-unsuspend 00000000-0000-4000-8000-00000000
 
 They forward to `POST /api/operator/logins` on the private operator listener
 with `{ "action": "revoke-sessions" | "suspend" | "unsuspend", "accountId" }`;
-the public listener refuses it.
+the public listener refuses it. The service runs these actions one at a time,
+so an unsuspend sent while a suspension is still revoking sessions waits for it.
 
 - `login-revoke-sessions` signs the login out everywhere: every browser
   session of that login ends, and open map pages stop receiving updates. The
@@ -741,8 +742,9 @@ the public listener refuses it.
   cannot be used, relink codes cannot be issued for it or claimed into or out
   of it, and its plugin keys are refused, so the game plugin cannot report.
   Account changes it started before the suspension, such as creating a group
-  or invitation, joining a group, adding a character or linking a provider,
-  are refused if they have not been saved yet. Its group's other players are
+  or invitation, revoking an invitation, joining, leaving or handing over a
+  group, adding or deleting a character, or linking a provider, are refused if
+  they have not been saved yet. Its group's other players are
   not affected.
 - `login-unsuspend` lifts the suspension. The person signs in again as usual
   and the kept plugin keys report again. Sessions revoked by the suspension

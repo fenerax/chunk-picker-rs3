@@ -386,8 +386,8 @@ export async function openSignIn({ publicOrigin, mode = 'off', accounts, invites
           const subject = await subjectFor(name, code, entry);
           await serializeMutation(async () => {
             // A suspended login changes nothing through any callback branch, including legacy claims and linking.
-            for (const id of [pickerRegistry?.findIdentity(name, subject)?.id, accounts?.findIdentity(name, subject)?.id, entry.accountId]) {
-              if (id && pickerRegistry?.loginSuspended?.(id)) throw failure(403, LOGIN_SUSPENDED);
+            if (pickerRegistry?.loginSuspended) for (const id of [pickerRegistry.findIdentity?.(name, subject)?.id, accounts?.findIdentity?.(name, subject)?.id, entry.accountId]) {
+              if (id && pickerRegistry.loginSuspended(id)) throw failure(403, LOGIN_SUSPENDED);
             }
             if (entry.groupSecret && pickerRegistry) {
               // First-ever login still gets its solo character before review.

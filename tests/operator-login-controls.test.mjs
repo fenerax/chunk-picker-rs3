@@ -6,7 +6,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fixture } from './helpers/picker-routing-fixture.mjs';
 import { LOGIN_SUSPENSION_FILE, createLoginSuspensions } from '../app/storage/login-suspensions.mjs';
-import { runLoginCommand } from '../scripts/linux/login-operator.mjs';
+import { loginOperation, runLoginCommand } from '../scripts/linux/login-operator.mjs';
 import { openRegistry } from '../app/storage/registry.mjs';
 
 const SUSPENDED = /This login is suspended\. Its characters and maps are kept/;
@@ -170,4 +170,27 @@ test('unsuspending after an interrupted suspension still ends the sessions it le
   assert.equal((await sessions(f)).some(s => s.accountId === accountId), false);
   assert.equal(await signedIn(f, cookie), false, 'Unsuspending does not revive it.');
   assert.equal(await signedIn(f, await f.login('96001')), true);
+});
+
+test('an unsuspend sent during a suspension waits until its sessions are revoked', async () => {
+  const events = [], suspended = new Set(), target = randomUUID();
+  let release; const gate = new Promise(resolve => { release = resolve; });
+  const registry = {
+    loginSuspended: id => suspended.has(id),
+    getAccount: id => id === target ? { id } : null,
+    async suspendLogin(id) { events.push('suspend'); suspended.add(id); return { accountId: id, suspended: true }; },
+    async unsuspendLogin(id) { events.push('unsuspend'); suspended.delete(id); return { accountId: id, suspended: false }; },
+  };
+  const revokeSessions = async () => { events.push('revoke:start'); await gate; events.push('revoke:end'); };
+  const suspending = loginOperation({ registry, revokeSessions }, { action: 'suspend', accountId: target });
+  const unsuspending = loginOperation({ registry, revokeSessions }, { action: 'unsuspend', accountId: target });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ['suspend', 'revoke:start'], 'The unsuspend has not started while sessions are being revoked.');
+  release();
+  assert.equal((await suspending).sessionsRevoked, true);
+  assert.equal((await unsuspending).suspended, false);
+  assert.deepEqual(events, ['suspend', 'revoke:start', 'revoke:end', 'revoke:start', 'revoke:end', 'unsuspend']);
+  // A refused request does not block the next one.
+  await assert.rejects(loginOperation({ registry, revokeSessions }, { action: 'suspend' }), { status: 400 });
+  assert.equal((await loginOperation({ registry, revokeSessions }, { action: 'revoke-sessions', accountId: target })).sessionsRevoked, true);
 });

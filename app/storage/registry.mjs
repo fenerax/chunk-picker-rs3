@@ -697,6 +697,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     deletionTransactions() { usable(); return copy(ledger.deletions ?? []); },
     getDeletion(id) { usable(); return copy(ledger.deletions?.find(d => d.id === id)); },
     beginCharacterDeletion(accountId, input, recheck = () => {}) { return enqueue(async () => {
+      activeLogin(accountId);
       await recheck();
       if (lifecycleCapture) throw error(409, 'A service backup is in progress. Retry deletion after it finishes.');
       if (!REGISTRY_ACCOUNT.test(input.requestId)) throw error(400, 'A deletion request ID is required.');
@@ -735,7 +736,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       await save(next, changes); await point('deletion-complete'); return d;
     }); },
     deletionCleanupMemberIds(pickerId) { return [...new Set((ledger.deletions ?? []).flatMap(d => d.targets.filter(t => t.pickerId === pickerId && !d.groups.includes(pickerId)).map(t => t.memberId)))]; },
-    beginDeparture(accountId, characterId, pickerId, input) { return enqueue(() => { requireAllocation(accountId); requireAllocation(characterIndex.get(input?.characterId)?.accountId); if (lifecycleCapture) throw error(409, 'A service backup is in progress. Retry departure after it finishes.'); return departures.begin(accountId, characterId, pickerId, input); }); },
+    beginDeparture(accountId, characterId, pickerId, input) { return enqueue(() => { activeLogin(accountId); requireAllocation(accountId); requireAllocation(characterIndex.get(input?.characterId)?.accountId); if (lifecycleCapture) throw error(409, 'A service backup is in progress. Retry departure after it finishes.'); return departures.begin(accountId, characterId, pickerId, input); }); },
     prepareDeparture(id) { return enqueue(() => { requireAllocation(departures.get(id)?.accountId); return departures.prepare(id); }); },
     finishDeparture(id) { return enqueue(() => departures.finish(id)); },
     departureTransactions() { usable(); return departures.pending(); },
@@ -763,8 +764,8 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     readPastMap(accountId, id) { usable(); return departures.readMap(accountId, id); },
     rejoinEligible(accountId, characterId) { usable(); return departureSoloEligible(current, accountId, characterId); },
     listGroupHandovers(accountId, characterId, pickerId) { usable(); return handovers.list(accountId, characterId, pickerId); },
-    proposeGroupHandover(accountId, characterId, pickerId, input) { return enqueue(() => handovers.propose(accountId, characterId, pickerId, input)); },
-    resolveGroupHandover(accountId, characterId, pickerId, id, action) { return enqueue(() => handovers.resolve(accountId, characterId, pickerId, id, action)); },
+    proposeGroupHandover(accountId, characterId, pickerId, input) { return enqueue(() => { activeLogin(accountId); return handovers.propose(accountId, characterId, pickerId, input); }); },
+    resolveGroupHandover(accountId, characterId, pickerId, id, action) { return enqueue(() => { activeLogin(accountId); return handovers.resolve(accountId, characterId, pickerId, id, action); }); },
     groupInvitePoint(name, pickerId) { return point(name, pickerId); },
     createGroupInvite(accountId, pickerId, replaceId, characterId) { return enqueue(() => {
       activeLogin(accountId); requireAllocation(accountId);
@@ -774,6 +775,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     listGroupInvites(accountId, pickerId) { usable(); return groupInvites.list(accountId, pickerId); },
     previewGroupInvite(secret) { usable(); return groupInvites.preview(secret); },
     revokeGroupInvite(accountId, pickerId, id, characterId) { return enqueue(() => {
+      activeLogin(accountId);
       if (characterId && pickerIndex.get(pickerId)?.ownerCharacterId !== characterId) throw error(403, 'Select the current designated owner to manage invitations.');
       return groupInvites.revoke(accountId, pickerId, id);
     }); },
