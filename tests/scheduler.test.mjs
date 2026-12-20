@@ -275,6 +275,37 @@ test('a Why lookup miss is not healthy running, so failures with only misses bet
   assert.equal(scheduler.getHealth().restartRequired, true, 'a lookup miss did no calculation and earns nothing back');
 });
 
+test('a proof export from a recovered calculator is not healthy running, so its next failure still exhausts the allowance', async t => {
+  let now = 0;
+  const sources = [];
+  const create = source => () => {
+    const worker = new EventEmitter(); worker.messages = [];
+    worker.postMessage = message => {
+      worker.messages.push(message);
+      // The source has no proof for this Preview: an export miss with no result.
+      if (message.type === 'eligibility-proof-export') queueMicrotask(() => worker.emit('message', { id: message.id, result: undefined }));
+      if (message.type === 'predict') queueMicrotask(() => worker.emit('message', { id: message.id, type: 'progress', eligibilitySeedRequest: { namespace: 'fixture', key: 'exact', maxBytes: 100 } }));
+      if (message.type === 'eligibility-seed') queueMicrotask(() => worker.emit('message', { id: message.id, result: { delta: { tasksAdded: [] } }, timingMs: {} }));
+    };
+    worker.terminate = async () => { worker.emit('exit', 0); };
+    if (source) sources.push(worker);
+    queueMicrotask(() => worker.emit('message', { type: 'ready', catalogue: [], supports: ['evaluate', 'predict', 'eligibility-proof-export'] }));
+    return worker;
+  };
+  const scheduler = await createTaskScheduler({ workerFactory: create(true), predictionWorkerFactory: create(false),
+    maxRestarts: 1, backoffMs: 5, maxBackoffMs: 10, restartClock: { now: () => now } });
+  t.after(() => scheduler.close());
+  sources.at(-1).emit('exit', 2);
+  await until(() => scheduler.getHealth().ready && sources.length === 2);
+  now += 60 * 60 * 1000;
+  const state = { revision: 0, members: [{ id: 'one', unlocked: [], selected: [], pendingRoll: [] }], rules: {} };
+  await scheduler.evaluate(state, 'one', 'predict', '12598', undefined, 'same');
+  assert.equal(sources[1].messages.filter(message => message.type === 'eligibility-proof-export').length, 1, 'the recovered source answered an export');
+  now += 60 * 60 * 1000;
+  sources[1].emit('exit', 2);
+  assert.equal(scheduler.getHealth().restartRequired, true, 'an export did no calculation and earns nothing back');
+});
+
 test('a served Preview counts as healthy running when its optional partner work then fails', async t => {
   let now = 0, dispatch;
   const scheduler = await createTaskScheduler({ eligibilityProofSeeding: false, maxRestarts: 1, backoffMs: 5, maxBackoffMs: 10, restartClock: { now: () => now },
