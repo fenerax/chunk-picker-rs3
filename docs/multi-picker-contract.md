@@ -21,7 +21,11 @@ Only `"invite-only"` and `"open"` are valid, and the operator/release policies
 must agree. Unknown Discord/Google subjects require either a live single-use
 operator beta link or a valid group invitation before any account/subject is
 persisted. Otherwise a friendly refusal explains how to obtain access and how
-existing users choose their linked provider. Legacy single-picker behavior,
+existing users choose their linked provider. A group invitation creates at
+most one new login: `firstLogin` records that login's ID as the invitation's
+`admittedAccountId` in the registry commit that creates the login, and refuses
+other unknown subjects with that invitation. Existing logins are unaffected.
+Legacy single-picker behavior,
 existing logins, second-provider linking and recovery/relink codes are unchanged.
 
 Beta links expire after 14 days by default, with a per-link operator override.

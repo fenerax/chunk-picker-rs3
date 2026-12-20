@@ -6,7 +6,7 @@ import { durableDirectory, lockRegistry, syncDirectory, writeRegistryJson } from
 import { REGISTRY_ACCOUNT, registryIdentity, registryMembers, registryObject as object } from './registry-legacy.mjs';
 import { createRegistryCaps } from './registry-caps.mjs';
 import { CHARACTER_ID, newCharacterId, bindCharacter, validateCharacters, migrateCharacterDocuments, characterName, normalizedCharacterName, characterError } from './registry-characters.mjs';
-import { createGroupInvites, validateGroupInvites } from './group-invites.mjs';
+import { createGroupInvites, validateGroupInvites, INVITATION_USED_FOR_LOGIN } from './group-invites.mjs';
 import { createGroupHandovers, validateHandovers } from './group-handovers.mjs';
 import { createGroupDepartures, validateDepartures, departureSoloEligible } from './group-departures.mjs';
 import { validateRetirements, migrateRetirements, registryV5, slotKey, reservedRetirementSlots, reservedRetiredCharacters } from './registry-retirements.mjs';
@@ -892,6 +892,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       if (!existing && admission === 'invite-only') {
         if (groupSecret) {
           if (groupInvites.preview(groupSecret).status !== 'pending') throw error(403, 'This group invitation is no longer available. Ask the group owner for a new invitation.');
+          if (groupInvites.admittedAccount(groupSecret)) throw error(403, INVITATION_USED_FOR_LOGIN);
         } else if (betaSecret) betaLinks.preview(betaSecret);
         else throw error(403, 'The beta is invite-only. To get started, open a beta link from the operator or a player invitation from your group owner. If you already have a login, use the provider you linked to it.');
       }
@@ -903,6 +904,8 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       if (!existing && betaSecret) {
         await betaLinks.begin(betaSecret, account.id); await point('beta-link-intent');
       }
+      // The same commit creates the login and binds the invitation to it.
+      if (!existing && groupSecret && admission === 'invite-only') groupInvites.bindAdmission(next, groupSecret, account.id);
       await save(next, { accounts: [account] });
       if (!existing && betaSecret) {
         await point('beta-link-login');

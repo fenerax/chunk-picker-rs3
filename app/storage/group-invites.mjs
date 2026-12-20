@@ -6,6 +6,7 @@ import { departureSoloEligible, pastMapSlots, pickerHasPendingJoin } from './gro
 const DAY = 86400000;
 const hash = secret => createHash('sha256').update(secret).digest('hex');
 const fail = (message, status = 409, code) => { throw Object.assign(new Error(message), { status, code }); };
+export const INVITATION_USED_FOR_LOGIN = 'This invitation was already used to create a login. Ask the person who invited you for a new invitation.';
 export const MOVE_UNAVAILABLE = 'This character cannot move to this group right now. Choose another character or create a new character.';
 export const GROUP_INVITE_POINTS = ['invite-backed-up', 'invite-versioned', 'invite-created', 'invite-ids', 'invite-committed', 'invite-roster-prepared', 'invite-roster', 'invite-placed'];
 export const GROUP_MOVE_POINTS = ['invite-committed', 'departure-snapshot-file', 'departure-snapshot', 'departure-roster-prepared', 'move-source-roster', 'departure-keys', 'departure-overlays', 'departure-sessions', 'rejoin-credentials', 'invite-roster-prepared', 'invite-roster', 'retirement-slot', 'invite-placed'];
@@ -53,8 +54,9 @@ export function validateGroupInvites(doc) {
   const ids = new Set(), reservations = new Set(), allocating = new Set(), moving = new Set();
   const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
   for (const i of doc.groupInvites) {
-    if (!i || Object.keys(i).some(k => !['id', 'secretHash', 'issuerAccountId', 'issuerCharacterId', 'pickerId', 'reservationId', 'createdAt', 'expiresAt', 'status', 'terminalAt', 'acceptingAccountId', 'acceptingCharacterId', 'transaction'].includes(k))
-      || !uuid(i.id) || ids.has(i.id)
+    if (!i || Object.keys(i).some(k => !['id', 'secretHash', 'issuerAccountId', 'issuerCharacterId', 'pickerId', 'reservationId', 'createdAt', 'expiresAt', 'status', 'terminalAt', 'acceptingAccountId', 'acceptingCharacterId', 'transaction', 'admittedAccountId'].includes(k))
+      || !uuid(i.id)
+      || i.admittedAccountId !== undefined && !uuid(i.admittedAccountId) || ids.has(i.id)
       || !(i.secretHash === null || /^[0-9a-f]{64}$/.test(i.secretHash))
       || !['pending', 'accepted', 'expired', 'revoked'].includes(i.status)
       || !Number.isFinite(Date.parse(i.createdAt)) || Date.parse(i.expiresAt) !== Date.parse(i.createdAt) + 7 * DAY
@@ -141,6 +143,14 @@ export function createGroupInvites({ read, save, version, versionPastMaps = vers
     resumeVersion: version,
     list(accountId, pickerId) { const doc = read(); owner(doc, accountId, pickerId); return (doc.groupInvites ?? []).filter(i => i.pickerId === pickerId).map(i => metadata(doc, i)); },
     preview(secret) { const doc = read(), i = bySecret(doc, secret); return metadata(doc, i); },
+    // Under invite-only admission an invitation creates at most one new login.
+    // The binding stays after that login is deleted, so the link cannot admit another.
+    admittedAccount(secret) { return bySecret(read(), secret).admittedAccountId ?? null; },
+    bindAdmission(doc, secret, accountId) {
+      const i = bySecret(doc, secret);
+      if (i.admittedAccountId && i.admittedAccountId !== accountId) fail(INVITATION_USED_FOR_LOGIN, 403);
+      i.admittedAccountId = accountId;
+    },
     sourceEligibility(accountId, characterId, destinationPickerId = null) { return groupJoinSourceEligibility(read(), accountId, characterId, destinationPickerId); },
     eligible(accountId, characterId, destinationPickerId = null) { return groupJoinSourceEligibility(read(), accountId, characterId, destinationPickerId).eligible; },
     transactions() { return structuredClone((read().groupInvites ?? []).filter(i => i.transaction)); },
