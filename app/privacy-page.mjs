@@ -1,16 +1,24 @@
 // The data notice shown before sign-in. Every statement here describes code or
 // documentation in this repository; deployment facts (contact, status page,
 // data location, backup retention) come only from operator configuration.
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { USAGE_RETENTION_DAYS } from './storage/usage.mjs';
+
+// The page inlines the sign-in styles so it looks the same wherever it is
+// served, including modes and listeners that do not serve /auth/signin.css.
+const STYLES = readFileSync(new URL('./web/signin.css', import.meta.url), 'utf8');
+const STYLE_HASH = createHash('sha256').update(STYLES).digest('base64');
 
 const MAX_TEXT = 200, MAX_URL = 300, DAY_MS = 86400000;
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 
 function text(name, value, max = MAX_TEXT) {
   if (value === undefined || value === null || value === '') return null;
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(String(value))) throw new TypeError(`${name} must be plain text of at most ${max} characters, without markup.`);
   const trimmed = String(value).trim();
   if (!trimmed) return null;
-  if (trimmed.length > max || /[<>\u0000-\u001f\u007f-\u009f]/.test(trimmed)) throw new TypeError(`${name} must be plain text of at most ${max} characters, without markup.`);
+  if (trimmed.length > max || /[<>]/.test(trimmed)) throw new TypeError(`${name} must be plain text of at most ${max} characters, without markup.`);
   return trimmed;
 }
 function webAddress(value) {
@@ -26,6 +34,9 @@ function webAddress(value) {
  */
 export function siteNoticeSettings({ operatorContact, statusUrl, dataLocation, backupRetentionMs } = {}) {
   const contact = text('RS3_OPERATOR_CONTACT', operatorContact);
+  // A single word that starts with a scheme is an address, never plain text, so
+  // credentials or other schemes cannot reach the page as readable text.
+  if (contact && /^[a-z][a-z0-9+.-]*:\S*$/i.test(contact) && !webAddress(contact)) throw new TypeError(`RS3_OPERATOR_CONTACT must be plain text, or an http or https address without sign-in details of at most ${MAX_URL} characters.`);
   const status = text('RS3_STATUS_URL', statusUrl, MAX_URL);
   if (status && !webAddress(status)) throw new TypeError(`RS3_STATUS_URL must be an http or https address of at most ${MAX_URL} characters.`);
   if (backupRetentionMs !== undefined && (!Number.isSafeInteger(backupRetentionMs) || backupRetentionMs <= 0)) throw new TypeError('Backup retention must be a positive finite number of milliseconds.');
@@ -36,23 +47,25 @@ export function siteNoticeSettings({ operatorContact, statusUrl, dataLocation, b
   });
 }
 
-const link = (href, label) => `<a href="${escape(href)}" rel="noopener noreferrer">${escape(label)}</a>`;
+// New tab: following a link must not interrupt a sign-in or beta-link exchange.
+const link = (href, label) => `<a href="${escape(href)}" target="_blank" rel="noopener noreferrer">${escape(label)}</a>`;
+const GENERIC_CONTACT = 'Contact the person who invited you or who runs this site.';
 function contactHTML(notice) {
-  if (!notice?.contact) return 'Contact the person who invited you.';
+  if (!notice?.contact) return GENERIC_CONTACT;
   return `Contact the site operator: ${notice.contactUrl ? link(notice.contactUrl, notice.contact) : escape(notice.contact)}`;
 }
 
 /** One line for the sign-in, beta and invitation pages. */
 export function siteNoticeFooter(notice) {
-  const parts = ['<a href="/privacy">What this site stores</a>', contactHTML(notice)];
+  const parts = [link('/privacy', 'What this site stores'), contactHTML(notice)];
   if (notice?.statusUrl) parts.push(link(notice.statusUrl, 'Service status'));
   return `<p class="signin-help signin-notice">${parts.join(' · ')}</p>`;
 }
 
 export function renderPrivacyPage(notice) {
   const retention = notice?.backupRetentionDays
-    ? `Backup copies are kept for about ${notice.backupRetentionDays} day${notice.backupRetentionDays === 1 ? '' : 's'}, then expire.`
-    : 'Backup copies are kept for a period the site operator sets.';
+    ? `The site operator’s stated policy is to keep backup copies for about ${notice.backupRetentionDays} day${notice.backupRetentionDays === 1 ? '' : 's'}.`
+    : 'The site operator decides how long backup copies are kept; this site has not stated a period.';
   const location = notice?.dataLocation
     ? `Where the server and its backups are kept: ${escape(notice.dataLocation)}`
     : 'Ask the site operator where the server and its backups are kept.';
@@ -65,51 +78,51 @@ export function renderPrivacyPage(notice) {
   <meta name="referrer" content="no-referrer">
   <title>What this site stores · Chunk Picker RS3</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <link rel="stylesheet" href="/auth/signin.css">
+  <style>${STYLES}</style>
 </head>
 <body class="signin-page">
   <main class="signin-content privacy-content" aria-labelledby="privacy-title">
     <p class="signin-brand">Chunk Picker <span>RS3</span></p>
     <h1 id="privacy-title">What this site stores</h1>
-    <p>This is a test version of the picker. This page lists what it keeps about you, who can see it and how to remove it.</p>
+    <p>This page lists what the picker keeps about you, who can see it and how to remove it.</p>
     <h2>When you sign in</h2>
     <ul>
-      <li>The name of the sign-in service you used (Discord or Google) and the account number that service gives the site. The site does not ask for your email address, display name or profile picture, and does not store them.</li>
+      <li>The name of the sign-in service you used (Discord or Google) and the ID that service gives your account. The site keeps no other profile details from that service, such as your email address, display name or profile picture.</li>
       <li>A login with a random ID and the time it was created.</li>
-      <li>A sign-in cookie. The server keeps only a scrambled copy (a hash) of it and its expiry date. A sign-in lasts up to 30 days.</li>
+      <li>A sign-in cookie. The server keeps only a scrambled copy (a hash) of it, its expiry date and which login or link it opens. A sign-in lasts up to 30 days.</li>
     </ul>
     <h2>While you play</h2>
     <ul>
       <li>The RuneScape names you type when you add a character.</li>
       <li>Your maps: unlocked chunks, tasks, notes, settings and History (the list of changes and who made them).</li>
-      <li>Usage counts: how many times a day each window or control was used, counted per person and as phone or desktop. Nothing you type is included. Counting is on by default. Switch it off in Settings under “Count which windows I use”. The same switch controls timings of selected actions, which are stored without your name.</li>
-      <li>Feedback you send, with your login. Unless you untick the box, it also includes what you were looking at: the open chunk, tab, player and screen size. The site operator may copy a report into a public issue on the project’s GitHub page. Before that, the site asks them to remove player names, identities and save details.</li>
-      <li>If you create a game plugin key, the plugin sends your position in the game, skills, quests, equipment, bank and coins. Your position is kept in memory for ten minutes and never saved. Other reports can tick tasks or update your map, and those changes appear in History. The site stores only a hash of the key.</li>
+      <li>Usage counts: how many times a day the picker’s tracked windows and controls were used, counted per player and as phone or desktop. People on view-only or unlinked links can share one count. Nothing you type is included. Counting is on by default. Switch it off in Settings under “Count which windows I use”. The same switch controls timings of selected actions, which are stored without your name.</li>
+      <li>Feedback you send, with the login or link it came from. Unless you untick the box, it also includes what you were looking at: the open chunk, tab, player and screen size. A report about a task includes that task. The site operator may copy a report into a public issue on the project’s GitHub page. Before that, the site asks them to remove player names, identities and save details.</li>
+      <li>If you create a game plugin key, the plugin sends your position in the game, skills, quests, equipment, bank and coins. Your position counts as current for ten minutes. It is held only in the server’s memory and never written to disk. Other reports can tick tasks or update your map, and those changes appear in History. The site stores only a hash of the key.</li>
     </ul>
     <h2>Who can see it</h2>
     <ul>
       <li>Players in your group see the group’s maps, tasks, notes, History and character names.</li>
-      <li>The site operator runs the server and can read what it stores. Only the site operator sees usage counts and feedback; group owners do not.</li>
-      <li>The site uses no analytics or advertising services.</li>
+      <li>The site operator runs the server and can read what it stores. Only site administrators see usage counts and other people’s feedback; group owners do not. You can see the feedback you sent.</li>
+      <li>The picker’s code includes no analytics or advertising services.</li>
     </ul>
     <h2>How long and where</h2>
     <ul>
       <li>Your maps stay until you delete them.</li>
-      <li>Usage counts are kept for ${USAGE_RETENTION_DAYS} days. Action timings are kept as hourly totals for 7 days.</li>
+      <li>Usage counts cover the last ${USAGE_RETENTION_DAYS} days; older days are removed the next time the server reads or writes them. Timings of selected actions are kept as hourly totals for up to 7 days.</li>
       <li>The newest 2,000 feedback reports are kept.</li>
       <li>${retention}</li>
       <li>${location}</li>
     </ul>
     <h2>Deleting your data</h2>
     <ul>
-      <li>On the Your characters page, open “Delete login”. This deletes your login, linked sign-ins, sessions, plugin keys and characters. You can also delete group maps where you are the last player.</li>
-      <li>Group maps that other players keep using stay, and their History still names your character. Past maps and backup copies are not erased at once; they expire later.</li>
+      <li>If this site has a Your characters page, open “Delete login” there. After you confirm the list, it deletes your login, linked sign-ins, sessions, plugin keys and characters. Groups you own may need to be handed over or deleted as part of that; the page shows what applies. On a site without logins, ask the site operator.</li>
+      <li>Group maps that other players keep using stay, and their History still names your character. Past maps are kept until the site operator removes them. Backup copies follow the operator’s backup policy.</li>
       <li>Feedback you sent and usage counts in a remaining group are not removed by “Delete login”. Ask the site operator to remove them.</li>
     </ul>
     <h2>Beta rules</h2>
     <ul>
-      <li>This is a test. Maps may be reset or lost, and features may change or stop working.</li>
-      <li>The site is provided as is, without any warranty.</li>
+      <li>During the beta, maps may be reset or lost, and features may change or stop working.</li>
+      <li>The picker’s software licence provides it as is, without any warranty.</li>
     </ul>
     <h2>Contact</h2>
     <p>${contactHTML(notice)}</p>
@@ -127,7 +140,7 @@ export function handlePrivacyRoute(request, response, route, notice) {
   // Static markup only: no scripts, forms, frames or third-party requests.
   response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
-    'Content-Security-Policy': "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" });
+    'Content-Security-Policy': `default-src 'none'; style-src 'sha256-${STYLE_HASH}'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` });
   response.end(request.method === 'HEAD' ? undefined : body);
   return true;
 }
