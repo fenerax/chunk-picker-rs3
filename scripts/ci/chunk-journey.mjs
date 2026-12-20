@@ -152,10 +152,12 @@ async function exercise(browser, app) {
   assert.equal(app.store.getState().revision, listRevision + 1);
   assert.deepEqual(app.store.getState().history.at(-1).command.chunkIds, ['12592']);
   await wait('list dialog closed', "!one('dialog[open] .unlock-chunks')");
+  await wait('listed chunk task', "text('#active-tasks').includes('North goal') && text('#active-tasks').includes('South goal')");
   await wait('list Undo ready', "!one('#undo').disabled && one('#undo').title.includes('North Camp')");
   await evaluate("document.getElementById('undo').click()");
   await until(() => !app.store.getState().members[0].unlocked.includes('12592'), 30000, 75, 'list unlock undone');
   assert.ok(app.store.getState().members[0].unlocked.includes('12591'), 'Undo removes only the listed chunk');
+  await wait('listed chunk task undone', "!text('#active-tasks').includes('North goal') && text('#active-tasks').includes('South goal')");
   assert.equal(exceptions, 0);
   assert.equal(blocked, 0);
   console.log('Chunk list review, unlock and single Undo passed.');

@@ -27,14 +27,16 @@ export function createUnlockChunks(c) {
       return;
     }
     const intro = c.el('p', `Unlock many of ${name}’s chunks in one step, for example to rebuild a map you already play elsewhere.`, 'section-intro');
-    const box = c.el('textarea'); box.rows = 6; box.spellcheck = false; box.maxLength = MAX_UNLOCK_CHUNKS_TEXT; box.autocomplete = 'off';
+    // No maxLength: a browser would silently cut a long paste. The review refuses it instead.
+    const box = c.el('textarea'); box.rows = 6; box.spellcheck = false; box.autocomplete = 'off';
     box.placeholder = 'e.g. 12341, 12342, 12597';
-    if (text) box.value = String(text).slice(0, MAX_UNLOCK_CHUNKS_TEXT);
+    if (text) box.value = String(text);
     const help = c.el('p', 'Separate chunk numbers with spaces, commas or new lines. With Advanced on in Settings, the chunk menu shows each chunk’s number.', 'field-help');
     const review = c.el('div', undefined, 'form-stack'); review.hidden = true; review.setAttribute('role', 'status'); review.setAttribute('aria-live', 'polite');
     const status = c.el('p', '', 'status-detail'); status.setAttribute('role', 'alert'); status.hidden = true;
     const actions = c.el('div', undefined, 'form-actions');
-    let generation, reviewed, busy = false;
+    // A guest save changed in another tab cannot be reviewed again until a reload.
+    let generation, reviewed, busy = false, reloadMessage;
     const reviewButton = c.button('Review chunks', () => runReview());
     const confirm = c.button('Unlock', () => apply(), 'primary-action'); confirm.hidden = true;
     const cancel = c.button('Cancel', () => c.closeDialog(generation));
@@ -47,6 +49,11 @@ export function createUnlockChunks(c) {
     function runReview(prefix) {
       clearReview();
       const member = owner();
+      if (reloadMessage) { status.textContent = reloadMessage; status.hidden = false; return; }
+      if (box.value.length > MAX_UNLOCK_CHUNKS_TEXT) {
+        status.textContent = `That list is too long to check at once (${box.value.length.toLocaleString()} characters; at most ${MAX_UNLOCK_CHUNKS_TEXT.toLocaleString()}). Split it and unlock the rest afterwards.`;
+        status.hidden = false; return;
+      }
       if (!member) { status.textContent = 'This player is no longer in the picker. Close this and choose a player.'; status.hidden = false; return; }
       const f2p = c.registry?.resolve?.(c.state.rules)?.['content.f2p'] === true;
       const result = reviewChunkList(box.value, { world: c.world, member, f2p });
@@ -72,6 +79,8 @@ export function createUnlockChunks(c) {
         confirm.textContent = `Unlock ${plural(result.valid.length, 'chunk')}`; confirm.hidden = false;
       }
       review.replaceChildren(...lines); review.hidden = false;
+      // A long review pushes the buttons below the fold on a phone.
+      if (!confirm.hidden) actions.scrollIntoView?.({ block: 'nearest' });
     }
 
     async function apply() {
@@ -89,8 +98,13 @@ export function createUnlockChunks(c) {
         c.notice(`Unlocked ${plural(ids.length, 'chunk')} for ${name}. Undo reverses this.`);
       } catch (error) {
         if (!c.dialogCurrent(generation)) { c.showError(error); return; }
-        if (error.status === 409) runReview(conflictText);
-        else { status.textContent = error.message; status.hidden = false; }
+        // A server conflict loads the latest map, so the list is reviewed again.
+        // Without that state (a guest save changed in another tab) a reload is needed.
+        if (error.status === 409 && Number.isSafeInteger(error.stateRevision)) runReview(conflictText);
+        else {
+          if (error.status === 409) { reloadMessage = `Nothing was unlocked. ${error.message} Your list stays here to copy.`; clearReview(); }
+          status.textContent = reloadMessage ?? error.message; status.hidden = false;
+        }
       } finally {
         busy = false; confirm.disabled = reviewButton.disabled = cancel.disabled = box.disabled = false;
       }

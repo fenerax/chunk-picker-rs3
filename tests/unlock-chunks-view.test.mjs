@@ -94,7 +94,7 @@ test('an edited list or a newer map needs a fresh review; a conflicting save re-
   box.value = '101 102'; box.listeners.get('input')();
   assert.equal(byText(h.root(), 'Unlock').hidden, true, 'editing hides the confirm button');
   await h.click('Review chunks');
-  h.fail(Object.assign(new Error('Another save arrived first.'), { status: 409 }));
+  h.fail(Object.assign(new Error('Another save arrived first.'), { status: 409, stateRevision: 9 }));
   h.c.state.members[0].unlocked.push('102');
   await h.click('Unlock 2 chunks');
   assert.equal(h.commands.length, 1);
@@ -123,4 +123,29 @@ test('lists over the cap and empty lists cannot be confirmed; F2P games note mem
   many.view.open({ text: [...many.c.world.chunks.keys()].join(' ') });
   assert.match(many.root().text, /That is 1\D?002 new chunks\. Unlock at most 1\D?000 at once/);
   assert.equal(byText(many.root(), 'Unlock').hidden, true);
+});
+
+test('a guest save changed in another tab keeps the list but offers no unlock until a reload', async () => {
+  const h = harness();
+  h.view.open({ text: '101 102' });
+  h.fail(Object.assign(new Error('This save changed in another tab. Reload before making another change.'), { status: 409 }));
+  await h.click('Unlock 2 chunks');
+  assert.equal(h.commands.length, 1);
+  assert.equal(h.dialogs[0].open, true);
+  assert.match(h.root().text, /Nothing was unlocked\. This save changed in another tab\. Reload before making another change\. Your list stays here to copy\./);
+  assert.equal(byText(h.root(), 'Unlock').hidden, true);
+  assert.equal(byTag(h.root(), 'TEXTAREA').value, '101 102');
+  await h.click('Review chunks');
+  assert.equal(byText(h.root(), 'Unlock').hidden, true, 'reviewing again still needs a reload');
+  assert.doesNotMatch(h.root().text, /will be unlocked/);
+});
+
+test('a paste over the text limit is refused whole instead of being cut short', async () => {
+  const h = harness();
+  const text = `${' '.repeat(20_000)}101`;
+  h.view.open({ text });
+  assert.equal(byTag(h.root(), 'TEXTAREA').value, text, 'nothing is cut from the paste');
+  assert.match(h.root().text, /That list is too long to check at once \(20\D?003 characters; at most 20\D?000\)\. Split it/);
+  assert.equal(byText(h.root(), 'Unlock').hidden, true);
+  assert.equal(h.commands.length, 0);
 });
