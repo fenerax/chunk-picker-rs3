@@ -68,13 +68,18 @@ test('settings accept plain text and http(s) addresses and refuse markup, other 
   assert.equal(configured.statusUrl, 'http://status.example/beta');
   assert.equal(configured.backupRetention, '30 days');
   assert.equal(siteNoticeSettings({ backupRetentionMs: 3600000 }).backupRetention, '1 hour', 'short periods are not rounded up to a day');
+  assert.equal(siteNoticeSettings({ backupRetentionMs: 1000 }).backupRetention, '1 second');
+  assert.equal(siteNoticeSettings({ backupRetentionMs: 500 }).backupRetention, '500 milliseconds');
   assert.equal(siteNoticeSettings({ operatorContact: 'Ask in Discord: #beta' }).contactUrl, null, 'sentences stay plain text');
+  assert.equal(siteNoticeSettings({ operatorContact: 'Email desk@example.invalid' }).contact, 'Email desk@example.invalid', 'an email address is allowed');
   // Built at run time so the repository holds no URL with sign-in details in it.
   const withSignInDetails = Object.assign(new URL('https://status.example/'), { username: 'tester' }).href;
   for (const input of [{ operatorContact: '<b>operator</b>' }, { dataLocation: 'Region<script>' }, { operatorContact: 'x'.repeat(201) },
     { operatorContact: 'line\nbreak' }, { statusUrl: 'javascript:alert(1)' }, { statusUrl: 'mailto:operator@example.invalid' },
     { statusUrl: withSignInDetails }, { statusUrl: `https://status.example/${'a'.repeat(290)}` }, { statusUrl: 'not a url' },
     { operatorContact: withSignInDetails }, { operatorContact: `${withSignInDetails} (preferred)` }, { operatorContact: 'javascript:alert(1)' }, { operatorContact: ' \u0007padded' },
+    { operatorContact: `Write to ${withSignInDetails.replace('https://', 'https:/')} please` }, { dataLocation: `Backups at ${withSignInDetails}` },
+    { dataLocation: `Backups at (${withSignInDetails.replace('https://', 'https:/')})` },
     { backupRetentionMs: 0 }, { backupRetentionMs: 1.5 }]) {
     assert.throws(() => siteNoticeSettings(input), TypeError, JSON.stringify(input));
   }
@@ -84,6 +89,8 @@ test('configured values are escaped and unconfigured pages use generic wording',
   const plain = renderPrivacyPage(siteNoticeSettings({}));
   assert.ok(plain.includes(generic));
   assert.match(plain, /this site has not stated a period/);
+  assert.match(plain, /anyone holding a view-only link/); assert.match(plain, /plugin testing mode on/);
+  assert.doesNotMatch(plain, /warranty/i, 'the notice makes no legal claims');
   assert.match(plain, /Ask the site operator where the server and its backups are kept/);
   assert.equal(plain.includes('Service status'), false);
   assert.match(plain, /cover the last 180 days/);
@@ -106,7 +113,8 @@ test('configured values are escaped and unconfigured pages use generic wording',
 test('sign-in, beta, group invitation and character pages link the notice', () => {
   const notice = siteNoticeSettings({ operatorContact: 'Synthetic desk' });
   for (const page of [renderSignInPage({ providers: ['discord'], notice }), renderSignInPage({ heading: 'Welcome to the beta', betaBootstrap: true, help: false, notice }),
-    groupInvitePage({ providers: ['google'], signedIn: false, status: 'open', playerCount: 2, notice })]) {
+    groupInvitePage({ providers: ['google'], signedIn: false, status: 'open', playerCount: 2, notice }),
+    groupInvitePage({ providers: ['google'], signedIn: true, status: 'open', playerCount: 2, notice })]) {
     assert.match(page, privacyLink); assert.ok(page.includes('Contact the site operator: Synthetic desk'));
   }
   assert.ok(renderSignInPage({ providers: ['discord'] }).includes(generic));

@@ -234,13 +234,13 @@ RS3_DATA_LOCATION=<where the server and its backups are kept>
 `RS3_STATUS_URL` must be an `http` or `https` address without credentials, at
 most 300 characters. A contact that is a single word starting with a scheme
 (`name:`) must be such an address and is shown as a link; other contacts are
-shown as text. A contact that contains any address with sign-in details
-(`name@` after `://`) refuses startup. The contact and status link also appear
+shown as text. A contact or data location that contains any address with
+sign-in details, in any spelling a browser accepts, refuses startup. The contact and status link also appear
 on the sign-in and beta landing pages. Without a contact, pages say "Contact the
 person who invited you or who runs this site." The backup period shown on
 `/privacy` is the configured `backupRetentionMs` that deletion review also
 discloses, presented as the operator's stated policy: the picker does not
-enforce it. Without it, the page says no period has been stated. The page
+enforce it. It is shown in days, hours, minutes, seconds or milliseconds. Without it, the page says no period has been stated. The page
 inlines the sign-in styles, so it looks the same with sign-in off.
 
 ### Accounts and recovery

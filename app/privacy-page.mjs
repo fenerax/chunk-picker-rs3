@@ -28,6 +28,18 @@ function webAddress(value) {
   return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.href : null;
 }
 
+// Any address inside the text, in any spelling the URL parser accepts, must not carry
+// sign-in details: the page is public.
+function hasCredentials(value) {
+  if (/:\/\/[^\s/?#]*@/.test(value)) return true;
+  for (const token of value.split(/\s+/)) {
+    for (const match of token.matchAll(/[a-z][a-z0-9+.-]*:/gi)) {
+      try { const url = new URL(token.slice(match.index)); if (url.username || url.password) return true; } catch {}
+    }
+  }
+  return false;
+}
+
 /**
  * Validated operator settings for the notice. Throws at startup on markup,
  * overlong values or a status address that is not a plain http(s) URL.
@@ -36,20 +48,22 @@ export function siteNoticeSettings({ operatorContact, statusUrl, dataLocation, b
   const contact = text('RS3_OPERATOR_CONTACT', operatorContact);
   // A single word that starts with a scheme is an address, never plain text, so
   // credentials or other schemes cannot reach the page as readable text.
-  if (contact && ((/^[a-z][a-z0-9+.-]*:\S*$/i.test(contact) && !webAddress(contact)) || /:\/\/[^\s/?#]*@/.test(contact))) throw new TypeError(`RS3_OPERATOR_CONTACT must be plain text, or an http or https address without sign-in details of at most ${MAX_URL} characters.`);
+  if (contact && ((/^[a-z][a-z0-9+.-]*:\S*$/i.test(contact) && !webAddress(contact)) || hasCredentials(contact))) throw new TypeError(`RS3_OPERATOR_CONTACT must be plain text, or an http or https address without sign-in details of at most ${MAX_URL} characters.`);
   const status = text('RS3_STATUS_URL', statusUrl, MAX_URL);
   if (status && !webAddress(status)) throw new TypeError(`RS3_STATUS_URL must be an http or https address of at most ${MAX_URL} characters.`);
+  const location = text('RS3_DATA_LOCATION', dataLocation);
+  if (location && hasCredentials(location)) throw new TypeError('RS3_DATA_LOCATION must not contain an address with sign-in details.');
   if (backupRetentionMs !== undefined && (!Number.isSafeInteger(backupRetentionMs) || backupRetentionMs <= 0)) throw new TypeError('Backup retention must be a positive finite number of milliseconds.');
   return Object.freeze({
     contact, contactUrl: contact ? webAddress(contact) : null, statusUrl: status ? webAddress(status) : null,
-    dataLocation: text('RS3_DATA_LOCATION', dataLocation),
+    dataLocation: location,
     backupRetention: backupRetentionMs === undefined ? null : retentionText(backupRetentionMs),
   });
 }
 
 // New tab: following a link must not interrupt a sign-in or beta-link exchange.
 function retentionText(ms) {
-  const [unit, size] = ms >= DAY_MS ? ['day', DAY_MS] : ms >= 3600000 ? ['hour', 3600000] : ['minute', 60000];
+  const [unit, size] = ms >= DAY_MS ? ['day', DAY_MS] : ms >= 3600000 ? ['hour', 3600000] : ms >= 60000 ? ['minute', 60000] : ms >= 1000 ? ['second', 1000] : ['millisecond', 1];
   const count = Math.max(1, Math.round(ms / size));
   return `${count} ${unit}${count === 1 ? '' : 's'}`;
 }
@@ -101,20 +115,21 @@ export function renderPrivacyPage(notice) {
     <ul>
       <li>The RuneScape names you type when you add a character.</li>
       <li>Your maps: unlocked chunks, tasks, notes, settings and History (the list of changes and who made them).</li>
-      <li>Usage counts: how many times a day the picker’s tracked windows and controls were used, counted per player and as phone or desktop. People on view-only or unlinked links can share one count. Nothing you type is included. Counting is on by default. Switch it off in Settings under “Count which windows I use”. The same switch stops your browser sending timings of the windows and controls you use, which are stored without your name. Server timings and loading-speed samples that help fix slow pages are kept without that switch, for up to 7 days.</li>
+      <li>Usage counts: how many times a day the picker’s tracked windows and controls were used, counted per player and as phone or desktop. People on view-only or unlinked links can share one count. Nothing you type is included. Counting is on by default. Switch it off in Settings under “Count which windows I use”. The same switch stops your browser sending timings of the windows and controls you use, which are stored without your name. Server timings and loading-speed samples that help fix slow pages are kept without that switch.</li>
       <li>Feedback you send, with the login, link or player it came from. Unless you untick the box, it also includes what you were looking at: the open chunk, tab, player and screen size, and the task if you report one from a task. The site operator may copy a report into a public issue on the project’s GitHub page. Before that, the site asks them to remove player names, identities and save details.</li>
       <li>If you create a game plugin key, the plugin sends your position in the game, skills, quests, equipment, bank and coins. Your position counts as current for ten minutes. It is held only in the server’s memory and never written to disk. Other reports can tick tasks or update your map, and those changes appear in History. The site stores only a hash of the key.</li>
     </ul>
     <h2>Who can see it</h2>
     <ul>
-      <li>Players in your group see the group’s maps, tasks, notes, History and character names.</li>
+      <li>Players in your group see the group’s maps, tasks, notes, History and character names. So does anyone holding a view-only link to the group.</li>
+      <li>While a player has plugin testing mode on, anyone who can open the group’s map, including view-only links, can see that player’s recent position in the game.</li>
       <li>The site operator runs the server and can read what it stores. Only site administrators see usage counts and all feedback; group owners do not. Under “Your feedback” you see reports sent from your login, or from the link or player you used, so people who share a player link see each other’s reports there.</li>
       <li>The picker’s code includes no analytics or advertising services.</li>
     </ul>
     <h2>How long and where</h2>
     <ul>
       <li>Your maps stay until you delete them.</li>
-      <li>Usage counts cover the last ${USAGE_RETENTION_DAYS} days; older days are removed the next time the server reads or writes them. Timings of selected actions are kept as hourly totals for up to 7 days.</li>
+      <li>Usage counts cover the last ${USAGE_RETENTION_DAYS} days; older days are removed the next time the server reads or writes them. Timings are reported as hourly totals for the last 7 days; older totals are removed from the server’s timing file when it next saves new timings.</li>
       <li>The newest 2,000 feedback reports are kept.</li>
       <li>${retention}</li>
       <li>${location}</li>
@@ -128,7 +143,6 @@ export function renderPrivacyPage(notice) {
     <h2>Beta rules</h2>
     <ul>
       <li>During the beta, maps may be reset or lost, and features may change or stop working.</li>
-      <li>The picker’s software licence provides it as is, without any warranty.</li>
     </ul>
     <h2>Contact</h2>
     <p>${contactHTML(notice)}</p>
