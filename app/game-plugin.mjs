@@ -499,7 +499,9 @@ export async function openGamePlugin({ dataDir, store, world, registry, questMap
     const saved = itemRecord(player, world), record = saved ?? { baselineAt: now, items: {}, handled: [], journal: null };
     // Bank rows carry no names, so unmapped bank items aren't listed for review.
     addEvidence(record, assembly.rows.map(([id]) => [id, null, false]), now, !saved);
-    record.bank = { snapshot: part.snapshot, seenAt, coins: Math.min(1e12, coinCount(assembly.rows.map(([id, count]) => [0, id, count]))) };
+    // Held reports record no coins, including on a scratch save: the earlier count stays.
+    const coins = held ? saved?.bank?.coins ?? 0 : Math.min(1e12, coinCount(assembly.rows.map(([id, count]) => [0, id, count])));
+    record.bank = { snapshot: part.snapshot, seenAt, coins };
     if (!await keepItemRecord(player, world, record)) return;
     bankAcks.set(player, { snapshot: part.snapshot, world, seenAt });
     // Held: retained live evidence stays in the review (review only) instead of being hidden.

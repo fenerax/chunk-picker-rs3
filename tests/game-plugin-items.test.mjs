@@ -889,6 +889,9 @@ test('a scratch save that treats beta items as live records no coins while repor
   assert.equal(f.state.members[0].transportFacts?.currencies?.coins, undefined);
   await f.send({ ...items({ snapshot: '1123456789abcdef', backpack: [[0, 995, 100, 'Coins']] }), pouch: [[0, 995, 500, 'Coins']] }, true);
   assert.equal(f.state.members[0].transportFacts?.currencies?.coins, undefined);
+  // A held bank snapshot routed to the scratch save's live sidecar keeps no coin count either.
+  await f.sendBank(bank(1, 1, [[995, 5000]]), true);
+  assert.equal(JSON.parse(await readFile(path.join(f.dataDir, 'plugin-items.json'), 'utf8')).players.a.bank.coins, 0);
 });
 
 test('live evidence saved before the hold never ticks while held and ticks again once live reports are accepted', async t => {
@@ -945,6 +948,26 @@ test('a live journal event received while held stays beta evidence after approva
   assert.equal(f.commands.length, 0, 'Approval does not promote evidence received while held');
   assert.equal(f.state.members[0].completedTasks.includes(goal('000dc1')), false);
   assert.ok(JSON.parse(await readFile(path.join(f.dataDir, 'plugin-item-journal-beta.json'), 'utf8')).players.a.items[YEW_SHORTBOW]);
+});
+
+test('a held journal copy stays beta where it meets an imported live copy after approval', async t => {
+  const dataDir = await mkdtemp(fileURLToPath(new URL('../.plugin-items-test-', import.meta.url)));
+  t.after(() => rm(dataDir, { recursive: true }));
+  const event = n => [n, YEW_SHORTBOW, 'Synthetic held bow'];
+  // A restored save carries event 1 as live; the hold stored events 1 and 2 as beta.
+  const imported = { journals: [{ id: '5e1d0000000000aa', committed: 0, pending: [[...event(1), 'live']] }] };
+  await writeFile(path.join(dataDir, 'plugin-item-journal-commits.json'), JSON.stringify({ v: 1, players: { a: { journals: [{ id: '5e1d0000000000aa', committed: 0, pending: [[...event(1), 'beta'], [...event(2), 'beta']] }] } } }));
+  const warnings = [];
+  const commits = await openPluginJournalCommits({ dataDir, members: () => [{ id: 'a' }], log: line => warnings.push(line), inherited: player => player === 'a' ? imported : null });
+  t.after(() => commits.close());
+  assert.deepEqual(commits.get('a').journals[0].pending, [[...event(1), 'beta'], [...event(2), 'beta']], 'Approval reads both carriers as one held ledger');
+  assert.deepEqual(warnings, []);
+  // A retry claiming both events as live keeps the held classification.
+  const { mergeJournalCommits } = await import('../app/core/plugin-item-evidence.mjs');
+  const retry = mergeJournalCommits(commits.get('a'), { journals: [{ id: '5e1d0000000000aa', committed: 0, pending: [[...event(1), 'live'], [...event(2), 'live']] }] });
+  assert.deepEqual(retry.journals[0].pending.map(row => row[3]), ['beta', 'beta']);
+  // A different item in the same event remains an identity change.
+  assert.throws(() => mergeJournalCommits(imported, { journals: [{ id: '5e1d0000000000aa', committed: 0, pending: [[1, BRONZE_DAGGER, 'Synthetic held bow', 'beta']] }] }), /identity changed/);
 });
 
 test('a first look with an unreadable container records nothing and keeps the journal unacknowledged', async t => {

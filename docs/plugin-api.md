@@ -124,9 +124,11 @@ for a beta world:
 - achievement and item matches wait for review; nothing ticks automatically,
   including from live item evidence saved or imported before the hold;
 - coins are not recorded from the pouch, backpack or bank;
-- levels and quests are not offered as a progress source to sync, and
-  plugin levels and quests already applied to the save do not override web
-  progress in the sync preview;
+- levels and quests are not offered as a progress source to sync, and saved
+  plugin rows are not merged into the sync preview. Levels and quests that
+  plugin reports already applied to the save keep their existing precedence: a
+  web level for a skill last set by the plugin is still left out of the
+  preview and Apply;
 - the **Game plugin** page says that reports are held as beta-world data and
   never labels a report or key as **Live world**.
 
