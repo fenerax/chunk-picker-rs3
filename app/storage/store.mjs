@@ -605,9 +605,9 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     // Its records can no longer be replayed: their copies are ordinary young
     // copies, so resume a pressure pass that waited for them.
     journalFloor = undefined;
-    if (pressureWaitsForJournal && !closing && !frozen) {
+    if (pressureWaitsForJournal) {
       pressureWaitsForJournal = false;
-      void enqueueMaintenance(maintainRetention, { defer: true }).catch(() => {});
+      queueRetentionPass();
     }
     if (!journalOnDisk) return;
     // A remaining file is stale (superseded by this checkpoint) either way.
@@ -1656,7 +1656,10 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     catch (error) { retentionFailure = error.message; }
     // Continue a bounded file-pressure pass behind any queued backup work,
     // once this pass has left the queue, so a freeze can take its turn first.
-    if (more) setImmediate(() => { if (!frozen && !closing) void enqueueMaintenance(maintainRetention, { defer: true }).catch(() => {}); });
+    if (more) setImmediate(queueRetentionPass);
+  }
+  function queueRetentionPass() {
+    if (!frozen && !closing) enqueueMaintenance(maintainRetention, { defer: true }).catch(() => {});
   }
   // Backup readers share maintenance ownership so pruning cannot remove a
   // standalone file midway through a read or race archive-index initialization.
