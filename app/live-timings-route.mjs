@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { bodyJSON, json, httpError } from './picker-context-http.mjs';
 import { checkRequestOrigin } from './security/request.mjs';
-import { CLIENT_TIMING_MAX_BYTES } from './live-timings.mjs';
+import { CLIENT_TIMING_MAX_BYTES, CLIENT_TIMING_MAX_SAMPLES } from './live-timings.mjs';
 import { createUsageRateLimit } from './usage-route.mjs';
 import { interactionLabels } from './web/usage-catalogue.mjs';
 
@@ -24,7 +24,8 @@ export async function serveClientTimings(request, response, { route, identity, s
   clientTimingAdmission(timings)(identity.accountId ? `account:${identity.accountId}` : identity.inviteId ? `invite:${identity.inviteId}` : identity.kind);
   const body = await bodyJSON(request, CLIENT_TIMING_MAX_BYTES);
   let dropped = 0;
-  if (Array.isArray(body?.samples) && body.samples.some(sample => Object.hasOwn(interactionLabels, sample?.action)) && !interactionsAllowed(identity)) {
+  // An oversized batch is left whole so the usual validation still refuses it.
+  if (Array.isArray(body?.samples) && body.samples.length <= CLIENT_TIMING_MAX_SAMPLES && body.samples.some(sample => Object.hasOwn(interactionLabels, sample?.action)) && !interactionsAllowed(identity)) {
     const kept = body.samples.filter(sample => !Object.hasOwn(interactionLabels, sample?.action));
     dropped = body.samples.length - kept.length; body.samples = kept;
   }

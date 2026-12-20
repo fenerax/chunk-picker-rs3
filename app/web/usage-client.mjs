@@ -15,7 +15,7 @@ const storedChoice = value => value === 'false' ? false : value === 'true' ? tru
 // The buffer contains only daily totals. Neither DOM values nor event objects enter it.
 // With waitForPreference, nothing is counted or sent until usePreference or useStorage
 // says where the person's choice lives.
-export function createUsageCounter({ storage, actor, width, onDisable, now = () => new Date(), waitForPreference = false, beforeFlush,
+export function createUsageCounter({ storage, actor, width, onDisable, now = () => new Date(), waitForPreference = false, beforeFlush, deferFlush,
   fetch = globalThis.fetch, beacon, schedule = globalThis.setInterval, cancel = globalThis.clearInterval }) {
   let enabled = USAGE_COUNTING_DEFAULT, timer, sending = false, epoch = 0, localOnly = false, ready = !waitForPreference, save;
   const pending = new Map();
@@ -53,6 +53,7 @@ export function createUsageCounter({ storage, actor, width, onDisable, now = () 
     if (!ready) return;
     beforeFlush?.();
     refreshPreference();
+    if (deferFlush?.()) return;
     if (!enabled || !pending.size || (!onHide && sending)) return;
     const rows = [...pending.values()], body = JSON.stringify({ counts: rows }), version = epoch;
     if (onHide && beacon) {

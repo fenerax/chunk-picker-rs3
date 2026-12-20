@@ -55,7 +55,7 @@ const SERVER_TIMING_TOKENS = new Map([
 const HOUR = 3600000, HOURS = 168, RECENT = 2048;
 export const TIMING_FILE_CAP = 8 * 1024 * 1024;
 export const CLIENT_TIMING_MAX_BYTES = 8 * 1024;
-const CLIENT_TIMING_MAX_SAMPLES = 32;
+export const CLIENT_TIMING_MAX_SAMPLES = 32;
 const CLIENT_TIMING_MAX_MS = 300000;
 const duration = value => Number.isFinite(value) ? Math.max(0, Math.min(86400000, value)) : 0;
 const bucket = ms => Math.min(422, Math.ceil(Math.log1p(ms) / Math.log(1.05)));

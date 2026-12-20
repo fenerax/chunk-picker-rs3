@@ -13,17 +13,18 @@ const readList = value => { try { const list = JSON.parse(value ?? '[]'); return
 export function createScreenUsage(c, { storage: providedStorage, now = () => new Date(), waitForSession = false,
   localStorage: browserStorage = () => globalThis.localStorage } = {}) {
   const storage = providedStorage ?? (() => { try { return gameStorage(); } catch { return undefined; } })();
-  let loginKey, saving = Promise.resolve();
+  let loginKey, saving = Promise.resolve(), inflight = 0, choiceVersion = 0;
   const local = () => { try { return browserStorage(); } catch { return undefined; } };
   const sessionFetch = (...args) => c.panelContext?.pickerSession ? c.panelContext?.pickerSession.fetch(...args) : globalThis.fetch(...args);
   // The browser remembers an unconfirmed choice, so a failed save is retried and never lost.
   function saveLogin(key, value) {
     try { local()?.setItem(key, String(value)); } catch {}
+    inflight++; choiceVersion++;
     saving = saving.then(async () => {
       const response = await sessionFetch('/api/usage/preference', { method: 'POST', credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: value }) });
       if (response.ok && local()?.getItem(key) === String(value)) local().removeItem(key);
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => { inflight--; });
     return saving;
   }
   function retryLogin() {
@@ -39,12 +40,23 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
       const owners = new Set(readList(storageNow.getItem(USAGE_LEGACY_OFF_KEY)));
       for (const key of keys(storageNow)) {
         const match = scopedKey.exec(key ?? ''), owner = match && scopeOwner(match[1]);
-        if (owner && storageNow.getItem(key) === 'false') owners.add(owner);
+        if (!match || storageNow.getItem(key) !== 'false') continue;
+        if (owner) owners.add(owner);
+        // A scope without a login (an invitation link) keeps its choice browser-wide.
+        else if (storageNow.getItem(USAGE_STORAGE_KEY) == null) storageNow.setItem(USAGE_STORAGE_KEY, 'false');
       }
       if (owners.size) storageNow.setItem(USAGE_LEGACY_OFF_KEY, JSON.stringify([...owners]));
     } catch {}
   }
-  const counter = createUsageCounter({ storage, now, waitForPreference: waitForSession, beforeFlush: retryLogin,
+  // A session recheck carries the login's current choice, for example an opt-in made on
+  // another device. It is applied unless this page has a choice of its own on the way.
+  function sessionChecked(next, version) {
+    if (!loginKey || inflight || version !== choiceVersion || next?.usageCounting?.scope !== 'login' || usageLoginKey(next.accountId) !== loginKey) return;
+    let unsent; try { unsent = local()?.getItem(loginKey); } catch {}
+    if (unsent == null) counter.apply(next.usageCounting.enabled === true);
+  }
+  // While a choice is being saved, counts wait: the server's answer to them may predate it.
+  const counter = createUsageCounter({ storage, now, waitForPreference: waitForSession, beforeFlush: retryLogin, deferFlush: () => inflight > 0,
     onDisable: () => c.perfHud?.discardInteractions?.(),
     fetch: sessionFetch,
     actor: () => c.state ? c.sessionReadOnly ? 'viewer' : c.sessionMember ?? c.state.members[0]?.id : undefined,
@@ -153,7 +165,7 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
     for (const control of [person, period, device]) control.addEventListener('change', render);
     render();
   }
-  c.usage = { ...counter, settingsRow, panelOpened, openSettings, openView, applySession, stageLegacy,
+  c.usage = { ...counter, settingsRow, panelOpened, openSettings, openView, applySession, stageLegacy, sessionChecked, get choiceVersion() { return choiceVersion; },
     dialogOpened(title, nodes, wasOpen) {
       const id = dialogUsageId(title, nodes);
       if (!wasOpen || currentDialog !== id) counter.count(id);

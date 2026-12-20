@@ -54,6 +54,8 @@ test('a login opt-out follows sign-in, characters, other browsers and restarts; 
   // Timings of player actions from any tab of this login are dropped as well; technical timings stay.
   const timedOff = await f.send('/api/client-timings', cookie, { headers, body: { samples: [roll, lcp] } });
   assert.equal(timedOff.status, 200, timedOff.text); assert.deepEqual(timedOff.json(), { accepted: 1, rejected: 0, dropped: 1 });
+  const oversized = await f.send('/api/client-timings', cookie, { headers, body: { samples: [roll, ...Array(32).fill(lcp)] } });
+  assert.equal(oversized.status, 400, 'filtering never lets an oversized batch through');
 
   // Sign out, then sign in again from a browser with no stored state.
   assert.equal((await f.send('/auth/signout', cookie, { body: {} })).status < 500, true);
@@ -247,4 +249,36 @@ test('a reply sent before the latest choice cannot switch counting off again', a
   release(); await sending;
   assert.equal(p.c.usage.enabled, true);
   assert.deepEqual(p.requests.map(r => r.url), ['/api/usage', '/api/usage/preference', '/api/usage/preference']);
+});
+
+test('an invitation link\'s earlier opt-out survives startup clearing its old scope', async t => {
+  const previous = 'p_' + '4'.repeat(32), next = 'p_' + '5'.repeat(32);
+  const local = memoryStorage([[pickerStoragePrefix(previous) + USAGE_STORAGE_KEY, 'false']]);
+  const p = page(t, local, next); p.c.usage.stageLegacy(); signOut(local, previous);
+  p.c.usage.applySession({ multiPicker: true, pickerId: next });
+  assert.equal(p.c.usage.enabled, false); assert.equal(local.getItem(USAGE_STORAGE_KEY), 'false');
+});
+
+test('counts wait while an opt-in is being saved, so a stale answer cannot switch counting off', async t => {
+  let release; const held = new Promise(resolve => { release = resolve; });
+  const local = memoryStorage(), p = page(t, local, characterScope('c1'), { respond: url => url === '/api/usage/preference' ? held : undefined });
+  p.c.usage.applySession(loginSession(false));
+  p.c.usage.setEnabled(true); p.c.usage.pageOpened('settings'); await p.c.usage.flush();
+  assert.deepEqual(p.requests.map(r => r.url), ['/api/usage/preference']);
+  release(); await p.settle(); await p.settle();
+  await p.c.usage.flush();
+  assert.deepEqual(p.requests.map(r => r.url), ['/api/usage/preference', '/api/usage']);
+  assert.equal(p.c.usage.enabled, true);
+});
+
+test('an open page follows an opt-in made on another device at its next session check', async t => {
+  const local = memoryStorage(), p = page(t, local, characterScope('c1'));
+  p.c.usage.applySession(loginSession(false));
+  p.c.usage.sessionChecked(loginSession(true), p.c.usage.choiceVersion);
+  assert.equal(p.c.usage.enabled, true);
+  // A check sent before this page's own choice is not applied over it.
+  const before = p.c.usage.choiceVersion;
+  p.c.usage.setEnabled(false); await p.settle();
+  p.c.usage.sessionChecked(loginSession(true), before);
+  assert.equal(p.c.usage.enabled, false);
 });

@@ -121,13 +121,17 @@ the browser keeps the unsent “off” under a key that sign-out does not clear,
 applies it on the next page load and retries the save about once a minute.
 An unsent “on” is not kept past the page: the login's choice on the server may
 be a newer “off” from another device, so the next load follows the server.
+While a choice is being saved, counts wait, so a reply about the previous choice
+cannot switch counting off again. An open page also follows a choice made on
+another device at its next session check.
 
 Earlier releases kept the choice under each character's storage scope. Before a
 page clears an old scope it notes which logins had switched counting off there.
 The first load signed in as one of those logins saves that “off” to the server,
 then removes the old copies. Only character scopes, which name their login, are
-carried; an “on” is not copied. Sessions without a login copy an old “off” to
-the browser-wide key once, then remove the old copies, so switching counting
+carried; an “on” is not copied. An old “off” under a scope without a login, such
+as an invitation link, is copied to the browser-wide key before that scope is
+cleared. Sessions without a login copy an old “off” to the browser-wide key once, then remove the old copies, so switching counting
 back on later sticks.
 
 ## View and export
