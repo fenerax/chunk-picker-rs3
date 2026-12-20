@@ -1,12 +1,13 @@
 import { gameStorage } from './screen-save-status.mjs';
-import { createUsageCounter, dialogUsageId, handleUsageControl, USAGE_STORAGE_KEY, usageLoginKey } from './usage-client.mjs';
+import { createUsageCounter, dialogUsageId, handleUsageControl, USAGE_LEGACY_OFF_KEY, USAGE_STORAGE_KEY, usageLoginKey } from './usage-client.mjs';
 import { usageSummary } from './usage-model.mjs';
 
 const observedPanels = ['chunk-info', 'map-display-panel', 'map-pins-panel', 'pending-panel', 'pool-ranking-panel', 'phone-task-panel', 'phone-more'];
 
 const scopedKey = /^picker\.scope\.(.+)\.picker\.usage-enabled$/;
 const keys = storage => { const list = []; for (let i = 0; i < (storage?.length ?? 0); i++) list.push(storage.key(i)); return list; };
-const scopeOwner = encoded => { try { const scope = JSON.parse(decodeURIComponent(encoded)); return Array.isArray(scope) ? scope[0] : undefined; } catch { return undefined; } };
+const scopeOwner = encoded => { try { const scope = JSON.parse(decodeURIComponent(encoded)); return Array.isArray(scope) && typeof scope[0] === 'string' ? scope[0] : undefined; } catch { return undefined; } };
+const readList = value => { try { const list = JSON.parse(value ?? '[]'); return Array.isArray(list) ? list.filter(id => typeof id === 'string') : []; } catch { return []; } };
 
 // waitForSession: count nothing until applySession has found where the choice lives.
 export function createScreenUsage(c, { storage: providedStorage, now = () => new Date(), waitForSession = false,
@@ -28,7 +29,20 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
   function retryLogin() {
     if (!loginKey) return;
     let value; try { value = local()?.getItem(loginKey); } catch {}
-    if (value === 'true' || value === 'false') void saveLogin(loginKey, value === 'true');
+    if (value === 'false') void saveLogin(loginKey, false);
+  }
+  // Before startup clears the previous picker scope, note which logins had switched
+  // counting off there, so applySession can carry the choice over.
+  function stageLegacy() {
+    const storageNow = local(); if (!storageNow) return;
+    try {
+      const owners = new Set(readList(storageNow.getItem(USAGE_LEGACY_OFF_KEY)));
+      for (const key of keys(storageNow)) {
+        const match = scopedKey.exec(key ?? ''), owner = match && scopeOwner(match[1]);
+        if (owner && storageNow.getItem(key) === 'false') owners.add(owner);
+      }
+      if (owners.size) storageNow.setItem(USAGE_LEGACY_OFF_KEY, JSON.stringify([...owners]));
+    } catch {}
   }
   const counter = createUsageCounter({ storage, now, waitForPreference: waitForSession, beforeFlush: retryLogin,
     onDisable: () => c.perfHud?.discardInteractions?.(),
@@ -45,10 +59,12 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
       loginKey = usageLoginKey(accountId);
       // Earlier releases kept an opt-out under this login's character scopes. Carry it over;
       // the old copies go only once the login key holds it.
-      let carried = false, unsaved;
+      stageLegacy();
+      let carried = false, unsaved, staged = [];
       const legacy = [];
       try {
-        if (storage?.getItem(USAGE_STORAGE_KEY) === 'false') carried = true;
+        staged = readList(storageNow?.getItem(USAGE_LEGACY_OFF_KEY));
+        if (staged.includes(accountId)) carried = true;
         for (const key of keys(storageNow)) {
           const match = scopedKey.exec(key ?? '');
           if (!match || scopeOwner(match[1]) !== accountId) continue;
@@ -59,17 +75,29 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
       try {
         if (carried && storageNow?.getItem(loginKey) == null) storageNow.setItem(loginKey, 'false');
         unsaved = storageNow?.getItem(loginKey);
-        if (!carried || unsaved != null) { for (const key of legacy) storageNow.removeItem(key); storage?.removeItem?.(USAGE_STORAGE_KEY); }
+        if (!carried || unsaved != null) {
+          for (const key of legacy) storageNow.removeItem(key);
+          const rest = staged.filter(id => id !== accountId);
+          if (rest.length) storageNow.setItem(USAGE_LEGACY_OFF_KEY, JSON.stringify(rest)); else storageNow.removeItem(USAGE_LEGACY_OFF_KEY);
+        }
       } catch {}
-      const enabled = unsaved === 'false' ? false : unsaved === 'true' ? true : carried ? false : session.usageCounting.enabled === true;
+      // An unconfirmed opt-in from an earlier page is dropped: the server's choice may be newer.
+      if (unsaved === 'true') { try { storageNow.removeItem(loginKey); } catch {} unsaved = undefined; }
+      const enabled = unsaved === 'false' || carried ? false : session.usageCounting.enabled === true;
       counter.usePreference({ enabled, save: value => saveLogin(loginKey, value) });
-      if (unsaved === 'true' || unsaved === 'false') retryLogin(); else if (carried) void saveLogin(loginKey, false);
+      if (unsaved === 'false') retryLogin(); else if (carried) void saveLogin(loginKey, false);
       return;
     }
     if (!storageNow) { counter.useStorage(storage); return; }
     const device = { getItem: key => storageNow.getItem(key), setItem: (key, value) => storageNow.setItem(key, value) };
     // An opt-out saved under this picker's scope by an earlier release becomes browser-wide.
-    try { if (storage?.getItem(USAGE_STORAGE_KEY) === 'false') device.setItem(USAGE_STORAGE_KEY, 'false'); } catch {}
+    // The browser-wide key, once written, is the choice; the old scoped copies go so a later
+    // opt-in is not undone on reload.
+    try {
+      const scoped = keys(storageNow).filter(key => scopedKey.test(key ?? ''));
+      if (scoped.some(key => storageNow.getItem(key) === 'false') && device.getItem(USAGE_STORAGE_KEY) == null) device.setItem(USAGE_STORAGE_KEY, 'false');
+      if (device.getItem(USAGE_STORAGE_KEY) != null) for (const key of scoped) storageNow.removeItem(key);
+    } catch {}
     counter.useStorage(device);
   }
   let started = false, currentDialog;
@@ -125,7 +153,7 @@ export function createScreenUsage(c, { storage: providedStorage, now = () => new
     for (const control of [person, period, device]) control.addEventListener('change', render);
     render();
   }
-  c.usage = { ...counter, settingsRow, panelOpened, openSettings, openView, applySession,
+  c.usage = { ...counter, settingsRow, panelOpened, openSettings, openView, applySession, stageLegacy,
     dialogOpened(title, nodes, wasOpen) {
       const id = dialogUsageId(title, nodes);
       if (!wasOpen || currentDialog !== id) counter.count(id);

@@ -6,6 +6,9 @@ export const USAGE_STORAGE_KEY = 'picker.usage-enabled';
 export const USAGE_COUNTING_DEFAULT = true;
 // A login choice that the server has not confirmed yet. Picker teardown never clears it.
 export const usageLoginKey = accountId => `${USAGE_STORAGE_KEY}.login.${accountId}`;
+// Logins whose opt-out an earlier release kept under a character scope, noted before
+// startup clears that scope.
+export const USAGE_LEGACY_OFF_KEY = `${USAGE_STORAGE_KEY}.legacy-off`;
 export const usageDevice = width => width < 768 ? 'phone' : 'desktop';
 const storedChoice = value => value === 'false' ? false : value === 'true' ? true : USAGE_COUNTING_DEFAULT;
 
@@ -62,7 +65,7 @@ export function createUsageCounter({ storage, actor, width, onDisable, now = () 
       if (!result.ok && enabled && epoch === version && (result.status >= 500 || result.status === 429)) rows.forEach(add);
       // Another device of the same login switched counting off.
       if (result.ok && save && typeof result.json === 'function') {
-        try { if ((await result.json())?.usageCounting?.enabled === false) apply(false); } catch {}
+        try { const off = (await result.json())?.usageCounting?.enabled === false; if (off && epoch === version) apply(false); } catch {}
       }
     } catch { if (enabled && epoch === version) rows.forEach(add); }
     finally { sending = false; }

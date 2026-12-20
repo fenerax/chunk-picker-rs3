@@ -1540,7 +1540,8 @@ export async function createPickerContext({ pickerId, dataDir, runtime,
         if (unavailableDatasetFeature(dataset, route)) throw httpError(422, 'This feature is unavailable in this game.');
         if (closed && route !== '/api/health') throw httpError(503, 'The picker is stopping. Retry after it restarts.');
         if (await usage.handle(request, response, { route, security, identity, closed: () => closed, checkRequestOrigin })) return;
-        if (await serveClientTimings(request, response, { route, identity, security, timings: runtime.timings })) return;
+        if (await serveClientTimings(request, response, { route, identity, security, timings: runtime.timings,
+          interactionsAllowed: current => !(current.kind === 'account' && pickerRouting?.usageCounting?.enabled(current.accountId) === false) })) return;
         if (route === '/api/chunk-sections' && request.method !== 'GET') throw httpError(405, 'Method not allowed.');
         if (request.method === 'GET' || request.method === 'HEAD') {
           if (route === '/api/game-plugin') { await json(request, response, 200, gamePlugin.list(identity)); return; }

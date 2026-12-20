@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fixture } from './helpers/picker-routing-fixture.mjs';
 import { apiPermission } from '../app/server.mjs';
 import { createScreenUsage } from '../app/web/screen-usage.mjs';
-import { USAGE_COUNTING_DEFAULT, USAGE_STORAGE_KEY, usageLoginKey } from '../app/web/usage-client.mjs';
+import { USAGE_COUNTING_DEFAULT, USAGE_LEGACY_OFF_KEY, USAGE_STORAGE_KEY, usageLoginKey } from '../app/web/usage-client.mjs';
 import { pickerStoragePrefix } from '../app/web/screen-save-status.mjs';
 import { createUsagePreferences } from '../app/storage/usage-preferences.mjs';
 
@@ -33,6 +33,9 @@ test('a login opt-out follows sign-in, characters, other browsers and restarts; 
   const first = (await f.send('/api/characters', cookie)).json().characters[0], headers = scoped(first);
   const session = await f.send('/api/session', cookie, { headers });
   assert.deepEqual(session.json().usageCounting, { scope: 'login', enabled: true });
+  const roll = { action: 'client-ui-roll', durationMs: 500, outcome: 'shown', repeated: false }, lcp = { action: 'client-lcp', durationMs: 120 };
+  const timedOn = await f.send('/api/client-timings', cookie, { headers, body: { samples: [roll, lcp] } });
+  assert.equal(timedOn.status, 200, timedOn.text); assert.deepEqual(timedOn.json(), { accepted: 2, rejected: 0 });
   const accepted = await f.send('/api/usage', cookie, { headers, body: counts });
   assert.equal(accepted.status, 200, accepted.text); assert.deepEqual(accepted.json(), { accepted: true });
   assert.equal(total(await usageRows(f, first.placement.pickerId)), 1);
@@ -48,6 +51,9 @@ test('a login opt-out follows sign-in, characters, other browsers and restarts; 
   const dropped = await f.send('/api/usage', cookie, { headers, body: counts });
   assert.equal(dropped.status, 200); assert.deepEqual(dropped.json(), { accepted: false, usageCounting: { scope: 'login', enabled: false } });
   assert.equal(total(await usageRows(f, first.placement.pickerId)), 1);
+  // Timings of player actions from any tab of this login are dropped as well; technical timings stay.
+  const timedOff = await f.send('/api/client-timings', cookie, { headers, body: { samples: [roll, lcp] } });
+  assert.equal(timedOff.status, 200, timedOff.text); assert.deepEqual(timedOff.json(), { accepted: 1, rejected: 0, dropped: 1 });
 
   // Sign out, then sign in again from a browser with no stored state.
   assert.equal((await f.send('/auth/signout', cookie, { body: {} })).status < 500, true);
@@ -122,13 +128,14 @@ function scopedView(local, scope) {
   const prefix = pickerStoragePrefix(scope);
   return { getItem: key => local.getItem(prefix + key), setItem: (key, value) => local.setItem(prefix + key, value), removeItem: key => local.removeItem(prefix + key) };
 }
-function page(t, local, scope, { fail = false } = {}) {
+function page(t, local, scope, { fail = false, respond } = {}) {
   const requests = [];
   const c = { state: { members: [{ id: 'owner' }] }, sessionMember: 'owner',
     panelContext: { pickerSession: { fetch: async (url, options) => {
       requests.push({ url, body: JSON.parse(options.body) });
       if (fail) throw new Error('offline');
-      return { ok: true, status: 200, json: async () => ({ accepted: true }) };
+      const answer = await respond?.(url);
+      return { ok: true, status: 200, json: async () => answer ?? { accepted: true } };
     } } } };
   createScreenUsage(c, { storage: scopedView(local, scope), localStorage: () => local, waitForSession: true });
   return { c, requests, settle: () => new Promise(resolve => setTimeout(resolve, 0)) };
@@ -190,9 +197,54 @@ test('without a registry login the opt-out is kept browser-wide, outside the pic
   const p = page(t, local, pickerScope); p.c.usage.applySession({ multiPicker: true, pickerId: pickerScope });
   assert.equal(p.c.usage.scope, 'browser'); assert.equal(p.c.usage.enabled, false);
   assert.equal(local.getItem(USAGE_STORAGE_KEY), 'false');
+  assert.equal(local.getItem(pickerStoragePrefix(pickerScope) + USAGE_STORAGE_KEY), null, 'the old scoped copy goes once the browser-wide key holds it');
+  // An opt-in after the move sticks across a reload of the same picker.
+  p.c.usage.setEnabled(true);
+  const reload = page(t, local, pickerScope); reload.c.usage.applySession({ multiPicker: true, pickerId: pickerScope });
+  assert.equal(reload.c.usage.enabled, true);
+  p.c.usage.setEnabled(false);
   signOut(local, pickerScope);
   const next = page(t, local, 'p_' + '3'.repeat(32)); next.c.usage.applySession({ multiPicker: true, pickerId: 'p_' + '3'.repeat(32) });
   assert.equal(next.c.usage.enabled, false);
   next.c.usage.setEnabled(true); assert.equal(local.getItem(USAGE_STORAGE_KEY), 'true');
   assert.equal(next.requests.length, 0, 'browser-kept choices never reach the server');
+});
+
+test('an earlier opt-out is noted before startup clears the old picker scope', async t => {
+  const previous = characterScope('c1'), next = characterScope('c2');
+  const local = memoryStorage([[pickerStoragePrefix(previous) + USAGE_STORAGE_KEY, 'false']]);
+  const p = page(t, local, next);
+  p.c.usage.stageLegacy();
+  signOut(local, previous); // what picker startup does to the previous scope
+  p.c.usage.applySession(loginSession(true)); await p.settle();
+  assert.equal(p.c.usage.enabled, false);
+  assert.deepEqual(p.requests, [{ url: '/api/usage/preference', body: { enabled: false } }]);
+  assert.equal(local.getItem(USAGE_LEGACY_OFF_KEY), null, 'the note goes once the choice is saved');
+  assert.equal(local.getItem(usageLoginKey(loginId)), null);
+});
+
+test('an opt-out kept under a shared picker scope is not given to whichever login signs in', async t => {
+  const pickerScope = 'p_' + '1'.repeat(32), local = memoryStorage([[pickerStoragePrefix(pickerScope) + USAGE_STORAGE_KEY, 'false']]);
+  const p = page(t, local, pickerScope); p.c.usage.stageLegacy(); p.c.usage.applySession(loginSession(true)); await p.settle();
+  assert.equal(p.c.usage.enabled, true); assert.deepEqual(p.requests, []);
+});
+
+test('an unconfirmed opt-in from an earlier page never overrides the saved choice', async t => {
+  const local = memoryStorage([[usageLoginKey(loginId), 'true']]), p = page(t, local, characterScope('c1'));
+  p.c.usage.applySession(loginSession(false));
+  p.c.usage.pageOpened('settings'); await p.c.usage.flush(); await p.settle();
+  assert.equal(p.c.usage.enabled, false); assert.deepEqual(p.requests, []);
+  assert.equal(local.getItem(usageLoginKey(loginId)), null);
+});
+
+test('a reply sent before the latest choice cannot switch counting off again', async t => {
+  let release; const held = new Promise(resolve => { release = resolve; });
+  const local = memoryStorage(), p = page(t, local, characterScope('c1'), {
+    respond: url => url === '/api/usage' ? held.then(() => ({ accepted: false, usageCounting: { scope: 'login', enabled: false } })) : undefined });
+  p.c.usage.applySession(loginSession(true));
+  p.c.usage.pageOpened('settings'); const sending = p.c.usage.flush();
+  p.c.usage.setEnabled(false); p.c.usage.setEnabled(true); await p.settle();
+  release(); await sending;
+  assert.equal(p.c.usage.enabled, true);
+  assert.deepEqual(p.requests.map(r => r.url), ['/api/usage', '/api/usage/preference', '/api/usage/preference']);
 });

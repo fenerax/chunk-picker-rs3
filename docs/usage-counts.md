@@ -49,7 +49,9 @@ metrics for browser loads and server requests continue to work.
 The browser sends batches to the same picker via `POST /api/client-timings`
 about every 30 seconds, when the buffer nears capacity or when the tab hides.
 Busy or offline browsers can lose samples. The server retains only hourly
-aggregates in `live-timings.json` for up to 168 hours. Player actions never
+aggregates in `live-timings.json` for up to 168 hours. For a signed-in login that
+switched counting off, the server also drops player-action samples from any of
+its tabs; technical timings are kept. Player actions never
 enter the timestamped recent-event list or the Usage JSON export. The report
 is server-wide, so it can combine multiple pickers. To clear these reports,
 stop the server and remove `live-timings.json` from its data directory.
@@ -114,12 +116,19 @@ not remove counts already delivered. A request already in flight can still finis
 Turning it on resumes from that point. The choice also applies to other tabs on
 the same origin.
 
-If the server cannot be reached when a signed-in person changes the switch,
-the browser keeps the unsent choice under a key that sign-out does not clear,
+If the server cannot be reached when a signed-in person switches counting off,
+the browser keeps the unsent “off” under a key that sign-out does not clear,
 applies it on the next page load and retries the save about once a minute.
-Earlier releases kept the choice under each character's storage scope. The
-first page load after this release copies an “off” found there for the same
-login to the server, then removes the old copies. An “on” is not copied.
+An unsent “on” is not kept past the page: the login's choice on the server may
+be a newer “off” from another device, so the next load follows the server.
+
+Earlier releases kept the choice under each character's storage scope. Before a
+page clears an old scope it notes which logins had switched counting off there.
+The first load signed in as one of those logins saves that “off” to the server,
+then removes the old copies. Only character scopes, which name their login, are
+carried; an “on” is not copied. Sessions without a login copy an old “off” to
+the browser-wide key once, then remove the old copies, so switching counting
+back on later sticks.
 
 ## View and export
 
