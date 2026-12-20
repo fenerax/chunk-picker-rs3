@@ -27,12 +27,20 @@ or merge characters. The plugin v1 wire format is unchanged.
 
 ### Picker testing mode
 
-Before testing on a beta world, turn on **Plugin testing mode** in **More →
-Game plugin**. It defaults off and is saved separately for each player. That
+Before testing on a beta world with any picker that holds real progress,
+turn on **Plugin testing mode** in **More → Game plugin**. It defaults off
+and is saved separately for each player. That
 player or an administrator can change it. The picker shows its status both
 there and in Activity Info's plugin section, including when disconnected.
 This is picker-side behavior only: plugin 1.0.0's reports, status fields and
 capabilities are unchanged. The plugin's own beta checkbox may still say live.
+
+To verify the current chunk panel and beta evidence, use a **disposable
+local picker** with a loopback-only plugin build and fresh keys. In this
+isolated test only, leave the picker's **Plugin testing mode** off and
+tick **I'm playing on the beta world** in the game before pairing. Otherwise
+the picker discards the position the panel needs. Follow the plugin's
+`docs/beta-smoke.md` for the full procedure.
 
 While testing mode is on, incoming reports are acknowledged and discarded,
 even `world.beta: false`. Nothing from them ticks tasks, changes levels, XP,
