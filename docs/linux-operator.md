@@ -757,7 +757,10 @@ are unchanged. Releases before this control ignore the file: rolling back to
 one lifts every suspension until the newer release runs again. An in-place
 service restore keeps the file and its suspensions. Service checkpoints and
 off-host backups do not include it, so after `restore-clean` on a new host,
-suspend those logins again.
+suspend those logins again. Restore tools from releases before this control
+refuse a registry directory that still holds the file; restore with the current
+release's tools, or move the file aside first and suspend those logins again
+afterwards.
 
 Suspension applies to registry logins and their owned groups' plugin keys.
 Plugin keys created in the legacy shared group belong to the group's member
