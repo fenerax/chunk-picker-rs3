@@ -24,7 +24,7 @@ export function createPickerDeletion({ registry, legacy, using, backupRetentionM
     let body, confirmation;
     if (request.method === 'POST') {
       checkRequestOrigin(request, security); body = await bodyJSON(request, 4096);
-      if (Object.keys(body).some(k => !['requestId', 'reviewToken', 'confirmed', 'finalGroupConfirmed'].includes(k))) throw httpError(400, 'Unexpected deletion fields.');
+      if (Object.keys(body).some(k => !['requestId', 'reviewToken', 'confirmed', 'finalGroupConfirmed', 'pastMapsReviewed'].includes(k))) throw httpError(400, 'Unexpected deletion fields.');
       confirmation = confirmations.get(body.reviewToken);
     }
     const allowed = ['kind', 'character', 'picker', 'deleteGroup'];
@@ -42,7 +42,7 @@ export function createPickerDeletion({ registry, legacy, using, backupRetentionM
       // This proof permits only the already-committed receipt, including after
       // login/session removal and restart. It grants no gameplay or new action.
       // Finish any interrupted cleanup before reporting the deletion as done.
-      await service.cleanup();
+      await service.cleanup(retained);
       await json(request, response, 200, { status: 'deleted', requestId: retained.id, kind: retained.kind,
         characters: retained.targets.map(t => t.characterId), groups: retained.groups, href: retained.kind === 'account' ? '/auth/signin' : '/characters', backups }); return;
     }
@@ -59,6 +59,8 @@ export function createPickerDeletion({ registry, legacy, using, backupRetentionM
     if (body.confirmed !== true || !confirmation || confirmation.accountId !== identity.accountId || confirmation.sessionId !== identity.sessionId
       || confirmation.selection !== JSON.stringify(selection) || confirmation.cookie !== cookieDigest(request)) throw httpError(409, 'Review and explicitly confirm the complete deletion target list again.');
     if (confirmation.review.groups.length && body.finalGroupConfirmed !== true) throw httpError(409, 'Explicitly confirm final group deletion.');
+    // Pages loaded before Past maps were listed in this review cannot confirm a login deletion.
+    if (kind === 'account' && body.pastMapsReviewed !== true) throw httpError(409, 'Reload this page, then review the deletion again.');
     if (confirmation.requestId && confirmation.requestId !== body.requestId) throw httpError(409, 'Retry the same deletion request.');
     confirmation.requestId = body.requestId;
     const recheck = () => {

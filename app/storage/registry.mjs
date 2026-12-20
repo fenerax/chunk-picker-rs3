@@ -690,6 +690,11 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     deletionPlan(accountId, input) { usable(); return copy(deletionPlan(current, accountId, input)); },
     deletionTransactions() { usable(); return copy(ledger.deletions ?? []); },
     getDeletion(id) { usable(); return copy(ledger.deletions?.find(d => d.id === id)); },
+    // True while a completed Delete login still has Past maps, for example during a backup.
+    deletedLoginPastMapsPending(accountId) {
+      usable(); return retiredAccounts.has(accountId) && (current.pastMaps ?? []).some(m => m.accountId === accountId)
+        && (ledger.deletions ?? []).some(d => d.kind === 'account' && d.completedAt && d.accountId === accountId);
+    },
     beginCharacterDeletion(accountId, input, recheck = () => {}) { return enqueue(async () => {
       await recheck();
       if (lifecycleCapture) throw error(409, 'A service backup is in progress. Retry deletion after it finishes.');

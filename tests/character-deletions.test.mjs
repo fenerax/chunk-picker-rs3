@@ -344,6 +344,13 @@ test('retrying a login deletion whose cleanup failed finishes it before reportin
   await assert.rejects(service.delete(leaver.account.id, input, review), /Synthetic purge interruption/);
   assert.ok(h.f.registry.getDeletion(input.requestId).completedAt);
   assert.deepEqual(h.f.registry.listPastMaps(leaver.account.id), leaverMaps);
+  // During a backup the removal waits: a signed-in retry is refused as before, and a
+  // receipt retry is told to come back instead of reporting success.
+  await h.f.registry.withLifecycleCapture(async () => {
+    await assert.rejects(service.delete(leaver.account.id, input, review), e => e.status === 409 && /backup is in progress/.test(e.message));
+    await assert.rejects(service.cleanup(h.f.registry.getDeletion(input.requestId)), e => e.status === 503 && /cleanup finishes after a service backup/.test(e.message));
+    assert.deepEqual(h.f.registry.listPastMaps(leaver.account.id), leaverMaps);
+  });
   const result = await service.delete(leaver.account.id, input, review);
   assert.equal(result.requestId, input.requestId);
   await assertLoginPurged(h.f, s, leaverMaps, otherMaps);

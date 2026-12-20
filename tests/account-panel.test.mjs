@@ -41,15 +41,25 @@ test('deletion review names all targets, requires final-group confirmation, and 
   checks[1].checked = true; await confirm.listeners.click(); assert.equal(drained, 1); assert.equal(released, 0); assert.deepEqual(navigated, []);
   await confirm.listeners.click(); assert.equal(drained, 1); assert.equal(released, 1); assert.deepEqual(navigated, ['/characters']);
   const posts = sent.filter(r => r.body); assert.equal(posts[0].body, posts[1].body); assert.equal(JSON.parse(posts[0].body).finalGroupConfirmed, true);
+  assert.equal(JSON.parse(posts[0].body).pastMapsReviewed, undefined);
 });
 
 test('login deletion review states which Past maps and earlier solo maps are deleted and what other players keep', async () => {
-  const root = deletionControls({ el, kind: 'account', fetch: async () => ({ ok: true, json: async () => ({ reviewToken: 'review', characters: [], keptCharacters: [], groups: [],
-    pastMaps: ['past-a', 'past-b'], retiredPickers: ['solo-a'], backups: { message: 'Configured retained backups' } }) }) });
+  const posts = [];
+  const root = deletionControls({ el, kind: 'account', randomId: () => 'login-request', beforeDeparture: async () => () => {}, location: { assign: () => {} },
+    fetch: async (url, options) => {
+      if (options?.body) { posts.push(JSON.parse(options.body)); return { ok: true, json: async () => ({ href: '/auth/signin' }) }; }
+      return { ok: true, json: async () => ({ reviewToken: 'review', characters: [], keptCharacters: [], groups: [],
+        pastMaps: ['past-a', 'past-b'], retiredPickers: ['solo-a'], backups: { message: 'Configured retained backups' } }) };
+    } });
   await walk(root).find(n => n.textContent === 'Refresh deletion review').listeners.click();
   assert.match(text(root), /this login's 2 Past map\(s\) and 1 earlier solo map\(s\)/);
   assert.match(text(root), /Other players keep their own Past maps of groups you shared/); assert.match(text(root), /Configured retained backups/);
   assert.doesNotMatch(text(root), /keeps its Past maps|retention policy/);
+  // The confirmation tells the server this page showed the Past map list.
+  walk(root).find(n => n.type === 'checkbox').checked = true;
+  await walk(root).find(n => n.textContent === 'Confirm deletion').listeners.click();
+  assert.equal(posts.length, 1); assert.equal(posts[0].pastMapsReviewed, true);
 });
 
 test('departure review never allocates for a solo and clearly offers Join another group', async () => {

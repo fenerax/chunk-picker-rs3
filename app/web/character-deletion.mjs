@@ -46,7 +46,7 @@ export function deletionControls({ el, fetch = globalThis.fetch, kind, character
       const activeGeneration = generation();
       if (!isCurrent() || completed) return;
       if (!confirm.checked || review.groups.length && !final.checked) throw new Error('Confirm every reviewed deletion first.');
-      attempt ??= { requestId: randomId(), reviewToken: review.reviewToken, confirmed: true, finalGroupConfirmed: final.checked };
+      attempt ??= { requestId: randomId(), reviewToken: review.reviewToken, confirmed: true, finalGroupConfirmed: final.checked, ...(kind === 'account' ? { pastMapsReviewed: true } : {}) };
       release ??= await beforeDeparture();
       if (!isCurrent() || generation() !== activeGeneration) { release(); release = undefined; return; }
       try {

@@ -247,7 +247,7 @@ test('MP12B: a cookie switch cannot redirect an owned-login deletion review', as
   const f = await fixture(t), first = await f.login(FIRST), second = await f.login(SECOND);
   const url = '/api/deletion?kind=account&deleteGroup=true', review = await f.send(url, first);
   assert.equal(review.status, 200, review.text);
-  const body = { requestId: randomUUID(), reviewToken: review.json().reviewToken, confirmed: true, finalGroupConfirmed: true };
+  const body = { requestId: randomUUID(), reviewToken: review.json().reviewToken, confirmed: true, finalGroupConfirmed: true, pastMapsReviewed: true };
   assert.equal((await f.send(url, second, { body })).status, 409);
   assert.equal((await f.send('/api/session', first)).status, 200);
   assert.equal((await f.send('/api/session', second)).status, 200);
@@ -261,7 +261,7 @@ test('MP13: account deletion refuses missing, forged, foreign and other-session 
   const token = await getToken(first), foreign = await getToken(second), otherSession = await f.login(FIRST);
   assert.match(token, /^[A-Za-z0-9_-]{43}$/); assert.notEqual(token, foreign);
   for (const [cookie, reviewToken] of [[first, undefined], [first, randomUUID()], [second, token], [first, foreign], [otherSession, token]]) {
-    assert.equal((await f.send(url, cookie, { body: { requestId: randomUUID(), reviewToken, confirmed: true, finalGroupConfirmed: true } })).status, 409);
+    assert.equal((await f.send(url, cookie, { body: { requestId: randomUUID(), reviewToken, confirmed: true, finalGroupConfirmed: true, pastMapsReviewed: true } })).status, 409);
     assert.equal((await f.send('/api/session', first)).status, 200); assert.equal((await f.send('/api/session', second)).status, 200);
   }
 });
@@ -275,7 +275,7 @@ test('MP13: queued deletion rechecks expiry and completed retries keep the same 
   const service = createPickerDeletion({ now: () => time, legacy: { authenticate: request => request.identity },
     registry: {
       deletionPlan: (accountId, input) => ({ ...input, targets: [], groups: [], characters: [], keptCharacters: [], revision: String(accountId) }),
-      getDeletion: id => records.get(id), deletionRecords: () => ({ accounts: [], pickers: [] }),
+      getDeletion: id => records.get(id), deletionRecords: () => ({ accounts: [], pickers: [] }), deletedLoginPastMapsPending: () => false,
       deletionTransactions: () => [...records.values()],
       reconcileTombstones: async () => ({ blockedPickerIds: [], deletedAccountIds: [] }),
       async beginCharacterDeletion(accountId, input, recheck) {
@@ -292,7 +292,7 @@ test('MP13: queued deletion rechecks expiry and completed retries keep the same 
     return value;
   };
   const firstToken = (await invoke(identities[0])).reviewToken, secondToken = (await invoke(identities[1])).reviewToken;
-  const firstBody = { requestId: randomUUID(), reviewToken: firstToken, confirmed: true }, secondBody = { requestId: randomUUID(), reviewToken: secondToken, confirmed: true };
+  const firstBody = { requestId: randomUUID(), reviewToken: firstToken, confirmed: true, pastMapsReviewed: true }, secondBody = { requestId: randomUUID(), reviewToken: secondToken, confirmed: true, pastMapsReviewed: true };
   const first = invoke(identities[0], firstBody); await entered.promise;
   const second = invoke(identities[1], secondBody), rejected = assert.rejects(second, { status: 409 });
   await Promise.resolve(); time = 5 * 60 * 1000; release.resolve(); await first; await rejected;

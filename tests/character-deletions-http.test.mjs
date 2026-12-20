@@ -20,7 +20,7 @@ async function setup(t, options) {
 }
 const route = (s, kind = 'character') => '/api/deletion?' + new URLSearchParams({ kind, ...(kind === 'account' ? {} : { character: s.characterId, picker: s.pickerId }), deleteGroup: 'true' });
 async function review(f, cookie, url) { const r = await f.send(url, cookie); assert.equal(r.status, 200, r.text); return r.json(); }
-const confirmation = r => ({ requestId: randomUUID(), reviewToken: r.reviewToken, confirmed: true, finalGroupConfirmed: true });
+const confirmation = r => ({ requestId: randomUUID(), reviewToken: r.reviewToken, confirmed: true, finalGroupConfirmed: true, pastMapsReviewed: true });
 function openStream(f, cookie, headers) { return new Promise((resolve, reject) => {
   const request = http.get({ host: '127.0.0.1', port: f.app().loopbackAddress().port, path: '/api/events', agent: false,
     headers: { Host: 'picker.example', 'X-Forwarded-For': '203.0.113.7', 'X-Forwarded-Proto': 'https', Cookie: cookie, ...headers } }, response => {
@@ -91,6 +91,10 @@ test('final character needs separate group acknowledgement and preserves an empt
   const result = await f.send(url, a.cookie, body); assert.equal(result.status, 200, result.text);
   assert.deepEqual((await f.send('/api/characters', a.cookie)).json().characters, []);
   const accountReview = await review(f, a.cookie, route(s, 'account')), accountBody = confirmation(accountReview);
+  // A page loaded before the review listed Past maps cannot confirm a login deletion.
+  const { pastMapsReviewed, ...olderPage } = accountBody, stale = await f.send(route(s, 'account'), a.cookie, olderPage);
+  assert.equal(stale.status, 409); assert.match(stale.text, /Reload this page/);
+  assert.equal((await f.send('/api/session', a.cookie)).status, 200);
   const removed = await f.send(route(s, 'account'), a.cookie, accountBody); assert.equal(removed.status, 200, removed.text);
   assert.equal((await f.send(route(s, 'account'), a.cookie, accountBody)).status, 200);
   await f.restart(); assert.equal((await f.send('/api/characters', a.cookie)).status, 401);
