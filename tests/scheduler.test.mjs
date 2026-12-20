@@ -260,6 +260,21 @@ for (const [form, cancel] of [
   assert.equal(scheduler.getHealth().restartRequired, true);
 });
 
+test('a Why lookup miss is not healthy running, so failures with only misses between them still exhaust the allowance', async t => {
+  let now = 0;
+  const { workers, scheduler } = await fixture(t, { supports: ['evaluate', 'why-task'], maxRestarts: 1, restartClock: { now: () => now } });
+  workers.at(-1).emit('exit', 2);
+  await until(() => scheduler.getHealth().ready);
+  now += 60 * 60 * 1000;
+  const miss = scheduler.evaluate({ revision: 0 }, 'actor1', 'why-task', 'cold', 'why:cold', 'same-input');
+  await until(() => workers.at(-1).messages.some(message => message.type === 'why-task'));
+  workers.at(-1).finish({ unavailable: true });
+  assert.deepEqual((await miss).result, { unavailable: true });
+  now += 60 * 60 * 1000;
+  workers.at(-1).emit('exit', 2);
+  assert.equal(scheduler.getHealth().restartRequired, true, 'a lookup miss did no calculation and earns nothing back');
+});
+
 test('a served Preview counts as healthy running when its optional partner work then fails', async t => {
   let now = 0, dispatch;
   const scheduler = await createTaskScheduler({ eligibilityProofSeeding: false, maxRestarts: 1, backoffMs: 5, maxBackoffMs: 10, restartClock: { now: () => now },

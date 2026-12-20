@@ -754,11 +754,12 @@ export const EVALUATE_CANCELLED_GRACE_MS = 3000;
 // refills once a calculation has completed successfully since the most recent
 // counted failure and at least restartRefillMs has passed since that failure,
 // checked on each success and again before the next failure spends a restart.
-// A served Preview counts; a cancelled reply does not. That separates two cases: occasional
-// failures hours apart on a calculator that otherwise works, which must not
-// accumulate into an outage for every group, and a calculator that cannot start
-// or keeps failing, which never completes a calculation in between (or does so
-// only within the window) and still reaches the hard stop. Ten minutes matches
+// A served Preview or saved-unlock result counts; a cancelled reply or a
+// lookup miss does not. That separates two cases: occasional failures hours
+// apart on a calculator that otherwise works, which must not accumulate into an
+// outage for every group, and a calculator that cannot start or keeps failing,
+// which never completes a calculation in between (or does so only within the
+// window) and still reaches the hard stop. Ten minutes matches
 // the default idle sleep and is far longer than the worst automatic retry chain
 // (startup deadline plus capped backoff per attempt).
 export const RESTART_REFILL_MS = 10 * 60 * 1000;
@@ -1552,6 +1553,9 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
           if (message.unlockReuse) { active.preparedReuse = message.unlockReuse; active.partnerStartedAt = idleClock.now(); }
           onEvaluation?.(message, active);
           if (active.reuseRevision) settleReuse(active, null, message.unlockReuse, true);
+          // A validated owner result serves saved task lists even after a save
+          // superseded its Preview, so it is completed work too.
+          if (message.unlockReuse && !message.result?.cancelled) { succeededSinceFailure = true; refillRestarts(); }
           if (!active.discarded && active.type === 'predict' && !active.previewValue
             && Array.isArray(message.result?.delta?.tasksAdded) && !message.result.cancelled) {
             // The owner's immutable Preview is complete. Keep the pending entry,
@@ -1598,7 +1602,8 @@ async function createWorkerLane({ workerData, workerPreparation, workerFactory =
         settle(entry, error);
       } else {
         counts.completed++;
-        if (!(message.cancelled || message.result?.cancelled)) { succeededSinceFailure = true; refillRestarts(); }
+        // A cancelled reply or a snapshot lookup miss did no calculation.
+        if (!(message.cancelled || message.result?.cancelled || message.result?.unavailable)) { succeededSinceFailure = true; refillRestarts(); }
         const value = workerEvaluation(message, entry);
         if (!entry.discarded && (entry.waiters.size || entry.warm || entry.previewValue)) {
           onEvaluation?.(message, entry);

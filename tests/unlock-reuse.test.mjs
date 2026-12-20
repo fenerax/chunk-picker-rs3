@@ -760,6 +760,42 @@ test('active saved prediction publishes own result first and keeps the peer race
   assert.deepEqual(switched.result.tasks, [{ id: 'peer' }], 'late ordinary result cannot overwrite reusable partner bytes');
 });
 
+test('a saved unlock served from the active Preview counts as healthy running when partner work then fails', async t => {
+  let now = 0;
+  const foreground = fakeFactory(), prediction = fakeFactory();
+  const scheduler = await createTaskScheduler({ workerFactory: foreground.create, predictionWorkerFactory: prediction.create,
+    maxRestarts: 1, backoffMs: 5, maxBackoffMs: 10, restartClock: { now: () => now } });
+  t.after(() => scheduler.close());
+  const chunks = ['12342', '12344', '12345', '12346'];
+  let before = state();
+  for (const [index, chunk] of chunks.entries()) {
+    const round = index + 1;
+    before.members[0].selected = [chunk];
+    const after = structuredClone(before); after.revision = before.revision + 1;
+    after.members[0].unlocked.push(chunk); after.members[0].selected = [];
+    const preview = scheduler.evaluate(before, 'actor1', 'predict', chunk, `preview-${round}`, `before-${round}`);
+    const previewRejected = assert.rejects(preview, { status: 409 });
+    // A replacement calculator starts after backoff; wait for the one given this Preview.
+    const producerOf = () => prediction.workers.find(worker => worker.requests().some(message => message.chunkId === chunk));
+    for (let wait = 0; wait < 2000 && !producerOf(); wait++) await new Promise(resolve => setTimeout(resolve, 1));
+    const producer = producerOf();
+    assert.ok(producer, `round ${round} dispatched its Preview`);
+    // Save the unlock before the owner reply, then ask for the owner's saved tasks.
+    const own = scheduler.evaluate(after, 'actor1', 'evaluate', undefined, `after-${round}`, `after-${round}`, undefined, [], 'play-v1', undefined, 'foreground', true);
+    await previewRejected; await nextTurn();
+    producer.finish({ type: 'prediction-prepared', unlockReuse: reuse(after, 'actor1', before.revision, `own-${round}`) });
+    const served = await Promise.race([own, new Promise((_, reject) => setTimeout(() => reject(new Error(`round ${round} saved tasks did not settle`)), 5000))]);
+    assert.equal(served.resultCache.unlockPredictionHit, true, `round ${round} served the saved tasks from the Preview`);
+    foreground.workers.at(-1).finish({ playJSON: shared({ format: 'play-v1', tasks: [{ id: 'late' }] }) }); await nextTurn();
+    // The calculator then fails during the partner's preparation.
+    producer.emit('exit', 2);
+    assert.equal(scheduler.getHealth().prediction.failures, round, 'the partner failure was charged');
+    assert.equal(scheduler.getHealth().prediction.restartRequired, false, `partner failure ${round}, an hour after the last, keeps Preview available`);
+    now += 60 * 60 * 1000;
+    before = after;
+  }
+});
+
 test('saved partner map and progress mismatches reject predicted peer bytes and keep fresh duo calculation', async t => {
   for (const [name, change] of [
     ['map', value => value.members[1].unlocked.push('12344')],
