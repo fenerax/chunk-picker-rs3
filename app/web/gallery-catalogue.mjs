@@ -67,6 +67,7 @@ export const galleryEntries = [
   entry('item-detail', 'Item details', 'screen-task-dialogs.mjs', 'item', ['tasks:item-detail']),
   entry('completed', 'Completed Tasks review', 'completed-view.mjs', 'completed', ['tasks:completed']),
   entry('tick-active', 'Tick all active tasks', 'tick-active-tasks.mjs', 'tick-active'),
+  entry('unlock-chunks', 'Unlock chunks from a list', 'unlock-chunks.mjs', 'unlock-chunks'),
   entry('stickers', 'Stickers editor', 'map-tools.mjs', 'stickers', ['stickers:full']),
   entry('stickers-quick', 'Choose stickers', 'sticker-picker.mjs', 'stickers-quick', [], { captureFresh: true }),
   entry('chunk-colour', 'Chunk colour', 'chunk-colour-picker.mjs', 'colour', [], { captureFresh: true }),

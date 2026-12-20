@@ -136,6 +136,29 @@ async function exercise(browser, app) {
   assert.equal(exceptions, 0);
   assert.equal(blocked, 0);
   console.log('Unlocked Group chunk, task completion and reload passed.');
+
+  // Rebuild part of a map from a pasted list: review, one saved change, one Undo.
+  await evaluate("document.getElementById('backup-open').click()");
+  await click('dialog[open] button', 'Unlock chunks from a list');
+  await wait('chunk list form', "one('dialog[open] .unlock-chunks textarea')");
+  await evaluate(`(() => { const box = document.querySelector('dialog[open] .unlock-chunks textarea');
+    box.value = '12592, 12590 99999'; box.dispatchEvent(new Event('input')); })()`);
+  await click('dialog[open] button', 'Review chunks');
+  await wait('list review', `text('dialog[open]').includes('1 chunk will be unlocked for South')
+    && text('dialog[open]').includes('Already unlocked (1)') && text('dialog[open]').includes('Not recognised (1)')`);
+  const listRevision = app.store.getState().revision;
+  await click('dialog[open] button.primary-action', 'Unlock 1 chunk');
+  await until(() => app.store.getState().members[0].unlocked.includes('12592'), 30000, 75, 'saved list unlock');
+  assert.equal(app.store.getState().revision, listRevision + 1);
+  assert.deepEqual(app.store.getState().history.at(-1).command.chunkIds, ['12592']);
+  await wait('list dialog closed', "!one('dialog[open] .unlock-chunks')");
+  await wait('list Undo ready', "!one('#undo').disabled && one('#undo').title.includes('North Camp')");
+  await evaluate("document.getElementById('undo').click()");
+  await until(() => !app.store.getState().members[0].unlocked.includes('12592'), 30000, 75, 'list unlock undone');
+  assert.ok(app.store.getState().members[0].unlocked.includes('12591'), 'Undo removes only the listed chunk');
+  assert.equal(exceptions, 0);
+  assert.equal(blocked, 0);
+  console.log('Chunk list review, unlock and single Undo passed.');
 }
 
 const scratch = await mkdtemp(path.join(tmpdir(), 'picker-journey-'));

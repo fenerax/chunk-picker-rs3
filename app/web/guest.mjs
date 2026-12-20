@@ -85,7 +85,12 @@ try {
           try { await guest.importText(text); location.reload(); }
           finally { restore.disabled = false; }
         });
-        box.append(status, download, label, restore); c.openDialog('Export / Import', box);
+        box.append(status, download, label, restore);
+        if (c.unlockChunks) {
+          box.append(c.el('h3', 'Unlock chunks from a list'), c.el('p', 'Rebuilding a map you play elsewhere? Paste its chunk numbers, review them, then unlock them all as one change.', 'status-detail'),
+            c.button('Unlock chunks from a list', () => c.unlockChunks.open()));
+        }
+        c.openDialog('Export / Import', box);
       };
       const saved = c.saved;
       c.saved = (text, error, revision, details) => saved(text === 'Saved' ? 'Saved in this browser' : text, error, revision, details);

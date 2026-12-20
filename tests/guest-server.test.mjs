@@ -75,6 +75,12 @@ test('guest solo workflow never changes durable gameplay, registry, auth, backup
     backup = result.backup; browser.commit(backup);
   };
   await command({ type: 'set-chunk', chunkId: '12850', status: 'unlocked' });
+  // A pasted chunk list is one guest command and one Undo step.
+  await command({ type: 'unlock-chunks', chunkIds: ['12850', '12851'] });
+  assert.deepEqual(backup.state.members[0].unlocked, ['12850', '12851']);
+  assert.deepEqual(backup.state.history.at(-1).command.chunkIds, ['12851']);
+  await command({ type: 'undo' });
+  assert.deepEqual(backup.state.members[0].unlocked, ['12850']);
   await command({ type: 'set-note', chunkId: '12850', note: 'Synthetic guest-only note' });
   await command({ type: 'set-chunk', chunkId: '12851', status: 'selected' });
   await command({ type: 'roll', count: 1 });

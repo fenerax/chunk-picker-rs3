@@ -227,6 +227,11 @@ async function render(entry) {
     c.tickActiveTasks.update(c.result.tasks.slice(0, 5), { ready: true, host: c.$('copy-active-tasks')?.parentElement ?? c.$('task-count').parentElement });
     return c.tickActiveTasks.open();
   }
+  if (type === 'unlock-chunks') {
+    // A reviewed sample: new chunks, one already unlocked and one unrecognised entry.
+    const unlocked = new Set(c.member().unlocked), fresh = [...c.world.surface].filter(id => !unlocked.has(id) && !c.member().pendingRoll.includes(id)).slice(0, 6);
+    return c.unlockChunks.open({ text: [...fresh, c.member().unlocked[0], 'Lumbridge'].filter(Boolean).join(', ') });
+  }
   if (type === 'stickers') return c.mapTools.sticker('12341');
   if (type === 'marker') return c.mapTools.startingChunk();
   if (type === 'download') return c.mapCapture.downloadDialog();
