@@ -149,7 +149,7 @@ export function runScreenGraph(context, modules) {
   context.handleUsageControl ??= handleUsageControl;
   context.usageSummary ??= usageSummary;
   // Networking/timers are exercised by usage-client tests; screen fixtures stay isolated.
-  context.createUsageCounter ??= () => ({ enabled: true, count() {}, flush: async () => {}, start() {}, stop() {}, setEnabled() {}, refreshPreference() {} });
+  context.createUsageCounter ??= () => ({ enabled: true, count() {}, flush: async () => {}, start() {}, stop() {}, setEnabled() {}, refreshPreference() {}, usePreference() {}, useStorage() {}, apply() {} });
   // Area check is covered by its own DOM/controller fixture. Other screen
   // fixtures keep this toolbar collaborator explicit, like their existing mocks.
   context.createScreenAreaCheck ??= () => {};
