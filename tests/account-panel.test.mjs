@@ -410,9 +410,9 @@ for (const compact of [false, true]) test(`sign out everywhere asks first, posts
   await button.listeners.click();
   assert.equal(error.hidden, false); assert.match(error.textContent, /Sign out everywhere failed/); assert.equal(button.disabled, false);
   assert.deepEqual(destinations, []);
-  if (compact) { assert.equal(menu.topMenu.open, true); assert.equal(button.focused, true); assert.deepEqual(notices, []); }
-  // Settings has closed by now, so the failure is also announced outside it.
-  else assert.deepEqual(notices, ['Sign out everywhere failed. Try again.']);
+  if (compact) { assert.equal(menu.topMenu.open, true); assert.equal(button.focused, true); }
+  // The map has stopped and Settings has closed by now, so the failure is also announced outside them.
+  assert.deepEqual(notices, ['Sign out everywhere failed. Try again. Reload the page to keep playing.']);
   ok = true;
   await button.listeners.click();
   assert.equal(error.hidden, true); assert.equal(button.disabled, true); assert.equal(drained, 2);

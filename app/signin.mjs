@@ -346,7 +346,6 @@ export async function openSignIn({ publicOrigin, mode = 'off', accounts, invites
       }
       // Ends every session of the signed-in login, including this one.
       if (request.method === 'POST' && route === '/auth/signout-everywhere') {
-        take(request, response);
         if (identity?.kind !== 'account' || !identity.accountId) { request.resume(); throw failure(401, 'Sign in to sign out everywhere.'); }
         // The page names the login it shows; another tab may have switched this browser's login since.
         const body = await bodyJSON(request, 1024);
@@ -354,6 +353,8 @@ export async function openSignIn({ publicOrigin, mode = 'off', accounts, invites
           throw failure(409, 'This browser is now signed in to a different login. Reload the page and try again.');
         }
         await serializeMutation(() => invites.revokeAccountSessions(identity.accountId));
+        // Only a completed sign-out ends a sign-in or linking flow this browser had started.
+        take(request, response);
         addCookie(response, invites.cookie('', security).replace(/Max-Age=\d+/, 'Max-Age=0'));
         redirect(response, '/auth/signin'); return true;
       }

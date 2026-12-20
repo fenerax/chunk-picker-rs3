@@ -1325,14 +1325,18 @@ The account panel retains its existing layout, adds the active account and picke
 IDs in enabled mode, and runs cleanup before its existing sign-out POST.
 Beside it, and on the characters page, "Sign out everywhere" asks for
 confirmation, runs the same cleanup, then POSTs `/auth/signout-everywhere`
-with `{ "accountId" }` of the login the page shows. A request naming another
-login, or none, gets 409 and asks the person to reload, so a tab that switched
-logins cannot sign out a different one. Otherwise it revokes every session of
+with a JSON body `{ "accountId" }` naming the login the page shows. A JSON
+object naming another login, naming none or carrying other fields gets 409 and
+asks the person to reload, so a tab that switched logins cannot sign out a
+different one; a body that is not JSON is refused before that check. A refused
+request leaves any sign-in or linking flow the browser had started intact. Otherwise it revokes every session of
 the signed-in login, including the current one, and clears this browser's
 cookie; other tabs and devices fall back to the signed-out state on their next
 session check or live-update heartbeat. Characters, maps and plugin keys are
-unchanged. If it fails from Settings, the failure is also shown as a notice,
-because Settings has already closed.
+unchanged. In the map, the cleanup stops the map and closes Settings before
+the request, so a failure is also shown as a notice that asks the person to
+reload; on the characters page there is no cleanup and the error shows under
+the button.
 
 Game preference keys use `picker.scope.<pickerId>.` in local storage. Durable
 outboxes use that prefix in session storage, and command ownership qualifies the

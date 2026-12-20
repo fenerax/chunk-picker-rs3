@@ -207,6 +207,12 @@ test('sign out everywhere ends every session of the signed-in login, including t
     assert.equal(stale.status, 409, stale.text); assert.match(stale.json().message, /different login\. Reload the page/);
   }
   for (const cookie of [first, second, other]) assert.equal((await f.send('/api/session', cookie)).status, 200);
+  // A refused request leaves a sign-in flow this browser started untouched.
+  const pending = await f.send('/auth/discord', first); assert.equal(pending.status, 303);
+  const preauth = pending.headers['set-cookie'].find(value => value.startsWith('__Host-rs3_preauth=')).split(';')[0];
+  const refused = await f.send('/auth/signout-everywhere', `${first}; ${preauth}`, { body: { accountId: otherId } });
+  assert.equal(refused.status, 409);
+  assert.equal((refused.headers['set-cookie'] ?? []).some(value => value.startsWith('__Host-rs3_preauth=')), false, 'The pending sign-in is kept.');
   const done = await f.send('/auth/signout-everywhere', first, { body: { accountId: firstId } });
   assert.equal(done.status, 303, done.text); assert.equal(done.headers.location, '/auth/signin');
   assert.match(done.headers['set-cookie'].find(value => value.startsWith('duo_access=')), /Max-Age=0/);
