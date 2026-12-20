@@ -62,15 +62,19 @@ would let an active group reach the file ceiling well before `backupDays`
 (about 3,570 changes at the defaults). Packing therefore also responds to file
 pressure. When a maintenance pass counts more than half of `maxFiles` (1,792
 at the default), it packs the oldest standalone copies regardless of age until
-the group is back near 40% (1,433). Packing 32 copies removes 31 files. The
+the group is back near 40% (1,433), continuing across passes until it gets
+there. A full pack of 32 copies removes 31 files; very large saves make smaller
+packs, so another pass follows only after a pass actually reduced the count. The
 same packs, source validation, reread and verification apply, so a copy packed
 under pressure is listed, downloaded and restored exactly like one packed by
 age. The first and latest copies, each UTC day's newest copy and pinned copies
 stay standalone, as before. With the optional save journal, copies its open
 records still reference stay standalone until the journal is folded back into
-`state.json`. A pass packs at most 256 copies under pressure. When more are
-needed it queues another pass behind any pending backup publication, rather
-than holding the maintenance queue. Passes run after every 50 changes, on open
+`state.json`; that fold queues the deferred pass. Before any standalone copy is
+removed, its pack's directory entry is synchronized, including on a retry that
+finds a pack an interrupted pass left behind. A pass packs at most 256 copies
+under pressure. When more are needed it queues another pass behind any pending
+backup publication, rather than holding the maintenance queue. Passes run after every 50 changes, on open
 and close and before snapshots. At the defaults this keeps an active group far
 below the ceiling, whatever its daily change rate. `retention: false` disables
 pressure packing too. The ceiling, `backupDays` and one copy per change are
@@ -99,7 +103,10 @@ failing or has nothing it may pack. A retention failure names the copy or pack
 that stopped it; packing retries on the next pass, and every source stays in
 place until its packed copy has been reread and matched. A group that was full
 needs a pass to run: reopen it (restart the writer), because a refused save does
-not trigger maintenance. If the count stays high after a successful pass,
+not trigger maintenance. Opening first folds any save journal into `state.json`,
+which needs file room of its own; do not lower `RS3_STORE_MAX_FILES` below a
+group's current count, and if that has happened, restore the earlier ceiling so
+the fold and the packing pass can run. If the count stays high after a successful pass,
 pinned copies, daily checkpoints, packs or History segments make up the files;
 report it as a capacity issue rather than deleting anything. For a **byte**
 alert, provision space or raise the byte allowance within server capacity;
@@ -118,8 +125,10 @@ file-pressure cases lower the ceiling to a few dozen files: young copies are
 packed below the threshold with protections kept and byte-identical restores;
 330 changes succeed under a 120-file ceiling that would otherwise refuse after
 about 110; an interrupted pass leaves only duplicates that the next pass
-removes; and copies an open save journal references stay standalone. Below the
-threshold, young copies stay standalone and age-based packing is unchanged.
+removes; copies an open save journal references stay standalone, and its fold
+resumes packing; and a backlog above one pass's bound is packed down to the target
+by follow-up passes. Below the threshold, young copies stay standalone and
+age-based packing is unchanged.
 
 ## Retained storage per login
 

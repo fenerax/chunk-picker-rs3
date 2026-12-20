@@ -618,7 +618,14 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     compactionQueued = true;
     const run = queue.then(() => withStoreWrite(directory, () => withCatalogue(() => withPluginEvidence(directory, async () => {
       compactionQueued = false;
-      if (!closing && !frozen) await compactJournal();
+      if (!closing && !frozen) {
+        await compactJournal();
+        // Copies the open journal referenced are now ordinary young copies.
+        if (pressureWaitsForJournal && !journal) {
+          pressureWaitsForJournal = false;
+          void enqueueMaintenance(maintainRetention, { defer: true }).catch(() => {});
+        }
+      }
     })))).catch(error => { compactionQueued = false; journalWarning('journal compaction', error); });
     queue = run;
   }
@@ -737,6 +744,9 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
   let maintenancePending = 0;
   let maintenanceWrites = 0;
   let retentionFailure;
+  // File-pressure packing continues down to its target across passes, and is
+  // resumed after journal compaction when the journal held its only candidates.
+  let pressureActive = false, pressureWaitsForJournal = false;
   const archiveIndexes = new Map();
   const listeners = new Set();
   let rosterProjection;
@@ -1481,8 +1491,8 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     }
     return index;
   }
-  // Returns true when file pressure remains after a pass that hit its bound
-  // and still removed standalone copies, so the caller can schedule another.
+  // Returns true when a file-pressure pass made net progress and left eligible
+  // copies unselected; the next pass re-measures and stops at the target.
   async function pruneBackups() {
     if (!policy) return false;
     // Retention decides over the complete set, including deferred backups.
@@ -1508,23 +1518,24 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
     // while reading are skipped below exactly as for age-selected copies.
     // An open journal may republish the copies it references after a crash,
     // so those stay standalone until compaction retires the journal.
-    let pressureRemains = false;
+    let pressureWork = false;
     const eligible = young.filter(backup => !journal || backup.revision < journal.revision).reverse();
-    if (eligible.length > 1) {
-      const { files } = await storageUsage(directory);
-      if (files > Math.floor(storageLimits.maxFiles * FILE_PRESSURE.start)) {
+    if (eligible.length > 1 || eligible.length < young.length) {
+      const { files } = await storageUsage(directory), target = Math.floor(storageLimits.maxFiles * FILE_PRESSURE.target);
+      pressureActive = files > Math.floor(storageLimits.maxFiles * FILE_PRESSURE.start) || pressureActive && files > target;
+      if (pressureActive && eligible.length < young.length) pressureWaitsForJournal = true;
+      if (pressureActive && eligible.length > 1) {
         // n packed copies remove n - ceil(n / 32) files; age candidates count too.
-        const excess = files - Math.floor(storageLimits.maxFiles * FILE_PRESSURE.target);
-        const wanted = Math.max(0, Math.ceil(excess * 32 / 31) + 1 - candidates.length);
+        const wanted = Math.max(0, Math.ceil((files - target) * 32 / 31) + 1 - candidates.length);
         const selected = eligible.slice(0, Math.min(wanted, FILE_PRESSURE.maxSnapshotsPerPass));
-        pressureRemains = wanted > selected.length && eligible.length > selected.length;
+        pressureWork = eligible.length > selected.length;
         candidates.push(...selected);
       }
     }
     // Selection is metadata-only. In particular, do not rebuild an archive
     // index (and parse every preserved document) just to discover no work.
     if (!candidates.length) return false;
-    let removed = 0;
+    let removed = 0, packs = 0;
     let archived;
     const historyCache = { documents: new Map(), bytes: 0 };
     // Cached immutable content is checked once while resident, never inherited
@@ -1547,9 +1558,11 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
         // even for a restorable standalone. Leave this batch's sources intact.
         if (Buffer.byteLength(json) > MAX_PORTABLE_BACKUP_BYTES) return;
         const bytes = await gzipAsync(json, { level: constants.Z_BEST_COMPRESSION });
-        await mkdir(archivesDir, { recursive: true });
+        // A new archives directory entry must be durable before any source goes.
+        if (await mkdir(archivesDir, { recursive: true })) await syncDirectory(backupsDir);
         const output = path.join(archivesDir, packId);
         reportDurability(await budgeted([{ file: output, bytes }], () => atomicWrite(output, bytes), { maintenance: true }));
+        packs++;
         const file = path.join(archivesDir, packId), version = retainedFileVersion(await stat(file, { bigint: true }));
         const reread = await decodeStoredBytes(await readFile(file), true);
         if (!reread.equals(Buffer.from(json))) throw new TypeError('Retained archive bytes differ after publication.');
@@ -1588,6 +1601,9 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       // that path still validates the source and rereads/compares its archive.
       if (published) archiveIndexes.set(published.id, { version: published.version,
         index: new Map(snapshots.map(snapshot => [snapshot.id, locations.get(snapshot.id)])) });
+      // A pack found by a retry may follow a failed directory sync: confirm the
+      // archive entries are durable before the standalone copies are removed.
+      await syncDirectory(archivesDir);
       for (const snapshot of removable) { await unlink(path.join(backupsDir, snapshot.id)); removed++; }
     }
     let batch = [];
@@ -1622,7 +1638,8 @@ export async function openStore({ dataDir, world, registry, initialState, migrat
       batchBytes += bytes;
     }
     await archiveSnapshots(batch);
-    return pressureRemains && removed > 0;
+    // Another pass only after real net progress, with candidates left over.
+    return pressureWork && removed - packs > 0;
   }
   async function maintainRetention() {
     let more = false;
