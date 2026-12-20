@@ -6,7 +6,8 @@ import { durableDirectory, lockRegistry, syncDirectory, writeRegistryJson } from
 import { REGISTRY_ACCOUNT, registryIdentity, registryMembers, registryObject as object } from './registry-legacy.mjs';
 import { createRegistryCaps } from './registry-caps.mjs';
 import { CHARACTER_ID, newCharacterId, bindCharacter, validateCharacters, migrateCharacterDocuments, characterName, normalizedCharacterName, characterError } from './registry-characters.mjs';
-import { createGroupInvites, validateGroupInvites, INVITATION_USED_FOR_LOGIN } from './group-invites.mjs';
+import { createGroupInvites, validateGroupInvites } from './group-invites.mjs';
+import { createGroupInviteAdmissions, GROUP_INVITE_ADMISSION_FILE } from './group-invite-admissions.mjs';
 import { createGroupHandovers, validateHandovers } from './group-handovers.mjs';
 import { createGroupDepartures, validateDepartures, departureSoloEligible } from './group-departures.mjs';
 import { validateRetirements, migrateRetirements, registryV5, slotKey, reservedRetirementSlots, reservedRetiredCharacters } from './registry-retirements.mjs';
@@ -221,7 +222,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
   }
   const releases = [];
   let current, ledger, queue = Promise.resolve(), closed = false, failed = false, closing;
-  let lifecycleCapture = false, retained, betaLinks;
+  let lifecycleCapture = false, retained, betaLinks, inviteAdmissions;
   let providerIndex, capabilityIndex, accountIndex, pickerIndex, memberAccounts, tombstoneIndex, retiredAccounts, issuedIds, capCounts, characterIndex;
   const file = path.join(registryDir, 'registry.json'), ledgerFile = path.join(tombstoneDir, 'ledger.json');
   const timestamp = () => new Date(now()).toISOString();
@@ -337,6 +338,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
   }
   const requireAccount = (next, id) => { const account = next.accounts.find(a => a.id === id); if (!account) throw error(404, 'Account not found.'); return account; };
   const loginDeleting = id => (ledger.deletions ?? []).some(d => d.kind === 'account' && d.accountId === id && !d.completedAt);
+  const pendingInvite = id => (current.groupInvites ?? []).some(i => i.id === id && i.status === 'pending');
   function requireAllocation(accountId) {
     if (loginDeleting(accountId)) throw error(409, 'Login deletion is completing. New characters and groups cannot be created. Retry after recovery.');
   }
@@ -662,6 +664,9 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       const betaFile = path.join(registryDir, BETA_LINK_FILE);
       betaLinks = createBetaLinks({ file: betaFile, document: await load(betaFile), now, poison: () => { failed = true; } });
       await betaLinks.recover(id => current.accounts.some(a => a.id === id));
+      const admissionFile = path.join(registryDir, GROUP_INVITE_ADMISSION_FILE);
+      inviteAdmissions = createGroupInviteAdmissions({ file: admissionFile, document: await load(admissionFile), poison: () => { failed = true; } });
+      await inviteAdmissions.recover(id => current.accounts.some(a => a.id === id), pendingInvite);
     }
     if (!recoveryOnly) {
       for (const account of [...current.accounts]) if (account.pendingCreation && !loginDeleting(account.id)) await createCharacter(account.id, { requestId: account.pendingCreation.requestId, runescapeName: account.pendingCreation.runescapeName, acknowledgeDuplicate: true });
@@ -750,10 +755,14 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
     proposeGroupHandover(accountId, characterId, pickerId, input) { return enqueue(() => handovers.propose(accountId, characterId, pickerId, input)); },
     resolveGroupHandover(accountId, characterId, pickerId, id, action) { return enqueue(() => handovers.resolve(accountId, characterId, pickerId, id, action)); },
     groupInvitePoint(name, pickerId) { return point(name, pickerId); },
-    createGroupInvite(accountId, pickerId, replaceId, characterId) { return enqueue(() => {
+    createGroupInvite(accountId, pickerId, replaceId, characterId) { return enqueue(async () => {
       requireAllocation(accountId);
       if (characterId && pickerIndex.get(pickerId)?.ownerCharacterId !== characterId) throw error(403, 'Select the current designated owner to manage invitations.');
-      return groupInvites.create(accountId, pickerId, replaceId);
+      const created = await groupInvites.create(accountId, pickerId, replaceId);
+      // Recorded after the invitation commits: a crash in between only leaves
+      // it unable to create a new login, which is the fail-closed side.
+      await inviteAdmissions.record(created.id, pendingInvite);
+      return created;
     }); },
     listGroupInvites(accountId, pickerId) { usable(); return groupInvites.list(accountId, pickerId); },
     previewGroupInvite(secret) { usable(); return groupInvites.preview(secret); },
@@ -891,8 +900,9 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       const existing = accountForIdentity(current, provider, subject);
       if (!existing && admission === 'invite-only') {
         if (groupSecret) {
-          if (groupInvites.preview(groupSecret).status !== 'pending') throw error(403, 'This group invitation is no longer available. Ask the group owner for a new invitation.');
-          if (groupInvites.admittedAccount(groupSecret)) throw error(403, INVITATION_USED_FOR_LOGIN);
+          const invite = groupInvites.preview(groupSecret);
+          if (invite.status !== 'pending') throw error(403, 'This group invitation is no longer available. Ask the group owner for a new invitation.');
+          inviteAdmissions.check(invite.id);
         } else if (betaSecret) betaLinks.preview(betaSecret);
         else throw error(403, 'The beta is invite-only. To get started, open a beta link from the operator or a player invitation from your group owner. If you already have a login, use the provider you linked to it.');
       }
@@ -904,9 +914,14 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       if (!existing && betaSecret) {
         await betaLinks.begin(betaSecret, account.id); await point('beta-link-intent');
       }
-      // The same commit creates the login and binds the invitation to it.
-      if (!existing && groupSecret && admission === 'invite-only') groupInvites.bindAdmission(next, groupSecret, account.id);
+      // The invitation is bound to this login durably before the login commits.
+      const admittedBy = !existing && groupSecret && admission === 'invite-only' ? groupInvites.preview(groupSecret).id : null;
+      if (admittedBy) { await inviteAdmissions.begin(admittedBy, account.id); await point('group-invite-admission-intent'); }
       await save(next, { accounts: [account] });
+      if (admittedBy) {
+        await point('group-invite-admission-login');
+        await inviteAdmissions.recover(id => current.accounts.some(a => a.id === id), pendingInvite); await point('group-invite-admission-bound');
+      }
       if (!existing && betaSecret) {
         await point('beta-link-login');
         await betaLinks.recover(id => current.accounts.some(a => a.id === id)); await point('beta-link-consumed');

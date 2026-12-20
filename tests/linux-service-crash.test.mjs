@@ -515,6 +515,21 @@ test('sanitized restore invalidates outstanding beta links before registry publi
   await intact(f);
 });
 
+test('sanitized restore clears group invitation admission records with the revoked invitations, including interrupted retry', async t => {
+  const f = await fixture(t), settings = await f.target();
+  await mkdir(settings.multiPicker.registryDir, { recursive: true });
+  const admissionFile = path.join(settings.multiPicker.registryDir, 'group-invite-admissions.json');
+  await writeFile(admissionFile, JSON.stringify({ schemaVersion: 1, invites: [{ id: randomUUID(), status: 'admitted', accountId: randomUUID() }] }));
+  const before = await readFile(admissionFile);
+  await assert.rejects(restoreServiceStopped({ ...f.restore(settings), step: async label => {
+    if (label === 'restore.group-invite-admissions') throw fault;
+  } }), error => error === fault);
+  assert.deepEqual(await readFile(admissionFile), before, 'interruption before clearing retains its original bytes');
+  await restoreServiceStopped(f.restore(settings));
+  assert.equal(await exists(admissionFile), false);
+  await intact(f);
+});
+
 test('every crash-table label is exercised by a fault sweep', async () => {
   const contract = await readFile(new URL('../docs/multi-picker-contract.md', import.meta.url), 'utf8');
   const section = contract.slice(contract.indexOf('### MP8 crash points'));

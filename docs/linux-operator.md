@@ -677,9 +677,13 @@ Public sign-up still needs the owner's approval before selecting `"open"`.
 Single-picker sign-in is unchanged. Existing logins, provider linking, valid
 group invitations and operator relink codes remain usable. A group invitation
 admits at most one new login; a second new person who opens it is asked to get
-a new invitation from the person who invited them. Releases before this rule
-refuse to open a registry in which an invitation has recorded its new login, so
-they are not usable rollback targets once that has happened.
+a new invitation from the person who invited them. The binding is kept in
+`group-invite-admissions.json` beside the registry, so the registry format and
+rollback targets are unchanged: earlier releases ignore the file. Invitations
+issued before the upgrade, or by an earlier release during a rollback, can be
+accepted by existing logins but cannot create a new one; issue a new
+invitation, or a beta link, for a new person. A sanitized restore clears the
+file together with the invitations it revokes.
 
 Issue a single-use beta link for each person starting a group, including a
 plugin reviewer. These synthetic commands work against the active private
