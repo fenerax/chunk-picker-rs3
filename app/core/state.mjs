@@ -1830,7 +1830,7 @@ function applyCommandCopy(next, command, { expectedRevision, world, registry, ra
       if (payload.status !== 'locked') member[payload.status].push(payload.chunkId);
       break;
     }
-    case UNLOCK_CHUNKS:
+    case 'unlock-chunks':
       applyUnlockChunks(findMember(next, payload.memberId), payload, { checkChunk: chunk, checkDestination: id => knownDestination(world, id) });
       break;
     case 'set-journal': {
