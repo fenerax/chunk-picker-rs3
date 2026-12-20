@@ -7,7 +7,7 @@ import { REGISTRY_ACCOUNT, registryIdentity, registryMembers, registryObject as 
 import { createRegistryCaps } from './registry-caps.mjs';
 import { CHARACTER_ID, newCharacterId, bindCharacter, validateCharacters, migrateCharacterDocuments, characterName, normalizedCharacterName, characterError } from './registry-characters.mjs';
 import { createGroupInvites, validateGroupInvites } from './group-invites.mjs';
-import { createGroupInviteAdmissions, GROUP_INVITE_ADMISSION_FILE } from './group-invite-admissions.mjs';
+import { createGroupInviteAdmissions, GROUP_INVITE_ADMISSION_FILE, INVITATION_ALREADY_ACCEPTED } from './group-invite-admissions.mjs';
 import { createGroupHandovers, validateHandovers } from './group-handovers.mjs';
 import { createGroupDepartures, validateDepartures, departureSoloEligible } from './group-departures.mjs';
 import { validateRetirements, migrateRetirements, registryV5, slotKey, reservedRetirementSlots, reservedRetiredCharacters } from './registry-retirements.mjs';
@@ -901,6 +901,7 @@ export async function openRegistry({ registryDir, pickerRoot, tombstoneDir, lega
       if (!existing && admission === 'invite-only') {
         if (groupSecret) {
           const invite = groupInvites.preview(groupSecret);
+          if (invite.status === 'accepted') throw error(403, INVITATION_ALREADY_ACCEPTED);
           if (invite.status !== 'pending') throw error(403, 'This group invitation is no longer available. Ask the group owner for a new invitation.');
           inviteAdmissions.check(invite.id);
         } else if (betaSecret) betaLinks.preview(betaSecret);

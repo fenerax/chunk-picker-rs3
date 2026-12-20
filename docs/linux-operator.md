@@ -685,6 +685,13 @@ accepted by existing logins but cannot create a new one; issue a new
 invitation, or a beta link, for a new person. A sanitized restore clears the
 file together with the invitations it revokes.
 
+While a rollback target from before this rule is running, it ignores the file,
+so an invitation still pending can again create more than one new login. Group
+owners can revoke pending invitations they no longer need before a rollback.
+Restore tools from those releases also refuse a registry directory that still
+holds `group-invite-admissions.json`; restore with the current release's tools,
+or move the file aside before retrying with older ones.
+
 Issue a single-use beta link for each person starting a group, including a
 plugin reviewer. These synthetic commands work against the active private
 operator endpoint or a deliberately stopped registry under its writer lock:

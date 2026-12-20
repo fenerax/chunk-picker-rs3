@@ -63,6 +63,10 @@ test('a group invitation admits one new login; a second unknown subject is refus
   const placed = await h.document();
   assert.equal(placed.groupInvites[0].status, 'accepted'); assert.equal(placed.groupInvites[0].acceptingAccountId, first.account.id);
   assert.equal(placed.pickers.find(p => p.id === owner.picker.id).seats.length, 2);
+  // Once accepted, a new person is told the invitation was used, without any write.
+  const accepted = await h.bytes();
+  await assert.rejects(f.registry.firstLogin('discord', 'synthetic-after-accept', { groupSecret: invite.secret }), e => e.status === 403 && /^This invitation was already used\. Ask the person who invited you for a new invitation\.$/.test(e.message));
+  assert.deepEqual(await h.bytes(), accepted);
 });
 
 test('concurrent first logins through one invitation admit exactly one login', async t => {

@@ -8,6 +8,8 @@ import { writeRegistryJson } from './registry-lock.mjs';
 // existing logins accept them but cannot create a login.
 export const GROUP_INVITE_ADMISSION_FILE = 'group-invite-admissions.json';
 export const INVITATION_USED_FOR_LOGIN = 'This invitation was already used to create a login. Ask the person who invited you for a new invitation.';
+// An accepted invitation may have been used by an existing login, so it does not claim a login was created.
+export const INVITATION_ALREADY_ACCEPTED = 'This invitation was already used. Ask the person who invited you for a new invitation.';
 export const INVITATION_FOR_EXISTING_LOGINS = 'This invitation can only be accepted with a login you already have. Sign in with that login, or ask the person who invited you for a new invitation.';
 
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
