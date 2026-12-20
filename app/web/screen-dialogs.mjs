@@ -326,6 +326,8 @@ export function createScreenDialogs(c) {
 
   function mapSourcesDialog() {
     const content = c.el('div', undefined, 'form-stack');
+    const storesLink = c.el('a', 'What this site stores', 'standalone-link'); storesLink.href = '/privacy'; storesLink.target = '_blank'; storesLink.rel = 'noopener noreferrer';
+    content.append(storesLink);
     if (c.dataset?.capabilities?.independent === true) {
       content.append(c.el('p', (c.dataset.status?.() ?? c.dataset).description || 'This small coordinate world and its goals were independently written.'), c.el('p', 'The map uses a plain grid and placeholder pictures. This dataset supports territory, tasks, notes, history and sharing.', 'status-detail'));
       c.openDialog('About / Map sources', content); return;

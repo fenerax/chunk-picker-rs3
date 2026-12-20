@@ -20,6 +20,7 @@ import { createPickerDeletion } from './picker-router-deletion.mjs';
 import { requestContext, checkRequestOrigin } from './security/request.mjs';
 import { DEFAULT_MAX_OPEN_CONTEXTS } from './security/picker-limits.mjs';
 import { reconcileTombstones, backupDeletionDisclosure } from './storage/tombstones.mjs';
+import { handlePrivacyRoute } from './privacy-page.mjs';
 import { storeWriteBlocked } from './storage/snapshot.mjs';
 
 const digest = key => createHash('sha256').update(key).digest('hex');
@@ -29,7 +30,7 @@ const retry = () => Object.assign(httpError(503, 'The picker is unavailable. Ret
 /** The only residency and HTTP selection boundary. IDs from requests are checks,
  * never inputs to acquisition, registry path lookup or capability registration. */
 export function createPickerRouter({ registry, legacy, openContext, publicOrigin, requestContextFor = requestContext,
-  pickerLimits, onAdmission, admissionClock, importBodyClock, onImportBodyChunk, coldOpenAdmission, unauthenticated = () => {}, backupRetentionMs, maxOpenContexts = DEFAULT_MAX_OPEN_CONTEXTS, idleCloseMs = 10 * 60 * 1000, maxConcurrentImports = 1 }) {
+  pickerLimits, onAdmission, admissionClock, importBodyClock, onImportBodyChunk, coldOpenAdmission, unauthenticated = () => {}, backupRetentionMs, siteNotice, maxOpenContexts = DEFAULT_MAX_OPEN_CONTEXTS, idleCloseMs = 10 * 60 * 1000, maxConcurrentImports = 1 }) {
   if (!Number.isSafeInteger(maxOpenContexts) || maxOpenContexts < 1 || !Number.isSafeInteger(idleCloseMs) || idleCloseMs < 1) throw new TypeError('Invalid picker residency limits.');
   if (!Number.isSafeInteger(maxConcurrentImports) || maxConcurrentImports < 1) throw new TypeError('Invalid picker import limit.');
   const admissionBounds = Object.freeze({ ...COLD_OPEN_ADMISSION, ...coldOpenAdmission });
@@ -454,6 +455,8 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
           response.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': 'public, max-age=86400' });
           response.end(request.method === 'HEAD' ? undefined : bytes); return;
         }
+        // The data notice needs no session or picker context in any sign-in mode.
+        if (handlePrivacyRoute(request, response, target.pathname, siteNotice)) return;
         const registryOnly = ['/api/deletion', '/api/character/delete', '/api/picker/delete', '/api/account/delete', '/api/group-departure', '/past-maps', '/api/past-maps', '/past-maps.mjs', '/past-maps.css', '/api/group-handover', '/api/group-invites', '/characters', '/api/characters'].includes(target.pathname)
           || target.pathname.startsWith('/past-maps/') || target.pathname.startsWith('/api/past-maps/') || /^\/characters\/[^/]+$/.test(target.pathname);
         if (registryOnly) {

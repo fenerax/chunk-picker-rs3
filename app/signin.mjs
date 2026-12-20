@@ -65,11 +65,11 @@ function renderPage(response, input, status = 200) {
 }
 
 /** OAuth state and tokens remain in this process; only provider subjects reach storage. */
-export async function openSignIn({ publicOrigin, mode = 'off', accounts, invites, provider = {}, unauthenticated = () => {}, guestModeEnabled = false,
+export async function openSignIn({ publicOrigin, mode = 'off', accounts, invites, provider = {}, unauthenticated = () => {}, guestModeEnabled = false, siteNotice,
   checkRequestOrigin, serializeMutation = operation => operation(), webRoot, pickerRegistry, syncLegacy, reclaimIdentity, groupInvites } = {}) {
   if (!['off', 'optional', 'required'].includes(mode)) throw new TypeError('RS3_SIGNIN must be off, optional or required.');
   if (mode !== 'off' && (!publicOrigin || new URL(publicOrigin).protocol !== 'https:' || new URL(publicOrigin).origin !== publicOrigin)) throw new TypeError('Sign-in requires an HTTPS public origin.');
-  const page = (response, input, status) => renderPage(response, { ...input, guestModeEnabled }, status);
+  const page = (response, input, status) => renderPage(response, { ...input, guestModeEnabled, notice: siteNotice }, status);
   const now = provider?.now ?? Date.now;
   const fetchProvider = provider?.fetch ?? globalThis.fetch;
   const scheduleTimeout = provider?.setTimeout ?? setTimeout;
@@ -285,7 +285,7 @@ export async function openSignIn({ publicOrigin, mode = 'off', accounts, invites
         response.setHeader('Referrer-Policy', 'no-referrer');
         if (route === '/auth/group-invite' && request.method === 'GET') {
           response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'private, no-store' });
-          response.end(groupInvitePage({ providers, signedIn: identity?.kind === 'account', status: preview.status, playerCount: preview.playerCount })); return true;
+          response.end(groupInvitePage({ providers, signedIn: identity?.kind === 'account', status: preview.status, playerCount: preview.playerCount, notice: siteNotice })); return true;
         }
         if (identity?.kind !== 'account') throw failure(401, 'Sign in before reviewing this invitation.');
         if (route === '/auth/group-invite/review' && request.method === 'GET') {

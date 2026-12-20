@@ -212,6 +212,32 @@ restart after changing them. Keep secrets out of URLs, command arguments, logs,
 screenshots and receipts. The public proxy must preserve the public Host and HTTPS
 scheme. Keep master-token operator calls on the separate private listener.
 
+### Data notice and operator contact
+
+`/privacy` is a short page that tells visitors what the site stores, who can
+see it, how long it is kept and how to delete it. It is served without a session
+in every sign-in mode, including invite-only multi-picker hosting. The sign-in
+page, the beta landing page, group invitations shown before sign-in, Your
+characters, About, the Feedback form and the usage setting link to it. Its text
+lives in `app/privacy-page.mjs`; review it before inviting testers.
+
+Three optional settings fill in deployment facts. Each is plain text of at most
+200 characters; markup (`<` or `>`) and control characters refuse startup.
+
+```text
+RS3_OPERATOR_CONTACT=<how testers reach the operator, or an http(s) address>
+RS3_STATUS_URL=<http(s) address of a status or announcement page>
+RS3_DATA_LOCATION=<where the server and its backups are kept>
+```
+
+`RS3_STATUS_URL` must be an `http` or `https` address without credentials, at
+most 300 characters. A contact that is itself such an address is shown as a
+link; anything else is shown as text. The contact and status link also appear
+on the sign-in and beta landing pages. Without a contact, pages say "Contact the
+person who invited you." The backup period shown on `/privacy` is the same
+configured backup retention that deletion review discloses; without it, the
+page says the operator sets the period.
+
 ### Accounts and recovery
 
 The signed-in provider appears at the right of the top bar. Open it to link another

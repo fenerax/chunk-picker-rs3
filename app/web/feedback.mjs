@@ -155,7 +155,8 @@ export function createFeedback({ api, el, button, input, field, openDialog, dial
       clearDraft(); status.textContent = 'Draft discarded.'; text.focus?.();
     });
     discard.type = 'button';
-    form.append(kindRow, field('Your feedback', text), includeLabel, send, discard, status);
+    const storesLink = Object.assign(el('a', 'What this site stores', 'standalone-link'), { href: '/privacy', target: '_blank', rel: 'noopener noreferrer' });
+    form.append(kindRow, field('Your feedback', text), includeLabel, send, discard, status, storesLink);
     form.addEventListener('submit', async event => {
       event.preventDefault();
       if (send.disabled || readOnly() || captured !== epoch || !current()) return;
