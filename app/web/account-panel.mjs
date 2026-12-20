@@ -1,4 +1,4 @@
-import { characterLabel, characterDetails, createCharacterForm } from './character-menu.mjs';
+import { characterLabel, characterDetails, createCharacterForm, signOutEverywhereControls } from './character-menu.mjs';
 import { ownerInviteControls } from './group-invites.mjs';
 import { handoverControls } from './group-handover.mjs';
 import { departureControls } from './group-departure.mjs';
@@ -6,7 +6,7 @@ import { deletionControls } from './character-deletion.mjs';
 const providerNames = { discord: 'Discord', google: 'Google' };
 const providersFor = account => [...new Set([...(account?.providers ?? []), ...(account?.identities ?? []).map(identity => identity.provider), account?.provider].filter(provider => Object.hasOwn(providerNames, provider)))];
 
-export function createAccountPanel({ el, openDialog, closeDialog = () => {}, notice = () => {}, menuButton, topMenu, fetch = globalThis.fetch, location = globalThis.location, beforeSignOut = () => {}, beforeSwitch = beforeSignOut, beforeDeparture = async () => () => {}, beginAccountAction = async () => () => {}, dialogCurrent = () => true, ownerActions = {}, renameCharacter = null }) {
+export function createAccountPanel({ el, openDialog, closeDialog = () => {}, notice = () => {}, menuButton, topMenu, fetch = globalThis.fetch, location = globalThis.location, confirmAction = message => globalThis.confirm(message), beforeSignOut = () => {}, beforeSwitch = beforeSignOut, beforeDeparture = async () => () => {}, beginAccountAction = async () => () => {}, dialogCurrent = () => true, ownerActions = {}, renameCharacter = null }) {
   let session = {}, departurePanel, deletionPanels = {}, deletionGenerations = {};
   const deletionBinding = value => JSON.stringify([value.accountId ?? value.account?.id, value.pickerId, value.characterId, value.memberId, value.ownerControls?.role, value.ownerControls?.shared]);
   const available = () => Boolean(session.account) || (session.signIn?.providers?.length ?? 0) > 0;
@@ -128,6 +128,12 @@ export function createAccountPanel({ el, openDialog, closeDialog = () => {}, not
           if (compact && topMenu) { topMenu.open = true; signout.focus(); }
         }
       });
+      const [everywhere, everywhereError] = signOutEverywhereControls({ el, accountId: session.accountId ?? session.account.id, fetch, location, confirmAction, beforeSignOut,
+        // The map has already stopped and Settings has closed before the request, so a
+        // failure is also announced outside the menu with the way back.
+        onFailure: (message, button) => { notice(`${message} Reload the page to keep playing.`, true); if (compact && topMenu) { topMenu.open = true; button.focus(); } } });
+      // Multi-picker logins only; single-picker account markup stays unchanged.
+      if (session.multiPicker) actions.append(everywhere, everywhereError);
     } else {
       content.append(el('p', 'Using an invite link.', 'section-intro'));
       const unassigned = session.kind === 'invite' && !session.admin && !session.readOnly && !session.memberId;

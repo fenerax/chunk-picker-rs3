@@ -344,6 +344,26 @@ export async function openSignIn({ publicOrigin, mode = 'off', accounts, invites
         addCookie(response, invites.cookie('', security).replace(/Max-Age=\d+/, 'Max-Age=0'));
         redirect(response, '/auth/signin'); return true;
       }
+      // Ends every session of the signed-in login, including this one.
+      if (request.method === 'POST' && route === '/auth/signout-everywhere') {
+        if (identity?.kind !== 'account' || !identity.accountId) { request.resume(); throw failure(401, 'Sign in to sign out everywhere.'); }
+        // The page names the login it shows; another tab may have switched this browser's login since.
+        const body = await bodyJSON(request, 1024);
+        if (Object.keys(body).length !== 1 || body.accountId !== identity.accountId) {
+          throw failure(409, 'This browser is now signed in to a different login. Reload the page and try again.');
+        }
+        await serializeMutation(async () => {
+          // A sign-out finished elsewhere while this body arrived may have been followed by a fresh sign-in; leave it alone.
+          const active = invites.authenticate(request, security);
+          if (active?.kind !== 'account' || active.accountId !== identity.accountId) throw failure(401, 'This sign-in has already ended. Reload the page.');
+          await invites.revokeAccountSessions(identity.accountId);
+        });
+        // Only a completed sign-out ends a sign-in or linking flow this browser had started.
+        take(request, response);
+        // The revoked cookie stays until the next sign-in replaces it: expiring it here could
+        // remove a login another tab finished signing in to while this request was in flight.
+        redirect(response, '/auth/signin'); return true;
+      }
       if (request.method === 'POST' && ['/auth/invite', '/auth/claim'].includes(route)) {
         const entry = take(request, response); request.resume();
         if (!entry?.inviteId || entry.provider) throw failure(400, 'This invitation has expired. Open the invite link again.');

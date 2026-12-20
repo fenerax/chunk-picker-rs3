@@ -1323,6 +1323,25 @@ Account, picker, member or permission changes and expired sessions retire the
 old document and reload. There is no in-place transfer of caches to a new game.
 The account panel retains its existing layout, adds the active account and picker
 IDs in enabled mode, and runs cleanup before its existing sign-out POST.
+Beside it, and on the characters page, "Sign out everywhere" asks for
+confirmation, then POSTs `/auth/signout-everywhere` with a JSON body
+`{ "accountId" }` naming the login the page shows; in the map it first runs
+the same cleanup. After picker routing has checked and removed any picker
+selector, a JSON object naming another login, naming none or carrying other
+fields gets 409 and asks the person to reload, so a tab that switched logins
+cannot sign out a different one; a body that is not JSON is refused before that
+check, and a conflicting picker selector gets 403. A refused request leaves any
+sign-in or linking flow the browser had started intact. If the session that
+sent the request ended while it was arriving, the request gets 401 and changes
+nothing, so it cannot end a sign-in made since. Otherwise it revokes every
+session of the signed-in login, including the current one. It does not expire
+the browser's cookie, because another tab may have signed in since; the
+revoked cookie no longer authenticates. Other tabs and devices fall back to the
+signed-out state on their next session check or live-update heartbeat. Characters, maps and plugin keys are
+unchanged. In the map, the cleanup stops the map and closes Settings before
+the request, so a failure is also shown as an error notice that stays until
+dismissed and asks the person to reload; on the characters page there is no cleanup and the error shows under
+the button.
 
 Game preference keys use `picker.scope.<pickerId>.` in local storage. Durable
 outboxes use that prefix in session storage, and command ownership qualifies the
