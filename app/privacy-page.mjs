@@ -36,18 +36,24 @@ export function siteNoticeSettings({ operatorContact, statusUrl, dataLocation, b
   const contact = text('RS3_OPERATOR_CONTACT', operatorContact);
   // A single word that starts with a scheme is an address, never plain text, so
   // credentials or other schemes cannot reach the page as readable text.
-  if (contact && /^[a-z][a-z0-9+.-]*:\S*$/i.test(contact) && !webAddress(contact)) throw new TypeError(`RS3_OPERATOR_CONTACT must be plain text, or an http or https address without sign-in details of at most ${MAX_URL} characters.`);
+  if (contact && ((/^[a-z][a-z0-9+.-]*:\S*$/i.test(contact) && !webAddress(contact)) || /:\/\/[^\s/?#]*@/.test(contact))) throw new TypeError(`RS3_OPERATOR_CONTACT must be plain text, or an http or https address without sign-in details of at most ${MAX_URL} characters.`);
   const status = text('RS3_STATUS_URL', statusUrl, MAX_URL);
   if (status && !webAddress(status)) throw new TypeError(`RS3_STATUS_URL must be an http or https address of at most ${MAX_URL} characters.`);
   if (backupRetentionMs !== undefined && (!Number.isSafeInteger(backupRetentionMs) || backupRetentionMs <= 0)) throw new TypeError('Backup retention must be a positive finite number of milliseconds.');
   return Object.freeze({
     contact, contactUrl: contact ? webAddress(contact) : null, statusUrl: status ? webAddress(status) : null,
     dataLocation: text('RS3_DATA_LOCATION', dataLocation),
-    backupRetentionDays: backupRetentionMs === undefined ? null : Math.max(1, Math.round(backupRetentionMs / DAY_MS)),
+    backupRetention: backupRetentionMs === undefined ? null : retentionText(backupRetentionMs),
   });
 }
 
 // New tab: following a link must not interrupt a sign-in or beta-link exchange.
+function retentionText(ms) {
+  const [unit, size] = ms >= DAY_MS ? ['day', DAY_MS] : ms >= 3600000 ? ['hour', 3600000] : ['minute', 60000];
+  const count = Math.max(1, Math.round(ms / size));
+  return `${count} ${unit}${count === 1 ? '' : 's'}`;
+}
+
 const link = (href, label) => `<a href="${escape(href)}" target="_blank" rel="noopener noreferrer">${escape(label)}</a>`;
 const GENERIC_CONTACT = 'Contact the person who invited you or who runs this site.';
 function contactHTML(notice) {
@@ -63,8 +69,8 @@ export function siteNoticeFooter(notice) {
 }
 
 export function renderPrivacyPage(notice) {
-  const retention = notice?.backupRetentionDays
-    ? `The site operator’s stated policy is to keep backup copies for about ${notice.backupRetentionDays} day${notice.backupRetentionDays === 1 ? '' : 's'}.`
+  const retention = notice?.backupRetention
+    ? `The site operator’s stated policy is to keep backup copies for about ${escape(notice.backupRetention)}.`
     : 'The site operator decides how long backup copies are kept; this site has not stated a period.';
   const location = notice?.dataLocation
     ? `Where the server and its backups are kept: ${escape(notice.dataLocation)}`
@@ -89,20 +95,20 @@ export function renderPrivacyPage(notice) {
     <ul>
       <li>The name of the sign-in service you used (Discord or Google) and the ID that service gives your account. The site keeps no other profile details from that service, such as your email address, display name or profile picture.</li>
       <li>A login with a random ID and the time it was created.</li>
-      <li>A sign-in cookie. The server keeps only a scrambled copy (a hash) of it, its expiry date and which login or link it opens. A sign-in lasts up to 30 days.</li>
+      <li>A sign-in cookie. The server keeps only a scrambled copy (a hash) of it, its expiry date and what it opens: your login, sign-in service, group or link. A sign-in lasts up to 30 days.</li>
     </ul>
     <h2>While you play</h2>
     <ul>
       <li>The RuneScape names you type when you add a character.</li>
       <li>Your maps: unlocked chunks, tasks, notes, settings and History (the list of changes and who made them).</li>
-      <li>Usage counts: how many times a day the picker’s tracked windows and controls were used, counted per player and as phone or desktop. People on view-only or unlinked links can share one count. Nothing you type is included. Counting is on by default. Switch it off in Settings under “Count which windows I use”. The same switch controls timings of selected actions, which are stored without your name.</li>
-      <li>Feedback you send, with the login or link it came from. Unless you untick the box, it also includes what you were looking at: the open chunk, tab, player and screen size. A report about a task includes that task. The site operator may copy a report into a public issue on the project’s GitHub page. Before that, the site asks them to remove player names, identities and save details.</li>
+      <li>Usage counts: how many times a day the picker’s tracked windows and controls were used, counted per player and as phone or desktop. People on view-only or unlinked links can share one count. Nothing you type is included. Counting is on by default. Switch it off in Settings under “Count which windows I use”. The same switch stops your browser sending timings of the windows and controls you use, which are stored without your name. Server timings and loading-speed samples that help fix slow pages are kept without that switch, for up to 7 days.</li>
+      <li>Feedback you send, with the login, link or player it came from. Unless you untick the box, it also includes what you were looking at: the open chunk, tab, player and screen size, and the task if you report one from a task. The site operator may copy a report into a public issue on the project’s GitHub page. Before that, the site asks them to remove player names, identities and save details.</li>
       <li>If you create a game plugin key, the plugin sends your position in the game, skills, quests, equipment, bank and coins. Your position counts as current for ten minutes. It is held only in the server’s memory and never written to disk. Other reports can tick tasks or update your map, and those changes appear in History. The site stores only a hash of the key.</li>
     </ul>
     <h2>Who can see it</h2>
     <ul>
       <li>Players in your group see the group’s maps, tasks, notes, History and character names.</li>
-      <li>The site operator runs the server and can read what it stores. Only site administrators see usage counts and other people’s feedback; group owners do not. You can see the feedback you sent.</li>
+      <li>The site operator runs the server and can read what it stores. Only site administrators see usage counts and all feedback; group owners do not. Under “Your feedback” you see reports sent from your login, or from the link or player you used, so people who share a player link see each other’s reports there.</li>
       <li>The picker’s code includes no analytics or advertising services.</li>
     </ul>
     <h2>How long and where</h2>
@@ -115,7 +121,7 @@ export function renderPrivacyPage(notice) {
     </ul>
     <h2>Deleting your data</h2>
     <ul>
-      <li>If this site has a Your characters page, open “Delete login” there. After you confirm the list, it deletes your login, linked sign-ins, sessions, plugin keys and characters. Groups you own may need to be handed over or deleted as part of that; the page shows what applies. On a site without logins, ask the site operator.</li>
+      <li>If this site has a Your characters page, open “Delete login” there. After you confirm the list, it deletes your login, linked sign-ins, sessions, plugin keys and characters. Groups you own may need to be handed over or deleted as part of that; the page shows what applies. If you do not see “Delete login”, ask the site operator.</li>
       <li>Group maps that other players keep using stay, and their History still names your character. Past maps are kept until the site operator removes them. Backup copies follow the operator’s backup policy.</li>
       <li>Feedback you sent and usage counts in a remaining group are not removed by “Delete login”. Ask the site operator to remove them.</li>
     </ul>
@@ -134,12 +140,13 @@ export function renderPrivacyPage(notice) {
 }
 
 /** Serves /privacy for any visitor, signed in or not. */
-export function handlePrivacyRoute(request, response, route, notice) {
+export function handlePrivacyRoute(request, response, route, notice, { secure = false } = {}) {
   if (route !== '/privacy' || !['GET', 'HEAD'].includes(request.method)) return false;
   const body = renderPrivacyPage(notice);
   // Static markup only: no scripts, forms, frames or third-party requests.
   response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer',
-    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
+    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+    ...(secure ? { 'Strict-Transport-Security': 'max-age=31536000' } : {}),
     'Content-Security-Policy': `default-src 'none'; style-src 'sha256-${STYLE_HASH}'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` });
   response.end(request.method === 'HEAD' ? undefined : body);
   return true;

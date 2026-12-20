@@ -30,7 +30,7 @@ test('GET previews only, secret exchange survives first login, explicit untouche
   assert.equal(JSON.stringify(before).includes(link.pathname.slice(6)), false);
   const opened = await f.send(link.pathname); assert.equal(opened.status, 303, opened.text); assert.equal(opened.headers.location, '/auth/group-invite'); assert.equal(opened.headers['referrer-policy'], 'no-referrer');
   const continuation = f.cookies(opened), preview = await f.send('/auth/group-invite', continuation);
-  assert.equal(preview.status, 200); assert.match(preview.text, /Sign in with Discord/); assert.doesNotMatch(preview.text, /gin_|secretHash|ownerAccountId|Player 1/);
+  assert.equal(preview.status, 200); assert.match(preview.text, /Sign in with Discord/); assert.match(preview.text, /<a href="\/privacy"[^>]*>What this site stores<\/a>/); assert.doesNotMatch(preview.text, /gin_|secretHash|ownerAccountId|Player 1/);
   assert.deepEqual(await f.document(), before);
   const player = await f.login('102', continuation); assert.equal(player.response.headers.location, '/auth/group-invite');
   const d = await f.document(), account = d.accounts.find(a => a.identities.some(i => i.subject === '102'));

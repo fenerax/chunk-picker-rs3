@@ -61,19 +61,20 @@ function assertPrivacyPage(response) {
 
 test('settings accept plain text and http(s) addresses and refuse markup, other schemes and overlong values', () => {
   const empty = siteNoticeSettings({});
-  assert.deepEqual({ ...empty }, { contact: null, contactUrl: null, statusUrl: null, dataLocation: null, backupRetentionDays: null });
+  assert.deepEqual({ ...empty }, { contact: null, contactUrl: null, statusUrl: null, dataLocation: null, backupRetention: null });
   const configured = siteNoticeSettings({ operatorContact: ' https://chat.example/synthetic ', statusUrl: 'http://status.example/beta', dataLocation: 'Example region', backupRetentionMs: 30 * 86400000 });
   assert.equal(configured.contact, 'https://chat.example/synthetic');
   assert.equal(configured.contactUrl, 'https://chat.example/synthetic');
   assert.equal(configured.statusUrl, 'http://status.example/beta');
-  assert.equal(configured.backupRetentionDays, 30);
+  assert.equal(configured.backupRetention, '30 days');
+  assert.equal(siteNoticeSettings({ backupRetentionMs: 3600000 }).backupRetention, '1 hour', 'short periods are not rounded up to a day');
   assert.equal(siteNoticeSettings({ operatorContact: 'Ask in Discord: #beta' }).contactUrl, null, 'sentences stay plain text');
   // Built at run time so the repository holds no URL with sign-in details in it.
   const withSignInDetails = Object.assign(new URL('https://status.example/'), { username: 'tester' }).href;
   for (const input of [{ operatorContact: '<b>operator</b>' }, { dataLocation: 'Region<script>' }, { operatorContact: 'x'.repeat(201) },
     { operatorContact: 'line\nbreak' }, { statusUrl: 'javascript:alert(1)' }, { statusUrl: 'mailto:operator@example.invalid' },
     { statusUrl: withSignInDetails }, { statusUrl: `https://status.example/${'a'.repeat(290)}` }, { statusUrl: 'not a url' },
-    { operatorContact: withSignInDetails }, { operatorContact: 'javascript:alert(1)' }, { operatorContact: ' \u0007padded' },
+    { operatorContact: withSignInDetails }, { operatorContact: `${withSignInDetails} (preferred)` }, { operatorContact: 'javascript:alert(1)' }, { operatorContact: ' \u0007padded' },
     { backupRetentionMs: 0 }, { backupRetentionMs: 1.5 }]) {
     assert.throws(() => siteNoticeSettings(input), TypeError, JSON.stringify(input));
   }
@@ -86,7 +87,7 @@ test('configured values are escaped and unconfigured pages use generic wording',
   assert.match(plain, /Ask the site operator where the server and its backups are kept/);
   assert.equal(plain.includes('Service status'), false);
   assert.match(plain, /cover the last 180 days/);
-  const tricky = { contact: 'Ask "Synthetic" & co\'s desk', contactUrl: null, statusUrl: 'https://status.example/?a=1&b="2"', dataLocation: 'Region & "zone"', backupRetentionDays: 1 };
+  const tricky = { contact: 'Ask "Synthetic" & co\'s desk', contactUrl: null, statusUrl: 'https://status.example/?a=1&b="2"', dataLocation: 'Region & "zone"', backupRetention: '1 day' };
   const page = renderPrivacyPage(tricky);
   assert.ok(page.includes('Contact the site operator: Ask &quot;Synthetic&quot; &amp; co&#39;s desk'));
   assert.ok(page.includes('href="https://status.example/?a=1&amp;b=&quot;2&quot;"'));
@@ -96,7 +97,7 @@ test('configured values are escaped and unconfigured pages use generic wording',
   const forced = renderPrivacyPage({ contact: '<img src=x onerror=alert(1)>', contactUrl: null, dataLocation: '<b>x</b>' });
   assert.equal(forced.includes('<img'), false); assert.equal(forced.includes('<b>x'), false);
   const footer = siteNoticeFooter(siteNoticeSettings({ operatorContact: 'https://chat.example/synthetic', statusUrl: 'https://status.example/' }));
-  assert.match(footer, privacyLink);
+  assert.match(footer, /<a href="\/privacy" target="_blank" rel="noopener noreferrer">What this site stores<\/a>/, 'the notice opens beside a sign-in or beta-link exchange');
   assert.match(footer, /<a href="https:\/\/chat\.example\/synthetic" target="_blank" rel="noopener noreferrer">https:\/\/chat\.example\/synthetic<\/a>/);
   assert.match(footer, /<a href="https:\/\/status\.example\/" target="_blank" rel="noopener noreferrer">Service status<\/a>/);
   assert.ok(siteNoticeFooter(undefined).includes(generic));
@@ -160,6 +161,10 @@ for (const admission of [undefined, 'open']) test(`multi-picker (${admission ?? 
   const f = await fixture(t, { admission });
   const anonymous = await f.send('/privacy');
   assertPrivacyPage(anonymous);
+  const signin = await f.send('/auth/signin');
+  for (const header of ['permissions-policy', 'strict-transport-security']) {
+    assert.ok(signin.headers[header], header); assert.equal(anonymous.headers[header], signin.headers[header], `/privacy matches the sign-in page's ${header}`);
+  }
   const head = await f.send('/privacy', null, { method: 'HEAD' });
   assert.equal(head.status, 200); assert.equal(head.text, ''); assert.equal(head.headers['set-cookie'], undefined);
   const post = await f.send('/privacy', null, { body: {} });
@@ -180,4 +185,12 @@ test('invalid notice settings stop startup', async () => {
         publicOrigin: origin, signIn: 'off', predictionPrewarm: false, shutdownDeadlineMs: 500, ...settings }), TypeError, JSON.stringify(settings));
     }
   } finally { assert.match(path.basename(root), /^privacy-notice-/); await rm(root, { recursive: true }); }
+});
+
+test('About, Feedback and the Usage row link the notice in a new tab', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const anchor = /'What this site stores'[^\n]*href: '\/privacy', target: '_blank', rel: 'noopener noreferrer'|'What this site stores'[^\n]*\.href = '\/privacy'; \w+\.target = '_blank'; \w+\.rel = 'noopener noreferrer'/;
+  for (const file of ['app/web/screen-dialogs.mjs', 'app/web/feedback.mjs', 'app/web/screen-usage.mjs']) {
+    assert.match(await readFile(new URL(`../${file}`, import.meta.url), 'utf8'), anchor, file);
+  }
 });

@@ -456,7 +456,7 @@ export function createPickerRouter({ registry, legacy, openContext, publicOrigin
           response.end(request.method === 'HEAD' ? undefined : bytes); return;
         }
         // The data notice needs no session or picker context in any sign-in mode.
-        if (handlePrivacyRoute(request, response, target.pathname, siteNotice)) return;
+        if (handlePrivacyRoute(request, response, target.pathname, siteNotice, { secure: security.secure })) return;
         const registryOnly = ['/api/deletion', '/api/character/delete', '/api/picker/delete', '/api/account/delete', '/api/group-departure', '/past-maps', '/api/past-maps', '/past-maps.mjs', '/past-maps.css', '/api/group-handover', '/api/group-invites', '/characters', '/api/characters'].includes(target.pathname)
           || target.pathname.startsWith('/past-maps/') || target.pathname.startsWith('/api/past-maps/') || /^\/characters\/[^/]+$/.test(target.pathname);
         if (registryOnly) {
